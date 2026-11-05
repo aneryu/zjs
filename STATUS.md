@@ -82,5 +82,6 @@ lifetime rules are in [GC invariants](docs/gc-invariants.md) and the
 [CI workflow](.github/workflows/ci.yml) defines Linux arm64/x86_64 checkpoints
 and macOS/Windows build/smoke jobs; none is marked `continue-on-error`.
 [Nightly](.github/workflows/nightly.yml) adds production, ReleaseSafe, OOM,
-leak-census, and ownership-audit coverage. Remote branch protection and run
+leak-census, and ownership-audit coverage; a scheduled run is skipped when
+`main` is still at the commit of the last successful nightly. Remote branch protection and run
 status must be checked live when needed; this document does not certify them.

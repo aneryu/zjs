@@ -16,7 +16,33 @@ concurrency:
 # publishing performance numbers from shared runners.
 
 jobs:
+  # A scheduled run on the commit the last successful nightly already tested
+  # adds nothing; skip it. Manual dispatch always runs.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
+            if [ "$last" = "$GITHUB_SHA" ]; then
+              run=false
+              echo "::notice::main is still at $GITHUB_SHA, already passed nightly; skipping."
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   linux-arm64:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:
@@ -43,6 +69,8 @@ jobs:
   # ordinary suites. Runs both collector configurations separately so a
   # moving-mode regression is reported as such. Does not gate publishing.
   gc-audit-test262:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:
@@ -62,6 +90,8 @@ jobs:
         run: ZJS_GC_NURSERY=1 ZJS_GC_STRESS=64 ZJS_GC_AUDIT=fatal ./zig-out/gc-audit/bin/run-test262 -c test262.conf -d test262/test
 
   linux-x86_64:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -98,6 +128,8 @@ jobs:
           if-no-files-found: error
 
   macos-release:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: macos-14
     timeout-minutes: 60
     steps:
@@ -129,6 +161,8 @@ jobs:
           if-no-files-found: error
 
   windows-release:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -214,7 +248,7 @@ jobs:
   # long-lived issue: the first failure opens it, later ones comment, and a
   # human closes it when the cause is fixed.
   notify-failure:
-    needs: [linux-arm64, gc-audit-test262, linux-x86_64, macos-release, windows-release, release]
+    needs: [changes, linux-arm64, gc-audit-test262, linux-x86_64, macos-release, windows-release, release]
     if: failure()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
