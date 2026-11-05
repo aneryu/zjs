@@ -104,6 +104,9 @@ test "the minor audit reports an old owner holding an unbarriered young child" {
     // so the minor condemns the child the array still names: exactly what
     // `ZJS_GC_AUDIT` exists to report. Verify is off here -- it would (rightly)
     // reject the deliberately broken heap first.
+    // The audit is safety-build machinery (`Forensics.auditing`): a build
+    // without runtime safety erases it, so there is nothing here to observe.
+    if (comptime !std.debug.runtime_safety) return error.SkipZigTest;
     const saved_forensics = core.gc.forensics;
     defer core.gc.forensics = saved_forensics;
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});

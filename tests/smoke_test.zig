@@ -849,11 +849,16 @@ test "zjs runs a script whose file name is not UTF-8" {
     defer tmp.cleanup();
     // Error objects build their stack from the file name; it used to fail
     // strict UTF-8 decoding and replace every error with a URIError.
-    try tmp.dir.writeFile(io, .{ .sub_path = "\xfd.js", .data =
+    tmp.dir.writeFile(io, .{ .sub_path = "\xfd.js", .data =
         \\try { null.x; } catch (e) { print("caught", e.constructor.name); }
         \\print(new Error("e").stack.split("\n")[0].startsWith("    at <eval> ("));
         \\
-    });
+    }) catch |err| switch (err) {
+        // A file system that stores only Unicode names (APFS, NTFS) cannot
+        // hold this one, so the case does not arise there.
+        error.BadPathName => return error.SkipZigTest,
+        else => return err,
+    };
     var main_path_buf: [256]u8 = undefined;
     const main_path = try std.fmt.bufPrint(&main_path_buf, ".zig-cache/tmp/{s}/\xfd.js", .{tmp.sub_path});
 
@@ -869,6 +874,12 @@ test "zjs keeps its exit status when stderr cannot be written" {
     const io = std.testing.io;
     var path_buf: [1024]u8 = undefined;
     const zjs_path = resolvedPath(&path_buf, build_options.zjs_executable_path);
+    // `/dev/full` (every write fails with ENOSPC) is the unwritable stderr;
+    // where it does not exist the shell's redirection would fail instead.
+    std.Io.Dir.cwd().access(io, "/dev/full", .{ .write = true }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
     // Only an unwritable stdout exits like SIGPIPE (141).
     const cases = [_]struct { script: []const u8, status: u8 }{
         .{ .script = "exec \"$0\" missing-file.js 2>/dev/full", .status = 1 },

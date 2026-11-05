@@ -486,15 +486,19 @@ fn utf8Lossy(allocator: std.mem.Allocator, bytes: []const u8) ![]const u8 {
 }
 
 /// A native budget beyond the thread's real stack would turn the engine's
-/// catchable stack-overflow error into a crash: keep it inside RLIMIT_STACK,
-/// minus room for the frames below the engine's entry point.
+/// catchable stack-overflow error into a crash: keep it inside the thread's
+/// stack, minus room for the frames below the engine's entry point.
 /// A request of 0 ("no limit") also gets the thread's limit: unchecked
 /// recursion would otherwise overflow the real stack.
+/// The bounds come from the engine's portable query (pthread on Linux and
+/// Darwin, `GetCurrentThreadStackLimits` on Windows); where the platform
+/// cannot say, the request stands.
 fn clampToThreadStack(requested: usize) usize {
     const margin = 256 * 1024;
-    const limit = std.posix.getrlimit(.STACK) catch return requested;
-    if (limit.cur == std.posix.RLIM.INFINITY or limit.cur <= margin) return requested;
-    const thread_budget = @as(usize, @intCast(limit.cur)) - margin;
+    const stack = zjs.core.thread_stack.bounds() orelse return requested;
+    const size = stack.high - stack.low;
+    if (size <= margin) return requested;
+    const thread_budget = size - margin;
     return if (requested == 0) thread_budget else @min(requested, thread_budget);
 }
 
