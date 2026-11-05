@@ -328,6 +328,9 @@ test "zjs CLI behavior" {
         try std.Io.Dir.cwd().createDirPath(std.testing.io, root_dir ++ "/sub");
         var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const cwd_len = try std.Io.Dir.cwd().realPathFile(std.testing.io, ".", &cwd_buffer);
+        // The path is spliced into a JS string literal, where Windows `\`
+        // separators would read as escapes; `/` is a separator everywhere.
+        std.mem.replaceScalar(u8, cwd_buffer[0..cwd_len], '\\', '/');
         const main_source = try std.fmt.allocPrint(allocator,
             \\import * as a from "./x.mjs";
             \\import * as b from "{s}/{s}/x.mjs";
@@ -715,6 +718,10 @@ test "zjs writes stdout at the shared file offset instead of overwriting it" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var path_buf: [1024]u8 = undefined;
+    // Zig's Windows spawner reopens a `.file` stdio handle instead of
+    // inheriting it, so the child gets its own file object and offset; the
+    // shared-descriptor setup below cannot be built there.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const zjs_path = resolvedPath(&path_buf, build_options.zjs_executable_path);
 
     var tmp = std.testing.tmpDir(.{});
