@@ -17,7 +17,7 @@ test "value boundary array length conversion does not materialize rope" {
     try right.set(rt, (try core.string.String.createAscii(rt, "3")).value());
     try input.set(rt, (try core.string.String.createRope(rt, try input.get(rt), try right.get(rt))).value());
     const object = core.Object.fromHeader((try array.get(rt)).refHeader().?);
-    try object.defineOwnProperty(rt, core.atom.ids.length, .{ .value = try input.get(rt), .value_present = true });
+    try object.defineOwnProperty(rt, core.atom.ids.length, .{ .kind = .data, .value = try input.get(rt), .value_present = true });
     try std.testing.expectEqual(@as(u32, 23), object.arrayLength());
     try std.testing.expect(!(try input.get(rt)).ropeBody().?.isLinearized());
 }
@@ -68,11 +68,11 @@ test "value boundary array length preserves conversion and OOM state across leav
                     rt.setNativeBytesLimitForTest(native_before);
                     defer rt.setNativeBytesLimitForTest(null);
                     if (case.units.len != 0) {
-                        try std.testing.expectError(error.OutOfMemory, object.defineOwnProperty(rt, core.atom.ids.length, .{ .value = value, .value_present = true }));
+                        try std.testing.expectError(error.OutOfMemory, object.defineOwnProperty(rt, core.atom.ids.length, .{ .kind = .data, .value = value, .value_present = true }));
                         try std.testing.expectEqual(@as(u32, 7), object.arrayLength());
                     }
                     rt.setNativeBytesLimitForTest(null);
-                    const result = object.defineOwnProperty(rt, core.atom.ids.length, .{ .value = value, .value_present = true });
+                    const result = object.defineOwnProperty(rt, core.atom.ids.length, .{ .kind = .data, .value = value, .value_present = true });
                     if (case.length) |length| {
                         try result;
                         try std.testing.expectEqual(length, object.arrayLength());

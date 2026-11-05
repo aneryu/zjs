@@ -22,6 +22,7 @@ const property_state = @import("property_state.zig");
 const gc_weak = @import("gc_weak.zig");
 const host_function = @import("host_function.zig");
 const native_entry = @import("native_entry.zig");
+const builtin_materialize = @import("builtin_materialize.zig");
 const object_gc = @import("object_gc.zig");
 const object_payloads = @import("object_payloads.zig");
 const gc_visit = @import("gc_visit.zig");
@@ -40,7 +41,6 @@ const array_list_erased = @import("array_list_erased.zig");
 const block_heap = @import("gc_block_heap.zig");
 const std = @import("std");
 const typed_array_names = @import("typed_array_names.zig");
-const sort_erased = @import("sort_erased.zig");
 const builtin = @import("builtin");
 
 const OwnKeysError = std.mem.Allocator.Error;
@@ -6667,6 +6667,9 @@ pub const Object = extern struct {
         return JSValue.undefinedValue();
     }
 
+    const materializePropAutoInit = builtin_materialize.materializePropAutoInit;
+    const materializeFunctionPrototypeAutoInit = builtin_materialize.materializeFunctionPrototypeAutoInit;
+
     /// QJS-shaped first-access transaction. Shape preparation uses the caller
     /// Runtime before the stored construction Realm invokes exactly one
     /// builder. An unchanged placeholder survives failure for retry. Global
@@ -6798,191 +6801,6 @@ pub const Object = extern struct {
         return !flags.deleted and flags.kind == .accessor;
     }
 
-    fn materializePropAutoInit(realm: *context_mod.RealmContext, info: *const property.AutoInit) PropertyReadError!JSValue {
-        if (info.materialize_host) |materialize| return materialize(&realm.header);
-        if (info.kind == .math_namespace or
-            info.kind == .json_namespace or
-            info.kind == .reflect_namespace or
-            info.kind == .atomics_namespace)
-        {
-            return materializeBuiltinNamespaceAutoInit(realm, info);
-        }
-        if (info.kind == .array_unscopables) return materializeArrayUnscopablesAutoInit(realm.runtime);
-        if (info.kind == .string_constant) return materializeStringConstantAutoInit(realm.runtime, info);
-        if (info.kind == .empty_array) return materializeEmptyArrayAutoInit(realm);
-        if (info.host_function_kind != 0) return materializeHostFunctionAutoInit(realm, info);
-        return materializeNativeFunctionAutoInit(realm, info);
-    }
-
-    fn materializeStringConstantAutoInit(rt: *JSRuntime, info: *const property.AutoInit) !JSValue {
-        if (info.name.len == 0) {
-            const cached = try rt.emptyString();
-            return cached.value();
-        }
-        const created = try string.String.createAscii(rt, info.name);
-        return created.value();
-    }
-
-    fn materializeEmptyArrayAutoInit(realm: *context_mod.RealmContext) !JSValue {
-        const array_proto_value = try arrayPrototypeValueForAutoInit(realm);
-        const object = try Object.createArray(realm.runtime, objectFromValue(array_proto_value));
-        return object.value();
-    }
-
-    fn materializeNativeFunctionAutoInit(realm: *context_mod.RealmContext, info: *const property.AutoInit) !JSValue {
-        const function_proto = realm.cached_function_proto orelse return error.InvalidBuiltinRegistry;
-        const materialized = try function.nativeFunctionWithPrototypeAndCapacity(realm, function_proto, info.name, info.length, 2);
-        // Preparation can allocate and invoke a host hook with a by-value
-        // function argument. It is not reachable from the placeholder yet.
-        const values = [_]JSValue{materialized};
-        const slices = [_]runtime_mod.ValueRootSlice{.{ .borrowed = &values }};
-        var roots = runtime_mod.ValueRootFrame{ .slices = &slices };
-        roots.activate(realm.runtime);
-        defer roots.deactivate(realm.runtime);
-        try prepareAutoInitNativeFunction(realm.runtime, info, materialized);
-        return materialized;
-    }
-
-    fn prepareAutoInitNativeFunction(
-        rt: *JSRuntime,
-        info: *const property.AutoInit,
-        function_value: JSValue,
-    ) PropertyReadError!void {
-        if (info.native_builtin_id != 0) {
-            if (function_value.refHeader()) |header| {
-                const obj = Object.fromHeader(header);
-                obj.setNativeBuiltinIdAndRecord(info.native_builtin_id);
-            }
-        }
-        try applyAutoInitFunctionMarkers(rt, function_value, info);
-        if (info.prepare_native_function) |prepare| {
-            prepare(rt, info, function_value) catch |err| return @errorCast(err);
-        }
-        // The constructor receives Function.prototype and the RealmRef before
-        // metadata publication; there is no post-construction repair phase.
-    }
-
-    fn materializeArrayUnscopablesAutoInit(rt: *JSRuntime) !JSValue {
-        var values = [_]JSValue{JSValue.undefinedValue()};
-        const slots: []JSValue = &values;
-        const slices = [_]runtime_mod.ValueRootSlice{.{ .mutable = &slots }};
-        var roots = runtime_mod.ValueRootFrame{ .slices = &slices };
-        roots.activate(rt);
-        defer roots.deactivate(rt);
-        values[0] = (try Object.create(rt, class.ids.object, null)).value();
-        // qjs js_array_unscopables (order incl. "at"; spec 23.1.3.41).
-        const names = [_][]const u8{
-            "at",
-            "copyWithin",
-            "entries",
-            "fill",
-            "find",
-            "findIndex",
-            "findLast",
-            "findLastIndex",
-            "flat",
-            "flatMap",
-            "includes",
-            "keys",
-            "toReversed",
-            "toSorted",
-            "toSpliced",
-            "values",
-        };
-        for (names) |name| {
-            const key = try rt.internAtom(name);
-            // TGC S3 §4 class B: the define below allocates.
-            var key_roots = runtime_mod.rootAtoms(.{&key});
-            key_roots.activate(rt);
-            defer key_roots.deactivate(rt);
-            try Object.fromHeader(values[0].refHeader().?).defineOwnPropertyAssumingNew(
-                rt,
-                key,
-                descriptor.Descriptor.data(JSValue.boolean(true), .all),
-            );
-        }
-        return values[0];
-    }
-
-    fn applyAutoInitFunctionMarkers(rt: *JSRuntime, function_value: JSValue, info: *const property.AutoInit) !void {
-        if (info.collection_method_owner_class == class.invalid_class_id) return;
-        const function_object = try Object.expect(function_value);
-        const payload = try function_object.ensureFunctionRarePayload(rt);
-        if (!setCollectionMethodOwnerClass(payload, info.collection_method_owner_class)) return error.InvalidBuiltinRegistry;
-    }
-
-    fn materializeHostFunctionAutoInit(realm: *context_mod.RealmContext, info: *const property.AutoInit) !JSValue {
-        const rt = realm.runtime;
-        if (realm.global == null) return error.InvalidBuiltinRegistry;
-        const function_proto = realm.cached_function_proto orelse return error.InvalidBuiltinRegistry;
-        const function_capacity: usize = 2 + if (info.host_function_prototype) @as(usize, 1) else 0;
-        var values = [_]JSValue{ JSValue.undefinedValue(), JSValue.undefinedValue(), JSValue.undefinedValue() };
-        const slots: []JSValue = &values;
-        const slices = [_]runtime_mod.ValueRootSlice{.{ .mutable = &slots }};
-        var roots = runtime_mod.ValueRootFrame{ .slices = &slices };
-        roots.activate(rt);
-        defer roots.deactivate(rt);
-        values[0] = try function.nativeFunctionWithPrototypeAndCapacity(realm, function_proto, info.name, info.length, function_capacity);
-        const function_object = try Object.expect(values[0]);
-        function_object.hostFunctionKindSlot().* = info.host_function_kind;
-        if (info.native_entry) |entry| function_object.installNativeEntry(entry);
-        if (info.host_function_prototype) {
-            values[1] = try objectPrototypeValueForAutoInit(realm);
-            values[2] = (try Object.createWithOwnPropertyCapacity(rt, class.ids.object, objectFromValue(values[1]), 0)).value();
-            const prototype_key = atom.ids.prototype;
-            try Object.fromHeader(values[0].refHeader().?).defineOwnPropertyAssumingNew(rt, prototype_key, descriptor.Descriptor.data(values[2], .all));
-        }
-
-        return values[0];
-    }
-
-    fn materializeBuiltinNamespaceAutoInit(realm: *context_mod.RealmContext, info: *const property.AutoInit) PropertyReadError!JSValue {
-        const global = realm.global orelse return error.InvalidBuiltinRegistry;
-        return engine_services.materializeBuiltinNamespace(realm.runtime, global, info.kind) catch |err| return @errorCast(err);
-    }
-
-    /// Return the realm's Object.prototype as a plain traced value.
-    ///
-    /// Both branches -- the cached intrinsic and the visible-constructor
-    /// fallback (which is observable and may produce a fresh object) -- return
-    /// a borrowed value; the caller must keep it rooted across any following
-    /// allocation rather than relying on an ownership transfer.
-    fn objectPrototypeValueForAutoInit(realm: *context_mod.RealmContext) !JSValue {
-        const rt = realm.runtime;
-        const global = realm.global orelse return error.InvalidBuiltinRegistry;
-        if (global.cachedRealmValue(rt, .object_prototype)) |stored| {
-            if (stored.is(.object)) return stored;
-        }
-        const object_ctor_value = try global.getProperty(atom.predefinedId("Object", .string).?);
-        if (!object_ctor_value.is(.object)) return error.InvalidBuiltinRegistry;
-        const prototype_value = try objectFromValue(object_ctor_value).?.getProperty(atom.ids.prototype);
-        if (prototype_value.is(.object)) return prototype_value;
-        return JSValue.nullValue();
-    }
-
-    /// Materialize a lazy `function.prototype` placeholder (qjs
-    /// `js_instantiate_prototype`, quickjs.c). `self` is the owner
-    /// function object; the prototype's [[Prototype]] is the function's realm
-    /// `Object.prototype`, and `constructor` points back at `self`
-    /// (writable, non-enumerable, configurable) — installed only here, so the
-    /// `func <-> prototype.constructor` cycle forms lazily, never for a
-    /// function whose `.prototype` is never observed.
-    fn materializeFunctionPrototypeAutoInit(self: *Object, realm: *context_mod.RealmContext) !JSValue {
-        const rt = realm.runtime;
-        var values = [_]JSValue{JSValue.undefinedValue()};
-        const slots: []JSValue = &values;
-        const slices = [_]runtime_mod.ValueRootSlice{.{ .mutable = &slots }};
-        var roots = runtime_mod.ValueRootFrame{ .slices = &slices };
-        roots.activate(rt);
-        defer roots.deactivate(rt);
-        // The materialization transaction borrows self at a stable address.
-        // Partial results belong to GC on failure, including after relocation.
-        values[0] = try objectPrototypeValueForAutoInit(realm);
-        values[0] = (try Object.create(rt, class.ids.object, objectFromValue(values[0]))).value();
-        try Object.fromHeader(values[0].refHeader().?).defineOwnProperty(rt, atom.ids.constructor, descriptor.Descriptor.data(self.value(), .method));
-        return values[0];
-    }
-
     /// qjs `JS_DefineAutoInitProperty` on a freshly
     /// created function: `find_own_property` is a miss (abort if present), then
     /// `add_property(flags & C_W_E | AUTOINIT)` and
@@ -7038,20 +6856,6 @@ pub const Object = extern struct {
             flags,
             .{ .data = data_value },
         );
-    }
-
-    fn arrayPrototypeValueForAutoInit(realm: *context_mod.RealmContext) !JSValue {
-        const rt = realm.runtime;
-        const global = realm.global orelse return error.InvalidBuiltinRegistry;
-        if (global.cachedRealmValue(rt, .array_prototype)) |stored| {
-            if (stored.is(.object)) return stored;
-        }
-        const array_key = atom.predefinedId("Array", .string) orelse return error.InvalidBuiltinRegistry;
-        const array_ctor_value = try global.getProperty(array_key);
-        if (!array_ctor_value.is(.object)) return error.InvalidBuiltinRegistry;
-        const prototype_value = try objectFromValue(array_ctor_value).?.getProperty(atom.ids.prototype);
-        if (prototype_value.is(.object)) return prototype_value;
-        return JSValue.nullValue();
     }
 
     pub fn getOwnDataPropertyValue(self: *const Object, atom_id: atom.Atom) ?JSValue {
@@ -7114,6 +6918,7 @@ pub const Object = extern struct {
     }
 
     pub fn defineOwnProperty(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, desc: descriptor.Descriptor) !void {
+        try desc.validateStructure();
         // Existing properties may run an AUTOINIT callback before consuming
         // the descriptor. The raw receiver and copied descriptor fields are
         // borrowed for this entire transaction, including failure rollback.
@@ -7200,6 +7005,7 @@ pub const Object = extern struct {
     /// caller's responsibility to keep this fast (asserting it would
     /// reintroduce the O(n) scan we are trying to avoid).
     pub fn defineOwnPropertyAssumingNew(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, desc: descriptor.Descriptor) !void {
+        try desc.validateStructure();
         std.debug.assert(!self.hasExoticMethods());
         // Generational barrier at the define funnel. Every define path below --
         // ordinary, exotic, array, create-on-miss -- publishes the descriptor's
@@ -7248,6 +7054,7 @@ pub const Object = extern struct {
     /// semantics out of the path for fixed metadata properties such as RegExp
     /// match-array `index`, `input`, and `groups`.
     pub fn defineOwnNonIndexPropertyAssumingNew(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, desc: descriptor.Descriptor) !void {
+        try desc.validateStructure();
         std.debug.assert(!self.hasExoticMethods());
         std.debug.assert(!(self.isArray() and atom_id == atom.ids.length));
         std.debug.assert(array.arrayIndexFromAtom(rt.atoms, atom_id) == null);
@@ -8381,96 +8188,9 @@ pub const Object = extern struct {
         return true;
     }
 
-    pub fn ownKeys(self: *const Object, rt: *JSRuntime) OwnKeysError![]atom.Atom {
-        if (self.exoticMethods(rt)) |methods| {
-            if (methods.own_keys) |hook| return try hook(@constCast(self), rt);
-        }
-
-        // Every own key is a dense element, a mapped argument, a shape
-        // property, or an array's `length`, so this capacity never grows.
-        var keys = try atom.AtomListBuilder.initCapacity(rt, self.arrayElements().len +
-            self.argumentsVarRefs().len + self.shapeProps().len + 1);
-        defer keys.deinit(rt);
-        // TGC S3 §4 class B: the result is a native []Atom built across
-        // allocations; neither the value-root frames nor the conservative scan
-        // can see the ids inside it.
-        var keys_roots = runtime_mod.rootAtomList(&keys.items);
-        keys_roots.activate(rt);
-        defer keys_roots.deactivate(rt);
-
-        // A module namespace lists its exports in code-unit order, index-like
-        // names included (§10.4.6.11), so it hoists none of them.
-        const hoists_index_keys = self.class_id != class.ids.module_ns;
-        const has_property_index_keys = hoists_index_keys and
-            (hasPropertyIndexKeys(self, rt) or self.class_id == class.ids.mapped_arguments);
-        if (!has_property_index_keys) {
-            var dense_index: u32 = 0;
-            while (dense_index < self.arrayElements().len) : (dense_index += 1) {
-                try keys.append(rt, atom.Atom.taggedInt(dense_index));
-            }
-        } else {
-            var index_keys = std.ArrayList(IndexKey).empty;
-            defer index_keys.deinit(rt.nativeAllocator());
-            if (self.class_id == class.ids.mapped_arguments) {
-                for (self.argumentsVarRefs(), 0..) |mapped, mapped_index| {
-                    if (mapped == null) continue;
-                    try array_list_erased.append(&index_keys, rt.nativeAllocator(), .{
-                        .index = @intCast(mapped_index),
-                        .atom_id = atom.Atom.taggedInt(@intCast(mapped_index)),
-                    });
-                }
-            }
-            var dense_index: u32 = 0;
-            while (dense_index < self.arrayElements().len) : (dense_index += 1) {
-                try array_list_erased.append(&index_keys, rt.nativeAllocator(), .{
-                    .index = dense_index,
-                    .atom_id = atom.Atom.taggedInt(dense_index),
-                });
-            }
-            for (self.shapeProps()) |prop| {
-                if (property.Flags.fromBits(prop.flags).deleted) continue;
-                const index = array.arrayIndexFromAtom(rt.atoms, prop.atom_id) orelse continue;
-                if (self.hasDenseArrayElement(index)) continue;
-                try array_list_erased.append(&index_keys, rt.nativeAllocator(), .{
-                    .index = index,
-                    .atom_id = prop.atom_id,
-                });
-            }
-            sort_erased.heap(IndexKey, index_keys.items, {}, indexKeyLessThan);
-            var previous_index: ?u32 = null;
-            for (index_keys.items) |index_key| {
-                if (previous_index) |previous| {
-                    if (previous == index_key.index) continue;
-                }
-                try keys.append(rt, index_key.atom_id);
-                previous_index = index_key.index;
-            }
-        }
-
-        if (self.isArray()) try keys.append(rt, atom.ids.length);
-
-        for (self.shapeProps()) |prop| {
-            if (property.Flags.fromBits(prop.flags).deleted) continue;
-            if (hoists_index_keys and array.arrayIndexFromAtom(rt.atoms, prop.atom_id) != null) continue;
-            const atom_kind = rt.atoms.kind(prop.atom_id);
-            if (atom_kind) |kind| {
-                if (atom.isPublicSymbolKind(kind) or kind == .private) continue;
-            }
-            try keys.append(rt, prop.atom_id);
-        }
-
-        for (self.shapeProps()) |prop| {
-            if (property.Flags.fromBits(prop.flags).deleted) continue;
-            if (!rt.atoms.isPublicSymbol(prop.atom_id)) continue;
-            try keys.append(rt, prop.atom_id);
-        }
-
-        return try keys.toOwnedSlice(rt);
-    }
-
-    pub fn freeKeys(rt: *JSRuntime, keys: []atom.Atom) void {
-        if (keys.len != 0) rt.freeNative(atom.Atom, keys);
-    }
+    /// Returns owned keys in ECMAScript order; release with `freeKeys`.
+    pub const ownKeys = @import("object_keys.zig").ownKeys;
+    pub const freeKeys = @import("object_keys.zig").freeKeys;
 
     pub fn seal(self: *Object, rt: *JSRuntime) !void {
         // qjs materializes fast elements before changing integrity-level
@@ -9656,21 +9376,9 @@ pub const Object = extern struct {
     }
 };
 
-fn flagsFromDescriptor(desc: descriptor.Descriptor) property.Flags {
-    return switch (desc.kind) {
-        .generic => property.Flags.data(.{ .enumerable = desc.enumerable orelse false, .configurable = desc.configurable orelse false }),
-        .data => property.Flags.data(.{ .writable = desc.writable orelse false, .enumerable = desc.enumerable orelse false, .configurable = desc.configurable orelse false }),
-        .accessor => property.Flags.accessorFlags(.{ .enumerable = desc.enumerable orelse false, .configurable = desc.configurable orelse false }),
-    };
-}
+const flagsFromDescriptor = descriptor.flagsFromDescriptor;
 
-fn slotFromDescriptor(desc: descriptor.Descriptor) property.Slot {
-    return switch (desc.kind) {
-        .generic => .{ .data = JSValue.undefinedValue() },
-        .data => .{ .data = desc.value },
-        .accessor => .{ .accessor = property.Accessor.fromBorrowedValues(desc.getter, desc.setter) },
-    };
-}
+const slotFromDescriptor = descriptor.slotFromDescriptor;
 
 /// `src/exec/vm_opcodes.zig` still calls this name. The predicate body lives
 /// in `typed_array.zig`.
@@ -9678,61 +9386,9 @@ pub inline fn isTypedArrayObject(object: *const Object) bool {
     return @import("typed_array.zig").isTypedArrayObject(object);
 }
 
-fn isCompatible(current_flags: property.Flags, current_slot: property.Slot, desc: descriptor.Descriptor) bool {
-    if (current_flags.configurable) return true;
-    if (desc.configurable orelse false) return false;
-    if (desc.enumerable) |enumerable| {
-        if (enumerable != current_flags.enumerable) return false;
-    }
-    if (desc.kind == .generic) return true;
+const isCompatible = descriptor.isCompatible;
 
-    const current_is_accessor = current_flags.isAccessor();
-    if ((desc.kind == .accessor) != current_is_accessor) return false;
-    if (!current_is_accessor and !current_flags.writable) {
-        if (desc.writable orelse false) return false;
-        if (desc.kind == .data and desc.value_present) {
-            const current_value = switch (current_flags.kind) {
-                .data => current_slot.data,
-                .var_ref => current_slot.var_ref.varRefValue(),
-                .accessor, .auto_init => JSValue.undefinedValue(),
-            };
-            if (!current_value.sameValue(desc.value)) return false;
-        }
-    }
-    if (current_is_accessor and desc.kind == .accessor) {
-        if (desc.getter_present and !current_slot.accessor.getterValue().sameValue(desc.getter)) return false;
-        if (desc.setter_present and !current_slot.accessor.setterValue().sameValue(desc.setter)) return false;
-    }
-    return true;
-}
-
-fn mergeDescriptor(current_flags: property.Flags, current_slot: property.Slot, desc: descriptor.Descriptor) descriptor.Descriptor {
-    return switch (desc.kind) {
-        .generic => switch (current_flags.kind) {
-            .data => descriptor.Descriptor.data(current_slot.data, .{ .writable = current_flags.writable, .enumerable = desc.enumerable orelse current_flags.enumerable, .configurable = desc.configurable orelse current_flags.configurable }),
-            .accessor => descriptor.Descriptor.accessor(current_slot.accessor.getterValue(), current_slot.accessor.setterValue(), .{ .enumerable = desc.enumerable orelse current_flags.enumerable, .configurable = desc.configurable orelse current_flags.configurable }),
-            .var_ref => descriptor.Descriptor.data(current_slot.var_ref.varRefValue(), .{ .writable = current_flags.writable, .enumerable = desc.enumerable orelse current_flags.enumerable, .configurable = desc.configurable orelse current_flags.configurable }),
-            // Auto-init placeholders should be materialized by the
-            // caller before reaching `mergeDescriptor`; defining
-            // `Object.defineProperty(global, "Array", {})` (the only
-            // way to hit this with a placeholder) materializes first
-            // through the same getProperty path.
-            .auto_init => desc,
-        },
-        .data => descriptor.Descriptor.data(if (desc.value_present) desc.value else switch (current_flags.kind) {
-            .data => current_slot.data,
-            .var_ref => current_slot.var_ref.varRefValue(),
-            .accessor, .auto_init => desc.value,
-        }, .{ .writable = desc.writable orelse if (current_flags.isAccessor()) false else current_flags.writable, .enumerable = desc.enumerable orelse current_flags.enumerable, .configurable = desc.configurable orelse current_flags.configurable }),
-        .accessor => descriptor.Descriptor.accessor(if (desc.getter_present) desc.getter else switch (current_flags.kind) {
-            .accessor => current_slot.accessor.getterValue(),
-            .data, .var_ref, .auto_init => desc.getter,
-        }, if (desc.setter_present) desc.setter else switch (current_flags.kind) {
-            .accessor => current_slot.accessor.setterValue(),
-            .data, .var_ref, .auto_init => desc.setter,
-        }, .{ .enumerable = desc.enumerable orelse current_flags.enumerable, .configurable = desc.configurable orelse current_flags.configurable }),
-    };
-}
+const mergeDescriptor = descriptor.mergeDescriptor;
 
 fn arrayLengthValue(length: u32) JSValue {
     if (length <= @as(u32, @intCast(std.math.maxInt(i32)))) {
@@ -9793,24 +9449,6 @@ fn arrayLengthStringNumber(rt: *JSRuntime, value: JSValue) !f64 {
         }
     }
     return value_format.parseJsNumber(bytes.items);
-}
-
-const IndexKey = struct {
-    index: u32,
-    atom_id: atom.Atom,
-};
-
-fn hasPropertyIndexKeys(self: *const Object, rt: *JSRuntime) bool {
-    for (self.shapeProps()) |prop| {
-        if (property.Flags.fromBits(prop.flags).deleted) continue;
-        const index = array.arrayIndexFromAtom(rt.atoms, prop.atom_id) orelse continue;
-        if (!self.hasDenseArrayElement(index)) return true;
-    }
-    return false;
-}
-
-fn indexKeyLessThan(_: void, lhs: IndexKey, rhs: IndexKey) bool {
-    return lhs.index < rhs.index;
 }
 
 /// Publish an initialized object to the GC with its allocation size

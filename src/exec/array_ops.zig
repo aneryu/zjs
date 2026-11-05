@@ -5939,6 +5939,7 @@ pub fn typedArrayDefineOwnPropertyVm(
     desc: core.Descriptor,
 ) !?bool {
     if (!core.typed_array.isTypedArrayObject(object)) return null;
+    try desc.validateStructure();
     switch (try core.typed_array.typedArrayCanonicalNumericIndex(ctx.runtime, atom_id)) {
         .none => return null,
         .invalid => return false,

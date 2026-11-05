@@ -66,6 +66,9 @@ Runtime methods of the same name are aliases where the signature allows.
 | `context.zig` | `RealmContext` (compatibility alias `JSContext`) and per-Realm state |
 | `value.zig` | `JSValue` representation, tagging and coercion entry |
 | `object.zig` / `shape.zig` / `property.zig` | objects, shapes, properties |
+| `object_keys.zig` | own-key ordering, merging dense/mapped indices with sorted shape indices, and exact-sized key result allocation |
+| `descriptor.zig` | descriptor representation, defaults, compatibility, and update merging; the object owns mutation and exotic-method dispatch |
+| `builtin_materialize.zig` | lazy builtin value construction in the stored Realm; `Object` owns placeholder revalidation, shape preparation, and publication |
 | `gc.zig` | registry, policy, external-memory accounting |
 | `gc_alloc.zig` | Registry-owned GC cell allocation/release, layouts, storage routing and carrier audit |
 | `../runtime_alloc.zig` | Runtime-owned native allocation and shared allocation diagnostics |
@@ -98,7 +101,7 @@ Runtime methods of the same name are aliases where the signature allows.
 | `promise.zig` / `regexp.zig` / `collection.zig` | promise construction, regexp host callbacks, Map/Set hash backend |
 | `gc_visit.zig` / `gc_registry_lists.zig` / `gc_registry_pins.zig` / `gc_registry_heap.zig` / `gc_registry_scheduler.zig` / `gc_registry_diagnostics.zig` | visitor protocol, `Lists` / `IntrusiveHeaderList`, pin ledger, heap ledgers, major scheduling, verification stats |
 | `gc_carrier.zig` / `gc_storage.zig` / `gc_slab.zig` / `gc_scope.zig` / `gc_roots.zig` / `gc_representation_constants.zig` | carrier identity, GC slab routes, size-class arenas, borrowed-view scopes, the root-tracing protocol, shared byte constants |
-| `local.zig` / `exception.zig` / `errors.zig` / `error_names.zig` / `descriptor.zig` | `Local` epoch checks, the pending exception, the error set, error-constructor names, property descriptors |
+| `local.zig` / `exception.zig` / `errors.zig` / `error_names.zig` | `Local` epoch checks, the pending exception, the error set, error-constructor names |
 | `generator_state.zig` / `global_slots.zig` / `json.zig` / `number.zig` / `uri.zig` | parked generator state, global-style slots, JSON escaping, number parsing, URI decode |
 | `profile.zig` / `bulk_memory.zig` / `bytes_view.zig` / `thread_stack.zig` / `heap_budget.zig` / `sort_erased.zig` / `array_list_erased.zig` | opcode-profile counters, bulk fills, borrowed byte views, native stack bounds, the heap budget, type-erased sort and list helpers |
 
@@ -120,8 +123,40 @@ must use public handles, not a raw `JSValue`.
 `JSValue` has a single representation: an 8-byte NaN-boxed word. Its layout
 and lifetime follow zjs contracts; there is no QuickJS ABI compatibility.
 
-`object.zig` is the large object-model file. For property behavior start at
-`shape.zig` and `property.zig`, then the call site in `src/exec/`.
+`object.zig` remains the object layout and mutation authority. Descriptor
+compatibility is shared by ordinary objects and Proxy invariant checks through
+`descriptor.zig`; the execution layer still owns trap invocation and exception
+policy. Descriptor definition entry points reject inconsistent kind/presence
+fields and unrepresentable accessor payloads before mutation or callbacks.
+This structural check accepts partial updates; JS accessor callability remains
+the execution layer's responsibility. Missing value/getter/setter payloads
+must remain `undefined`, so creation and update paths agree on their meaning.
+`object_keys.zig` sorts only shape indices, merges the already ordered
+dense/mapped runs, and counts unique visible keys before allocating the result.
+`builtin_materialize.zig` builds lazy values in their construction Realm;
+placeholder identity checks, shape preparation, and the final store remain in
+the object's materialization transaction. This keeps callback reentrancy and
+GC publication under one owner.
+
+Lazy native preparation callbacks return `RuntimeError`, matching the property
+read boundary; host-specific errors must be translated by the adapter. The
+compiler enforces this constraint before a callback can be installed.
+
+Proxy key collection and invariant validation in `exec/object_ops.zig` share
+one temporary membership set. Collection records duplicate keys but completes
+the array-like reads before rejecting them. Validation consumes membership
+while reading target descriptors, deferring a missing-key error until all
+descriptor callbacks finish; the rooted output list preserves key order and
+atom lifetime independently of set membership.
+The invariant helper stays private to this collection path: its input must
+already be distinct and rooted. It is not a general validator for caller-built
+key lists or part of the embedding API.
+
+For property behavior start at `shape.zig`, `property.zig`, and
+`descriptor.zig`, then the call site in `src/exec/`. Static documentation
+dependency graphs include namespace re-exports and conditional imports; high
+fan-out and import cycles identify inspection targets, not a reason by
+themselves to introduce dispatch interfaces or split hot VM paths.
 
 ## Parser — `src/parser.zig` and `src/parser/`
 

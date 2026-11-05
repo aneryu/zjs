@@ -278,7 +278,9 @@ pub const AutoInit = struct {
     /// Optional immutable standard/host preparation step. It may only finish
     /// metadata on the freshly-created result function; it must not retain or
     /// mutate the owner whose AUTOINIT slot is being materialized.
-    prepare_native_function: ?*const fn (*JSRuntime, *const AutoInit, JSValue) anyerror!void = null,
+    /// Failures propagate through property reads, so the callback must use
+    /// the engine error domain. Map host-specific errors before this boundary.
+    prepare_native_function: ?*const fn (*JSRuntime, *const AutoInit, JSValue) @import("errors.zig").RuntimeError!void = null,
 
     pub fn eql(self: AutoInit, other: AutoInit) bool {
         return std.mem.eql(u8, self.name, other.name) and

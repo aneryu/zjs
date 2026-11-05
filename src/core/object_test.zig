@@ -43,6 +43,93 @@ const TypedArrayPayload = object_mod.TypedArrayPayload;
 const VarRefPayload = object_mod.VarRefPayload;
 const WeakRefPayload = object_mod.WeakRefPayload;
 
+test "descriptor contract rejects inconsistent input before object mutation" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var owner: ?*Object = try Object.createPlainObject(rt, null);
+    var array_owner: ?*Object = null;
+    var roots = runtime_mod.rootObjects(.{ &owner, &array_owner });
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    array_owner = try Object.createArray(rt, null);
+    try owner.?.defineOwnProperty(rt, atom.ids.name, descriptor.Descriptor.data(JSValue.int32(7), .all));
+    const invalid = [_]descriptor.Descriptor{
+        .{ .writable = true },
+        .{ .value_present = true },
+        .{ .setter_present = true },
+        .{ .kind = .data, .getter_present = true },
+        .{ .kind = .data, .setter_present = true },
+        .{ .kind = .accessor, .writable = false },
+        .{ .kind = .accessor, .value_present = true },
+        .{ .kind = .data, .value = JSValue.int32(9) },
+        .{ .kind = .accessor, .setter = JSValue.int32(9) },
+        .{ .kind = .accessor, .getter_present = true, .getter = JSValue.int32(9) },
+        .{ .kind = .accessor, .setter_present = true, .setter = JSValue.int32(9) },
+    };
+    for (invalid) |desc| {
+        const shape_before = owner.?.shape_ref;
+        const bytes_before = rt.allocation_diagnostics.allocated_bytes;
+        try std.testing.expectError(error.InvalidPropertyDescriptor, owner.?.defineOwnProperty(rt, atom.ids.name, desc));
+        try std.testing.expectError(error.InvalidPropertyDescriptor, owner.?.defineOwnProperty(rt, atom.ids.length, desc));
+        try std.testing.expectError(error.InvalidPropertyDescriptor, owner.?.defineOwnPropertyAssumingNew(rt, atom.ids.length, desc));
+        try std.testing.expectError(error.InvalidPropertyDescriptor, array_owner.?.defineOwnNonIndexPropertyAssumingNew(rt, atom.ids.name, desc));
+        try std.testing.expectError(error.InvalidPropertyDescriptor, array_owner.?.defineOwnProperty(rt, atom.Atom.taggedInt(0), desc));
+        try std.testing.expectEqual(shape_before, owner.?.shape_ref);
+        try std.testing.expectEqual(bytes_before, rt.allocation_diagnostics.allocated_bytes);
+        try std.testing.expectEqual(@as(?i32, 7), (try owner.?.getProperty(atom.ids.name)).as(.int));
+        try std.testing.expect((try owner.?.getOwnProperty(rt, atom.ids.length)) == null);
+        try std.testing.expectEqual(@as(u32, 0), array_owner.?.arrayLength());
+    }
+}
+
+test "descriptor contract preserves absent versus explicit undefined updates" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var owner: ?*Object = try Object.createPlainObject(rt, null);
+    var roots = runtime_mod.rootObjects(.{&owner});
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    try owner.?.defineOwnProperty(rt, atom.ids.name, descriptor.Descriptor.data(JSValue.int32(7), .all));
+    try owner.?.defineOwnProperty(rt, atom.ids.name, .{ .kind = .data, .writable = false });
+    try std.testing.expectEqual(@as(?i32, 7), (try owner.?.getProperty(atom.ids.name)).as(.int));
+    try owner.?.defineOwnProperty(rt, atom.ids.name, .{ .kind = .data, .value_present = true });
+    try std.testing.expect((try owner.?.getProperty(atom.ids.name)).is(.undefined_value));
+    try owner.?.defineOwnProperty(rt, atom.ids.name, .{ .kind = .accessor, .getter_present = true });
+    const desc = (try owner.?.getOwnProperty(rt, atom.ids.name)).?;
+    try std.testing.expectEqual(descriptor.Kind.accessor, desc.kind);
+    try std.testing.expect(desc.getter.is(.undefined_value) and desc.setter.is(.undefined_value));
+}
+
+test "object key merge allocates only the exact returned key slice" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var owner: ?*Object = try Object.createPlainObject(rt, null);
+    var roots = runtime_mod.rootObjects(.{&owner});
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+
+    const empty_bytes = rt.allocation_diagnostics.allocated_bytes;
+    rt.setNativeBytesLimitForTest(empty_bytes);
+    defer rt.setNativeBytesLimitForTest(null);
+    const empty = try owner.?.ownKeys(rt);
+    defer Object.freeKeys(rt, empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    try std.testing.expectEqual(empty_bytes, rt.allocation_diagnostics.allocated_bytes);
+
+    rt.setNativeBytesLimitForTest(null);
+    try owner.?.defineOwnProperty(rt, atom.ids.name, descriptor.Descriptor.data(JSValue.int32(7), .all));
+    const before = rt.allocation_diagnostics.allocated_bytes;
+    rt.setNativeBytesLimitForTest(before + @sizeOf(atom.Atom) - 1);
+    try std.testing.expectError(error.OutOfMemory, owner.?.ownKeys(rt));
+    try std.testing.expectEqual(before, rt.allocation_diagnostics.allocated_bytes);
+
+    // Exactly one output key fits: no spare slot and no shrink-copy buffer.
+    rt.setNativeBytesLimitForTest(before + @sizeOf(atom.Atom));
+    const keys = try owner.?.ownKeys(rt);
+    defer Object.freeKeys(rt, keys);
+    try std.testing.expectEqualSlices(atom.Atom, &.{atom.ids.name}, keys);
+}
+
 test "object value refs keep nested symbol bodies without external symbol roots" {
     const rt = try JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();

@@ -14,6 +14,7 @@ const function_ops = @import("function_ops.zig");
 const bytecode = @import("../bytecode.zig");
 const builtin_dispatch = @import("builtin_dispatch.zig");
 const core = @import("../core/root.zig");
+const ProxyOwnKeySet = std.AutoHashMapUnmanaged(core.Atom, void);
 const method_ids = core.host_function.builtin_method_ids;
 const call = @import("call.zig");
 const construct_mod = @import("construct.zig");
@@ -1775,9 +1776,10 @@ pub fn objectRestOwnKeys(
     defer trap_roots.deactivate(ctx.runtime);
     var out: core.atom.AtomListBuilder = .{};
     defer out.deinit(ctx.runtime);
-    // Duplicate check (§10.5.11 step 9): a set, not a scan of `out` per key.
-    var seen: std.AutoHashMapUnmanaged(core.Atom, void) = .empty;
+    // One set serves duplicate detection and the later invariant checks.
+    var seen: ProxyOwnKeySet = .empty;
     defer seen.deinit(ctx.runtime.nativeAllocator());
+    var has_duplicate = false;
     // TGC S3 §4 class B: the accumulated ids sit in a native []Atom while the
     // trap result is read key by key, which re-enters JS every iteration.
     var out_roots = core.runtime.rootAtomList(&out.items);
@@ -1792,10 +1794,17 @@ pub fn objectRestOwnKeys(
         defer key_value = core.JSValue.undefinedValue();
         if (!key_value.isString() and !key_value.is(.symbol)) return error.ProxyInvariantViolation;
         const atom_id = try property_ops.propertyKeyAtom(ctx.runtime, key_value);
-        if ((try seen.getOrPut(ctx.runtime.nativeAllocator(), atom_id)).found_existing) return error.ProxyInvariantViolation;
+        if ((try seen.getOrPut(ctx.runtime.nativeAllocator(), atom_id)).found_existing) {
+            // CreateListFromArrayLike must finish before duplicate rejection
+            // (§10.5.11 steps 8-9). Later getters and their exceptions remain
+            // observable. The duplicate need not occupy a second rooted slot.
+            has_duplicate = true;
+            continue;
+        }
         try out.append(ctx.runtime, atom_id);
     }
-    try validateProxyOwnKeysResult(ctx, output, global, target_value, out.items);
+    if (has_duplicate) return error.ProxyInvariantViolation;
+    try validateProxyOwnKeysSet(ctx, output, global, target_value, &seen);
     return try out.toOwnedSlice(ctx.runtime);
 }
 
@@ -2899,6 +2908,7 @@ pub fn defineOwnPropertyVm(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
+    try desc.validateStructure();
     if (object.proxyTarget() != null) return try proxyDefineOwnProperty(ctx, output, global, object, atom_id, desc, caller_function, caller_frame);
     if (try typedArrayDefineOwnPropertyVm(ctx, output, global, object, atom_id, desc)) |ok| return ok;
     var define_desc = desc;
@@ -4188,12 +4198,15 @@ fn proxyCreateDataPropertyOrThrow(
         return error.CannotDefineProperty;
 }
 
-pub fn validateProxyOwnKeysResult(
+/// Consumes membership from the borrowed set, without allocating another
+/// index or key-classification buffers. Its owner keeps the original key list
+/// rooted across the target's traps, including keys removed from this set.
+fn validateProxyOwnKeysSet(
     ctx: *core.JSContext,
     output: ?*std.Io.Writer,
     global: *core.Object,
     target_value: core.JSValue,
-    result_keys: []const core.Atom,
+    unchecked: *ProxyOwnKeySet,
 ) HostError!void {
     const rt = ctx.runtime;
     const target = try property_ops.expectObject(target_value);
@@ -4211,40 +4224,24 @@ pub fn validateProxyOwnKeysResult(
     target_keys_roots.activate(rt);
     defer target_keys_roots.deactivate(rt);
 
-    // Step 16: [[GetOwnProperty]] for every target key before any check, so
-    // a later key's trap runs (and may throw) even when an earlier key
-    // already violates an invariant.
-    const allocator = rt.nativeAllocator();
-    const nonconfigurable = try allocator.alloc(bool, target_keys.len);
-    defer allocator.free(nonconfigurable);
-    for (target_keys, nonconfigurable) |target_key, *flag| {
+    // Step 16: [[GetOwnProperty]] must run for every target key before an
+    // invariant failure is reported. Record missing keys without throwing:
+    // a later descriptor trap may still throw its own exception. Set removal
+    // is allocation-free and unobservable, so classification and membership
+    // can share this walk instead of materializing two boolean arrays.
+    var missing_required_key = false;
+    for (target_keys) |target_key| {
         const desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, target_key, null, null);
-        flag.* = if (desc) |item| item.configurable == false else false;
+        const nonconfigurable = if (desc) |item| item.configurable == false else false;
+        if (nonconfigurable or !target_extensible) {
+            if (!unchecked.remove(target_key)) missing_required_key = true;
+        }
     }
 
-    // The result keys are distinct (checked while collecting them).
-    var result_index: std.AutoHashMapUnmanaged(core.Atom, usize) = .empty;
-    defer result_index.deinit(allocator);
-    try result_index.ensureTotalCapacity(allocator, @intCast(result_keys.len));
-    for (result_keys, 0..) |result_key, i| result_index.putAssumeCapacity(result_key, i);
-    const unchecked = try allocator.alloc(bool, result_keys.len);
-    defer allocator.free(unchecked);
-    @memset(unchecked, true);
-
-    // Steps 19-22: every non-configurable key must be listed; a
-    // non-extensible target must list exactly its own keys.
-    for (target_keys, nonconfigurable) |target_key, flag| {
-        if (!flag) continue;
-        unchecked[result_index.get(target_key) orelse return error.ProxyInvariantViolation] = false;
-    }
-    if (target_extensible) return;
-    for (target_keys, nonconfigurable) |target_key, flag| {
-        if (flag) continue;
-        unchecked[result_index.get(target_key) orelse return error.ProxyInvariantViolation] = false;
-    }
-    for (unchecked) |left| {
-        if (left) return error.ProxyInvariantViolation;
-    }
+    // Steps 19-22: all required keys were removed. Extra keys are legal only
+    // on an extensible target, including when every property is configurable.
+    if (missing_required_key or (!target_extensible and unchecked.count() != 0))
+        return error.ProxyInvariantViolation;
 }
 
 pub fn proxyAwareOwnPropertyDescriptor(
@@ -4438,25 +4435,7 @@ fn completeProxyDescriptor(desc: core.Descriptor) !core.Descriptor {
 }
 
 pub fn isCompatibleProxyDescriptor(extensible: bool, current: ?core.Descriptor, desc: core.Descriptor) !bool {
-    const current_desc = current orelse return extensible;
-    if (current_desc.configurable orelse false) return true;
-    if (desc.configurable orelse false) return false;
-    if (desc.enumerable) |enumerable| {
-        if (enumerable != (current_desc.enumerable orelse false)) return false;
-    }
-    if (desc.kind == .generic) return true;
-
-    const current_is_accessor = current_desc.kind == .accessor;
-    if ((desc.kind == .accessor) != current_is_accessor) return false;
-    if (!current_is_accessor and !(current_desc.writable orelse false)) {
-        if (desc.writable orelse false) return false;
-        if (desc.kind == .data and desc.value_present and !current_desc.value.sameValue(desc.value)) return false;
-    }
-    if (current_is_accessor and desc.kind == .accessor) {
-        if (desc.getter_present and !current_desc.getter.sameValue(desc.getter)) return false;
-        if (desc.setter_present and !current_desc.setter.sameValue(desc.setter)) return false;
-    }
-    return true;
+    return core.descriptor.isCompatibleDescriptor(extensible, current, desc);
 }
 
 /// Whether `value` is a proxy with [[Call]]: a flag ProxyCreate fixes, so a
@@ -4759,6 +4738,7 @@ pub fn proxyDefineOwnProperty(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) !bool {
+    try desc.validateStructure();
     // The key may be a fresh atom (a number key) that nothing else holds,
     // and the trap lookup and call below run JavaScript.
     var key_roots = core.runtime.rootAtoms(.{&atom_id});

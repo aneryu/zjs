@@ -1111,20 +1111,23 @@ fn verifyAutoInitNativePreparationRoots() !void {
         target: usize = 0,
         produced: usize = 0,
         calls: usize = 0,
-        fail: bool,
+        failure: ?zjs.RuntimeError,
         lost: bool = false,
-        fn prepare(rt: *core.JSRuntime, _: *const core.property.AutoInit, value: core.JSValue) anyerror!void {
+        fn prepare(rt: *core.JSRuntime, _: *const core.property.AutoInit, value: core.JSValue) zjs.RuntimeError!void {
             const self = active;
             self.produced = try rt.registerWeakObjectIdentity(core.Object.fromHeader(value.refHeader().?));
-            _ = try rt.collectFull();
+            // This probe injects preparation failures only after a successful
+            // collection. Collector failures must fail the test themselves.
+            _ = rt.collectFull() catch |err| std.debug.panic("native preparation probe GC failed: {s}", .{@errorName(err)});
             self.calls += 1;
             self.lost = rt.liveObjectFromWeakIdentity(self.target) == null or rt.liveObjectFromWeakIdentity(self.produced) == null;
-            if (self.fail or self.lost) return error.OutOfMemory;
+            if (self.lost) return error.OutOfMemory;
+            if (self.failure) |err| return err;
         }
     };
     const info = core.property.AutoInit{ .name = "prepared", .length = 0, .prepare_native_function = Probe.prepare };
     for ([_]bool{ false, true }) |nursery| {
-        for ([_]bool{ false, true }) |fail| {
+        for ([_]?zjs.RuntimeError{ null, error.OutOfMemory, error.InvalidBuiltinRegistry }) |failure| {
             const rt = try core.JSRuntime.create(std.heap.page_allocator, .{});
             defer rt.destroy();
             rt.gc.nursery.enabled = nursery;
@@ -1132,7 +1135,7 @@ fn verifyAutoInitNativePreparationRoots() !void {
             const ctx = try core.JSContext.create(rt, .{});
             defer ctx.destroy();
             const global = try zjs.exec.zjs_vm.contextGlobal(ctx);
-            var probe = Probe{ .fail = fail };
+            var probe = Probe{ .failure = failure };
             Probe.active = &probe;
             const object = try core.Object.create(rt, core.class.ids.object, null);
             try object.defineAutoInitPropertyFromDescriptor(rt, core.atom.ids.name, core.property.Flags.data(.all), global, &info);
@@ -1140,9 +1143,9 @@ fn verifyAutoInitNativePreparationRoots() !void {
             var result = object.getProperty(core.atom.ids.name);
             if (probe.lost) return error.LostAutoInitNativePreparationRoot;
             try require(probe.calls == 1 and rt.active_value_roots == null);
-            if (fail) {
-                try require(if (result) |_| false else |err| err == error.OutOfMemory);
-                probe.fail = false;
+            if (failure) |expected| {
+                try require(if (result) |_| false else |err| err == expected);
+                probe.failure = null;
                 result = object.getProperty(core.atom.ids.name);
                 try require(probe.calls == 2 and !probe.lost);
             }
@@ -3056,7 +3059,7 @@ fn verifyPureValueReadWindows() !void {
             try require(core.value_semantics.toBoolean(inputs[0]));
             try require(core.collection.mapGetLatin1PrefixIntValue(core.Object.fromHeader(inputs[1].cycleMarkHeader().?), "1", 23).?.as(.int).? == 42);
             const array = core.Object.fromHeader(inputs[2].refHeader().?);
-            if (array.defineOwnProperty(rt, core.atom.ids.length, .{ .value = inputs[0], .value_present = true })) |_| return error.ExpectedArrayLengthSnapshotOom else |err| try require(err == error.OutOfMemory);
+            if (array.defineOwnProperty(rt, core.atom.ids.length, .{ .kind = .data, .value = inputs[0], .value_present = true })) |_| return error.ExpectedArrayLengthSnapshotOom else |err| try require(err == error.OutOfMemory);
             try require(array.arrayLength() == 0);
             const integer = core.number.parseIntValue(rt, inputs[0], null);
             const float = core.number.parseFloatValue(rt, inputs[0]);
@@ -3071,7 +3074,7 @@ fn verifyPureValueReadWindows() !void {
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         const array = core.Object.fromHeader(inputs[2].refHeader().?);
-        try array.defineOwnProperty(rt, core.atom.ids.length, .{ .value = inputs[0], .value_present = true });
+        try array.defineOwnProperty(rt, core.atom.ids.length, .{ .kind = .data, .value = inputs[0], .value_present = true });
         try require(array.arrayLength() == 123);
         try require(try core.number.parseIntValue(rt, inputs[0], null) == 123);
         try require(try core.number.parseFloatValue(rt, inputs[0]) == 123);

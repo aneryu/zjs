@@ -8,6 +8,125 @@ const op = zjs.bytecode.opcode.op;
 const common = @import("common.zig");
 const InterruptTestState = common.InterruptTestState;
 
+test "descriptor contract rejects malformed input before proxy or conversion callbacks" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    _ = try js.eval(
+        \\globalThis.reviewCalls = 0;
+        \\globalThis.reviewProxy = new Proxy({}, {
+        \\  get defineProperty() { reviewCalls++; return () => true; }
+        \\});
+        \\globalThis.reviewArray = [];
+        \\globalThis.reviewTyped = new Uint8Array(1);
+        \\globalThis.reviewValue = { valueOf() { reviewCalls++; return 1; } };
+    );
+    const rt = js.runtime;
+    const global = try zjs.exec.zjs_vm.contextGlobal(js.context);
+    const proxy = try core.Object.expect(try global.getProperty(try rt.internAtom("reviewProxy")));
+    const array = try core.Object.expect(try global.getProperty(try rt.internAtom("reviewArray")));
+    const typed = try core.Object.expect(try global.getProperty(try rt.internAtom("reviewTyped")));
+    const value = try global.getProperty(try rt.internAtom("reviewValue"));
+    const bad = core.Descriptor{ .value_present = true, .value = value };
+    const ops = zjs.exec.object_ops;
+    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.proxyDefineOwnProperty(js.context, null, global, proxy, core.atom.ids.name, bad, null, null));
+    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.defineOwnPropertyVm(js.context, null, global, proxy, core.atom.ids.name, bad, .return_false, null, null));
+    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.defineOwnPropertyVm(js.context, null, global, array, core.atom.ids.length, bad, .return_false, null, null));
+    try std.testing.expectError(error.InvalidPropertyDescriptor, zjs.exec.array_ops.typedArrayDefineOwnPropertyVm(js.context, null, global, typed, core.Atom.taggedInt(0), bad));
+    _ = try js.eval("assert.sameValue(reviewCalls, 0); assert.sameValue(reviewArray.length, 0); assert.sameValue(reviewTyped[0], 0);");
+}
+
+test "object key merge preserves numeric string symbol and mapped argument order" {
+    try helpers.expectPrints(
+        \\const first = Symbol("first"), last = Symbol("last");
+        \\const o = { b: 1, "4294967295": 1, "01": 1, "-0": 1 };
+        \\o[last] = 1; o[4294967294] = 1; o[2147483648] = 1;
+        \\o[10] = 1; o[2] = 1; o[0] = 1; o[first] = 1;
+        \\delete o.b; o.b = 2;
+        \\print(Reflect.ownKeys(o).map(String).join("|"));
+        \\const a = [0, 1, 2]; a.label = 1; a[first] = 2;
+        \\print(Reflect.ownKeys(a).map(String).join("|"));
+        \\delete a[1]; a[9] = 9; a[4294967294] = 3;
+        \\print(Reflect.ownKeys(a).map(String).join("|"));
+        \\(function (a, b, c, d, e) {
+        \\  const args = arguments;
+        \\  delete args[1];
+        \\  Object.defineProperty(args, "2", { enumerable: false });
+        \\  Object.defineProperty(args, "3", { value: 30, writable: false });
+        \\  args[8] = 8; args[6] = 6; args[2147483648] = 1;
+        \\  print(Object.getOwnPropertyNames(args).join("|"));
+        \\  print(Object.keys(args).join("|"));
+        \\  c = 22; d = 33; print(args[2], args[3]);
+        \\})(0, 1, 2, 3, 4);
+    ,
+        \\0|2|10|2147483648|4294967294|4294967295|01|-0|b|Symbol(last)|Symbol(first)
+        \\0|1|2|length|label|Symbol(first)
+        \\0|2|9|4294967294|length|label|Symbol(first)
+        \\0|2|3|4|6|8|2147483648|length|callee
+        \\0|3|4|6|8|2147483648
+        \\22 30
+        \\
+    );
+}
+
+test "object key merge covers empty and entirely detached mapped runs" {
+    try helpers.expectPrints(
+        \\print(Reflect.ownKeys({}).length);
+        \\(function (a, b) {
+        \\  delete arguments[0]; delete arguments[1];
+        \\  arguments[5] = 5; arguments[2] = 2;
+        \\  print(Object.getOwnPropertyNames(arguments).join("|"));
+        \\})(0, 1);
+        \\(function (a, b) {
+        \\  print(Object.keys(arguments).join("|"));
+        \\})(0, 1, 2, 3);
+    ,
+        \\0
+        \\2|5|length|callee
+        \\0|1|2|3
+        \\
+    );
+}
+
+test "descriptor compatibility agrees for ordinary properties and proxy invariants" {
+    try helpers.expectPrints(
+        \\const getter = function () { return 1; };
+        \\const cases = [
+        \\  [{ value: NaN }, { value: NaN }],
+        \\  [{ value: 0 }, { value: -0 }],
+        \\  [{ value: 1 }, { writable: true }],
+        \\  [{ value: 1 }, {}],
+        \\  [{ value: 1 }, { get: getter }],
+        \\  [{ get: getter }, { get: getter }],
+        \\  [{ get: getter }, { get: function () {} }],
+        \\  [{ get: getter }, { set: undefined }],
+        \\  [{ value: 1 }, { enumerable: true }],
+        \\  [{ value: 1, configurable: true }, { get: getter }]
+        \\];
+        \\for (const pair of cases) {
+        \\  const ordinary = {}, target = {};
+        \\  Object.defineProperty(ordinary, "x", pair[0]);
+        \\  Object.defineProperty(target, "x", pair[0]);
+        \\  const proxy = new Proxy(target, { defineProperty() { return true; } });
+        \\  let accepted;
+        \\  try { accepted = Reflect.defineProperty(proxy, "x", pair[1]); }
+        \\  catch (e) { if (!(e instanceof TypeError)) throw e; accepted = false; }
+        \\  print(Reflect.defineProperty(ordinary, "x", pair[1]), accepted);
+        \\}
+    ,
+        \\true true
+        \\false false
+        \\false false
+        \\true true
+        \\false false
+        \\true true
+        \\false false
+        \\true true
+        \\false false
+        \\true true
+        \\
+    );
+}
+
 test "an Atomics.waitAsync promise fulfills like any other promise" {
     // Every reaction runs, in order, and `await` on it resumes the module
     // body. The module graph's scheduler delivers the notify completion.
@@ -80,6 +199,108 @@ test "Proxy ownKeys, for-in and with follow the spec lookup order" {
         \\object true 
         \\
     );
+}
+
+test "Proxy ownKeys completes array-like reads before duplicate rejection" {
+    try helpers.expectPrints(
+        \\function probe(keys, failLate) {
+        \\  const log = [];
+        \\  const target = new Proxy({}, {
+        \\    isExtensible(t) { log.push("target"); return Reflect.isExtensible(t); }
+        \\  });
+        \\  const result = {
+        \\    get length() { log.push("length"); return 3; },
+        \\    get 0() { log.push("0"); return keys[0]; },
+        \\    get 1() { log.push("1"); return keys[1]; },
+        \\    get 2() { log.push("2"); if (failLate) throw new RangeError("late"); return "last"; }
+        \\  };
+        \\  try { Reflect.ownKeys(new Proxy(target, { ownKeys() { return result; } })); }
+        \\  catch (e) { log.push(e.name); }
+        \\  print(log.join("|"));
+        \\}
+        \\probe(["same", "same"], true);
+        \\probe(["same", "same"], false);
+        \\const s = Symbol("same"); probe([s, s], false);
+        \\probe(["same", 1], true);
+        \\probe([Symbol("same"), Symbol("same")], false);
+    ,
+        \\length|0|1|2|RangeError
+        \\length|0|1|2|TypeError
+        \\length|0|1|2|TypeError
+        \\length|0|1|TypeError
+        \\length|0|1|2|target
+        \\
+    );
+}
+
+test "Proxy ownKeys shared membership preserves required keys and trap order" {
+    // Step 16 classifies a vanished descriptor as configurable. For a
+    // non-extensible target, step 21 still requires that snapshot key. The
+    // local QuickJS skips it; the spec and V8 both require the final TypeError.
+    try helpers.expectPrints(
+        \\const symbol = Symbol("required");
+        \\const target = { optional: 1 };
+        \\Object.defineProperty(target, "fixed", { value: 2 });
+        \\Object.defineProperty(target, symbol, { value: 3 });
+        \\function check(keys) {
+        \\  try { print(Reflect.ownKeys(new Proxy(target, { ownKeys() { return keys; } })).map(String).join("|")); }
+        \\  catch (e) { print(e.name); }
+        \\}
+        \\check([symbol, "fixed", "extra"]);
+        \\check(["optional", "fixed"]);
+        \\Object.preventExtensions(target);
+        \\check([symbol, "fixed", "optional"]);
+        \\check([symbol, "fixed"]);
+        \\check([symbol, "fixed", "optional", "extra"]);
+        \\const log = [];
+        \\const t = { a: 1, b: 2 }; Object.preventExtensions(t);
+        \\const inner = new Proxy(t, {
+        \\  isExtensible(o) { log.push("extensible"); return Reflect.isExtensible(o); },
+        \\  ownKeys(o) { log.push("keys"); return Reflect.ownKeys(o); },
+        \\  getOwnPropertyDescriptor(o, k) {
+        \\    log.push(k); if (k === "a") delete o.b;
+        \\    return Reflect.getOwnPropertyDescriptor(o, k);
+        \\  }
+        \\});
+        \\try { Reflect.ownKeys(new Proxy(inner, { ownKeys() { return ["a"]; } })); }
+        \\catch (e) { log.push(e.name); }
+        \\print(log.join("|"));
+    ,
+        \\Symbol(required)|fixed|extra
+        \\TypeError
+        \\Symbol(required)|fixed|optional
+        \\TypeError
+        \\TypeError
+        \\extensible|keys|a|b|TypeError
+        \\
+    );
+}
+
+test "Proxy ownKeys retains generated keys across descriptor GC" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    js.runtime.forcePreciseRootScanForTest();
+    _ = try js.eval(
+        \\let checks = 0;
+        \\const target = {}; Object.defineProperty(target, "fixed", { value: 1 });
+        \\const inner = new Proxy(target, {
+        \\  getOwnPropertyDescriptor(o, k) {
+        \\    checks++; $262.gc();
+        \\    return Reflect.getOwnPropertyDescriptor(o, k);
+        \\  }
+        \\});
+        \\const outer = new Proxy(inner, {
+        \\  ownKeys() {
+        \\    return { length: 2, get 0() { return Symbol("temporary"); }, get 1() { return "fixed"; } };
+        \\  }
+        \\});
+        \\const keys = Reflect.ownKeys(outer);
+        \\assert.sameValue(checks, 1);
+        \\assert.sameValue(keys.length, 2);
+        \\assert.sameValue(keys[0].description, "temporary");
+        \\assert.sameValue(keys[1], "fixed");
+    );
+    try std.testing.expectEqual(@as(usize, 0), js.runtime.atoms.atom_audit_stale_edge);
 }
 
 test "native constructors, toString names and construct errors" {
