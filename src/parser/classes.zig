@@ -42,7 +42,7 @@ pub const AccessorKind = enum(u8) {
     }
 
     pub fn defineFlags(self: AccessorKind) u8 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     pub fn privateKind(self: AccessorKind) ClassPrivateElementKind {
@@ -942,8 +942,9 @@ fn scanClassBodyDeclarations(s: *State, bound_start: usize, parameter_properties
     // block are followed by a statement (`if (a) {b} /re/.test(c)`); after
     // any other closer a slash divides. Same rule as
     // `lookahead.scanBalancedAfterOpening`.
-    var fallback_flags = std.heap.stackFallback(256, s.scratch);
-    const flags_allocator = fallback_flags.get();
+    var fallback_flags_buffer: [256]u8 = undefined;
+    var fallback_flags: std.heap.BufferFirstAllocator = .init(&fallback_flags_buffer, s.scratch);
+    const flags_allocator = fallback_flags.allocator();
     var regexp_after_close: std.ArrayList(bool) = .empty;
     defer regexp_after_close.deinit(flags_allocator);
     var slash_after_statement_closer = false;

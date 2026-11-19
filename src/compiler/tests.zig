@@ -486,7 +486,7 @@ test "compiler.tests: first unbound label and binds fail closed" {
     try b.bindLabel(first);
     try std.testing.expect(b.firstUnboundLabel() == null);
     try std.testing.expectError(error.InvalidBytecode, b.bindLabel(first));
-    try std.testing.expectError(error.InvalidBytecode, b.bindLabel(@enumFromInt(9999)));
+    try std.testing.expectError(error.InvalidBytecode, b.bindLabel(@fromBackingInt(@intCast(9999))));
 }
 
 fn oomScript(allocator: std.mem.Allocator) !void {

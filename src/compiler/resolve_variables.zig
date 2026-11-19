@@ -3029,7 +3029,7 @@ test "compiler.resolve_variables: dynamic environment probe uses product label" 
     try std.testing.expectEqual(@as(u32, 1), product.jump_size);
     try std.testing.expectEqual(@as(u32, 1), product.atom_len);
     try std.testing.expectEqual(dynamic_name, product.atom_operands[0]);
-    try expectProductLabel(&product, @enumFromInt(0), 1, 14);
+    try expectProductLabel(&product, @fromBackingInt(@intCast(0)), 1, 14);
     try snapshot.expectUnchanged(harness.input());
     try expectOwnedAtomRelease(&harness, &product, dynamic_name);
 }

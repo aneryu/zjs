@@ -331,7 +331,7 @@ test "weak identity hash spreads aligned addresses over the low index bits" {
     // The map indexes with the low bits; aligned header addresses must not
     // collapse onto a fraction of the buckets.
     const bucket_bits = 10;
-    var seen = [_]bool{false} ** (1 << bucket_bits);
+    var seen: [1 << bucket_bits]bool = @splat(false);
     var used: usize = 0;
     for (0..1 << bucket_bits) |i| {
         for ([_]usize{ 8, 64 }) |alignment| {
@@ -348,8 +348,8 @@ test "weak identity hash spreads aligned addresses over the low index bits" {
 test "weak identity hashes keep consecutive addresses in neighbouring slots and mix the fingerprint" {
     const bucket_bits = 10;
     const mask: u64 = (1 << bucket_bits) - 1;
-    var seen_address = [_]bool{false} ** (1 << bucket_bits);
-    var fingerprints = [_]bool{false} ** 128;
+    var seen_address: [1 << bucket_bits]bool = @splat(false);
+    var fingerprints: [128]bool = @splat(false);
     for (0..1 << bucket_bits) |i| {
         // Consecutive 8-aligned addresses fill every slot of a table their
         // size exactly once.

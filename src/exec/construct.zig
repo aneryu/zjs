@@ -15,7 +15,7 @@ const std = @import("std");
 // pure (reads only `args`/`new_target`).
 const string_construct_ref = core.function.NativeBuiltinRef{
     .domain = .string,
-    .id = @intFromEnum(core.host_function.builtin_method_ids.string.ConstructorMethod.call),
+    .id = @backingInt(core.host_function.builtin_method_ids.string.ConstructorMethod.call),
 };
 
 pub fn weakRefWithPrototype(rt: *core.JSRuntime, target: core.JSValue, prototype: ?*core.Object) !core.JSValue {

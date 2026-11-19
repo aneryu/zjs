@@ -50,16 +50,16 @@ const ConstructorKind = core.host_function.builtin_method_id_lookup.collection.C
 /// weak_set=4) for the construct record handler.
 fn constructorKindFromId(id: u32) ?u32 {
     return switch (id) {
-        @intFromEnum(ConstructorMethod.construct_map) => @intFromEnum(ConstructorKind.map),
-        @intFromEnum(ConstructorMethod.construct_set) => @intFromEnum(ConstructorKind.set),
-        @intFromEnum(ConstructorMethod.construct_weak_map) => @intFromEnum(ConstructorKind.weak_map),
-        @intFromEnum(ConstructorMethod.construct_weak_set) => @intFromEnum(ConstructorKind.weak_set),
+        @backingInt(ConstructorMethod.construct_map) => @backingInt(ConstructorKind.map),
+        @backingInt(ConstructorMethod.construct_set) => @backingInt(ConstructorKind.set),
+        @backingInt(ConstructorMethod.construct_weak_map) => @backingInt(ConstructorKind.weak_map),
+        @backingInt(ConstructorMethod.construct_weak_set) => @backingInt(ConstructorKind.weak_set),
         else => null,
     };
 }
 
 pub fn staticMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "groupBy")) return @intFromEnum(StaticMethod.group_by);
+    if (std.mem.eql(u8, name, "groupBy")) return @backingInt(StaticMethod.group_by);
     return null;
 }
 
@@ -91,32 +91,32 @@ pub const internal_entries = collectionEntries: {
         // `new Map(...)` etc. route through `collectionCall`'s construct branch;
         // not installed with a native id on the constructor objects (resolved by
         // name), so reached only via `callConstructRecord` with an explicit ref.
-        collectionConstructorEntry("Map", 0, @intFromEnum(ConstructorMethod.construct_map)),
-        collectionConstructorEntry("Set", 0, @intFromEnum(ConstructorMethod.construct_set)),
-        collectionConstructorEntry("WeakMap", 0, @intFromEnum(ConstructorMethod.construct_weak_map)),
-        collectionConstructorEntry("WeakSet", 0, @intFromEnum(ConstructorMethod.construct_weak_set)),
-        collectionProtoEntry("set", 2, @intFromEnum(PrototypeMethod.set)),
-        collectionProtoEntry("get", 1, @intFromEnum(PrototypeMethod.get)),
-        collectionProtoEntry("has", 1, @intFromEnum(PrototypeMethod.has)),
-        collectionProtoEntry("delete", 1, @intFromEnum(PrototypeMethod.delete)),
-        collectionProtoEntry("clear", 0, @intFromEnum(PrototypeMethod.clear)),
-        collectionProtoEntry("add", 1, @intFromEnum(PrototypeMethod.add)),
-        collectionProtoEntry("keys", 0, @intFromEnum(PrototypeMethod.keys)),
-        collectionProtoEntry("values", 0, @intFromEnum(PrototypeMethod.values)),
-        collectionProtoEntry("entries", 0, @intFromEnum(PrototypeMethod.entries)),
-        collectionProtoEntry("forEach", 1, @intFromEnum(PrototypeMethod.for_each)),
-        collectionProtoEntry("getOrInsert", 2, @intFromEnum(PrototypeMethod.get_or_insert)),
-        collectionProtoEntry("getOrInsertComputed", 2, @intFromEnum(PrototypeMethod.get_or_insert_computed)),
-        collectionEntry("next", 0, @intFromEnum(PrototypeMethod.iterator_next)),
+        collectionConstructorEntry("Map", 0, @backingInt(ConstructorMethod.construct_map)),
+        collectionConstructorEntry("Set", 0, @backingInt(ConstructorMethod.construct_set)),
+        collectionConstructorEntry("WeakMap", 0, @backingInt(ConstructorMethod.construct_weak_map)),
+        collectionConstructorEntry("WeakSet", 0, @backingInt(ConstructorMethod.construct_weak_set)),
+        collectionProtoEntry("set", 2, @backingInt(PrototypeMethod.set)),
+        collectionProtoEntry("get", 1, @backingInt(PrototypeMethod.get)),
+        collectionProtoEntry("has", 1, @backingInt(PrototypeMethod.has)),
+        collectionProtoEntry("delete", 1, @backingInt(PrototypeMethod.delete)),
+        collectionProtoEntry("clear", 0, @backingInt(PrototypeMethod.clear)),
+        collectionProtoEntry("add", 1, @backingInt(PrototypeMethod.add)),
+        collectionProtoEntry("keys", 0, @backingInt(PrototypeMethod.keys)),
+        collectionProtoEntry("values", 0, @backingInt(PrototypeMethod.values)),
+        collectionProtoEntry("entries", 0, @backingInt(PrototypeMethod.entries)),
+        collectionProtoEntry("forEach", 1, @backingInt(PrototypeMethod.for_each)),
+        collectionProtoEntry("getOrInsert", 2, @backingInt(PrototypeMethod.get_or_insert)),
+        collectionProtoEntry("getOrInsertComputed", 2, @backingInt(PrototypeMethod.get_or_insert_computed)),
+        collectionEntry("next", 0, @backingInt(PrototypeMethod.iterator_next)),
         collectionSizeGetterEntry(),
-        collectionProtoEntry("difference", 1, @intFromEnum(PrototypeMethod.difference)),
-        collectionProtoEntry("intersection", 1, @intFromEnum(PrototypeMethod.intersection)),
-        collectionProtoEntry("isDisjointFrom", 1, @intFromEnum(PrototypeMethod.is_disjoint_from)),
-        collectionProtoEntry("isSubsetOf", 1, @intFromEnum(PrototypeMethod.is_subset_of)),
-        collectionProtoEntry("isSupersetOf", 1, @intFromEnum(PrototypeMethod.is_superset_of)),
-        collectionProtoEntry("symmetricDifference", 1, @intFromEnum(PrototypeMethod.symmetric_difference)),
-        collectionProtoEntry("union", 1, @intFromEnum(PrototypeMethod.union_)),
-        collectionEntry("groupBy", 2, @intFromEnum(StaticMethod.group_by)),
+        collectionProtoEntry("difference", 1, @backingInt(PrototypeMethod.difference)),
+        collectionProtoEntry("intersection", 1, @backingInt(PrototypeMethod.intersection)),
+        collectionProtoEntry("isDisjointFrom", 1, @backingInt(PrototypeMethod.is_disjoint_from)),
+        collectionProtoEntry("isSubsetOf", 1, @backingInt(PrototypeMethod.is_subset_of)),
+        collectionProtoEntry("isSupersetOf", 1, @backingInt(PrototypeMethod.is_superset_of)),
+        collectionProtoEntry("symmetricDifference", 1, @backingInt(PrototypeMethod.symmetric_difference)),
+        collectionProtoEntry("union", 1, @backingInt(PrototypeMethod.union_)),
+        collectionEntry("groupBy", 2, @backingInt(StaticMethod.group_by)),
     };
 };
 
@@ -134,7 +134,7 @@ fn collectionEntry(comptime name: []const u8, comptime length: u8, comptime id: 
 /// `get size` with a managed body: the getter needs no native environment,
 /// so property sites call it in place.
 fn collectionSizeGetterEntry() core.host_function.InternalEntry {
-    var entry = collectionEntry("get size", 0, @intFromEnum(PrototypeMethod.size_getter));
+    var entry = collectionEntry("get size", 0, @backingInt(PrototypeMethod.size_getter));
     entry.managed = &collectionSizeDirect;
     return entry;
 }
@@ -207,12 +207,12 @@ noinline fn collectionRecordDirect(
     // result is the same whether or not the caller drops it. Anything else,
     // including a lookup that reports an error, takes the full record below,
     // which recomputes it with the diagnostics attached.
-    if (entry.magic == @intFromEnum(PrototypeMethod.get) or entry.magic == @intFromEnum(PrototypeMethod.has)) {
+    if (entry.magic == @backingInt(PrototypeMethod.get) or entry.magic == @backingInt(PrototypeMethod.has)) {
         if (object_ops.objectFromValue(this_value)) |receiver| {
             if (collectionMethodOwnerClass(function_object)) |owner_class| {
                 if (receiver.class_id == owner_class) {
                     const key = if (argc >= 1) argv[0] else core.JSValue.undefinedValue();
-                    const found = if (entry.magic == @intFromEnum(PrototypeMethod.get))
+                    const found = if (entry.magic == @backingInt(PrototypeMethod.get))
                         mapGet(ctx.runtime, receiver, key)
                     else
                         collectionHas(ctx.runtime, receiver, key);
@@ -226,12 +226,12 @@ noinline fn collectionRecordDirect(
     // it. The key and value stay rooted in the caller's argument window. An
     // error takes the full record below for its diagnostics; a failed store
     // has changed nothing.
-    if (entry.magic == @intFromEnum(PrototypeMethod.set) or entry.magic == @intFromEnum(PrototypeMethod.add)) {
+    if (entry.magic == @backingInt(PrototypeMethod.set) or entry.magic == @backingInt(PrototypeMethod.add)) {
         if (object_ops.objectFromValue(this_value)) |receiver| {
             if (collectionMethodOwnerClass(function_object)) |owner_class| {
                 if (receiver.class_id == owner_class) {
                     const first = if (argc >= 1) argv[0] else core.JSValue.undefinedValue();
-                    const stored = if (entry.magic == @intFromEnum(PrototypeMethod.set))
+                    const stored = if (entry.magic == @backingInt(PrototypeMethod.set))
                         mapSetNoResult(ctx.runtime, receiver, first, if (argc >= 2) argv[1] else core.JSValue.undefinedValue())
                     else
                         setAddNoResult(ctx.runtime, receiver, first);
@@ -278,7 +278,7 @@ fn collectionCall(
         // VM construct sites after this object is created, exactly as before.
         return constructWithPrototype(ctx.runtime, kind, host_call.new_target);
     }
-    if (id == @intFromEnum(StaticMethod.group_by)) {
+    if (id == @backingInt(StaticMethod.group_by)) {
         return collectionGroupByRecord(ctx, output, callable_global, globals, this_value, args, caller_function, caller_frame);
     }
     const function_object = host_call.func_obj orelse {
@@ -463,18 +463,18 @@ fn methodCallResolved(
 
 fn methodCallDroppedResult(rt: *core.JSRuntime, object: *core.Object, method: u32, args: []const core.JSValue) !bool {
     switch (method) {
-        @intFromEnum(PrototypeMethod.set) => {
+        @backingInt(PrototypeMethod.set) => {
             const key = value_ops.argOrUndefined(args, 0);
             const value = value_ops.argOrUndefined(args, 1);
             try mapSetNoResult(rt, object, key, value);
             return true;
         },
-        @intFromEnum(PrototypeMethod.add) => {
+        @backingInt(PrototypeMethod.add) => {
             const value = value_ops.argOrUndefined(args, 0);
             try setAddNoResult(rt, object, value);
             return true;
         },
-        @intFromEnum(PrototypeMethod.delete) => {
+        @backingInt(PrototypeMethod.delete) => {
             const key = value_ops.argOrUndefined(args, 0);
             try collectionDeleteNoResult(rt, object, key);
             return true;
@@ -599,9 +599,9 @@ pub fn builtinCollectionIterator(ctx: *core.JSContext, global: *core.Object, ite
     const ref = core.function.decodeNativeBuiltinId(function_object.nativeFunctionId()) orelse return null;
     if (ref.domain != .collection) return null;
     const kind: CollectionIteratorKind = switch (ref.id) {
-        @intFromEnum(PrototypeMethod.values) => .value,
-        @intFromEnum(PrototypeMethod.entries) => .key_value,
-        @intFromEnum(PrototypeMethod.keys) => .key,
+        @backingInt(PrototypeMethod.values) => .value,
+        @backingInt(PrototypeMethod.entries) => .key_value,
+        @backingInt(PrototypeMethod.keys) => .key,
         else => return null,
     };
     if ((collectionMethodOwnerClass(function_object) orelse return null) != object.class_id) return null;
@@ -676,7 +676,7 @@ fn createIteratorPrototype(
 
         const iterator_method = try function_builtin.nativeFunctionForGlobal(rt, global, "[Symbol.iterator]", 0);
         const iterator_function = try expectObject(iterator_method);
-        iterator_function.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @intFromEnum(core.host_function.builtin_method_ids.iterator.IntrinsicMethod.iterator)));
+        iterator_function.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @backingInt(core.host_function.builtin_method_ids.iterator.IntrinsicMethod.iterator)));
         try fallback.defineOwnProperty(rt, core.atom.predefinedId("Symbol.iterator", .symbol).?, core.Descriptor.data(iterator_method, .method));
 
         break :blk fallback;
@@ -687,7 +687,7 @@ fn createIteratorPrototype(
     try defineToStringTag(rt, specific, tag_name);
     const next = try function_builtin.nativeFunctionForGlobal(rt, global, "next", 0);
     const next_object = try expectObject(next);
-    next_object.nativeFunctionIdSlot().* = core.function.nativeBuiltinId(.collection, @intFromEnum(PrototypeMethod.iterator_next));
+    next_object.nativeFunctionIdSlot().* = core.function.nativeBuiltinId(.collection, @backingInt(PrototypeMethod.iterator_next));
     // Mirrors js_map_iterator_next: the next function is
     // bound to one iterator class (JS_GetOpaque2 with JS_CLASS_MAP_ITERATOR +
     // magic), so a Map Iterator's next rejects Set iterators and vice versa.
@@ -1415,7 +1415,7 @@ fn setHasValue(set_value: core.JSValue, key: core.JSValue) !bool {
 fn nativeSetLikeHasTarget(record: SetLikeRecordVm) ?*core.Object {
     const has_function = object_ops.objectFromValue(record.has) orelse return null;
     const entry = has_function.nativeEntry() orelse return null;
-    if (entry.magic != @intFromEnum(PrototypeMethod.has)) return null;
+    if (entry.magic != @backingInt(PrototypeMethod.has)) return null;
     const owner_class = collectionMethodOwnerClass(has_function) orelse return null;
     const collection = object_ops.objectFromValue(record.object_value) orelse return null;
     if (collection.class_id != owner_class or !isStrongCollection(collection)) return null;
@@ -1726,7 +1726,7 @@ fn mapGroupByCall(
 
     // [0] result Map, [1] iterator, [2] next, [3] item, [4] key: the
     // callback may collect, so every value lives in this frame.
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 5;
+    var values: [5]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -1803,9 +1803,9 @@ fn mapGetOrInsertComputedCall(
         return @as(?core.JSValue, try exception_ops.throwTypeErrorMessage(ctx, global, "invalid value used as WeakMap key"));
     }
 
-    const has_value = try methodCall(ctx.runtime, receiver_value, @intFromEnum(PrototypeMethod.has), &.{key});
+    const has_value = try methodCall(ctx.runtime, receiver_value, @backingInt(PrototypeMethod.has), &.{key});
     if (has_value.as(.boolean) == true) {
-        return try methodCall(ctx.runtime, receiver_value, @intFromEnum(PrototypeMethod.get), &.{key});
+        return try methodCall(ctx.runtime, receiver_value, @backingInt(PrototypeMethod.get), &.{key});
     }
 
     const computed = try call_runtime.callValueOrBytecodeSyncInternalOutlined(
@@ -1820,7 +1820,7 @@ fn mapGetOrInsertComputedCall(
     );
     // Spec step 7: `set` overwrites a record the callback inserted in place
     // (QuickJS deletes and re-appends it; see mapGetOrInsertComputed).
-    _ = try methodCall(ctx.runtime, receiver_value, @intFromEnum(PrototypeMethod.set), &.{ key, computed });
+    _ = try methodCall(ctx.runtime, receiver_value, @backingInt(PrototypeMethod.set), &.{ key, computed });
     return computed;
 }
 

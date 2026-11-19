@@ -191,8 +191,8 @@ pub const NativeConstructorKind = enum(u8) {
 
     /// One of the concrete `%TypedArray%` subclasses (not `%TypedArray%`).
     pub fn isConcreteTypedArray(self: NativeConstructorKind) bool {
-        return @intFromEnum(self) >= @intFromEnum(NativeConstructorKind.int8_array) and
-            @intFromEnum(self) <= @intFromEnum(NativeConstructorKind.biguint64_array);
+        return @backingInt(self) >= @backingInt(NativeConstructorKind.int8_array) and
+            @backingInt(self) <= @backingInt(NativeConstructorKind.biguint64_array);
     }
 };
 
@@ -1094,7 +1094,7 @@ pub const builtin_method_id_lookup = struct {
         });
 
         pub fn staticMethodId(name: []const u8) ?u32 {
-            return @intFromEnum(static_method_names.get(name) orelse return null);
+            return @backingInt(static_method_names.get(name) orelse return null);
         }
 
         const prototype_method_names = std.StaticStringMap(PrototypeMethod).initComptime(.{
@@ -1147,7 +1147,7 @@ pub const builtin_method_id_lookup = struct {
         });
 
         pub fn prototypeMethodId(name: []const u8) ?u32 {
-            return @intFromEnum(prototype_method_names.get(name) orelse return null);
+            return @backingInt(prototype_method_names.get(name) orelse return null);
         }
 
         /// One row of the legacy string-method numbering. `encode` is false for
@@ -1214,16 +1214,16 @@ pub const builtin_method_id_lookup = struct {
                 }
                 // `@field` is a compile error when the row's tag has no LegacyId.
                 const legacy = @field(LegacyId, @tagName(row.method));
-                if (@intFromEnum(legacy) != row.decoded) @compileError("string LegacyId drift for " ++ @tagName(row.method));
+                if (@backingInt(legacy) != row.decoded) @compileError("string LegacyId drift for " ++ @tagName(row.method));
             }
-            if (@typeInfo(LegacyId).@"enum".fields.len != prototype_method_rows.len) {
+            if (@typeInfo(LegacyId).@"enum".field_names.len != prototype_method_rows.len) {
                 @compileError("string LegacyId count drifted from prototype_method_rows");
             }
         }
 
         pub fn decodePrototypeMethodId(id: u32) ?u32 {
             inline for (prototype_method_rows) |row| {
-                if (id == @intFromEnum(row.method)) return row.decoded;
+                if (id == @backingInt(row.method)) return row.decoded;
             }
             return null;
         }
@@ -1238,7 +1238,7 @@ pub const builtin_method_id_lookup = struct {
         /// installed record (HTML wrapper bodies and exec-only `substr`).
         pub fn encodePrototypeMethodId(decoded: u32) ?u32 {
             inline for (prototype_method_rows) |row| {
-                if (row.encode and decoded == row.decoded) return @intFromEnum(row.method);
+                if (row.encode and decoded == row.decoded) return @backingInt(row.method);
             }
             return null;
         }
@@ -1249,24 +1249,24 @@ pub const builtin_method_id_lookup = struct {
 
         pub fn decodePrototypeMethodId(id: u32) ?u32 {
             return switch (id) {
-                @intFromEnum(PrototypeMethod.filter) => 1,
-                @intFromEnum(PrototypeMethod.reduce) => 2,
-                @intFromEnum(PrototypeMethod.some) => 4,
-                @intFromEnum(PrototypeMethod.every) => 5,
-                @intFromEnum(PrototypeMethod.index_of) => 6,
-                @intFromEnum(PrototypeMethod.includes) => 7,
-                @intFromEnum(PrototypeMethod.last_index_of) => 8,
-                @intFromEnum(PrototypeMethod.at) => 9,
-                @intFromEnum(PrototypeMethod.slice) => 10,
-                @intFromEnum(PrototypeMethod.splice) => 11,
-                @intFromEnum(PrototypeMethod.reverse) => 12,
-                @intFromEnum(PrototypeMethod.push) => 13,
-                @intFromEnum(PrototypeMethod.pop) => 14,
-                @intFromEnum(PrototypeMethod.concat) => 15,
-                @intFromEnum(PrototypeMethod.sort) => 16,
-                @intFromEnum(PrototypeMethod.values) => 17,
-                @intFromEnum(PrototypeMethod.keys) => 18,
-                @intFromEnum(PrototypeMethod.entries) => 19,
+                @backingInt(PrototypeMethod.filter) => 1,
+                @backingInt(PrototypeMethod.reduce) => 2,
+                @backingInt(PrototypeMethod.some) => 4,
+                @backingInt(PrototypeMethod.every) => 5,
+                @backingInt(PrototypeMethod.index_of) => 6,
+                @backingInt(PrototypeMethod.includes) => 7,
+                @backingInt(PrototypeMethod.last_index_of) => 8,
+                @backingInt(PrototypeMethod.at) => 9,
+                @backingInt(PrototypeMethod.slice) => 10,
+                @backingInt(PrototypeMethod.splice) => 11,
+                @backingInt(PrototypeMethod.reverse) => 12,
+                @backingInt(PrototypeMethod.push) => 13,
+                @backingInt(PrototypeMethod.pop) => 14,
+                @backingInt(PrototypeMethod.concat) => 15,
+                @backingInt(PrototypeMethod.sort) => 16,
+                @backingInt(PrototypeMethod.values) => 17,
+                @backingInt(PrototypeMethod.keys) => 18,
+                @backingInt(PrototypeMethod.entries) => 19,
                 else => null,
             };
         }
@@ -1298,36 +1298,36 @@ pub const builtin_method_id_lookup = struct {
         /// mapping with zero VM state. Phase 6b-3 STEP 6.
         pub fn constructIdForKind(kind: u32) ?u32 {
             return switch (kind) {
-                @intFromEnum(ConstructorKind.map) => @intFromEnum(ConstructorMethod.construct_map),
-                @intFromEnum(ConstructorKind.set) => @intFromEnum(ConstructorMethod.construct_set),
-                @intFromEnum(ConstructorKind.weak_map) => @intFromEnum(ConstructorMethod.construct_weak_map),
-                @intFromEnum(ConstructorKind.weak_set) => @intFromEnum(ConstructorMethod.construct_weak_set),
+                @backingInt(ConstructorKind.map) => @backingInt(ConstructorMethod.construct_map),
+                @backingInt(ConstructorKind.set) => @backingInt(ConstructorMethod.construct_set),
+                @backingInt(ConstructorKind.weak_map) => @backingInt(ConstructorMethod.construct_weak_map),
+                @backingInt(ConstructorKind.weak_set) => @backingInt(ConstructorMethod.construct_weak_set),
                 else => null,
             };
         }
 
         const prototype_method_ids = [_]name_id.Entry{
-            .{ .name = "set", .id = @intFromEnum(PrototypeMethod.set) },
-            .{ .name = "get", .id = @intFromEnum(PrototypeMethod.get) },
-            .{ .name = "has", .id = @intFromEnum(PrototypeMethod.has) },
-            .{ .name = "delete", .id = @intFromEnum(PrototypeMethod.delete) },
-            .{ .name = "clear", .id = @intFromEnum(PrototypeMethod.clear) },
-            .{ .name = "add", .id = @intFromEnum(PrototypeMethod.add) },
-            .{ .name = "keys", .id = @intFromEnum(PrototypeMethod.keys) },
-            .{ .name = "values", .id = @intFromEnum(PrototypeMethod.values) },
-            .{ .name = "entries", .id = @intFromEnum(PrototypeMethod.entries) },
-            .{ .name = "forEach", .id = @intFromEnum(PrototypeMethod.for_each) },
-            .{ .name = "getOrInsert", .id = @intFromEnum(PrototypeMethod.get_or_insert) },
-            .{ .name = "getOrInsertComputed", .id = @intFromEnum(PrototypeMethod.get_or_insert_computed) },
-            .{ .name = "next", .id = @intFromEnum(PrototypeMethod.iterator_next) },
-            .{ .name = "get size", .id = @intFromEnum(PrototypeMethod.size_getter) },
-            .{ .name = "difference", .id = @intFromEnum(PrototypeMethod.difference) },
-            .{ .name = "intersection", .id = @intFromEnum(PrototypeMethod.intersection) },
-            .{ .name = "isDisjointFrom", .id = @intFromEnum(PrototypeMethod.is_disjoint_from) },
-            .{ .name = "isSubsetOf", .id = @intFromEnum(PrototypeMethod.is_subset_of) },
-            .{ .name = "isSupersetOf", .id = @intFromEnum(PrototypeMethod.is_superset_of) },
-            .{ .name = "symmetricDifference", .id = @intFromEnum(PrototypeMethod.symmetric_difference) },
-            .{ .name = "union", .id = @intFromEnum(PrototypeMethod.union_) },
+            .{ .name = "set", .id = @backingInt(PrototypeMethod.set) },
+            .{ .name = "get", .id = @backingInt(PrototypeMethod.get) },
+            .{ .name = "has", .id = @backingInt(PrototypeMethod.has) },
+            .{ .name = "delete", .id = @backingInt(PrototypeMethod.delete) },
+            .{ .name = "clear", .id = @backingInt(PrototypeMethod.clear) },
+            .{ .name = "add", .id = @backingInt(PrototypeMethod.add) },
+            .{ .name = "keys", .id = @backingInt(PrototypeMethod.keys) },
+            .{ .name = "values", .id = @backingInt(PrototypeMethod.values) },
+            .{ .name = "entries", .id = @backingInt(PrototypeMethod.entries) },
+            .{ .name = "forEach", .id = @backingInt(PrototypeMethod.for_each) },
+            .{ .name = "getOrInsert", .id = @backingInt(PrototypeMethod.get_or_insert) },
+            .{ .name = "getOrInsertComputed", .id = @backingInt(PrototypeMethod.get_or_insert_computed) },
+            .{ .name = "next", .id = @backingInt(PrototypeMethod.iterator_next) },
+            .{ .name = "get size", .id = @backingInt(PrototypeMethod.size_getter) },
+            .{ .name = "difference", .id = @backingInt(PrototypeMethod.difference) },
+            .{ .name = "intersection", .id = @backingInt(PrototypeMethod.intersection) },
+            .{ .name = "isDisjointFrom", .id = @backingInt(PrototypeMethod.is_disjoint_from) },
+            .{ .name = "isSubsetOf", .id = @backingInt(PrototypeMethod.is_subset_of) },
+            .{ .name = "isSupersetOf", .id = @backingInt(PrototypeMethod.is_superset_of) },
+            .{ .name = "symmetricDifference", .id = @backingInt(PrototypeMethod.symmetric_difference) },
+            .{ .name = "union", .id = @backingInt(PrototypeMethod.union_) },
         };
 
         pub fn prototypeMethodId(name: []const u8) ?u32 {
@@ -1377,39 +1377,39 @@ pub const builtin_method_id_lookup = struct {
             }
             const suffix = name[3..];
             const get_id: u32 = if (std.mem.eql(u8, suffix, "Int8"))
-                @intFromEnum(DataViewGetMethod.int8)
+                @backingInt(DataViewGetMethod.int8)
             else if (std.mem.eql(u8, suffix, "Uint8"))
-                @intFromEnum(DataViewGetMethod.uint8)
+                @backingInt(DataViewGetMethod.uint8)
             else if (std.mem.eql(u8, suffix, "Int16"))
-                @intFromEnum(DataViewGetMethod.int16)
+                @backingInt(DataViewGetMethod.int16)
             else if (std.mem.eql(u8, suffix, "Uint16"))
-                @intFromEnum(DataViewGetMethod.uint16)
+                @backingInt(DataViewGetMethod.uint16)
             else if (std.mem.eql(u8, suffix, "Int32"))
-                @intFromEnum(DataViewGetMethod.int32)
+                @backingInt(DataViewGetMethod.int32)
             else if (std.mem.eql(u8, suffix, "Uint32"))
-                @intFromEnum(DataViewGetMethod.uint32)
+                @backingInt(DataViewGetMethod.uint32)
             else if (std.mem.eql(u8, suffix, "Float16"))
-                @intFromEnum(DataViewGetMethod.float16)
+                @backingInt(DataViewGetMethod.float16)
             else if (std.mem.eql(u8, suffix, "Float32"))
-                @intFromEnum(DataViewGetMethod.float32)
+                @backingInt(DataViewGetMethod.float32)
             else if (std.mem.eql(u8, suffix, "Float64"))
-                @intFromEnum(DataViewGetMethod.float64)
+                @backingInt(DataViewGetMethod.float64)
             else if (std.mem.eql(u8, suffix, "BigInt64"))
-                @intFromEnum(DataViewGetMethod.big_int64)
+                @backingInt(DataViewGetMethod.big_int64)
             else if (std.mem.eql(u8, suffix, "BigUint64"))
-                @intFromEnum(DataViewGetMethod.big_uint64)
+                @backingInt(DataViewGetMethod.big_uint64)
             else
                 return null;
-            const set_off = @intFromEnum(DataViewSetMethod.int8) - @intFromEnum(DataViewGetMethod.int8);
+            const set_off = @backingInt(DataViewSetMethod.int8) - @backingInt(DataViewGetMethod.int8);
             return if (is_set) get_id + set_off else get_id;
         }
 
         pub fn typedArrayAccessorMethodId(name: []const u8) ?u32 {
-            if (std.mem.eql(u8, name, "buffer")) return @intFromEnum(TypedArrayAccessorMethod.buffer);
-            if (std.mem.eql(u8, name, "byteLength")) return @intFromEnum(TypedArrayAccessorMethod.byte_length);
-            if (std.mem.eql(u8, name, "byteOffset")) return @intFromEnum(TypedArrayAccessorMethod.byte_offset);
-            if (std.mem.eql(u8, name, "length")) return @intFromEnum(TypedArrayAccessorMethod.length);
-            if (std.mem.eql(u8, name, "[Symbol.toStringTag]")) return @intFromEnum(TypedArrayAccessorMethod.to_string_tag);
+            if (std.mem.eql(u8, name, "buffer")) return @backingInt(TypedArrayAccessorMethod.buffer);
+            if (std.mem.eql(u8, name, "byteLength")) return @backingInt(TypedArrayAccessorMethod.byte_length);
+            if (std.mem.eql(u8, name, "byteOffset")) return @backingInt(TypedArrayAccessorMethod.byte_offset);
+            if (std.mem.eql(u8, name, "length")) return @backingInt(TypedArrayAccessorMethod.length);
+            if (std.mem.eql(u8, name, "[Symbol.toStringTag]")) return @backingInt(TypedArrayAccessorMethod.to_string_tag);
             return null;
         }
 
@@ -1424,12 +1424,12 @@ pub const builtin_method_id_lookup = struct {
             comptime {
                 const methods = std.enums.values(Method);
                 if (methods.len != data_view_kinds.len) @compileError("DataView kind map covers every get/set method");
-                const base = @intFromEnum(methods[0]);
+                const base = @backingInt(methods[0]);
                 for (methods, 0..) |method, index| {
-                    if (@intFromEnum(method) != base + @as(u32, @intCast(index))) @compileError("DataView method tags must stay contiguous from int8");
+                    if (@backingInt(method) != base + @as(u32, @intCast(index))) @compileError("DataView method tags must stay contiguous from int8");
                 }
             }
-            const base = @intFromEnum(std.enums.values(Method)[0]);
+            const base = @backingInt(std.enums.values(Method)[0]);
             if (id < base) return null;
             return dataViewKindFromOrdinal(id - base);
         }
@@ -1444,39 +1444,39 @@ pub const builtin_method_id_lookup = struct {
 
         pub fn arrayBufferAccessorNameFromRecordId(id: u32) ?[]const u8 {
             return switch (id) {
-                @intFromEnum(ArrayBufferAccessorMethod.byte_length) => "byteLength",
-                @intFromEnum(ArrayBufferAccessorMethod.detached) => "detached",
-                @intFromEnum(ArrayBufferAccessorMethod.max_byte_length) => "maxByteLength",
-                @intFromEnum(ArrayBufferAccessorMethod.resizable) => "resizable",
+                @backingInt(ArrayBufferAccessorMethod.byte_length) => "byteLength",
+                @backingInt(ArrayBufferAccessorMethod.detached) => "detached",
+                @backingInt(ArrayBufferAccessorMethod.max_byte_length) => "maxByteLength",
+                @backingInt(ArrayBufferAccessorMethod.resizable) => "resizable",
                 else => null,
             };
         }
 
         pub fn sharedArrayBufferAccessorNameFromRecordId(id: u32) ?[]const u8 {
             return switch (id) {
-                @intFromEnum(SharedArrayBufferAccessorMethod.byte_length) => "byteLength",
-                @intFromEnum(SharedArrayBufferAccessorMethod.max_byte_length) => "maxByteLength",
-                @intFromEnum(SharedArrayBufferAccessorMethod.growable) => "growable",
+                @backingInt(SharedArrayBufferAccessorMethod.byte_length) => "byteLength",
+                @backingInt(SharedArrayBufferAccessorMethod.max_byte_length) => "maxByteLength",
+                @backingInt(SharedArrayBufferAccessorMethod.growable) => "growable",
                 else => null,
             };
         }
 
         pub fn dataViewAccessorNameFromRecordId(id: u32) ?[]const u8 {
             return switch (id) {
-                @intFromEnum(DataViewAccessorMethod.buffer) => "buffer",
-                @intFromEnum(DataViewAccessorMethod.byte_length) => "byteLength",
-                @intFromEnum(DataViewAccessorMethod.byte_offset) => "byteOffset",
+                @backingInt(DataViewAccessorMethod.buffer) => "buffer",
+                @backingInt(DataViewAccessorMethod.byte_length) => "byteLength",
+                @backingInt(DataViewAccessorMethod.byte_offset) => "byteOffset",
                 else => null,
             };
         }
 
         pub fn typedArrayAccessorNameFromRecordId(id: u32) ?[]const u8 {
             return switch (id) {
-                @intFromEnum(TypedArrayAccessorMethod.buffer) => "buffer",
-                @intFromEnum(TypedArrayAccessorMethod.byte_length) => "byteLength",
-                @intFromEnum(TypedArrayAccessorMethod.byte_offset) => "byteOffset",
-                @intFromEnum(TypedArrayAccessorMethod.length) => "length",
-                @intFromEnum(TypedArrayAccessorMethod.to_string_tag) => "[Symbol.toStringTag]",
+                @backingInt(TypedArrayAccessorMethod.buffer) => "buffer",
+                @backingInt(TypedArrayAccessorMethod.byte_length) => "byteLength",
+                @backingInt(TypedArrayAccessorMethod.byte_offset) => "byteOffset",
+                @backingInt(TypedArrayAccessorMethod.length) => "length",
+                @backingInt(TypedArrayAccessorMethod.to_string_tag) => "[Symbol.toStringTag]",
                 else => null,
             };
         }
@@ -1494,16 +1494,16 @@ pub const builtin_method_id_lookup = struct {
         /// load-bearing (baked into the `.regexp` record table and compiled
         /// bytecode native ids) and must not change here.
         const accessor_method_ids = [_]name_id.Entry{
-            .{ .name = "source", .id = @intFromEnum(AccessorMethod.source) },
-            .{ .name = "flags", .id = @intFromEnum(AccessorMethod.flags) },
-            .{ .name = "global", .id = @intFromEnum(AccessorMethod.global) },
-            .{ .name = "ignoreCase", .id = @intFromEnum(AccessorMethod.ignore_case) },
-            .{ .name = "multiline", .id = @intFromEnum(AccessorMethod.multiline) },
-            .{ .name = "dotAll", .id = @intFromEnum(AccessorMethod.dot_all) },
-            .{ .name = "unicode", .id = @intFromEnum(AccessorMethod.unicode) },
-            .{ .name = "sticky", .id = @intFromEnum(AccessorMethod.sticky) },
-            .{ .name = "hasIndices", .id = @intFromEnum(AccessorMethod.has_indices) },
-            .{ .name = "unicodeSets", .id = @intFromEnum(AccessorMethod.unicode_sets) },
+            .{ .name = "source", .id = @backingInt(AccessorMethod.source) },
+            .{ .name = "flags", .id = @backingInt(AccessorMethod.flags) },
+            .{ .name = "global", .id = @backingInt(AccessorMethod.global) },
+            .{ .name = "ignoreCase", .id = @backingInt(AccessorMethod.ignore_case) },
+            .{ .name = "multiline", .id = @backingInt(AccessorMethod.multiline) },
+            .{ .name = "dotAll", .id = @backingInt(AccessorMethod.dot_all) },
+            .{ .name = "unicode", .id = @backingInt(AccessorMethod.unicode) },
+            .{ .name = "sticky", .id = @backingInt(AccessorMethod.sticky) },
+            .{ .name = "hasIndices", .id = @backingInt(AccessorMethod.has_indices) },
+            .{ .name = "unicodeSets", .id = @backingInt(AccessorMethod.unicode_sets) },
         };
 
         pub fn accessorMethodId(name: []const u8) ?u32 {
@@ -1515,8 +1515,8 @@ pub const builtin_method_id_lookup = struct {
         }
 
         pub fn legacyCaptureIndex(method: LegacyAccessorMethod) ?usize {
-            const first = @intFromEnum(LegacyAccessorMethod.get_capture_1);
-            const last = @intFromEnum(LegacyAccessorMethod.get_capture_9);
+            const first = @backingInt(LegacyAccessorMethod.get_capture_1);
+            const last = @backingInt(LegacyAccessorMethod.get_capture_9);
             comptime {
                 const captures = [_]LegacyAccessorMethod{
                     .get_capture_1, .get_capture_2, .get_capture_3,
@@ -1524,10 +1524,10 @@ pub const builtin_method_id_lookup = struct {
                     .get_capture_7, .get_capture_8, .get_capture_9,
                 };
                 for (captures, 0..) |capture, index| {
-                    if (@intFromEnum(capture) != first + @as(u32, @intCast(index))) @compileError("legacy capture ids must stay dense from get_capture_1");
+                    if (@backingInt(capture) != first + @as(u32, @intCast(index))) @compileError("legacy capture ids must stay dense from get_capture_1");
                 }
             }
-            const raw = @intFromEnum(method);
+            const raw = @backingInt(method);
             if (raw < first or raw > last) return null;
             return raw - first;
         }
@@ -1540,10 +1540,10 @@ pub const builtin_method_id_lookup = struct {
         /// core in Phase 6b-3 STEP 2.
         pub fn methodId(name: []const u8) ?u32 {
             const UriMethod = uri_codec.UriMethod;
-            if (std.mem.eql(u8, name, "encodeURI")) return @intFromEnum(UriMethod.encode_uri);
-            if (std.mem.eql(u8, name, "encodeURIComponent")) return @intFromEnum(UriMethod.encode_uri_component);
-            if (std.mem.eql(u8, name, "decodeURI")) return @intFromEnum(UriMethod.decode_uri);
-            if (std.mem.eql(u8, name, "decodeURIComponent")) return @intFromEnum(UriMethod.decode_uri_component);
+            if (std.mem.eql(u8, name, "encodeURI")) return @backingInt(UriMethod.encode_uri);
+            if (std.mem.eql(u8, name, "encodeURIComponent")) return @backingInt(UriMethod.encode_uri_component);
+            if (std.mem.eql(u8, name, "decodeURI")) return @backingInt(UriMethod.decode_uri);
+            if (std.mem.eql(u8, name, "decodeURIComponent")) return @backingInt(UriMethod.decode_uri_component);
             return null;
         }
     };
@@ -1567,7 +1567,7 @@ test "builtin method-id helpers preserve load-bearing id values" {
     try testing.expectEqual(@as(?u32, null), lookup.string.prototypeMethodId("nope"));
 
     // array: decode maps native id -> legacy id.
-    try testing.expectEqual(@as(?u32, 13), lookup.array.decodePrototypeMethodId(@intFromEnum(builtin_method_ids.array.PrototypeMethod.push)));
+    try testing.expectEqual(@as(?u32, 13), lookup.array.decodePrototypeMethodId(@backingInt(builtin_method_ids.array.PrototypeMethod.push)));
     try testing.expectEqual(@as(?u32, null), lookup.array.decodePrototypeMethodId(0));
 
     // collection: the table walker keeps load-bearing ids.
@@ -1653,7 +1653,7 @@ test "string prototype method ids round-trip the legacy numbering" {
     };
 
     for (std.enums.values(PrototypeMethod)) |method| {
-        const native: u32 = @intFromEnum(method);
+        const native: u32 = @backingInt(method);
         var expected: ?u32 = null;
         for (rows) |row| {
             if (row.method == method) expected = row.decoded;
@@ -1665,7 +1665,7 @@ test "string prototype method ids round-trip the legacy numbering" {
     while (decoded < 64) : (decoded += 1) {
         var expected: ?u32 = null;
         for (rows) |row| {
-            if (row.encode and row.decoded == decoded) expected = @intFromEnum(row.method);
+            if (row.encode and row.decoded == decoded) expected = @backingInt(row.method);
         }
         const encoded = string.encodePrototypeMethodId(decoded);
         try testing.expectEqual(expected, encoded);
@@ -1690,18 +1690,18 @@ test "legacy accessor and dataview kind maps stay exhaustive" {
     try testing.expectEqual(kinds.len, gets.len);
     try testing.expectEqual(kinds.len, sets.len);
     for (gets, kinds) |method, kind| {
-        try testing.expectEqual(@as(?u32, kind), buffer.dataViewGetKindFromRecordId(@intFromEnum(method)));
+        try testing.expectEqual(@as(?u32, kind), buffer.dataViewGetKindFromRecordId(@backingInt(method)));
     }
     for (sets, kinds) |method, kind| {
-        try testing.expectEqual(@as(?u32, kind), buffer.dataViewSetKindFromRecordId(@intFromEnum(method)));
+        try testing.expectEqual(@as(?u32, kind), buffer.dataViewSetKindFromRecordId(@backingInt(method)));
     }
-    try testing.expectEqual(@as(?u32, null), buffer.dataViewGetKindFromRecordId(@intFromEnum(DataViewGetMethod.int8) - 1));
-    try testing.expectEqual(@as(?u32, null), buffer.dataViewGetKindFromRecordId(@intFromEnum(DataViewGetMethod.big_uint64) + 1));
-    try testing.expectEqual(@as(?u32, null), buffer.dataViewSetKindFromRecordId(@intFromEnum(DataViewSetMethod.int8) - 1));
-    try testing.expectEqual(@as(?u32, null), buffer.dataViewSetKindFromRecordId(@intFromEnum(DataViewSetMethod.big_uint64) + 1));
+    try testing.expectEqual(@as(?u32, null), buffer.dataViewGetKindFromRecordId(@backingInt(DataViewGetMethod.int8) - 1));
+    try testing.expectEqual(@as(?u32, null), buffer.dataViewGetKindFromRecordId(@backingInt(DataViewGetMethod.big_uint64) + 1));
+    try testing.expectEqual(@as(?u32, null), buffer.dataViewSetKindFromRecordId(@backingInt(DataViewSetMethod.int8) - 1));
+    try testing.expectEqual(@as(?u32, null), buffer.dataViewSetKindFromRecordId(@backingInt(DataViewSetMethod.big_uint64) + 1));
 
     for (std.enums.values(LegacyAccessorMethod)) |method| {
-        try testing.expectEqual(@as(?LegacyAccessorMethod, method), regexp.legacyAccessorMethodFromId(@intFromEnum(method)));
+        try testing.expectEqual(@as(?LegacyAccessorMethod, method), regexp.legacyAccessorMethodFromId(@backingInt(method)));
     }
     var gap: u32 = 307;
     while (gap <= 310) : (gap += 1) {

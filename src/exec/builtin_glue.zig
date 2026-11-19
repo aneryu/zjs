@@ -198,12 +198,12 @@ pub fn arrayNativeRecord(
     caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     return switch (id) {
-        @intFromEnum(method_ids.array.StaticMethod.is_array) => core.JSValue.boolean(args.len >= 1 and try core.array.isArrayValue(args[0])),
-        @intFromEnum(method_ids.array.StaticMethod.from) => array_ops.arrayFromCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
-        @intFromEnum(method_ids.array.StaticMethod.from_async) => array_ops.arrayFromAsyncCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
-        @intFromEnum(method_ids.array.StaticMethod.of) => array_ops.arrayOfCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
-        @intFromEnum(method_ids.array.TypedArrayMethod.from) => try array_ops.typedArrayFromStaticCall(ctx, output, global, this_value, args, caller_function, caller_frame),
-        @intFromEnum(method_ids.array.TypedArrayMethod.of) => try array_ops.typedArrayOfStaticCall(ctx, output, global, this_value, args, caller_function, caller_frame),
+        @backingInt(method_ids.array.StaticMethod.is_array) => core.JSValue.boolean(args.len >= 1 and try core.array.isArrayValue(args[0])),
+        @backingInt(method_ids.array.StaticMethod.from) => array_ops.arrayFromCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
+        @backingInt(method_ids.array.StaticMethod.from_async) => array_ops.arrayFromAsyncCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
+        @backingInt(method_ids.array.StaticMethod.of) => array_ops.arrayOfCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
+        @backingInt(method_ids.array.TypedArrayMethod.from) => try array_ops.typedArrayFromStaticCall(ctx, output, global, this_value, args, caller_function, caller_frame),
+        @backingInt(method_ids.array.TypedArrayMethod.of) => try array_ops.typedArrayOfStaticCall(ctx, output, global, this_value, args, caller_function, caller_frame),
         else => array_ops.arrayPrototypeNativeRecord(ctx, output, global, this_value, function_object, id, args, caller_function, caller_frame),
     };
 }
@@ -225,7 +225,7 @@ pub fn bufferNativeRecord(
         const global = ctx.global orelse return error.InvalidBuiltinRegistry;
         return try dataViewSetCall(ctx, output, global, receiver, method_id, args);
     }
-    if (id == @intFromEnum(method_ids.buffer.StaticMethod.is_view)) return arrayBufferIsView(args);
+    if (id == @backingInt(method_ids.buffer.StaticMethod.is_view)) return arrayBufferIsView(args);
     if (buffer_id_lookup.arrayBufferAccessorNameFromRecordId(id)) |accessor_name| {
         return @as(?core.JSValue, try arrayBufferAccessor(receiver, accessor_name));
     }
@@ -349,9 +349,9 @@ pub fn dataViewSetCall(
 /// instead of spelled as literals so a reorder of `DataViewSetMethod` cannot
 /// silently shift them.
 const data_view_set_kind_big_int64: u32 =
-    buffer_id_lookup.dataViewSetKindFromRecordId(@intFromEnum(method_ids.buffer.DataViewSetMethod.big_int64)).?;
+    buffer_id_lookup.dataViewSetKindFromRecordId(@backingInt(method_ids.buffer.DataViewSetMethod.big_int64)).?;
 const data_view_set_kind_big_uint64: u32 =
-    buffer_id_lookup.dataViewSetKindFromRecordId(@intFromEnum(method_ids.buffer.DataViewSetMethod.big_uint64)).?;
+    buffer_id_lookup.dataViewSetKindFromRecordId(@backingInt(method_ids.buffer.DataViewSetMethod.big_uint64)).?;
 
 pub fn dataViewSetCoerceValue(
     ctx: *core.JSContext,
@@ -377,9 +377,9 @@ const WeakRefPrototypeMethod = method_ids.weak_ref.PrototypeMethod;
 /// switches on the per-record `magic` (== domain-local id), mirroring the
 /// other domain tables.
 pub const internal_entries = [_]core.host_function.InternalEntry{
-    weakRefEntry("deref", 0, @intFromEnum(WeakRefPrototypeMethod.deref), &weakRefCall),
-    weakRefEntry("register", 2, @intFromEnum(WeakRefPrototypeMethod.finrec_register), &weakRefCall),
-    weakRefEntry("unregister", 1, @intFromEnum(WeakRefPrototypeMethod.finrec_unregister), &weakRefCall),
+    weakRefEntry("deref", 0, @backingInt(WeakRefPrototypeMethod.deref), &weakRefCall),
+    weakRefEntry("register", 2, @backingInt(WeakRefPrototypeMethod.finrec_register), &weakRefCall),
+    weakRefEntry("unregister", 1, @backingInt(WeakRefPrototypeMethod.finrec_unregister), &weakRefCall),
 };
 
 const weakRefEntry = builtin_dispatch.entryWithHandler;
@@ -398,9 +398,9 @@ fn weakRefCall(
     const this_value = host_call.this_value;
     const args = host_call.args;
     return switch (host_call.magic) {
-        @intFromEnum(WeakRefPrototypeMethod.deref) => try weakRefDerefCall(ctx.runtime, this_value),
-        @intFromEnum(WeakRefPrototypeMethod.finrec_register) => try finalizationRegistryRegister(ctx, this_value, args),
-        @intFromEnum(WeakRefPrototypeMethod.finrec_unregister) => try finalizationRegistryUnregister(ctx, this_value, args),
+        @backingInt(WeakRefPrototypeMethod.deref) => try weakRefDerefCall(ctx.runtime, this_value),
+        @backingInt(WeakRefPrototypeMethod.finrec_register) => try finalizationRegistryRegister(ctx, this_value, args),
+        @backingInt(WeakRefPrototypeMethod.finrec_unregister) => try finalizationRegistryUnregister(ctx, this_value, args),
         else => error.TypeError,
     };
 }
@@ -568,7 +568,7 @@ pub fn addCollectionEntriesFromIterator(
     // A builtin Map/Set adder runs no user code and cannot throw, so it is
     // called directly; native iterators step without a `{value, done}`.
     const Kind = core.host_function.builtin_method_id_lookup.collection.ConstructorKind;
-    const strong_kind = kind == @intFromEnum(Kind.map) or kind == @intFromEnum(Kind.set);
+    const strong_kind = kind == @backingInt(Kind.map) or kind == @backingInt(Kind.set);
     const direct_add = strong_kind and isBuiltinAdder(adder, kind);
     var step_values = [_]core.JSValue{ core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), collection_value };
     const step_slots: []core.JSValue = &step_values;
@@ -587,7 +587,7 @@ pub fn addCollectionEntriesFromIterator(
 
         if (direct_add) {
             step_values[0] = step.value;
-            if (kind == @intFromEnum(Kind.set)) {
+            if (kind == @backingInt(Kind.set)) {
                 try collection_ops.setAddNoResult(ctx.runtime, objectFromValue(step_values[3]).?, step_values[0]);
                 continue;
             }
@@ -631,7 +631,7 @@ pub fn addCollectionEntriesFromIterator(
 
 fn builtinAdderId(kind: u32) u32 {
     const Method = method_ids.collection.PrototypeMethod;
-    return @intFromEnum(if (kind == 1 or kind == 3) Method.set else Method.add);
+    return @backingInt(if (kind == 1 or kind == 3) Method.set else Method.add);
 }
 
 fn isBuiltinAdder(adder: core.JSValue, kind: u32) bool {
@@ -660,8 +660,8 @@ fn addCollectionEntriesWithoutIterator(
     adder: core.JSValue,
 ) !bool {
     const Kind = core.host_function.builtin_method_id_lookup.collection.ConstructorKind;
-    const is_map = kind == @intFromEnum(Kind.map);
-    if (!is_map and kind != @intFromEnum(Kind.set)) return false;
+    const is_map = kind == @backingInt(Kind.map);
+    if (!is_map and kind != @backingInt(Kind.set)) return false;
     const source = iterator_ops.unobservableDenseArrayIteration(ctx, iterable_value, method) orelse return false;
     if (!isBuiltinAdder(adder, kind)) return false;
     if (is_map) {

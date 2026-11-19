@@ -418,7 +418,7 @@ pub fn publishExecutionFlags(fb: *FunctionBytecode, facts: ExecutionFacts) void 
         .small_inline_eligible = small_inline_eligible,
         .snapshots_original_args = materializes_arguments_object and (strict_mode or !simple_parameters),
     };
-    fb.hotExtensionRequiredMut().async_execution_policy = @intFromEnum(classifyAsyncExecution(fb));
+    fb.hotExtensionRequiredMut().async_execution_policy = @backingInt(classifyAsyncExecution(fb));
     fb.hotExtensionRequiredMut().call_facts = call_facts;
     // Keep the header-resident hot mirror coherent with the authoritative
     // FAM word (canonicalCallFacts reads the mirror).

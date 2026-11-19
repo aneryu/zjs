@@ -16,6 +16,7 @@ pub const value_format = @import("value_format.zig");
 pub const value_string = @import("value_string.zig");
 pub const number = @import("number.zig");
 pub const gc = @import("gc.zig");
+pub const reinterpret = @import("reinterpret.zig").reinterpret;
 pub const gc_roots = @import("gc_roots.zig");
 pub const atom = @import("atom.zig");
 pub const string = @import("string.zig");

@@ -143,8 +143,8 @@ pub fn managed(comptime f: anytype) NativeSpec {
     const F = @TypeOf(f);
     const info = @typeInfo(F);
     if (info != .@"fn") @compileError("native.managed expects a function");
-    const params = info.@"fn".params;
-    if (params.len != 1 or params[0].type != *Call) @compileError("native.managed expects fn (*Call) E!Value");
+    const param_types = info.@"fn".param_types;
+    if (param_types.len != 1 or param_types[0] != *Call) @compileError("native.managed expects fn (*Call) E!Value");
     const Thunk = struct {
         fn thunk(
             ctx: *core.JSContext,

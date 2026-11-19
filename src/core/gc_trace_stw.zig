@@ -367,7 +367,7 @@ fn verifyCollectorInvariants(rt: *JSRuntime, require_retirement_commit: bool) vo
     requireInvariant(
         rt.gc.block_heap.verifyPublishedCellsAllowing(
             gc.representation.block_cell_size_class,
-            @as(u3, @intCast(@intFromEnum(gc.GcKind.object))),
+            @as(u3, @intCast(@backingInt(gc.GcKind.object))),
             .{
                 .context = @ptrCast(rt.gc),
                 .classify = gc.Registry.blockCellPublicationAllowance,
@@ -458,7 +458,7 @@ pub fn collectMinor(rt: *JSRuntime, scan: gc.RootScan) CollectError!?usize {
     // rather than only at the major boundary: a stale `young_head` is
     // otherwise unobservable until `clearYoungMarks` dereferences freed
     // memory, one collection after the detach that stranded it.
-    if (builtin.mode == .Debug) rt.gc.verifyIntrusiveList() catch unreachable;
+    if (builtin.mode == .debug) rt.gc.verifyIntrusiveList() catch unreachable;
 
     var collector = try Collector.init(rt, scan);
     collector.minor_mode = true;
@@ -733,7 +733,7 @@ fn auditNoEdgesIntoNursery(rt: *JSRuntime, at: gc.nursery_mod.Nursery.Boundary) 
                     self.rt.gc.headerMarked(self.owner),
                     meta.lifetime.mark_epoch,
                     addr,
-                    @intFromEnum(tmeta.flags.kind),
+                    @backingInt(tmeta.flags.kind),
                     target_class,
                     tmeta.flags.young,
                     tmeta.alloc_info.heap_accounted,
@@ -879,7 +879,7 @@ fn reclaimNursery(rt: *JSRuntime, at: gc.nursery_mod.Nursery.Boundary) void {
                 if (self.found > 4) return;
                 std.debug.print(
                     "gc: RECLAIMED-PAGE EDGE: {s} of holder {x} (kind {d}) names {x}\n",
-                    .{ what, @intFromPtr(self.owner), @intFromEnum(self.owner.metaConst().flags.kind), addr },
+                    .{ what, @intFromPtr(self.owner), @backingInt(self.owner.metaConst().flags.kind), addr },
                 );
             }
             pub fn visitValue(self: *@This(), val: *JSValue) void {
@@ -984,7 +984,7 @@ pub fn auditDoomedExitInvariant(rt: *const JSRuntime) void {
 inline fn condemnIntoBucket(rt: *JSRuntime, header: *gc.Header) void {
     const kind = header.metaConst().flags.kind;
     std.debug.assert(kind != .object);
-    rt.gc.morgue.by_kind[@intFromEnum(kind)].addTailTraversalOwned(header);
+    rt.gc.morgue.by_kind[@backingInt(kind)].addTailTraversalOwned(header);
 }
 
 /// The condemnation half of every sweep: detach the unmarked, unpinned
@@ -1193,7 +1193,7 @@ fn destroyCondemned(rt: *JSRuntime, sweep_string_extents: bool) usize {
             }
             continue;
         }
-        const bucket = &rt.gc.morgue.by_kind[@intFromEnum(phase_kind)];
+        const bucket = &rt.gc.morgue.by_kind[@backingInt(phase_kind)];
         var cursor = bucket.sentinel.next_non_object;
         while (cursor) |h| {
             if (h == &bucket.sentinel) break;
@@ -1613,7 +1613,7 @@ const Collector = struct {
             if (self.rt.gc.nursery.wasReclaimed(@intFromPtr(header))) {
                 const owner_desc: struct { addr: usize, kind: u8, class: u16 } = if (self.tracing_owner) |owner| .{
                     .addr = @intFromPtr(owner),
-                    .kind = @intFromEnum(owner.metaConst().flags.kind),
+                    .kind = @backingInt(owner.metaConst().flags.kind),
                     .class = if (owner.metaConst().flags.kind == .object)
                         Object.fromHeaderConst(owner).class_id
                     else
@@ -2752,8 +2752,9 @@ const Collector = struct {
         // Diagnostic memory never comes from the heap being audited. A small
         // index fits the stack buffer; only a large one maps pages (a page
         // mapping per minor was a visible share of a stressed run).
-        var index_memory = std.heap.stackFallback(16 * 1024, std.heap.page_allocator);
-        const index_allocator = index_memory.get();
+        var index_memory_buffer: [16 * 1024]u8 = undefined;
+        var index_memory: std.heap.BufferFirstAllocator = .init(&index_memory_buffer, std.heap.page_allocator);
+        const index_allocator = index_memory.allocator();
         var doomed_set: std.AutoHashMapUnmanaged(*gc.Header, void) = .empty;
         defer doomed_set.deinit(index_allocator);
         const indexed = blk: {

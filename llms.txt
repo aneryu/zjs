@@ -9,7 +9,7 @@ Canonical source: https://github.com/aneryu/zjs
 JavaScript semantics follow ECMA-262, validated by the configured test262
 profile. QuickJS is a differential reference and performance yardstick.
 zjs does not provide Node.js/Deno/browser APIs, hostile-code sandboxing, or
-the libquickjs C ABI. It requires Zig 0.16.0; the MIT license retains QuickJS
+the libquickjs C ABI. It requires Zig 0.17.1; the MIT license retains QuickJS
 attribution.
 
 ## Use and scope

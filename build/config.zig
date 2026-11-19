@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 pub const Ctx = struct {
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
     engine_inputs: EngineOptionInputs,
     engine_options: *std.Build.Step.Options,
     /// Optional taskset CPU list for the graph's Run steps (unit tests,
@@ -95,7 +95,7 @@ pub fn addEngineOptions(b: *std.Build, in: EngineOptionInputs) *std.Build.Step.O
 /// defaults aarch64 Debug to a self-hosted backend, local always_tail would
 /// break silently.
 pub fn forceLlvmBackendOnDebug(compile: *std.Build.Step.Compile) void {
-    if (compile.root_module.optimize == .Debug) compile.use_llvm = true;
+    if (compile.root_module.optimize == .debug) compile.use_llvm = true;
 }
 
 /// `$262` host for `run-test262` and test compiles that need TestEngine

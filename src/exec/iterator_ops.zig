@@ -125,7 +125,7 @@ fn isIteratorPrototypeIteratorMethod(method: core.JSValue) bool {
     const function_object = objectFromValue(method) orelse return false;
     if (function_object.class_id != core.class.ids.c_function) return false;
     const ref = core.function.decodeNativeBuiltinId(function_object.nativeFunctionId()) orelse return false;
-    return ref.domain == .iterator and ref.id == @intFromEnum(method_ids.iterator.IntrinsicMethod.iterator);
+    return ref.domain == .iterator and ref.id == @backingInt(method_ids.iterator.IntrinsicMethod.iterator);
 }
 
 /// `for_of_start` over a plain array whose `[Symbol.iterator]` and
@@ -219,7 +219,7 @@ pub fn pristineArrayIterationSource(ctx: *core.JSContext, iterable: core.JSValue
     if (array.class_id != core.class.ids.array or array.proxyTarget() != null) return null;
     const array_prototype = ctx.classPrototypeObject(core.class.ids.array) orelse return null;
     if (array.getPrototype() != array_prototype) return null;
-    const intrinsic_values = ctx.cached_values[@intFromEnum(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
+    const intrinsic_values = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
     var slow = false;
     if (array.findOwnDataValueFast(core.atom.ids.Symbol_iterator, &slow) != null or slow) return null;
     const method = array_prototype.findOwnDataValueFast(core.atom.ids.Symbol_iterator, &slow) orelse return null;
@@ -227,7 +227,7 @@ pub fn pristineArrayIterationSource(ctx: *core.JSContext, iterable: core.JSValue
     const iterator_prototype = ctx.classPrototypeObject(core.class.ids.array_iterator) orelse return null;
     const next_method = iterator_prototype.findOwnDataValueFast(core.atom.ids.next, &slow) orelse return null;
     if (slow) return null;
-    const intrinsic_next = ctx.cached_values[@intFromEnum(core.object.RealmValueSlot.array_iterator_prototype_next)] orelse return null;
+    const intrinsic_next = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_iterator_prototype_next)] orelse return null;
     if (!next_method.same(intrinsic_next)) return null;
     return array;
 }
@@ -267,7 +267,7 @@ pub fn materializeVirtualArrayRecord(ctx: *core.JSContext, global: *core.Object,
     const index: usize = @intCast(record[1].as(.int).?);
     const iterator = try array_ops.createArrayValuesIteratorAt(ctx, global, record[0], index);
     // The start required the slot, and nothing clears it.
-    record[1] = ctx.cached_values[@intFromEnum(core.object.RealmValueSlot.array_iterator_prototype_next)].?;
+    record[1] = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_iterator_prototype_next)].?;
     record[0] = iterator;
 }
 
@@ -424,7 +424,7 @@ test "createAsyncFromSyncIterator roots direct function bytecode next method whi
 
 fn asyncFromSyncMethod(ctx: *core.JSContext, name: []const u8, method: method_ids.iterator.IntrinsicMethod) !core.JSValue {
     const function = try core.function.nativeFunction(ctx, name, 0);
-    (try property_ops.expectObject(function)).setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @intFromEnum(method)));
+    (try property_ops.expectObject(function)).setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @backingInt(method)));
     return function;
 }
 
@@ -492,7 +492,7 @@ pub fn iteratorNext(
 pub fn unobservableDenseArrayIteration(ctx: *core.JSContext, source: core.JSValue, method: core.JSValue) ?*core.Object {
     const array = objectFromValue(source) orelse return null;
     if (array.class_id != core.class.ids.array or !array.flags.fast_array or array.proxyTarget() != null) return null;
-    const intrinsic_values = ctx.cached_values[@intFromEnum(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
+    const intrinsic_values = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
     if (!method.same(intrinsic_values)) return null;
     const iterator_prototype = ctx.classPrototypeObject(core.class.ids.array_iterator) orelse return null;
     var slow_next = false;
@@ -992,7 +992,7 @@ fn fastMapSetForOfNext(ctx: *core.JSContext, stack: *stack_mod.Stack, iterator_i
 /// collection; `key_value` (entries) builds its dense `[k,v]` pair here.
 pub inline fn isCollectionIteratorNextFunction(next_function: *const core.Object) bool {
     const ref = core.function.decodeNativeBuiltinId(next_function.nativeFunctionId()) orelse return false;
-    return ref.domain == .collection and ref.id == @intFromEnum(method_ids.collection.PrototypeMethod.iterator_next);
+    return ref.domain == .collection and ref.id == @backingInt(method_ids.collection.PrototypeMethod.iterator_next);
 }
 
 /// `mapSetIteratorStep` for the resident `for_of_next` arm: the key or value
@@ -1218,7 +1218,7 @@ pub fn builtinIteratorStep(
 fn isIntrinsicMethod(function: *const core.Object, comptime method: method_ids.iterator.IntrinsicMethod) bool {
     if (function.class_id != core.class.ids.c_function) return false;
     const ref = core.function.decodeNativeBuiltinId(function.nativeFunctionId()) orelse return false;
-    return ref.domain == .iterator and ref.id == @intFromEnum(method);
+    return ref.domain == .iterator and ref.id == @backingInt(method);
 }
 
 /// Result-object-free for-of step for a pristine sync generator (qjs JS_IteratorNext2
@@ -1582,7 +1582,7 @@ pub fn arrayIteratorPrototypeFromContext(
         object,
         core.atom.ids.next,
         0,
-        core.function.nativeBuiltinId(.iterator, @intFromEnum(method_ids.iterator.IntrinsicMethod.array_iterator_next)),
+        core.function.nativeBuiltinId(.iterator, @backingInt(method_ids.iterator.IntrinsicMethod.array_iterator_next)),
     );
     const next_atom = core.atom.ids.next;
     const next_value = try object.getProperty(next_atom);
@@ -1817,14 +1817,14 @@ noinline fn iteratorPrototypeAccessor(
 ) !core.JSValue {
     const value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     switch (id) {
-        @intFromEnum(method_ids.iterator.AccessorMethod.constructor_getter) => {
+        @backingInt(method_ids.iterator.AccessorMethod.constructor_getter) => {
             return global.cachedRealmValue(ctx.runtime, .iterator_constructor) orelse error.InvalidBuiltinRegistry;
         },
-        @intFromEnum(method_ids.iterator.AccessorMethod.constructor_setter) => {
+        @backingInt(method_ids.iterator.AccessorMethod.constructor_setter) => {
             try iteratorPrototypeAccessorSet(ctx, output, global, receiver, core.atom.ids.constructor, value, caller_function, caller_frame);
         },
-        @intFromEnum(method_ids.iterator.AccessorMethod.to_string_tag_getter) => return try value_ops.createStringValue(ctx.runtime, "Iterator"),
-        @intFromEnum(method_ids.iterator.AccessorMethod.to_string_tag_setter) => {
+        @backingInt(method_ids.iterator.AccessorMethod.to_string_tag_getter) => return try value_ops.createStringValue(ctx.runtime, "Iterator"),
+        @backingInt(method_ids.iterator.AccessorMethod.to_string_tag_setter) => {
             try iteratorPrototypeAccessorSet(ctx, output, global, receiver, core.atom.ids.@"Symbol.toStringTag", value, caller_function, caller_frame);
         },
         else => return error.TypeError,
@@ -1897,7 +1897,7 @@ inline fn installIteratorHelperMethod(
     key: core.Atom,
     method: method_ids.iterator.IntrinsicMethod,
 ) !void {
-    return builtin_glue.defineNativeDataMethodWithNativeId(rt, global, helper, key, 0, core.function.nativeBuiltinId(.iterator, @intFromEnum(method)));
+    return builtin_glue.defineNativeDataMethodWithNativeId(rt, global, helper, key, 0, core.function.nativeBuiltinId(.iterator, @backingInt(method)));
 }
 
 fn iteratorMethodsPrototype(
@@ -1940,7 +1940,7 @@ pub fn iteratorConcatCall(
 ) !core.JSValue {
     // The argument window is an immutable ABI borrow; intermediate objects
     // and returned methods must remain independently movable across getters.
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 5;
+    var values: [5]core.JSValue = @splat(core.JSValue.undefinedValue());
     var slots: []core.JSValue = &values;
     const globals = [_]core.JSValue{global.value()};
     const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &slots }, .{ .borrowed = &globals }, .{ .borrowed = args } };
@@ -2124,7 +2124,7 @@ pub fn iteratorZipCall(
     if (args.len < 1) return error.NotAnObject;
     // Inputs, options, accumulated iterators/nexts/pads/keys, padding source,
     // and the outer iterator record each have an actual mutable slot.
-    var values = [_]core.JSValue{ args[0], if (args.len >= 2) args[1] else core.JSValue.undefinedValue() } ++ ([_]core.JSValue{core.JSValue.undefinedValue()} ** 7);
+    var values = [_]core.JSValue{ args[0], if (args.len >= 2) args[1] else core.JSValue.undefinedValue() } ++ (@as([7]core.JSValue, @splat(core.JSValue.undefinedValue())));
     var slots: []core.JSValue = &values;
     const globals = [_]core.JSValue{global.value()};
     const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &slots }, .{ .borrowed = &globals } };
@@ -2184,7 +2184,7 @@ fn iteratorZipCollectIndexed(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) !usize {
-    var rooted = [_]core.JSValue{ iterables_iterator, iterables_next, iters.value(), nexts.value(), pads.value(), padding } ++ ([_]core.JSValue{core.JSValue.undefinedValue()} ** 5);
+    var rooted = [_]core.JSValue{ iterables_iterator, iterables_next, iters.value(), nexts.value(), pads.value(), padding } ++ (@as([5]core.JSValue, @splat(core.JSValue.undefinedValue())));
     var slots: []core.JSValue = &rooted;
     const globals = [_]core.JSValue{global.value()};
     const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &slots }, .{ .borrowed = &globals } };
@@ -2283,7 +2283,7 @@ fn iteratorZipCollectKeyed(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) !usize {
-    var rooted = [_]core.JSValue{ iterables.value(), iters.value(), nexts.value(), pads.value(), keys.value(), padding } ++ ([_]core.JSValue{core.JSValue.undefinedValue()} ** 3);
+    var rooted = [_]core.JSValue{ iterables.value(), iters.value(), nexts.value(), pads.value(), keys.value(), padding } ++ (@as([3]core.JSValue, @splat(core.JSValue.undefinedValue())));
     var slots: []core.JSValue = &rooted;
     const globals = [_]core.JSValue{global.value()};
     const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &slots }, .{ .borrowed = &globals } };
@@ -2637,7 +2637,7 @@ fn callIteratorReturn(
         if (iterator.class_id == core.class.ids.generator) {
             const method_object = objectFromValue(return_method).?;
             if (core.function.decodeNativeBuiltinId(method_object.nativeFunctionId())) |native_ref| {
-                if (native_ref.domain == .iterator and native_ref.id == @intFromEnum(method_ids.iterator.IntrinsicMethod.generator_return)) {
+                if (native_ref.domain == .iterator and native_ref.id == @backingInt(method_ids.iterator.IntrinsicMethod.generator_return)) {
                     try call_runtime.generatorReturnForClose(ctx, output, global, values[0]);
                     return closedGeneratorResult(values[0]);
                 }
@@ -2751,18 +2751,18 @@ pub fn iteratorPrototypeMethodCall(
     caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     return switch (method_id) {
-        @intFromEnum(method_ids.iterator.PrototypeMethod.to_array) => try iteratorToArrayCall(ctx, output, global, receiver, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.every) => try iteratorPredicateCall(ctx, output, global, receiver, args, .every, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.find) => try iteratorPredicateCall(ctx, output, global, receiver, args, .find, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.for_each) => try iteratorPredicateCall(ctx, output, global, receiver, args, .for_each, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.reduce) => try iteratorReduceCall(ctx, output, global, receiver, args, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.some) => try iteratorPredicateCall(ctx, output, global, receiver, args, .some, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.map) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .map, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.filter) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .filter, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.take) => try iteratorCreateLimitHelper(ctx, output, global, receiver, args, .take, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.drop) => try iteratorCreateLimitHelper(ctx, output, global, receiver, args, .drop, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.flat_map) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .flatMap, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.PrototypeMethod.dispose) => try iteratorDisposeCall(ctx, output, global, receiver, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.to_array) => try iteratorToArrayCall(ctx, output, global, receiver, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.every) => try iteratorPredicateCall(ctx, output, global, receiver, args, .every, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.find) => try iteratorPredicateCall(ctx, output, global, receiver, args, .find, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.for_each) => try iteratorPredicateCall(ctx, output, global, receiver, args, .for_each, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.reduce) => try iteratorReduceCall(ctx, output, global, receiver, args, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.some) => try iteratorPredicateCall(ctx, output, global, receiver, args, .some, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.map) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .map, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.filter) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .filter, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.take) => try iteratorCreateLimitHelper(ctx, output, global, receiver, args, .take, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.drop) => try iteratorCreateLimitHelper(ctx, output, global, receiver, args, .drop, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.flat_map) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .flatMap, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.dispose) => try iteratorDisposeCall(ctx, output, global, receiver, caller_function, caller_frame),
         else => null,
     };
 }
@@ -3320,7 +3320,7 @@ noinline fn iteratorZipHelperNext(
 ) !core.JSValue {
     // helper, iterators, next methods, padding, keys, unpublished row, step.
     // Re-project after every callback; rooting the owner does not pin children.
-    var rooted = [_]core.JSValue{helper.value()} ++ ([_]core.JSValue{core.JSValue.undefinedValue()} ** 6);
+    var rooted = [_]core.JSValue{helper.value()} ++ (@as([6]core.JSValue, @splat(core.JSValue.undefinedValue())));
     var slots: []core.JSValue = &rooted;
     const borrowed = [_]core.JSValue{global.value()};
     const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &slots }, .{ .borrowed = &borrowed } };
@@ -4062,31 +4062,31 @@ fn iteratorCallForNativeRecord(
 ) !?core.JSValue {
     const IteratorIntrinsic = method_ids.iterator.IntrinsicMethod;
     switch (id) {
-        @intFromEnum(IteratorIntrinsic.array_iterator_next) => return try arrayIteratorNext(ctx, output, global, receiver),
-        @intFromEnum(IteratorIntrinsic.generator_next) => return try call_runtime.generatorNext(ctx, output, global, receiver, args),
-        @intFromEnum(IteratorIntrinsic.generator_return) => return try call_runtime.generatorReturn(ctx, output, global, receiver, args),
-        @intFromEnum(IteratorIntrinsic.generator_throw) => return try call_runtime.generatorThrow(ctx, output, global, receiver, args),
-        @intFromEnum(IteratorIntrinsic.regexp_string_iterator_next) => return (try string_ops.regExpStringIteratorNext(ctx, output, global, receiver, caller_function, caller_frame)) orelse
+        @backingInt(IteratorIntrinsic.array_iterator_next) => return try arrayIteratorNext(ctx, output, global, receiver),
+        @backingInt(IteratorIntrinsic.generator_next) => return try call_runtime.generatorNext(ctx, output, global, receiver, args),
+        @backingInt(IteratorIntrinsic.generator_return) => return try call_runtime.generatorReturn(ctx, output, global, receiver, args),
+        @backingInt(IteratorIntrinsic.generator_throw) => return try call_runtime.generatorThrow(ctx, output, global, receiver, args),
+        @backingInt(IteratorIntrinsic.regexp_string_iterator_next) => return (try string_ops.regExpStringIteratorNext(ctx, output, global, receiver, caller_function, caller_frame)) orelse
             try exception_ops.throwTypeErrorMessage(ctx, global, "next called on incompatible receiver"),
-        @intFromEnum(IteratorIntrinsic.iterator_helper_next) => return try iteratorHelperNext(ctx, output, global, receiver, caller_function, caller_frame),
-        @intFromEnum(IteratorIntrinsic.iterator_helper_return) => return try iteratorHelperReturn(ctx, output, global, receiver, caller_function, caller_frame),
-        @intFromEnum(IteratorIntrinsic.wrap_for_valid_iterator_next) => return try iteratorWrapMethodCall(ctx, output, global, receiver, .next, caller_function, caller_frame),
-        @intFromEnum(IteratorIntrinsic.wrap_for_valid_iterator_return) => return try iteratorWrapMethodCall(ctx, output, global, receiver, .return_, caller_function, caller_frame),
-        @intFromEnum(IteratorIntrinsic.async_from_sync_iterator_next) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .next, args, caller_function, caller_frame),
-        @intFromEnum(IteratorIntrinsic.async_from_sync_iterator_return) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .return_, args, caller_function, caller_frame),
-        @intFromEnum(IteratorIntrinsic.async_from_sync_iterator_throw) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .throw, args, caller_function, caller_frame),
-        @intFromEnum(IteratorIntrinsic.async_generator_next) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .next),
-        @intFromEnum(IteratorIntrinsic.async_generator_return) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .return_),
-        @intFromEnum(IteratorIntrinsic.async_generator_throw) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .throw),
-        @intFromEnum(IteratorIntrinsic.iterator), @intFromEnum(IteratorIntrinsic.async_iterator) => return receiver,
-        @intFromEnum(IteratorIntrinsic.async_iterator_async_dispose) => return try disposable_ops.asyncIteratorAsyncDispose(ctx, output, global, receiver, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.iterator_helper_next) => return try iteratorHelperNext(ctx, output, global, receiver, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.iterator_helper_return) => return try iteratorHelperReturn(ctx, output, global, receiver, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.wrap_for_valid_iterator_next) => return try iteratorWrapMethodCall(ctx, output, global, receiver, .next, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.wrap_for_valid_iterator_return) => return try iteratorWrapMethodCall(ctx, output, global, receiver, .return_, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.async_from_sync_iterator_next) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .next, args, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.async_from_sync_iterator_return) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .return_, args, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.async_from_sync_iterator_throw) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .throw, args, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.async_generator_next) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .next),
+        @backingInt(IteratorIntrinsic.async_generator_return) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .return_),
+        @backingInt(IteratorIntrinsic.async_generator_throw) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .throw),
+        @backingInt(IteratorIntrinsic.iterator), @backingInt(IteratorIntrinsic.async_iterator) => return receiver,
+        @backingInt(IteratorIntrinsic.async_iterator_async_dispose) => return try disposable_ops.asyncIteratorAsyncDispose(ctx, output, global, receiver, caller_function, caller_frame),
         else => {},
     }
     switch (id) {
-        @intFromEnum(method_ids.iterator.AccessorMethod.constructor_getter),
-        @intFromEnum(method_ids.iterator.AccessorMethod.constructor_setter),
-        @intFromEnum(method_ids.iterator.AccessorMethod.to_string_tag_getter),
-        @intFromEnum(method_ids.iterator.AccessorMethod.to_string_tag_setter),
+        @backingInt(method_ids.iterator.AccessorMethod.constructor_getter),
+        @backingInt(method_ids.iterator.AccessorMethod.constructor_setter),
+        @backingInt(method_ids.iterator.AccessorMethod.to_string_tag_getter),
+        @backingInt(method_ids.iterator.AccessorMethod.to_string_tag_setter),
         => return @as(?core.JSValue, try iteratorPrototypeAccessor(ctx, output, global, receiver, args, id, caller_function, caller_frame)),
         else => {},
     }
@@ -4104,10 +4104,10 @@ noinline fn iteratorStaticCall(
     caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     return switch (method_id) {
-        @intFromEnum(method_ids.iterator.StaticMethod.from) => try iteratorFromCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.StaticMethod.concat) => try iteratorConcatCall(ctx, output, global, args, array_ops.arrayPrototypeFromGlobal, call_runtime.getIteratorMethod, call_runtime.isCallableValue),
-        @intFromEnum(method_ids.iterator.StaticMethod.zip) => try iteratorZipCall(ctx, output, global, args, false, caller_function, caller_frame),
-        @intFromEnum(method_ids.iterator.StaticMethod.zip_keyed) => try iteratorZipCall(ctx, output, global, args, true, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.StaticMethod.from) => try iteratorFromCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.StaticMethod.concat) => try iteratorConcatCall(ctx, output, global, args, array_ops.arrayPrototypeFromGlobal, call_runtime.getIteratorMethod, call_runtime.isCallableValue),
+        @backingInt(method_ids.iterator.StaticMethod.zip) => try iteratorZipCall(ctx, output, global, args, false, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.StaticMethod.zip_keyed) => try iteratorZipCall(ctx, output, global, args, true, caller_function, caller_frame),
         else => null,
     };
 }
@@ -4398,7 +4398,7 @@ const RegExpStringIteratorFlags = packed struct(u8) {
     _reserved: u6 = 0,
 };
 pub fn arrayIteratorKind(iterator: *const Object) ArrayIteratorKind {
-    return @enumFromInt(iterator.iteratorKind());
+    return @fromBackingInt(@intCast(iterator.iteratorKind()));
 }
 
 pub fn collectionIteratorKind(iterator: *const Object) ?CollectionIteratorKind {
@@ -4406,31 +4406,31 @@ pub fn collectionIteratorKind(iterator: *const Object) ?CollectionIteratorKind {
 }
 
 pub fn setCollectionIteratorKind(iterator: *Object, kind: CollectionIteratorKind) void {
-    iterator.iteratorKindSlot().* = @intFromEnum(kind);
+    iterator.iteratorKindSlot().* = @backingInt(kind);
 }
 
 fn helperKind(helper: *const Object) IteratorHelperKind {
-    return @enumFromInt(helper.iteratorKind());
+    return @fromBackingInt(@intCast(helper.iteratorKind()));
 }
 
 fn setHelperKind(helper: *Object, kind: IteratorHelperKind) void {
-    helper.iteratorKindSlot().* = @intFromEnum(kind);
+    helper.iteratorKindSlot().* = @backingInt(kind);
 }
 
 fn zipMode(helper: *const Object) IteratorZipMode {
-    return @enumFromInt(helper.iteratorZipMode());
+    return @fromBackingInt(@intCast(helper.iteratorZipMode()));
 }
 
 fn setZipMode(helper: *Object, mode: IteratorZipMode) void {
-    helper.iteratorZipModeSlot().* = @intFromEnum(mode);
+    helper.iteratorZipModeSlot().* = @backingInt(mode);
 }
 
 fn helperState(helper: *const Object) HelperState {
-    return @enumFromInt(helper.iteratorHelperState());
+    return @fromBackingInt(@intCast(helper.iteratorHelperState()));
 }
 
 fn setHelperState(helper: *Object, state: HelperState) void {
-    helper.iteratorHelperStateSlot().* = @intFromEnum(state);
+    helper.iteratorHelperStateSlot().* = @backingInt(state);
 }
 
 pub fn regExpStringIteratorFlags(iterator: *const Object) RegExpStringIteratorFlags {
@@ -4454,25 +4454,25 @@ pub const StaticMethod = core.host_function.builtin_method_ids.iterator.StaticMe
 pub const PrototypeMethod = core.host_function.builtin_method_ids.iterator.PrototypeMethod;
 pub const IntrinsicMethod = core.host_function.builtin_method_ids.iterator.IntrinsicMethod;
 pub fn staticMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "from")) return @intFromEnum(StaticMethod.from);
-    if (std.mem.eql(u8, name, "concat")) return @intFromEnum(StaticMethod.concat);
-    if (std.mem.eql(u8, name, "zip")) return @intFromEnum(StaticMethod.zip);
-    if (std.mem.eql(u8, name, "zipKeyed")) return @intFromEnum(StaticMethod.zip_keyed);
+    if (std.mem.eql(u8, name, "from")) return @backingInt(StaticMethod.from);
+    if (std.mem.eql(u8, name, "concat")) return @backingInt(StaticMethod.concat);
+    if (std.mem.eql(u8, name, "zip")) return @backingInt(StaticMethod.zip);
+    if (std.mem.eql(u8, name, "zipKeyed")) return @backingInt(StaticMethod.zip_keyed);
     return null;
 }
 
 pub fn prototypeMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "toArray")) return @intFromEnum(PrototypeMethod.to_array);
-    if (std.mem.eql(u8, name, "every")) return @intFromEnum(PrototypeMethod.every);
-    if (std.mem.eql(u8, name, "find")) return @intFromEnum(PrototypeMethod.find);
-    if (std.mem.eql(u8, name, "forEach")) return @intFromEnum(PrototypeMethod.for_each);
-    if (std.mem.eql(u8, name, "reduce")) return @intFromEnum(PrototypeMethod.reduce);
-    if (std.mem.eql(u8, name, "some")) return @intFromEnum(PrototypeMethod.some);
-    if (std.mem.eql(u8, name, "map")) return @intFromEnum(PrototypeMethod.map);
-    if (std.mem.eql(u8, name, "filter")) return @intFromEnum(PrototypeMethod.filter);
-    if (std.mem.eql(u8, name, "take")) return @intFromEnum(PrototypeMethod.take);
-    if (std.mem.eql(u8, name, "drop")) return @intFromEnum(PrototypeMethod.drop);
-    if (std.mem.eql(u8, name, "flatMap")) return @intFromEnum(PrototypeMethod.flat_map);
+    if (std.mem.eql(u8, name, "toArray")) return @backingInt(PrototypeMethod.to_array);
+    if (std.mem.eql(u8, name, "every")) return @backingInt(PrototypeMethod.every);
+    if (std.mem.eql(u8, name, "find")) return @backingInt(PrototypeMethod.find);
+    if (std.mem.eql(u8, name, "forEach")) return @backingInt(PrototypeMethod.for_each);
+    if (std.mem.eql(u8, name, "reduce")) return @backingInt(PrototypeMethod.reduce);
+    if (std.mem.eql(u8, name, "some")) return @backingInt(PrototypeMethod.some);
+    if (std.mem.eql(u8, name, "map")) return @backingInt(PrototypeMethod.map);
+    if (std.mem.eql(u8, name, "filter")) return @backingInt(PrototypeMethod.filter);
+    if (std.mem.eql(u8, name, "take")) return @backingInt(PrototypeMethod.take);
+    if (std.mem.eql(u8, name, "drop")) return @backingInt(PrototypeMethod.drop);
+    if (std.mem.eql(u8, name, "flatMap")) return @backingInt(PrototypeMethod.flat_map);
     return null;
 }
 
@@ -4488,44 +4488,44 @@ pub fn prototypeMethodId(name: []const u8) ?u32 {
 pub const internal_entries = iteratorEntries: {
     const Entry = core.host_function.InternalEntry;
     break :iteratorEntries [_]Entry{
-        iteratorEntry("get constructor", 0, @intFromEnum(AccessorMethod.constructor_getter)),
-        iteratorEntry("set constructor", 1, @intFromEnum(AccessorMethod.constructor_setter)),
-        iteratorEntry("get [Symbol.toStringTag]", 0, @intFromEnum(AccessorMethod.to_string_tag_getter)),
-        iteratorEntry("set [Symbol.toStringTag]", 1, @intFromEnum(AccessorMethod.to_string_tag_setter)),
-        iteratorEntry("from", 1, @intFromEnum(StaticMethod.from)),
-        iteratorEntry("concat", 0, @intFromEnum(StaticMethod.concat)),
-        iteratorEntry("zip", 1, @intFromEnum(StaticMethod.zip)),
-        iteratorEntry("zipKeyed", 1, @intFromEnum(StaticMethod.zip_keyed)),
-        iteratorEntry("toArray", 0, @intFromEnum(PrototypeMethod.to_array)),
-        iteratorEntry("every", 1, @intFromEnum(PrototypeMethod.every)),
-        iteratorEntry("find", 1, @intFromEnum(PrototypeMethod.find)),
-        iteratorEntry("forEach", 1, @intFromEnum(PrototypeMethod.for_each)),
-        iteratorEntry("reduce", 1, @intFromEnum(PrototypeMethod.reduce)),
-        iteratorEntry("some", 1, @intFromEnum(PrototypeMethod.some)),
-        iteratorEntry("map", 1, @intFromEnum(PrototypeMethod.map)),
-        iteratorEntry("filter", 1, @intFromEnum(PrototypeMethod.filter)),
-        iteratorEntry("take", 1, @intFromEnum(PrototypeMethod.take)),
-        iteratorEntry("drop", 1, @intFromEnum(PrototypeMethod.drop)),
-        iteratorEntry("flatMap", 1, @intFromEnum(PrototypeMethod.flat_map)),
-        iteratorEntry("[Symbol.dispose]", 0, @intFromEnum(PrototypeMethod.dispose)),
-        iteratorEntry("Array Iterator.next", 0, @intFromEnum(IntrinsicMethod.array_iterator_next)),
-        iteratorEntry("Generator.next", 1, @intFromEnum(IntrinsicMethod.generator_next)),
-        iteratorEntry("Generator.return", 1, @intFromEnum(IntrinsicMethod.generator_return)),
-        iteratorEntry("Generator.throw", 1, @intFromEnum(IntrinsicMethod.generator_throw)),
-        iteratorEntry("RegExp String Iterator.next", 0, @intFromEnum(IntrinsicMethod.regexp_string_iterator_next)),
-        iteratorEntry("Iterator Helper.next", 0, @intFromEnum(IntrinsicMethod.iterator_helper_next)),
-        iteratorEntry("Iterator Helper.return", 0, @intFromEnum(IntrinsicMethod.iterator_helper_return)),
-        iteratorEntry("WrapForValidIterator.next", 0, @intFromEnum(IntrinsicMethod.wrap_for_valid_iterator_next)),
-        iteratorEntry("WrapForValidIterator.return", 0, @intFromEnum(IntrinsicMethod.wrap_for_valid_iterator_return)),
-        iteratorEntry("AsyncFromSyncIterator.next", 0, @intFromEnum(IntrinsicMethod.async_from_sync_iterator_next)),
-        iteratorEntry("AsyncFromSyncIterator.return", 0, @intFromEnum(IntrinsicMethod.async_from_sync_iterator_return)),
-        iteratorEntry("AsyncFromSyncIterator.throw", 0, @intFromEnum(IntrinsicMethod.async_from_sync_iterator_throw)),
-        iteratorEntry("AsyncGenerator.next", 1, @intFromEnum(IntrinsicMethod.async_generator_next)),
-        iteratorEntry("AsyncGenerator.return", 1, @intFromEnum(IntrinsicMethod.async_generator_return)),
-        iteratorEntry("AsyncGenerator.throw", 1, @intFromEnum(IntrinsicMethod.async_generator_throw)),
-        iteratorEntry("[Symbol.iterator]", 0, @intFromEnum(IntrinsicMethod.iterator)),
-        iteratorEntry("[Symbol.asyncIterator]", 0, @intFromEnum(IntrinsicMethod.async_iterator)),
-        iteratorEntry("[Symbol.asyncDispose]", 0, @intFromEnum(IntrinsicMethod.async_iterator_async_dispose)),
+        iteratorEntry("get constructor", 0, @backingInt(AccessorMethod.constructor_getter)),
+        iteratorEntry("set constructor", 1, @backingInt(AccessorMethod.constructor_setter)),
+        iteratorEntry("get [Symbol.toStringTag]", 0, @backingInt(AccessorMethod.to_string_tag_getter)),
+        iteratorEntry("set [Symbol.toStringTag]", 1, @backingInt(AccessorMethod.to_string_tag_setter)),
+        iteratorEntry("from", 1, @backingInt(StaticMethod.from)),
+        iteratorEntry("concat", 0, @backingInt(StaticMethod.concat)),
+        iteratorEntry("zip", 1, @backingInt(StaticMethod.zip)),
+        iteratorEntry("zipKeyed", 1, @backingInt(StaticMethod.zip_keyed)),
+        iteratorEntry("toArray", 0, @backingInt(PrototypeMethod.to_array)),
+        iteratorEntry("every", 1, @backingInt(PrototypeMethod.every)),
+        iteratorEntry("find", 1, @backingInt(PrototypeMethod.find)),
+        iteratorEntry("forEach", 1, @backingInt(PrototypeMethod.for_each)),
+        iteratorEntry("reduce", 1, @backingInt(PrototypeMethod.reduce)),
+        iteratorEntry("some", 1, @backingInt(PrototypeMethod.some)),
+        iteratorEntry("map", 1, @backingInt(PrototypeMethod.map)),
+        iteratorEntry("filter", 1, @backingInt(PrototypeMethod.filter)),
+        iteratorEntry("take", 1, @backingInt(PrototypeMethod.take)),
+        iteratorEntry("drop", 1, @backingInt(PrototypeMethod.drop)),
+        iteratorEntry("flatMap", 1, @backingInt(PrototypeMethod.flat_map)),
+        iteratorEntry("[Symbol.dispose]", 0, @backingInt(PrototypeMethod.dispose)),
+        iteratorEntry("Array Iterator.next", 0, @backingInt(IntrinsicMethod.array_iterator_next)),
+        iteratorEntry("Generator.next", 1, @backingInt(IntrinsicMethod.generator_next)),
+        iteratorEntry("Generator.return", 1, @backingInt(IntrinsicMethod.generator_return)),
+        iteratorEntry("Generator.throw", 1, @backingInt(IntrinsicMethod.generator_throw)),
+        iteratorEntry("RegExp String Iterator.next", 0, @backingInt(IntrinsicMethod.regexp_string_iterator_next)),
+        iteratorEntry("Iterator Helper.next", 0, @backingInt(IntrinsicMethod.iterator_helper_next)),
+        iteratorEntry("Iterator Helper.return", 0, @backingInt(IntrinsicMethod.iterator_helper_return)),
+        iteratorEntry("WrapForValidIterator.next", 0, @backingInt(IntrinsicMethod.wrap_for_valid_iterator_next)),
+        iteratorEntry("WrapForValidIterator.return", 0, @backingInt(IntrinsicMethod.wrap_for_valid_iterator_return)),
+        iteratorEntry("AsyncFromSyncIterator.next", 0, @backingInt(IntrinsicMethod.async_from_sync_iterator_next)),
+        iteratorEntry("AsyncFromSyncIterator.return", 0, @backingInt(IntrinsicMethod.async_from_sync_iterator_return)),
+        iteratorEntry("AsyncFromSyncIterator.throw", 0, @backingInt(IntrinsicMethod.async_from_sync_iterator_throw)),
+        iteratorEntry("AsyncGenerator.next", 1, @backingInt(IntrinsicMethod.async_generator_next)),
+        iteratorEntry("AsyncGenerator.return", 1, @backingInt(IntrinsicMethod.async_generator_return)),
+        iteratorEntry("AsyncGenerator.throw", 1, @backingInt(IntrinsicMethod.async_generator_throw)),
+        iteratorEntry("[Symbol.iterator]", 0, @backingInt(IntrinsicMethod.iterator)),
+        iteratorEntry("[Symbol.asyncIterator]", 0, @backingInt(IntrinsicMethod.async_iterator)),
+        iteratorEntry("[Symbol.asyncDispose]", 0, @backingInt(IntrinsicMethod.async_iterator_async_dispose)),
     };
 };
 fn iteratorEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
@@ -4588,10 +4588,10 @@ fn iteratorCallNative(
 test "intrinsic iterator next methods have dedicated native records" {
     const testing = std.testing;
     const expected_ids = [_]u32{
-        @intFromEnum(IntrinsicMethod.array_iterator_next),
-        @intFromEnum(IntrinsicMethod.generator_next),
-        @intFromEnum(IntrinsicMethod.generator_return),
-        @intFromEnum(IntrinsicMethod.generator_throw),
+        @backingInt(IntrinsicMethod.array_iterator_next),
+        @backingInt(IntrinsicMethod.generator_next),
+        @backingInt(IntrinsicMethod.generator_return),
+        @backingInt(IntrinsicMethod.generator_throw),
     };
     for (expected_ids) |expected_id| {
         var handler: ?core.host_function.NativeFunctionPtr = null;

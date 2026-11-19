@@ -117,14 +117,14 @@ pub fn expectUint8ArrayObject(value: core.JSValue) !*core.Object {
 }
 
 const base64_alphabet_ids = [_]core.host_function.name_id.Entry{
-    .{ .name = "base64", .id = @intFromEnum(Uint8ArrayBase64Alphabet.base64) },
-    .{ .name = "base64url", .id = @intFromEnum(Uint8ArrayBase64Alphabet.base64url) },
+    .{ .name = "base64", .id = @backingInt(Uint8ArrayBase64Alphabet.base64) },
+    .{ .name = "base64url", .id = @backingInt(Uint8ArrayBase64Alphabet.base64url) },
 };
 
 const base64_last_chunk_ids = [_]core.host_function.name_id.Entry{
-    .{ .name = "loose", .id = @intFromEnum(Uint8ArrayBase64LastChunkHandling.loose) },
-    .{ .name = "strict", .id = @intFromEnum(Uint8ArrayBase64LastChunkHandling.strict) },
-    .{ .name = "stop-before-partial", .id = @intFromEnum(Uint8ArrayBase64LastChunkHandling.stop_before_partial) },
+    .{ .name = "loose", .id = @backingInt(Uint8ArrayBase64LastChunkHandling.loose) },
+    .{ .name = "strict", .id = @backingInt(Uint8ArrayBase64LastChunkHandling.strict) },
+    .{ .name = "stop-before-partial", .id = @backingInt(Uint8ArrayBase64LastChunkHandling.stop_before_partial) },
 };
 
 fn uint8ArrayBase64Alphabet(
@@ -143,10 +143,10 @@ fn uint8ArrayBase64Alphabet(
         caller_function,
         caller_frame,
         core.atom.ids.alphabet,
-        @intFromEnum(Uint8ArrayBase64Alphabet.base64),
+        @backingInt(Uint8ArrayBase64Alphabet.base64),
         &base64_alphabet_ids,
     );
-    return @enumFromInt(id);
+    return @fromBackingInt(@intCast(id));
 }
 
 fn uint8ArrayBase64LastChunkHandling(
@@ -165,10 +165,10 @@ fn uint8ArrayBase64LastChunkHandling(
         caller_function,
         caller_frame,
         core.atom.ids.lastChunkHandling,
-        @intFromEnum(Uint8ArrayBase64LastChunkHandling.loose),
+        @backingInt(Uint8ArrayBase64LastChunkHandling.loose),
         &base64_last_chunk_ids,
     );
-    return @enumFromInt(id);
+    return @fromBackingInt(@intCast(id));
 }
 
 /// Leftover Uint8Array base64 named-option admission. The two public

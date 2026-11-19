@@ -85,7 +85,7 @@ pub const NativeBuiltinId = packed struct(i32) {
 
     pub fn init(domain: NativeBuiltinDomain, id: u32) NativeBuiltinId {
         std.debug.assert(id != 0 and id <= std.math.maxInt(u10));
-        return .{ .id = @intCast(id), .domain = @intCast(@intFromEnum(domain)) };
+        return .{ .id = @intCast(id), .domain = @intCast(@backingInt(domain)) };
     }
 
     pub fn fromRaw(encoded: i32) NativeBuiltinId {
@@ -110,11 +110,11 @@ pub const NativeBuiltinId = packed struct(i32) {
     /// property-fast-path callers).
     fn domainFromCode(code: u22) ?NativeBuiltinDomain {
         const domains = comptime std.enums.values(NativeBuiltinDomain);
-        const first = comptime @intFromEnum(domains[0]);
-        const last = comptime @intFromEnum(domains[domains.len - 1]);
+        const first = comptime @backingInt(domains[0]);
+        const last = comptime @backingInt(domains[domains.len - 1]);
         comptime std.debug.assert(last - first + 1 == domains.len);
         if (code < first or code > last) return null;
-        return @enumFromInt(code);
+        return @fromBackingInt(@intCast(code));
     }
 };
 

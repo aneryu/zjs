@@ -8,6 +8,7 @@ const std = @import("std");
 pub const representation = @import("gc_representation_constants.zig");
 const builtin = @import("builtin");
 const carrier = @import("gc_carrier.zig");
+const reinterpret = @import("reinterpret.zig").reinterpret;
 const bigint = @import("bigint.zig");
 const object = @import("object.zig");
 const context_mod = @import("context.zig");
@@ -489,15 +490,15 @@ pub const representation_kind_catalog = [_]RepresentationKindDescriptor{
 };
 
 pub inline fn representationKindDescriptor(kind: RefKind) *const RepresentationKindDescriptor {
-    return &representation_kind_catalog[@intFromEnum(kind)];
+    return &representation_kind_catalog[@backingInt(kind)];
 }
 
 comptime {
     const tags = std.meta.tags(RefKind);
-    std.debug.assert(@intFromEnum(RefKind.object) == representation.object_kind_tag);
+    std.debug.assert(@backingInt(RefKind.object) == representation.object_kind_tag);
     std.debug.assert(representation_kind_catalog.len == tags.len);
     for (representation_kind_catalog, 0..) |descriptor, index| {
-        std.debug.assert(@intFromEnum(descriptor.kind) == index);
+        std.debug.assert(@backingInt(descriptor.kind) == index);
         std.debug.assert((descriptor.allocation == .block_slab_or_standalone) ==
             kindIsBlockCellKind(descriptor.kind));
     }
@@ -505,7 +506,7 @@ comptime {
 
 pub const GcKind = RefKind;
 
-pub const gc_kind_count: usize = @typeInfo(GcKind).@"enum".fields.len;
+pub const gc_kind_count: usize = @typeInfo(GcKind).@"enum".field_names.len;
 
 pub const Phase = enum(u8) {
     none,
@@ -695,8 +696,8 @@ comptime {
     // Kind occupies the low 3 bits of the shared kind/flags byte; a bare tag
     // byte (all flags clear) equals the enum value, which is what the raw
     // prefix writers in gc_alloc.zig and object.zig store.
-    std.debug.assert(@as(u8, @bitCast(BlockFlags{ .kind = .big_int })) == @intFromEnum(GcKind.big_int));
-    std.debug.assert(@as(u8, @bitCast(BlockFlags{ .kind = .rope })) == @intFromEnum(GcKind.rope));
+    std.debug.assert(@as(u8, @bitCast(BlockFlags{ .kind = .big_int })) == @backingInt(GcKind.big_int));
+    std.debug.assert(@as(u8, @bitCast(BlockFlags{ .kind = .rope })) == @backingInt(GcKind.rope));
     std.debug.assert(@as(u8, @bitCast(BlockFlags{ .kind = .object, .young = true })) == representation.metadata_young_mask);
     std.debug.assert(@as(u8, @bitCast(BlockFlags{ .kind = .object, .finalizing = true })) == 1 << 5);
     std.debug.assert(@as(u8, @bitCast(BlockFlags{ .kind = .object, .needs_finalizer = true })) == 1 << 6);
@@ -705,18 +706,18 @@ comptime {
     std.debug.assert(@bitSizeOf(GcKind) == 4);
     std.debug.assert(@as(u8, std.math.maxInt(std.meta.Tag(GcKind))) == representation.kind_mask);
     // The contiguous kind ranges documented on RefKind.
-    std.debug.assert(@intFromEnum(GcKind.object) == 0);
-    std.debug.assert(@intFromEnum(GcKind.module) == 4 and @intFromEnum(GcKind.shape) == 5);
-    std.debug.assert(@intFromEnum(GcKind.string) == 6 and @intFromEnum(GcKind.big_int) == 7);
-    std.debug.assert(@intFromEnum(GcKind.property_storage) == 8 and @intFromEnum(GcKind.array_storage) == 9);
-    std.debug.assert(@intFromEnum(GcKind.payload) == 10 and @intFromEnum(GcKind.rope) == 11);
-    std.debug.assert(@intFromEnum(GcKind.rope) == representation.rope_kind_tag);
-    std.debug.assert(@intFromEnum(GcKind.string_buffer) == representation.string_buffer_kind_tag);
-    std.debug.assert(@intFromEnum(GcKind.symbol) == representation.symbol_kind_tag);
-    std.debug.assert(@intFromEnum(GcKind.property_storage) == representation.property_storage_kind_tag);
-    std.debug.assert(@intFromEnum(GcKind.array_storage) == representation.array_storage_kind_tag);
-    std.debug.assert(@intFromEnum(GcKind.payload) == representation.payload_kind_tag);
-    std.debug.assert(@intFromEnum(GcKind.big_int) == representation.big_int_kind_tag);
+    std.debug.assert(@backingInt(GcKind.object) == 0);
+    std.debug.assert(@backingInt(GcKind.module) == 4 and @backingInt(GcKind.shape) == 5);
+    std.debug.assert(@backingInt(GcKind.string) == 6 and @backingInt(GcKind.big_int) == 7);
+    std.debug.assert(@backingInt(GcKind.property_storage) == 8 and @backingInt(GcKind.array_storage) == 9);
+    std.debug.assert(@backingInt(GcKind.payload) == 10 and @backingInt(GcKind.rope) == 11);
+    std.debug.assert(@backingInt(GcKind.rope) == representation.rope_kind_tag);
+    std.debug.assert(@backingInt(GcKind.string_buffer) == representation.string_buffer_kind_tag);
+    std.debug.assert(@backingInt(GcKind.symbol) == representation.symbol_kind_tag);
+    std.debug.assert(@backingInt(GcKind.property_storage) == representation.property_storage_kind_tag);
+    std.debug.assert(@backingInt(GcKind.array_storage) == representation.array_storage_kind_tag);
+    std.debug.assert(@backingInt(GcKind.payload) == representation.payload_kind_tag);
+    std.debug.assert(@backingInt(GcKind.big_int) == representation.big_int_kind_tag);
 }
 
 /// The two owner facts that let a generational write barrier do nothing, as
@@ -746,13 +747,13 @@ comptime {
 pub const barrier_young_bit: u64 = blk: {
     var probe: Metadata = .{};
     probe.flags.young = true;
-    break :blk @bitCast(probe);
+    break :blk reinterpret(u64, probe);
 };
 
 pub const barrier_remembered_bit: u64 = blk: {
     var probe: Metadata = .{};
     probe.lifetime.object_shape_summary = trace_remembered_mask;
-    break :blk @bitCast(probe);
+    break :blk reinterpret(u64, probe);
 };
 
 pub const barrier_skip_bits: u64 = barrier_young_bit | barrier_remembered_bit;
@@ -770,13 +771,13 @@ comptime {
     // A zero prefix must read as "the barrier has work to do": an unpublished
     // header is old and unremembered, which is what the pre-fold code
     // classified it as too (audit §10.6).
-    std.debug.assert(@as(u64, @bitCast(Metadata{})) & barrier_skip_bits == 0);
+    std.debug.assert(reinterpret(u64, Metadata{}) & barrier_skip_bits == 0);
 }
 
 /// The owner state word of the fast path. One aligned eight-byte load of the
 /// prefix the caller is about to write through anyway.
 pub inline fn barrierOwnerWord(header: *const Header) u64 {
-    return @bitCast(header.metaConst().*);
+    return @as(*const u64, @ptrCast(header.metaConst())).*;
 }
 
 /// Trace-only compact carrier header.
@@ -3271,7 +3272,7 @@ pub const Registry = struct {
         if (owner.metaConst().flags.young) return;
         if (!target.metaConst().flags.young) return;
         if (self.generation.isRemembered(owner)) return;
-        const slot = &self.unbarriered_store_hits[@intFromEnum(site)];
+        const slot = &self.unbarriered_store_hits[@backingInt(site)];
         slot.* += 1;
         if (!forensics.auditPrints()) return;
         const owner_class: u32 = if (owner.metaConst().flags.kind == .object)
@@ -3925,12 +3926,12 @@ pub const Registry = struct {
 
         const record = try self.cell_storage.extent_identity.resolve(
             handle,
-            if (expected_kind) |kind| @intFromEnum(kind) else null,
+            if (expected_kind) |kind| @backingInt(kind) else null,
         );
         const lifecycle = try self.cell_storage.extent_lifecycle.resolve(handle.base, allowed_states);
         const header: *Header = @ptrFromInt(handle.base);
         const kind = header.metaConst().flags.kind;
-        if (@intFromEnum(kind) != record.kind) return error.HeaderMismatch;
+        if (@backingInt(kind) != record.kind) return error.HeaderMismatch;
         if (lifecycle.state == .published and !header.metaConst().alloc_info.heap_accounted) {
             return error.HeaderMismatch;
         }

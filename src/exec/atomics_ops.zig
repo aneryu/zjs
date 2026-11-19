@@ -63,7 +63,7 @@ fn atomicsEntry(
     comptime length: u8,
     comptime method: StaticMethod,
 ) core.host_function.InternalEntry {
-    const id: u32 = @intFromEnum(method);
+    const id: u32 = @backingInt(method);
     return .{
         .name = name,
         .length = length,

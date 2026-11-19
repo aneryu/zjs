@@ -46,7 +46,7 @@ pub inline fn call(vis: anytype, comptime method: []const u8, arg: anytype) !voi
     const info = @typeInfo(@TypeOf(f)).@"fn";
     // Method-call syntax would auto-dereference a pointer visitor for a
     // by-value `self`; `@call` does not, so do it explicitly.
-    const self_arg = if (comptime @TypeOf(vis) == info.params[0].type.?) vis else vis.*;
+    const self_arg = if (comptime @TypeOf(vis) == info.param_types[0].?) vis else vis.*;
     if (comptime @typeInfo(info.return_type.?) == .error_union) {
         try @call(.auto, f, .{ self_arg, arg });
     } else {
@@ -236,8 +236,8 @@ pub fn carriesReference(comptime T: type) bool {
             carriesReference(info.child)
         else
             info.child == Object or info.child == string.String or info.child == context_mod.RealmContext,
-        .@"struct", .@"union" => inline for (std.meta.fields(T)) |field| {
-            if (carriesReference(field.type)) break true;
+        inline .@"struct", .@"union" => |info| inline for (info.field_types) |field_type| {
+            if (carriesReference(field_type)) break true;
         } else false,
         else => false,
     };
@@ -249,12 +249,16 @@ pub fn assertClassified(comptime T: type) void {
     comptime {
         @setEvalBranchQuota(20_000);
         const edges: Edges = T.gc_edges;
-        for (std.meta.fields(T)) |field| {
-            const listed = edges.listings(field.name);
-            if (carriesReference(field.type)) {
-                if (listed != 1) @compileError(@typeName(T) ++ "." ++ field.name ++ " can hold a heap reference; list it in exactly one gc_edges list");
+        const field_names, const field_types = switch (@typeInfo(T)) {
+            inline .@"struct", .@"union" => |info| .{ info.field_names, info.field_types },
+            else => @compileError(@typeName(T) ++ " has no fields to classify"),
+        };
+        for (field_names, field_types) |field_name, field_type| {
+            const listed = edges.listings(field_name);
+            if (carriesReference(field_type)) {
+                if (listed != 1) @compileError(@typeName(T) ++ "." ++ field_name ++ " can hold a heap reference; list it in exactly one gc_edges list");
             } else if (listed != 0) {
-                @compileError(@typeName(T) ++ "." ++ field.name ++ " is listed in gc_edges but cannot hold a heap reference");
+                @compileError(@typeName(T) ++ "." ++ field_name ++ " is listed in gc_edges but cannot hold a heap reference");
             }
         }
         for (edges.strong) |name| {

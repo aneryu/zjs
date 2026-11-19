@@ -194,7 +194,7 @@ test "F1: punctuators use raw ASCII for single-character tokens" {
     inline for ("(){};,:") |ch| {
         var tok = try lx.next();
         defer freeToken(&lx, &tok);
-        try std.testing.expectEqual(@as(t.Kind, @enumFromInt(ch)), tok.kind);
+        try std.testing.expectEqual(@as(t.Kind, @fromBackingInt(@intCast(ch))), tok.kind);
     }
     var eof = try lx.next();
     defer freeToken(&lx, &eof);
@@ -297,12 +297,12 @@ test "F1.2: numeric literals have no 128-byte length cap" {
     var env = try LexerTestEnv.init();
     defer env.deinit();
 
-    const ones_128 = "1" ** 128;
-    const ones_129 = "1" ** 129;
-    const one_e200 = "1" ++ ("0" ** 200);
-    const tiny = "0." ++ ("0" ** 140) ++ "1";
-    const nines_400 = "9" ** 400;
-    const hex_130 = "0x" ++ ("1" ** 130);
+    const ones_128 = &@as([128]u8, @splat('1'));
+    const ones_129 = &@as([129]u8, @splat('1'));
+    const one_e200 = "1" ++ &@as([200]u8, @splat('0'));
+    const tiny = "0." ++ &@as([140]u8, @splat('0')) ++ "1";
+    const nines_400 = &@as([400]u8, @splat('9'));
+    const hex_130 = "0x" ++ &@as([130]u8, @splat('1'));
 
     const Case = struct { src: []const u8, expected: f64 };
     const cases = [_]Case{
@@ -3470,7 +3470,7 @@ test "prop-site cache: every final field instruction carries a cache_idx and the
 
     const code = child.byteCode();
     var pc: usize = 0;
-    var seen = [_]bool{false} ** 256;
+    var seen: [256]bool = @splat(false);
     var sites: usize = 0;
     while (pc < code.len) {
         const size = engine.bytecode.opcode.sizeOf(code[pc]);
@@ -3489,7 +3489,7 @@ test "prop-site cache: every final field instruction carries a cache_idx and the
             try std.testing.expectEqual(@as(u64, 0), slot.guard_key);
             try std.testing.expectEqual(@as(u64, 0), slot.proto_key);
             try std.testing.expectEqual(@as(u8, 0), slot.misses);
-            try std.testing.expectEqual(@intFromEnum(engine.bytecode.PropSiteCache.State.empty), slot.state);
+            try std.testing.expectEqual(@backingInt(engine.bytecode.PropSiteCache.State.empty), slot.state);
         }
         pc += size;
     }

@@ -1,6 +1,7 @@
 //! Non-test-build coverage: scalar root helpers have a different production policy.
 const std = @import("std");
 const zjs = @import("zjs");
+const repeat = @import("harness/repeat.zig").repeat;
 const core = zjs.core;
 
 comptime {
@@ -91,7 +92,7 @@ pub fn main() !void {
     defer rt.destroy();
     var borrow = core.runtime.NoGcScope{};
     borrow.activate(rt);
-    if (comptime @import("builtin").mode == .Debug) {
+    if (comptime @import("builtin").mode == .debug) {
         try require(rt.active_no_gc_scope == &borrow);
     } else {
         try require(@sizeOf(core.runtime.NoGcScope) == 0);
@@ -543,7 +544,7 @@ fn verifyOwnPropertyKeyConversionRoots() !void {
                 const global = try zjs.exec.zjs_vm.contextGlobal(ctx);
                 var probe = Probe{ .needs_accessor = mode >= 3, .fail = fail };
                 const inputs = setup: {
-                    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 4;
+                    var values: [4]core.JSValue = @splat(core.JSValue.undefinedValue());
                     const live: []core.JSValue = &values;
                     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
                     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -565,7 +566,7 @@ fn verifyOwnPropertyKeyConversionRoots() !void {
                 };
                 const result = switch (mode) {
                     0 => ops.objectHasOwnCall(ctx, null, global, inputs[0..2], null, null),
-                    1, 2 => ops.objectPrototypeOwnPropertyCall(ctx, null, global, inputs[0], @intFromEnum(if (mode == 1) ops.PrototypeMethod.has_own_property else ops.PrototypeMethod.property_is_enumerable), inputs[1..2], null, null),
+                    1, 2 => ops.objectPrototypeOwnPropertyCall(ctx, null, global, inputs[0], @backingInt(if (mode == 1) ops.PrototypeMethod.has_own_property else ops.PrototypeMethod.property_is_enumerable), inputs[1..2], null, null),
                     3, 4 => ops.objectPrototypeDefineAccessorCall(ctx, null, global, inputs[0], inputs[1..3], mode == 3, null, null),
                     7 => ops.getOwnPropertyDescriptorCall(ctx, null, global, inputs[0..2], null, null),
                     else => ops.objectPrototypeLookupAccessorCall(ctx, null, global, inputs[0], inputs[1..2], mode == 5, null, null),
@@ -626,7 +627,7 @@ fn verifyObjectAssignRoots() !void {
                 const global = try zjs.exec.zjs_vm.contextGlobal(ctx);
                 var probe = Probe{ .key = try rt.internAtom("assignLaterBoundaryKey"), .direct = direct, .fail = fail };
                 const inputs = setup: {
-                    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 3;
+                    var values: [3]core.JSValue = @splat(core.JSValue.undefinedValue());
                     const live: []core.JSValue = &values;
                     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
                     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -722,7 +723,7 @@ fn verifyArrayLengthConversionRoots() !void {
                 try source.defineOwnProperty(rt, core.atom.predefinedId("Symbol.toPrimitive", .symbol).?, core.Descriptor.data(method.get(), .all));
                 probe.identity = try rt.registerWeakObjectIdentity(source);
                 // Admission can reclaim this unrooted string and then succeed.
-                _ = try core.string.String.createAscii(rt, &([_]u8{'x'} ** 8192));
+                _ = try core.string.String.createAscii(rt, &@as([8192]u8, @splat('x')));
                 if (budget != 0) rt.setMemoryLimit(if (budget == 1) 0 else rt.gc.heap_budget.bytes);
                 if (budget == 3) rt.gc.heap_budget.retry_override = .{ .context = &probe, .collect = Probe.retry };
                 const result = zjs.exec.array_ops.arrayLengthDefineValue(ctx, null, global, source.value());
@@ -781,7 +782,7 @@ fn verifyBulkDescriptorRoots() !void {
             const global = try zjs.exec.zjs_vm.contextGlobal(ctx);
             var probe = Probe{ .fail = fail };
             const inputs = setup: {
-                var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 4;
+                var values: [4]core.JSValue = @splat(core.JSValue.undefinedValue());
                 const live: []core.JSValue = &values;
                 const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
                 var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -1376,7 +1377,7 @@ fn verifyNamedNativePublicationRoots() !void {
                 const method = try object.getProperty(try rt.internAtom(expected.name));
                 try require(zjs.exec.call_runtime.isCallableValue(method));
                 const function = core.Object.fromHeader(method.refHeader().?);
-                try require(function.nativeFunctionId() == core.function.nativeBuiltinId(.engine_helper, @intFromEnum(expected.id)));
+                try require(function.nativeFunctionId() == core.function.nativeBuiltinId(.engine_helper, @backingInt(expected.id)));
                 try require((try function.getProperty(core.atom.ids.length)).same(core.JSValue.int32(0)));
                 try require(zjs.exec.string_ops.stringValueUnitsEqualBytes(try function.getProperty(core.atom.ids.name), expected.name));
             }
@@ -2040,7 +2041,7 @@ fn verifyIteratorHelperCreationMethod(comptime method: core.host_function.builti
                     break :setup [_]core.JSValue{ try receiver.get(rt), try argument.get(rt) };
                 };
                 rt.setGCThreshold(0);
-                const result = zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], inputs[1..], @intFromEnum(method), null, null);
+                const result = zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], inputs[1..], @backingInt(method), null, null);
                 rt.setMemoryLimit(null);
                 if (probe.lost) return error.LostIteratorHelperInput;
                 try require(probe.calls == 1);
@@ -2251,11 +2252,11 @@ fn verifyIteratorTerminalRoots(comptime method: core.host_function.builtin_metho
                 break :setup [_]core.JSValue{ try iterator.get(rt), try reducer.get(rt) };
             };
             var result: anyerror!?core.JSValue = if (method == .filter) helper: {
-                var kept = try core.JSValueHandle.init(rt, (try zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], &.{inputs[1]}, @intFromEnum(method), null, null)).?);
+                var kept = try core.JSValueHandle.init(rt, (try zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], &.{inputs[1]}, @backingInt(method), null, null)).?);
                 defer kept.deinit();
                 const next_result = zjs.exec.iterator_ops.iteratorHelperNext(ctx, null, global, kept.get(), null, null) catch |err| break :helper err;
                 break :helper try core.Object.fromHeader(next_result.refHeader().?).getProperty(core.atom.ids.value);
-            } else zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], &.{ inputs[1], core.JSValue.int32(0) }, @intFromEnum(method), null, null);
+            } else zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], &.{ inputs[1], core.JSValue.int32(0) }, @backingInt(method), null, null);
             if (probe.lost) return error.LostIteratorAccumulator;
             try require(probe.next_calls == (if (method == .find or method == .filter) @as(usize, 1) else 2));
             try require(probe.closes == (if (method == .find or (method == .filter and fail)) @as(usize, 1) else 0));
@@ -2400,7 +2401,7 @@ fn verifyCallEntryRootsMode(comptime mode: enum { root, site, site_this, interna
                 core.Object.fromHeader((try callee.get(runtime)).refHeader().?).installNativeEntry(entry);
                 break :setup [_]core.JSValue{ try receiver.get(runtime), try callee.get(runtime), try argument.get(runtime) };
             };
-            var args = [_]core.JSValue{inputs[2]} ** 16;
+            var args: [16]core.JSValue = @splat(inputs[2]);
             var probe = Probe{
                 .headers = .{ inputs[0].refHeader().?, inputs[1].refHeader().?, (if (argc == 0) global.value() else inputs[2]).refHeader().? },
                 .args = args[0..argc],
@@ -2672,7 +2673,7 @@ fn verifyTailBufferPublication() !void {
     defer roots.deactivate();
     const left = try roots.ref(0);
     const right = try roots.ref(1);
-    try left.set(rt, (try core.string.String.createAscii(rt, "x" ** 512)).value());
+    try left.set(rt, (try core.string.String.createAscii(rt, &@as([512]u8, @splat('x')))).value());
     try right.set(rt, (try core.string.String.createAscii(rt, "!")).value());
     const measured = try core.string.createTailBufferRope(rt, core.string.asFlat(try left.get(rt)).?, core.string.asFlat(try right.get(rt)).?);
     const charge = core.string.accountedStorageSizeFromHeader(measured.buffer.?.header());
@@ -2697,10 +2698,10 @@ fn verifyStringAddRoots() !void {
     const wide_integer = [_]u16{ '4', '2' } ++ wide;
     const source_suffix = source ++ [_]u16{ 'p', 'a', 'r', 't', '!' };
     const source_prefix = [_]u16{'!'} ++ source ++ [_]u16{ 'p', 'a', 'r', 't' };
-    const seed = [_]u16{'x'} ** 512 ++ [_]u16{'!'};
+    const seed = @as([512]u16, @splat('x')) ++ [_]u16{'!'};
     const tail = seed ++ [_]u16{'?'};
     const wide_tail = seed ++ [_]u16{0x100};
-    const balanced = [_]u16{'x'} ** 61 ++ [_]u16{'y'} ** 513;
+    const balanced = @as([61]u16, @splat('x')) ++ @as([513]u16, @splat('y'));
     for ([_]bool{ false, true }) |nursery| {
         for (0..12) |mode| {
             const expected: []const u16 = switch (mode) {
@@ -2759,7 +2760,7 @@ fn verifyStringAddRoots() !void {
                             }
                         },
                         8, 9, 10 => {
-                            try left.set(rt, (try core.string.String.createAscii(rt, "x" ** 512)).value());
+                            try left.set(rt, (try core.string.String.createAscii(rt, &@as([512]u8, @splat('x')))).value());
                             try right.set(rt, (try core.string.String.createAscii(rt, "!")).value());
                             if (mode != 8) {
                                 try left.set(rt, (try core.string.createTailBufferRope(rt, core.string.asFlat(try left.get(rt)).?, core.string.asFlat(try right.get(rt)).?)).value());
@@ -2770,7 +2771,7 @@ fn verifyStringAddRoots() !void {
                             try left.set(rt, (try core.string.String.createAscii(rt, "x")).value());
                             try temporary.set(rt, try left.get(rt));
                             for (0..60) |_| try left.set(rt, (try core.string.String.createRope(rt, try left.get(rt), try temporary.get(rt))).value());
-                            try right.set(rt, (try core.string.String.createAscii(rt, "y" ** 513)).value());
+                            try right.set(rt, (try core.string.String.createAscii(rt, &@as([513]u8, @splat('y')))).value());
                         },
                         else => unreachable,
                     }
@@ -3082,7 +3083,7 @@ fn verifyPureValueReadWindows() !void {
         try require(rt.gc.collection_epoch == epoch);
         try require(rt.allocation_diagnostics.allocated_bytes == native_before);
         try require(rt.active_value_roots == null);
-        if (comptime @import("builtin").mode == .Debug) try require(rt.active_no_gc_scope == null);
+        if (comptime @import("builtin").mode == .debug) try require(rt.active_no_gc_scope == null);
     }
 }
 
@@ -3159,7 +3160,7 @@ fn verifyBareNumberAutoInitRoots() !void {
                     if (result) |_| return error.ExpectedBareNumberReferenceError else |err| try require(err == error.ReferenceError);
                 } else try require(try result == 123);
                 try require(rt.active_value_roots == null);
-                if (comptime @import("builtin").mode == .Debug) try require(rt.active_no_gc_scope == null);
+                if (comptime @import("builtin").mode == .debug) try require(rt.active_no_gc_scope == null);
             }
         }
     }
@@ -3326,10 +3327,10 @@ fn verifyBitmapHeapBudgetReclaim() !void {
         try roots.activate(rt);
         defer roots.deactivate();
         const survivor = try roots.ref(0);
-        try survivor.set(rt, (try core.string.String.createAscii(rt, "s" ** 31)).value());
+        try survivor.set(rt, (try core.string.String.createAscii(rt, &@as([31]u8, @splat('s')))).value());
         const baseline = rt.gc.heap_budget.bytes;
         for ([_]usize{ 2, 512, 2 }) |count| {
-            for (0..count) |_| _ = try core.string.String.createAscii(rt, "x" ** 31);
+            for (0..count) |_| _ = try core.string.String.createAscii(rt, &@as([31]u8, @splat('x')));
             // Weak identity cleanup requires an Object destructor. Its
             // per-cell budget debit must not enter the bitmap bulk debit.
             const dead = try core.Object.create(rt, core.class.ids.raw_json, null);
@@ -3343,14 +3344,14 @@ fn verifyBitmapHeapBudgetReclaim() !void {
             try require(rt.gc.collection_epoch > epoch);
             if (rt.gc.heap_budget.bytes != baseline) return error.BitmapReclaimLeakedHeapBudget;
             try require(rt.liveObjectFromWeakIdentity(identity) == null);
-            try require(core.string.asFlat(try survivor.get(rt)).?.eqlBytes("s" ** 31));
+            try require(core.string.asFlat(try survivor.get(rt)).?.eqlBytes(&@as([31]u8, @splat('s'))));
         }
     }
 }
 
 fn verifyRawJsonConstructionRoots() !void {
-    const units = [_]u16{'a'} ** 4096;
-    const source = "\"" ++ "a" ** 4096 ++ "\"";
+    const units: [4096]u16 = @splat('a');
+    const source = "\"" ++ &@as([4096]u8, @splat('a')) ++ "\"";
     const charges = measured: {
         const rt = try core.JSRuntime.create(std.heap.page_allocator, .{});
         defer rt.destroy();
@@ -3395,7 +3396,7 @@ fn verifyRawJsonConstructionRoots() !void {
                 const attempt = zjs.exec.json_ops.rawJSON(rt, input);
                 if (rt.gc.collection_epoch == epoch) return error.RawJsonCollectionNotExercised;
                 if (rt.active_value_roots != null) return error.LeakedRawJsonRoots;
-                if (comptime @import("builtin").mode == .Debug) try require(rt.active_no_gc_scope == null);
+                if (comptime @import("builtin").mode == .debug) try require(rt.active_no_gc_scope == null);
                 const result = if (failure_stage == 0) try attempt else retry: {
                     if (attempt) |_| return error.ExpectedRawJsonOom else |err| try require(err == error.OutOfMemory);
                     rt.setMemoryLimit(null);
@@ -3830,7 +3831,7 @@ fn verifyJsonGapReadWindows() !void {
                 const left = try roots.ref(0);
                 const right = try roots.ref(1);
                 const result = try roots.ref(2);
-                const units = [_]u16{0xd800} ** 10 ++ [_]u16{ 'x', 'y' };
+                const units = @as([10]u16, @splat(0xd800)) ++ [_]u16{ 'x', 'y' };
                 if (mode == 0) {
                     try result.set(rt, (try core.string.String.createUtf16(rt, &units)).value());
                 } else if (mode == 3) {
@@ -3858,7 +3859,7 @@ fn verifyJsonGapReadWindows() !void {
             if (result) |bytes| {
                 var gap = bytes;
                 defer gap.deinit(rt.nativeAllocator());
-                try require(std.mem.eql(u8, gap.items, "\xed\xa0\x80" ** 10));
+                try require(std.mem.eql(u8, gap.items, repeat("\xed\xa0\x80", 10)));
                 succeeded = true;
             } else |err| {
                 try require(err == error.OutOfMemory);
@@ -3867,7 +3868,7 @@ fn verifyJsonGapReadWindows() !void {
             try require(native_before == rt.allocation_diagnostics.allocated_bytes);
             if (mode == 1 or mode == 2) try require(input.ropeBody().?.isLinearized() == (mode == 2));
             try require(rt.gc.collection_epoch == epoch);
-            if (comptime @import("builtin").mode == .Debug) try require(rt.active_no_gc_scope == null);
+            if (comptime @import("builtin").mode == .debug) try require(rt.active_no_gc_scope == null);
             try require(rt.active_value_roots == null);
             if (succeeded) break;
         }
@@ -4006,7 +4007,7 @@ fn verifyJsonQuoteReadWindows() !void {
             }
             if (mode == 1 or mode == 2) try require(input.ropeBody().?.isLinearized() == (mode == 2));
             try require(rt.gc.collection_epoch == epoch);
-            if (comptime @import("builtin").mode == .Debug) try require(rt.active_no_gc_scope == null);
+            if (comptime @import("builtin").mode == .debug) try require(rt.active_no_gc_scope == null);
             try require(rt.active_value_roots == null);
         }
     }
@@ -4284,7 +4285,7 @@ fn verifyDateCoercionRoots() !void {
                     0 => zjs.exec.date_ops.dateSetTime(ctx, null, global, inputs[0], inputs[1..3]),
                     1 => zjs.exec.date_ops.dateSetYear(ctx, null, global, inputs[0], inputs[1..3]),
                     2 => optionalValueResult(zjs.exec.date_ops.dateExtendedPrototypeCall(ctx, null, global, inputs[0], .set_hours, inputs[1..3])),
-                    3 => zjs.exec.builtin_dispatch.callInternalRecord(ctx, null, global, &.{}, null, inputs[0], .{ .domain = .date, .id = @intFromEnum(zjs.exec.date_ops.PrototypeMethod.set_utc_hours) }, inputs[1..3], null, null),
+                    3 => zjs.exec.builtin_dispatch.callInternalRecord(ctx, null, global, &.{}, null, inputs[0], .{ .domain = .date, .id = @backingInt(zjs.exec.date_ops.PrototypeMethod.set_utc_hours) }, inputs[1..3], null, null),
                     4 => optionalValueResult(zjs.exec.date_ops.dateUtcCall(ctx, null, global, inputs[1..3])),
                     else => optionalValueResult(zjs.exec.call_runtime.constructValueOrBytecodeWithNewTarget(ctx, null, global, try global.getProperty(try rt.internAtom("Date")), inputs[1..@as(usize, if (mode == 5) 2 else 3)], null, null, inputs[3])),
                 };
@@ -4504,7 +4505,7 @@ fn verifyUriReadWindows() !void {
             }
             try require(rt.gc.collection_epoch > epoch);
             try require(rt.active_value_roots == null);
-            if (comptime @import("builtin").mode == .Debug) try require(rt.active_no_gc_scope == null);
+            if (comptime @import("builtin").mode == .debug) try require(rt.active_no_gc_scope == null);
         }
     }
 }
@@ -4872,7 +4873,7 @@ fn verifyRegExpLegacyStaticsRoots(rt: *core.JSRuntime) !void {
     @memcpy(bytes[0..2], "LL");
     @memcpy(bytes[long_len + 2 ..], "abCDRR");
     const unset = std.math.maxInt(usize);
-    const captures = [_]usize{ 2, long_len + 2, long_len + 2, long_len + 4 } ++ [_]usize{unset} ** 14 ++ [_]usize{ long_len + 4, long_len + 6, unset, unset };
+    const captures = [_]usize{ 2, long_len + 2, long_len + 2, long_len + 4 } ++ @as([14]usize, @splat(unset)) ++ [_]usize{ long_len + 4, long_len + 6, unset, unset };
     // Ten groups: the last one ("CD") lies beyond $1..$9, so lastParen
     // needs its own rooted slot.
     const found = zjs.exec.string_ops.RegExpMatch{ .index = 2, .len = long_len + 4, .capture_slots = &captures, .capture_count = 10 };
@@ -5111,7 +5112,7 @@ fn verifyRegExpProgramCommit() !void {
             }
             try require(rt.gc.collection_epoch > epoch);
             try require(rt.active_value_roots == before);
-            if (comptime @import("builtin").mode == .Debug) try require(rt.active_no_gc_scope == null);
+            if (comptime @import("builtin").mode == .debug) try require(rt.active_no_gc_scope == null);
             try require(rt.gc.containsHeader(inputs[0].cycleMarkHeader().?));
             try require(rt.gc.containsHeader(inputs[1].cycleMarkHeader().?));
             const object = core.value_semantics.objectFromValue(inputs[0]).?;
@@ -5399,7 +5400,7 @@ fn verifyNativeFunctionMetadataRoots(rt: *core.JSRuntime) !void {
     const before = rt.active_value_roots;
     // The object and its two property slots fit; the name cannot. Admission
     // retries collection while metadata construction still owns the object.
-    const name = "x" ** 16384;
+    const name = &@as([16384]u8, @splat('x'));
     rt.setMemoryLimit(rt.gc.heap_budget.bytes + 4096);
     defer rt.setMemoryLimit(null);
     if (core.function.nativeFunction(ctx.core, name, 2)) |_| return error.ExpectedNativeMetadataOom else |err| {
@@ -5418,7 +5419,7 @@ fn verifyNativeFunctionMetadataRoots(rt: *core.JSRuntime) !void {
         // Leave enough reclaimable storage for admission to succeed on retry.
         // The retry must occur during metadata allocation, after the function
         // object exists, rather than at the initial object-allocation check.
-        const garbage = (try core.string.String.createAscii(rt, "g" ** 32768)).header();
+        const garbage = (try core.string.String.createAscii(rt, &@as([32768]u8, @splat('g')))).header();
         const retries = rt.gc.heap_budget.limit_retries;
         const generation = rt.gc.collection_epoch;
         rt.setMemoryLimit(rt.gc.heap_budget.bytes + 4096);

@@ -139,7 +139,7 @@ pub fn stringFunctionCall(
 // record with the realm's RegExp prototype.
 const regexp_construct_ref = core.function.NativeBuiltinRef{
     .domain = .regexp,
-    .id = @intFromEnum(method_ids.regexp.ConstructorMethod.construct),
+    .id = @backingInt(method_ids.regexp.ConstructorMethod.construct),
 };
 
 pub fn stringConcat(
@@ -306,7 +306,7 @@ fn stringReplaceCoreRooted(
         return throwTypeErrorMessage(ctx, global, "cannot convert to object");
     }
     const rt = ctx.runtime;
-    var roots_values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 7;
+    var roots_values: [7]core.JSValue = @splat(core.JSValue.undefinedValue());
     const roots_live: []core.JSValue = &roots_values;
     const roots_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &roots_live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &roots_slices };
@@ -613,7 +613,7 @@ fn ensureFlatSlot(rt: *core.JSRuntime, slot: *core.JSValue) HostError!void {
 fn isIntrinsicRegExpSymbolMethod(method: core.JSValue, global: *core.Object, comptime which: method_ids.regexp.PrototypeMethod) bool {
     const function = objectFromValue(method) orelse return false;
     const ref = core.function.decodeNativeBuiltinId(function.nativeFunctionId()) orelse return false;
-    return ref.domain == .regexp and ref.id == @intFromEnum(which) and object_ops.objectRealmGlobal(function) == global;
+    return ref.domain == .regexp and ref.id == @backingInt(which) and object_ops.objectRealmGlobal(function) == global;
 }
 
 pub fn callStringReplaceMethod(
@@ -991,7 +991,7 @@ fn regExpSymbolMatchAllRooted(
 ) !core.JSValue {
     if (!this_value.is(.object)) return error.NotAnObject;
     const rt = ctx.runtime;
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 7;
+    var values: [7]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -1091,7 +1091,7 @@ pub fn regExpStringIteratorPrototype(ctx: *core.JSContext, global: *core.Object)
     defer roots.deactivate(rt);
     values[1] = (try iteratorPrototype(rt, objectFromValue(values[0]).?, "RegExp String Iterator")).value();
     values[2] = try core.function.nativeFunctionForGlobal(rt, objectFromValue(values[0]).?, "next", 0);
-    objectFromValue(values[2]).?.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @intFromEnum(method_ids.iterator.IntrinsicMethod.regexp_string_iterator_next)));
+    objectFromValue(values[2]).?.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @backingInt(method_ids.iterator.IntrinsicMethod.regexp_string_iterator_next)));
     try objectFromValue(values[1]).?.defineOwnProperty(rt, (comptime core.atom.predefinedId("next", .string)).?, core.Descriptor.data(values[2], .method));
     const object = objectFromValue(values[1]).?;
     try ctx.setClassPrototype(core.class.ids.regexp_string_iterator, object);
@@ -1649,7 +1649,7 @@ fn regExpSymbolMatchRooted(
     caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
-    var roots_values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 6;
+    var roots_values: [6]core.JSValue = @splat(core.JSValue.undefinedValue());
     const roots_slots: []core.JSValue = &roots_values;
     const roots_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &roots_slots }};
     var roots = core.runtime.ValueRootFrame{ .slices = &roots_slices };
@@ -1938,7 +1938,7 @@ fn regExpReplaceFastRooted(
     const full_unicode = re_flags.fullUnicode();
     if (!string_value.isString() or !replacement_string.isString()) return null;
     const rt = ctx.runtime;
-    var roots_values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 4;
+    var roots_values: [4]core.JSValue = @splat(core.JSValue.undefinedValue());
     const roots_live: []core.JSValue = &roots_values;
     const roots_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &roots_live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &roots_slices };
@@ -2300,7 +2300,7 @@ fn captureReplaceMatchRooted(
     // Property access and coercion can call JS. Keep the actual slots visible
     // through every callback, including the final groups getter.
     const rt = ctx.runtime;
-    var live_values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 5;
+    var live_values: [5]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live_slots: []core.JSValue = &live_values;
     const live_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live_slots }};
     var live = core.runtime.ValueRootFrame{ .slices = &live_slices };
@@ -2868,7 +2868,7 @@ pub fn stringIteratorPrototypeFromContext(ctx: *core.JSContext, global: *core.Ob
     if (ctx.classPrototypeObject(core.class.ids.string_iterator)) |cached| return cached;
     const object = try iteratorPrototype(ctx.runtime, global, "String Iterator");
     errdefer core.Object.destroyFromHeader(ctx.runtime, object.gcHeader());
-    try builtin_glue.defineNativeDataMethodWithNativeId(ctx.runtime, global, object, core.atom.ids.next, 0, core.function.nativeBuiltinId(.string, @intFromEnum(method_ids.string.PrototypeMethod.iterator_next)));
+    try builtin_glue.defineNativeDataMethodWithNativeId(ctx.runtime, global, object, core.atom.ids.next, 0, core.function.nativeBuiltinId(.string, @backingInt(method_ids.string.PrototypeMethod.iterator_next)));
 
     // %StringIteratorPrototype% inherits @@iterator from %IteratorPrototype%.
     // An own copy would fail the ES6 String iterator prototype-chain test.
@@ -3520,8 +3520,9 @@ pub fn bigIntPrototypeToString(
     };
     // Small values convert entirely in a stack buffer (view, work copy,
     // chunk list and digits); larger ones spill to the native allocator.
-    var scratch = std.heap.stackFallback(1024, ctx.runtime.nativeAllocator());
-    const allocator = scratch.get();
+    var scratch_buffer: [1024]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buffer, ctx.runtime.nativeAllocator());
+    const allocator = scratch.allocator();
     var bigint = try core.value_format.BigIntView.init(allocator, primitive);
     defer bigint.deinit();
     const text = try bigint.int.formatBaseAlloc(allocator, radix, ctx.runtime);
@@ -3655,7 +3656,7 @@ pub fn regExpStringIteratorStep(
 
 pub fn isRegExpStringIteratorNextFunction(function_object: *const core.Object) bool {
     const ref = core.function.decodeNativeBuiltinId(function_object.nativeFunctionId()) orelse return false;
-    return ref.domain == .iterator and ref.id == @intFromEnum(method_ids.iterator.IntrinsicMethod.regexp_string_iterator_next);
+    return ref.domain == .iterator and ref.id == @backingInt(method_ids.iterator.IntrinsicMethod.regexp_string_iterator_next);
 }
 
 /// What one step hands back: the raw pair, or the `{value, done}` object,
@@ -3679,7 +3680,7 @@ fn regExpStringIteratorNextImpl(
     var iterator = objectFromValue(receiver) orelse return null;
     if (iterator.class_id != core.class.ids.regexp_string_iterator) return null;
     const rt = ctx.runtime;
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 6;
+    var values: [6]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -3699,9 +3700,24 @@ fn regExpStringIteratorNextImpl(
         else => return try stepResult(raw, rt, objectFromValue(values[0]).?, core.JSValue.undefinedValue(), true),
     }
     iterator.iteratorIndexSlot().* = regexp_iterator_running;
-    errdefer |err| {
+    return regExpStringIteratorRunningStep(raw, ctx, output, &values, caller_function, caller_frame) catch |err| {
         objectFromValue(values[1]).?.iteratorIndexSlot().* = if (err == error.OutOfMemory) regexp_iterator_active else regexp_iterator_done;
-    }
+        return err;
+    };
+}
+
+/// The step of an iterator already marked running. `values` is the caller's
+/// rooted frame: realm global, iterator, then this step's temporaries.
+fn regExpStringIteratorRunningStep(
+    comptime raw: bool,
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    values: *[6]core.JSValue,
+    caller_function: ?*const bytecode.FunctionBytecode,
+    caller_frame: ?*frame_mod.Frame,
+) !(if (raw) RegExpStringIteratorStep else core.JSValue) {
+    const rt = ctx.runtime;
+    var iterator = objectFromValue(values[1]).?;
     values[2] = (iterator.iteratorTargetSlot().*) orelse {
         const done_result = try stepResult(raw, rt, objectFromValue(values[0]).?, core.JSValue.undefinedValue(), true);
         objectFromValue(values[1]).?.iteratorIndexSlot().* = regexp_iterator_done;
@@ -4167,7 +4183,7 @@ fn stringPadRooted(
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "null or undefined are forbidden");
     const rt = ctx.runtime;
-    var roots_values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 4;
+    var roots_values: [4]core.JSValue = @splat(core.JSValue.undefinedValue());
     const roots_live: []core.JSValue = &roots_values;
     const roots_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &roots_live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &roots_slices };
@@ -4277,8 +4293,9 @@ pub fn stringNormalize(
 
     // Short strings normalize in stack scratch: the three buffers below were
     // three malloc/free pairs per call.
-    var scratch = std.heap.stackFallback(2048, ctx.runtime.nativeAllocator());
-    const scratch_allocator = scratch.get();
+    var scratch_buffer: [2048]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buffer, ctx.runtime.nativeAllocator());
+    const scratch_allocator = scratch.allocator();
     var input = std.ArrayList(u32).empty;
     defer input.deinit(scratch_allocator);
     try appendUtf32FromStringValueWith(ctx.runtime, scratch_allocator, &input, values[1]);
@@ -4678,60 +4695,60 @@ pub const internal_entries = stringEntries: {
         // Constructor + statics. The `String` record serves both `String(...)`
         // (call path) and `new String(...)` (construct path), so it is marked
         // construct-capable; `stringCall` branches on `is_constructor`.
-        stringConstructorEntry("String", 1, @intFromEnum(ConstructorMethod.call)),
-        stringExecDirectEntry("fromCharCode", 1, @intFromEnum(StaticMethod.from_char_code), &stringFromCharCodeCall, &stringFromCharCodeDirect),
-        stringExecDirectEntry("fromCodePoint", 1, @intFromEnum(StaticMethod.from_code_point), &stringCall, &stringStaticDirect(.from_code_point)),
-        stringExecDirectEntry("raw", 1, @intFromEnum(StaticMethod.raw), &stringCall, &stringStaticDirect(.raw)),
+        stringConstructorEntry("String", 1, @backingInt(ConstructorMethod.call)),
+        stringExecDirectEntry("fromCharCode", 1, @backingInt(StaticMethod.from_char_code), &stringFromCharCodeCall, &stringFromCharCodeDirect),
+        stringExecDirectEntry("fromCodePoint", 1, @backingInt(StaticMethod.from_code_point), &stringCall, &stringStaticDirect(.from_code_point)),
+        stringExecDirectEntry("raw", 1, @backingInt(StaticMethod.raw), &stringCall, &stringStaticDirect(.raw)),
         // Prototype methods (the set `prototypeMethodId` maps and
         // `decodePrototypeMethodId` decodes). `toString` / `valueOf` live in
         // the `.primitive` domain.
-        stringPrimLeafEntry("charAt", 1, @intFromEnum(PrototypeMethod.char_at), &stringCall, null, .string_i32_to_string, &stringCharAtLeaf),
-        stringProtoEntry("substring", 2, @intFromEnum(PrototypeMethod.substring)),
-        stringExecDirectEntry("toUpperCase", 0, @intFromEnum(PrototypeMethod.to_upper_case), &stringCaseCall, &stringCaseDirect(false)),
-        stringExecDirectEntry("toLowerCase", 0, @intFromEnum(PrototypeMethod.to_lower_case), &stringCaseCall, &stringCaseDirect(true)),
-        stringProtoEntry("indexOf", 1, @intFromEnum(PrototypeMethod.index_of)),
-        stringProtoEntry("includes", 1, @intFromEnum(PrototypeMethod.includes)),
-        stringProtoEntry("startsWith", 1, @intFromEnum(PrototypeMethod.starts_with)),
-        stringProtoEntry("endsWith", 1, @intFromEnum(PrototypeMethod.ends_with)),
-        stringProtoEntry("trim", 0, @intFromEnum(PrototypeMethod.trim)),
-        stringDirectEntry("concat", 1, @intFromEnum(PrototypeMethod.concat), &stringConcatCall),
-        stringProtoEntry("trimStart", 0, @intFromEnum(PrototypeMethod.trim_start)),
-        stringProtoEntry("trimEnd", 0, @intFromEnum(PrototypeMethod.trim_end)),
-        stringProtoEntry("split", 2, @intFromEnum(PrototypeMethod.split)),
-        stringProtoEntry("lastIndexOf", 1, @intFromEnum(PrototypeMethod.last_index_of)),
-        stringPrimLeafEntry("charCodeAt", 1, @intFromEnum(PrototypeMethod.char_code_at), &stringCharCodeAtCall, &stringCharCodeAtDirect, .string_i32_to_i32, &stringCharCodeAtLeaf),
-        stringPrimLeafEntry("at", 1, @intFromEnum(PrototypeMethod.at), &stringAtCall, null, .string_i32_to_string, &stringAtLeaf),
-        stringPrimLeafEntry("codePointAt", 1, @intFromEnum(PrototypeMethod.code_point_at), &stringCodePointAtCall, null, .string_i32_to_i32, &stringCodePointAtLeaf),
-        stringProtoEntry("slice", 2, @intFromEnum(PrototypeMethod.slice)),
-        stringProtoEntry("repeat", 1, @intFromEnum(PrototypeMethod.repeat)),
-        stringProtoEntry("padStart", 1, @intFromEnum(PrototypeMethod.pad_start)),
-        stringProtoEntry("padEnd", 1, @intFromEnum(PrototypeMethod.pad_end)),
-        stringProtoEntry("localeCompare", 1, @intFromEnum(PrototypeMethod.locale_compare)),
-        stringProtoEntry("normalize", 0, @intFromEnum(PrototypeMethod.normalize)),
-        stringProtoEntry("isWellFormed", 0, @intFromEnum(PrototypeMethod.is_well_formed)),
-        stringProtoEntry("toWellFormed", 0, @intFromEnum(PrototypeMethod.to_well_formed)),
-        stringProtoEntry("search", 1, @intFromEnum(PrototypeMethod.search)),
-        stringProtoEntry("match", 1, @intFromEnum(PrototypeMethod.match)),
-        stringProtoEntry("replace", 2, @intFromEnum(PrototypeMethod.replace)),
-        stringProtoEntry("replaceAll", 2, @intFromEnum(PrototypeMethod.replace_all)),
-        stringProtoEntry("matchAll", 1, @intFromEnum(PrototypeMethod.match_all)),
-        stringProtoEntry("anchor", 1, @intFromEnum(PrototypeMethod.anchor)),
-        stringProtoEntry("big", 0, @intFromEnum(PrototypeMethod.big)),
-        stringProtoEntry("blink", 0, @intFromEnum(PrototypeMethod.blink)),
-        stringProtoEntry("bold", 0, @intFromEnum(PrototypeMethod.bold)),
-        stringProtoEntry("fixed", 0, @intFromEnum(PrototypeMethod.fixed)),
-        stringProtoEntry("fontcolor", 1, @intFromEnum(PrototypeMethod.fontcolor)),
-        stringProtoEntry("fontsize", 1, @intFromEnum(PrototypeMethod.fontsize)),
-        stringProtoEntry("italics", 0, @intFromEnum(PrototypeMethod.italics)),
-        stringProtoEntry("link", 1, @intFromEnum(PrototypeMethod.link)),
-        stringProtoEntry("small", 0, @intFromEnum(PrototypeMethod.small)),
-        stringProtoEntry("strike", 0, @intFromEnum(PrototypeMethod.strike)),
-        stringProtoEntry("sub", 0, @intFromEnum(PrototypeMethod.sub)),
-        stringProtoEntry("substr", 2, @intFromEnum(PrototypeMethod.substr)),
-        stringProtoEntry("sup", 0, @intFromEnum(PrototypeMethod.sup)),
-        stringEntry("[Symbol.iterator]", 0, @intFromEnum(PrototypeMethod.iterator)),
+        stringPrimLeafEntry("charAt", 1, @backingInt(PrototypeMethod.char_at), &stringCall, null, .string_i32_to_string, &stringCharAtLeaf),
+        stringProtoEntry("substring", 2, @backingInt(PrototypeMethod.substring)),
+        stringExecDirectEntry("toUpperCase", 0, @backingInt(PrototypeMethod.to_upper_case), &stringCaseCall, &stringCaseDirect(false)),
+        stringExecDirectEntry("toLowerCase", 0, @backingInt(PrototypeMethod.to_lower_case), &stringCaseCall, &stringCaseDirect(true)),
+        stringProtoEntry("indexOf", 1, @backingInt(PrototypeMethod.index_of)),
+        stringProtoEntry("includes", 1, @backingInt(PrototypeMethod.includes)),
+        stringProtoEntry("startsWith", 1, @backingInt(PrototypeMethod.starts_with)),
+        stringProtoEntry("endsWith", 1, @backingInt(PrototypeMethod.ends_with)),
+        stringProtoEntry("trim", 0, @backingInt(PrototypeMethod.trim)),
+        stringDirectEntry("concat", 1, @backingInt(PrototypeMethod.concat), &stringConcatCall),
+        stringProtoEntry("trimStart", 0, @backingInt(PrototypeMethod.trim_start)),
+        stringProtoEntry("trimEnd", 0, @backingInt(PrototypeMethod.trim_end)),
+        stringProtoEntry("split", 2, @backingInt(PrototypeMethod.split)),
+        stringProtoEntry("lastIndexOf", 1, @backingInt(PrototypeMethod.last_index_of)),
+        stringPrimLeafEntry("charCodeAt", 1, @backingInt(PrototypeMethod.char_code_at), &stringCharCodeAtCall, &stringCharCodeAtDirect, .string_i32_to_i32, &stringCharCodeAtLeaf),
+        stringPrimLeafEntry("at", 1, @backingInt(PrototypeMethod.at), &stringAtCall, null, .string_i32_to_string, &stringAtLeaf),
+        stringPrimLeafEntry("codePointAt", 1, @backingInt(PrototypeMethod.code_point_at), &stringCodePointAtCall, null, .string_i32_to_i32, &stringCodePointAtLeaf),
+        stringProtoEntry("slice", 2, @backingInt(PrototypeMethod.slice)),
+        stringProtoEntry("repeat", 1, @backingInt(PrototypeMethod.repeat)),
+        stringProtoEntry("padStart", 1, @backingInt(PrototypeMethod.pad_start)),
+        stringProtoEntry("padEnd", 1, @backingInt(PrototypeMethod.pad_end)),
+        stringProtoEntry("localeCompare", 1, @backingInt(PrototypeMethod.locale_compare)),
+        stringProtoEntry("normalize", 0, @backingInt(PrototypeMethod.normalize)),
+        stringProtoEntry("isWellFormed", 0, @backingInt(PrototypeMethod.is_well_formed)),
+        stringProtoEntry("toWellFormed", 0, @backingInt(PrototypeMethod.to_well_formed)),
+        stringProtoEntry("search", 1, @backingInt(PrototypeMethod.search)),
+        stringProtoEntry("match", 1, @backingInt(PrototypeMethod.match)),
+        stringProtoEntry("replace", 2, @backingInt(PrototypeMethod.replace)),
+        stringProtoEntry("replaceAll", 2, @backingInt(PrototypeMethod.replace_all)),
+        stringProtoEntry("matchAll", 1, @backingInt(PrototypeMethod.match_all)),
+        stringProtoEntry("anchor", 1, @backingInt(PrototypeMethod.anchor)),
+        stringProtoEntry("big", 0, @backingInt(PrototypeMethod.big)),
+        stringProtoEntry("blink", 0, @backingInt(PrototypeMethod.blink)),
+        stringProtoEntry("bold", 0, @backingInt(PrototypeMethod.bold)),
+        stringProtoEntry("fixed", 0, @backingInt(PrototypeMethod.fixed)),
+        stringProtoEntry("fontcolor", 1, @backingInt(PrototypeMethod.fontcolor)),
+        stringProtoEntry("fontsize", 1, @backingInt(PrototypeMethod.fontsize)),
+        stringProtoEntry("italics", 0, @backingInt(PrototypeMethod.italics)),
+        stringProtoEntry("link", 1, @backingInt(PrototypeMethod.link)),
+        stringProtoEntry("small", 0, @backingInt(PrototypeMethod.small)),
+        stringProtoEntry("strike", 0, @backingInt(PrototypeMethod.strike)),
+        stringProtoEntry("sub", 0, @backingInt(PrototypeMethod.sub)),
+        stringProtoEntry("substr", 2, @backingInt(PrototypeMethod.substr)),
+        stringProtoEntry("sup", 0, @backingInt(PrototypeMethod.sup)),
+        stringEntry("[Symbol.iterator]", 0, @backingInt(PrototypeMethod.iterator)),
         // The String Iterator's `next` method.
-        stringEntry("next", 0, @intFromEnum(PrototypeMethod.iterator_next)),
+        stringEntry("next", 0, @backingInt(PrototypeMethod.iterator_next)),
     };
 };
 fn stringEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
@@ -4815,7 +4832,7 @@ const stringEntryWithHandler = builtin_dispatch.entryWithHandler;
 test "String.charCodeAt uses exec_direct and a dedicated handler" {
     var found = false;
     for (internal_entries) |entry| {
-        if (entry.id != @intFromEnum(PrototypeMethod.char_code_at)) continue;
+        if (entry.id != @backingInt(PrototypeMethod.char_code_at)) continue;
         found = true;
         try std.testing.expect(core.host_function.genericMagicHandler(entry).? == &stringCharCodeAtCall);
         try std.testing.expect(entry.managed != null);
@@ -4835,10 +4852,10 @@ fn testStringDeclById(comptime id: u32) core.host_function.InternalEntry {
 test "String index reads are prim_self method_leaf entries with their legacy bodies as fallback" {
     const Expect = struct { id: u32, sig: core.LeafSig, leaf: builtin_dispatch.LeafStringI32ToI32 };
     const expected = [_]Expect{
-        .{ .id = @intFromEnum(PrototypeMethod.char_code_at), .sig = builtin_dispatch.sig_string_i32_to_i32, .leaf = &stringCharCodeAtLeaf },
-        .{ .id = @intFromEnum(PrototypeMethod.char_at), .sig = builtin_dispatch.sig_string_i32_to_string, .leaf = &stringCharAtLeaf },
-        .{ .id = @intFromEnum(PrototypeMethod.at), .sig = builtin_dispatch.sig_string_i32_to_string, .leaf = &stringAtLeaf },
-        .{ .id = @intFromEnum(PrototypeMethod.code_point_at), .sig = builtin_dispatch.sig_string_i32_to_i32, .leaf = &stringCodePointAtLeaf },
+        .{ .id = @backingInt(PrototypeMethod.char_code_at), .sig = builtin_dispatch.sig_string_i32_to_i32, .leaf = &stringCharCodeAtLeaf },
+        .{ .id = @backingInt(PrototypeMethod.char_at), .sig = builtin_dispatch.sig_string_i32_to_string, .leaf = &stringCharAtLeaf },
+        .{ .id = @backingInt(PrototypeMethod.at), .sig = builtin_dispatch.sig_string_i32_to_string, .leaf = &stringAtLeaf },
+        .{ .id = @backingInt(PrototypeMethod.code_point_at), .sig = builtin_dispatch.sig_string_i32_to_i32, .leaf = &stringCodePointAtLeaf },
     };
     inline for (expected) |want| {
         const decl = comptime testStringDeclById(want.id);
@@ -4869,7 +4886,7 @@ test "String index reads are prim_self method_leaf entries with their legacy bod
 test "String.fromCharCode uses exec_direct and a dedicated handler" {
     var found = false;
     for (internal_entries) |entry| {
-        if (entry.id != @intFromEnum(StaticMethod.from_char_code)) continue;
+        if (entry.id != @backingInt(StaticMethod.from_char_code)) continue;
         found = true;
         try std.testing.expect(core.host_function.genericMagicHandler(entry).? == &stringFromCharCodeCall);
         try std.testing.expect(entry.managed != null);
@@ -4883,8 +4900,8 @@ test "String case conversion methods have a dedicated native record handler" {
     var upper_call: ?core.host_function.NativeGenericMagicFn = null;
     var lower_call: ?core.host_function.NativeGenericMagicFn = null;
     for (internal_entries) |entry| {
-        if (entry.id == @intFromEnum(PrototypeMethod.to_upper_case)) upper_call = core.host_function.genericMagicHandler(entry);
-        if (entry.id == @intFromEnum(PrototypeMethod.to_lower_case)) lower_call = core.host_function.genericMagicHandler(entry);
+        if (entry.id == @backingInt(PrototypeMethod.to_upper_case)) upper_call = core.host_function.genericMagicHandler(entry);
+        if (entry.id == @backingInt(PrototypeMethod.to_lower_case)) lower_call = core.host_function.genericMagicHandler(entry);
     }
     try std.testing.expect(upper_call != null);
     try std.testing.expect(lower_call != null);
@@ -5149,7 +5166,7 @@ inline fn stringCharCodeAtDirectHost(
         .func_obj = null,
         .this_value = this_value,
         .args = args,
-        .magic = @intFromEnum(PrototypeMethod.char_code_at),
+        .magic = @backingInt(PrototypeMethod.char_code_at),
         .is_constructor = false,
         .new_target = null,
         .caller_function = caller_function,
@@ -5278,7 +5295,7 @@ fn stringCaseCall(
     native_magic: i32,
 ) HostError!core.JSValue {
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
-    const to_lower = host_call.magic == @intFromEnum(PrototypeMethod.to_lower_case);
+    const to_lower = host_call.magic == @backingInt(PrototypeMethod.to_lower_case);
     const global = try builtin_dispatch.activeGlobal(host_call);
     const caller_function = builtin_dispatch.callerBytecode(host_call);
     const caller_frame = builtin_dispatch.callerFrame(host_call);
@@ -5310,7 +5327,7 @@ fn stringCall(
     const args = host_call.args;
     const this_value = host_call.this_value;
 
-    if (id == @intFromEnum(PrototypeMethod.iterator_next)) {
+    if (id == @backingInt(PrototypeMethod.iterator_next)) {
         const receiver = thisObject(this_value) orelse return error.IncompatibleReceiver;
         if (receiver.class_id != core.class.ids.string_iterator) return error.IncompatibleReceiver;
         return stringIteratorNext(ctx.runtime, ctx.globalObject() catch null, this_value);
@@ -5321,7 +5338,7 @@ fn stringCall(
     // wrapper prototype in `new_target`; `String(...)` called as a function
     // falls through to `stringFunctionCall` (the `ConstructorMethod.call`
     // case below).
-    if (host_call.is_constructor and id == @intFromEnum(ConstructorMethod.call)) {
+    if (host_call.is_constructor and id == @backingInt(ConstructorMethod.call)) {
         return constructWithPrototype(ctx.runtime, args, host_call.new_target);
     }
 
@@ -5352,11 +5369,11 @@ fn stringCall(
 
     const active_global = try builtin_dispatch.activeGlobal(host_call);
     return switch (id) {
-        @intFromEnum(ConstructorMethod.call) => stringFunctionCall(ctx, output, active_global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.from_char_code) => stringFromCharCode(ctx, output, active_global, args),
-        @intFromEnum(StaticMethod.from_code_point) => stringFromCodePoint(ctx, output, active_global, args),
-        @intFromEnum(StaticMethod.raw) => stringRaw(ctx, output, active_global, args, caller_function, caller_frame),
-        @intFromEnum(PrototypeMethod.iterator) => stringIteratorCall(ctx, output, active_global, this_value, caller_function, caller_frame),
+        @backingInt(ConstructorMethod.call) => stringFunctionCall(ctx, output, active_global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.from_char_code) => stringFromCharCode(ctx, output, active_global, args),
+        @backingInt(StaticMethod.from_code_point) => stringFromCodePoint(ctx, output, active_global, args),
+        @backingInt(StaticMethod.raw) => stringRaw(ctx, output, active_global, args, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.iterator) => stringIteratorCall(ctx, output, active_global, this_value, caller_function, caller_frame),
         else => {
             const method_id = decodePrototypeMethodId(id) orelse return error.TypeError;
             return stringPrototypeMethod(ctx, output, active_global, this_value, method_id, args, caller_function, caller_frame);
@@ -5437,7 +5454,7 @@ fn stringIteratorPrototype(ctx: *core.JSContext, tag_name: []const u8) !*core.Ob
     const next_object = (values[2].refHeader() orelse return error.TypeError);
     if (!values[2].is(.object)) return error.TypeError;
     const next_function = core.Object.fromHeader(next_object);
-    next_function.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.string, @intFromEnum(method_ids.string.PrototypeMethod.iterator_next)));
+    next_function.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.string, @backingInt(method_ids.string.PrototypeMethod.iterator_next)));
     try core.Object.fromHeader(values[1].refHeader().?).defineOwnProperty(rt, core.atom.predefinedId("next", .string).?, core.Descriptor.data(values[2], .method));
     return core.Object.fromHeader(values[1].refHeader().?);
 }
@@ -5489,7 +5506,7 @@ pub fn stringIteratorNext(rt: *core.JSRuntime, global: ?*core.Object, receiver: 
 /// `stringIteratorStep` plus the result object.
 pub fn isStringIteratorNextFunction(function_object: *const core.Object) bool {
     const ref = core.function.decodeNativeBuiltinId(function_object.nativeFunctionId()) orelse return false;
-    return ref.domain == .string and ref.id == @intFromEnum(PrototypeMethod.iterator_next);
+    return ref.domain == .string and ref.id == @backingInt(PrototypeMethod.iterator_next);
 }
 
 /// %StringIteratorPrototype%.next without its `{value, done}` object: the
@@ -5666,7 +5683,7 @@ fn splitString(rt: *core.JSRuntime, string_value: core.JSValue, args: []const co
 }
 
 fn splitStringRooted(rt: *core.JSRuntime, string_value: core.JSValue, args: []const core.JSValue) !core.JSValue {
-    var roots_values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 5;
+    var roots_values: [5]core.JSValue = @splat(core.JSValue.undefinedValue());
     const roots_live: []core.JSValue = &roots_values;
     const roots_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &roots_live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &roots_slices };
@@ -6063,7 +6080,7 @@ fn flatStringSearch(rt: *core.JSRuntime, source_value: core.JSValue, args: []con
 
 fn flatStringSearchRooted(rt: *core.JSRuntime, source_value: core.JSValue, args: []const core.JSValue, mode: FlatStringSearchMode) !core.JSValue {
     if (!source_value.isString()) return error.TypeError;
-    var roots_values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 3;
+    var roots_values: [3]core.JSValue = @splat(core.JSValue.undefinedValue());
     const roots_live: []core.JSValue = &roots_values;
     const roots_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &roots_live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &roots_slices };

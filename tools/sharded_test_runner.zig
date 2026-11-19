@@ -52,7 +52,11 @@ pub fn main(init: std.process.Init.Minimal) void {
     var index = shard.index;
     while (index < test_fns.len) : (index += shard.count) {
         const test_fn = test_fns[index];
-        testing.allocator_instance = .{};
+        // The stock test runner's settings (lib/compiler/test_runner.zig).
+        testing.allocator_instance = .init(std.heap.page_allocator, .{
+            .canary = 0xc3a701ba,
+            .check_write_after_free = true,
+        });
         testing.io_instance = .init(testing.allocator, .{
             .argv0 = .init(init.args),
             .environ = init.environ,
@@ -75,7 +79,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         recordTiming(slowest[0..slowest_len], .{ .ns = @intCast(@max(elapsed, 0)), .index = index });
 
         testing.io_instance.deinit();
-        if (testing.allocator_instance.deinit() == .leak) {
+        if (testing.allocator_instance.deinit() != 0) {
             leak_count += 1;
             std.debug.print("LEAK: {s}\n", .{test_fn.name});
         }
@@ -108,8 +112,8 @@ pub fn log(
     comptime format: []const u8,
     args: anytype,
 ) void {
-    if (@intFromEnum(message_level) <= @intFromEnum(std.log.Level.err)) log_err_count +|= 1;
-    if (@intFromEnum(message_level) <= @intFromEnum(testing.log_level)) {
+    if (@backingInt(message_level) <= @backingInt(std.log.Level.err)) log_err_count +|= 1;
+    if (@backingInt(message_level) <= @backingInt(testing.log_level)) {
         std.debug.print("[" ++ @tagName(scope) ++ "] (" ++ @tagName(message_level) ++ "): " ++ format ++ "\n", args);
     }
 }

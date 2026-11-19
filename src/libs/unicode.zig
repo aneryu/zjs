@@ -167,7 +167,7 @@ pub const GC = enum(u8) {
     C,
 
     pub fn count() usize {
-        return @typeInfo(@This()).@"enum".fields.len;
+        return @typeInfo(@This()).@"enum".field_names.len;
     }
 };
 
@@ -350,7 +350,7 @@ pub const Script = enum(u16) {
     Zanabazar_Square,
 
     pub fn count() usize {
-        return @typeInfo(@This()).@"enum".fields.len;
+        return @typeInfo(@This()).@"enum".field_names.len;
     }
 };
 
@@ -447,7 +447,7 @@ pub const SequenceProp = enum(u8) {
     RGI_Emoji,
 
     pub fn count() usize {
-        return @typeInfo(@This()).@"enum".fields.len;
+        return @typeInfo(@This()).@"enum".field_names.len;
     }
 };
 
@@ -456,17 +456,17 @@ pub const prop_public_first = Prop.ASCII_Hex_Digit;
 pub const prop_public_last = Prop.XID_Start;
 
 pub const unicode_prop_table = blk: {
-    const len = @intFromEnum(prop_table_backed_last) + 1;
+    const len = @backingInt(prop_table_backed_last) + 1;
     var tables: [len][]const u8 = undefined;
-    for (@typeInfo(Prop).@"enum".fields[0..len], 0..) |field, i| {
-        if (field.value != i) @compileError("Prop enum must be contiguous for unicode_prop_table");
-        tables[i] = @field(@This(), "unicode_prop_" ++ field.name ++ "_table")[0..];
+    for (@typeInfo(Prop).@"enum".field_names[0..len], @typeInfo(Prop).@"enum".field_values[0..len], 0..) |field_name, field_value, i| {
+        if (field_value != i) @compileError("Prop enum must be contiguous for unicode_prop_table");
+        tables[i] = @field(@This(), "unicode_prop_" ++ field_name ++ "_table")[0..];
     }
     break :blk tables;
 };
 
 pub fn propTable(prop: Prop) ?[]const u8 {
-    const idx = @intFromEnum(prop);
+    const idx = @backingInt(prop);
     if (idx >= unicode_prop_table.len) return null;
     return unicode_prop_table[idx];
 }
@@ -537,7 +537,7 @@ fn validateNameTable(comptime label: []const u8, comptime table: []const u8, com
 fn firstAliasMatchesEnumField(comptime table: []const u8, comptime enum_type: type, comptime enum_offset: usize) bool {
     comptime {
         @setEvalBranchQuota(200000);
-        const enum_fields = @typeInfo(enum_type).@"enum".fields;
+        const enum_fields = @typeInfo(enum_type).@"enum".field_names;
         var pos: usize = 0;
         var groups = std.mem.splitScalar(u8, table, 0);
         while (groups.next()) |group| {
@@ -545,7 +545,7 @@ fn firstAliasMatchesEnumField(comptime table: []const u8, comptime enum_type: ty
             var aliases = std.mem.splitScalar(u8, group, ',');
             const alias = aliases.next() orelse return false;
             if (enum_offset + pos >= enum_fields.len) return false;
-            if (!std.mem.eql(u8, alias, enum_fields[enum_offset + pos].name)) return false;
+            if (!std.mem.eql(u8, alias, enum_fields[enum_offset + pos])) return false;
             pos += 1;
         }
         return true;
@@ -584,26 +584,26 @@ pub fn isGeneralCategoryPropertyName(name: []const u8) bool {
 
 pub fn scriptIndex(script_name: []const u8) ?Script {
     const found = findName(unicode_script_name_table, script_name) orelse return null;
-    return @enumFromInt(found);
+    return @fromBackingInt(@intCast(found));
 }
 
 pub fn gcIndex(gc_name: []const u8) ?GC {
     const found = findName(unicode_gc_name_table, gc_name) orelse return null;
-    return @enumFromInt(found);
+    return @fromBackingInt(@intCast(found));
 }
 
 pub fn propIndex(prop_name: []const u8) ?Prop {
     const found = findName(unicode_prop_name_table, prop_name) orelse return null;
-    return @enumFromInt(found + @intFromEnum(prop_public_first));
+    return @fromBackingInt(@intCast(found + @backingInt(prop_public_first)));
 }
 
 pub fn sequencePropIndex(prop_name: []const u8) ?SequenceProp {
     const found = findName(unicode_sequence_prop_name_table, prop_name) orelse return null;
-    return @enumFromInt(found);
+    return @fromBackingInt(@intCast(found));
 }
 
 pub fn gcBit(comptime name: []const u8) u32 {
-    return @as(u32, 1) << @intCast(@intFromEnum(@field(GC, name)));
+    return @as(u32, 1) << @intCast(@backingInt(@field(GC, name)));
 }
 
 pub const gc_mask_table = [_]u32{
@@ -618,9 +618,9 @@ pub const gc_mask_table = [_]u32{
 };
 
 pub fn gcMaskByIndex(gc: GC) u32 {
-    const gc_idx = @intFromEnum(gc);
-    if (gc_idx < @intFromEnum(GC.LC)) return @as(u32, 1) << @intCast(gc_idx);
-    return gc_mask_table[gc_idx - @intFromEnum(GC.LC)];
+    const gc_idx = @backingInt(gc);
+    if (gc_idx < @backingInt(GC.LC)) return @as(u32, 1) << @intCast(gc_idx);
+    return gc_mask_table[gc_idx - @backingInt(GC.LC)];
 }
 
 pub const ScriptExpression = struct {
@@ -662,7 +662,7 @@ pub fn parsePropertyExpression(property_expr: []const u8) ?PropertyExpression {
 }
 
 comptime {
-    const prop_public_count = @intFromEnum(prop_public_last) - @intFromEnum(prop_public_first) + 1;
+    const prop_public_count = @backingInt(prop_public_last) - @backingInt(prop_public_first) + 1;
 
     if (countNameGroupsComptime(unicode_gc_name_table) != GC.count()) {
         @compileError("unicode_gc_name_table must cover every GC value");
@@ -688,7 +688,7 @@ comptime {
     if (!firstAliasMatchesEnumField(unicode_script_name_table, Script, 0)) {
         @compileError("unicode_script_name_table order must match Script tags");
     }
-    if (!firstAliasMatchesEnumField(unicode_prop_name_table, Prop, @intFromEnum(prop_public_first))) {
+    if (!firstAliasMatchesEnumField(unicode_prop_name_table, Prop, @backingInt(prop_public_first))) {
         @compileError("unicode_prop_name_table order must match public Prop tags");
     }
     if (!firstAliasMatchesEnumField(unicode_sequence_prop_name_table, SequenceProp, 0)) {
@@ -1385,7 +1385,7 @@ const run_types_by_case = [3]std.EnumSet(RunType){
 };
 
 fn caseMaskRunTypes(case_mask: u32) std.EnumSet(RunType) {
-    var mask = std.EnumSet(RunType).initEmpty();
+    var mask = std.EnumSet(RunType).empty;
     for (run_types_by_case, 0..) |run_types, i| {
         if (((case_mask >> @intCast(i)) & 1) != 0) mask.setUnion(run_types);
     }
@@ -2384,7 +2384,7 @@ fn unicodeProp(allocator: std.mem.Allocator, prop: Prop) UnicodeError!RangeSet {
 }
 
 fn scriptRanges(allocator: std.mem.Allocator, script_idx: Script, is_ext: bool) UnicodeError!RangeSet {
-    const script_idx_value = @intFromEnum(script_idx);
+    const script_idx_value = @backingInt(script_idx);
     const is_common = script_idx == Script.Common or script_idx == Script.Inherited;
 
     var base = RangeSet.init(allocator);
@@ -2572,9 +2572,9 @@ fn sequenceProp1(
         },
         .Emoji_Keycap_Sequence => try emitPropertySequences(allocator, Context, ctx, Prop.Emoji_Keycap_Sequence, &.{ 0xfe0f, 0x20e3 }, callback),
         .RGI_Emoji => {
-            var i = @intFromEnum(SequenceProp.Basic_Emoji);
-            while (i <= @intFromEnum(SequenceProp.RGI_Emoji_ZWJ_Sequence)) : (i += 1) {
-                try sequenceProp1(allocator, Context, ctx, @enumFromInt(i), callback);
+            var i = @backingInt(SequenceProp.Basic_Emoji);
+            while (i <= @backingInt(SequenceProp.RGI_Emoji_ZWJ_Sequence)) : (i += 1) {
+                try sequenceProp1(allocator, Context, ctx, @fromBackingInt(@intCast(i)), callback);
             }
         },
     }

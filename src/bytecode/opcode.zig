@@ -74,7 +74,7 @@ pub const dyn_env = struct {
         is_with: bool,
 
         pub fn encode(self: Flags) u8 {
-            return @as(u8, @intFromEnum(self.kind)) |
+            return @as(u8, @backingInt(self.kind)) |
                 (if (self.is_with) is_with_bit else 0);
         }
 
@@ -460,8 +460,8 @@ pub const op = struct {
     /// Compiler-only forms, one physical id each in the overlap range.
     pub const op_temp_count: u8 = blk: {
         var n: u8 = 0;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-            if (f.value >= logical.temp_base and f.value < logical.sub_base) n += 1;
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+            if (f_value >= logical.temp_base and f_value < logical.sub_base) n += 1;
         }
         break :blk n;
     };
@@ -470,14 +470,14 @@ pub const op = struct {
 
     comptime {
         var previous: ?u16 = null;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-            if (f.value < logical.temp_base or f.value >= logical.sub_base) continue;
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+            if (f_value < logical.temp_base or f_value >= logical.sub_base) continue;
             if (previous) |prev| {
-                if (f.value != prev + 1) @compileError("temp logical ids are not contiguous");
-            } else if (f.value != logical.temp_base) {
+                if (f_value != prev + 1) @compileError("temp logical ids are not contiguous");
+            } else if (f_value != logical.temp_base) {
                 @compileError("temp logical ids do not start at temp_base");
             }
-            previous = @intCast(f.value);
+            previous = @intCast(f_value);
         }
         const last = previous orelse @compileError("no temp logical ids");
         if (last != logical.temp_base + op_temp_count - 1)
@@ -630,9 +630,9 @@ pub const opcode_info: [op_info_len]Info = blk: {
             .{ .name = std.fmt.comptimePrint("unused_{d}", .{id}), .size = 1, .n_pop = 0, .n_push = 0, .fmt = .none };
     }
     // Temp forms occupy the overlap range at their raw position.
-    for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-        if (f.value < logical.temp_base or f.value >= logical.sub_base) continue;
-        t[phase1IdOf(f.value)] = generatedRow(@enumFromInt(f.value));
+    for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+        if (f_value < logical.temp_base or f_value >= logical.sub_base) continue;
+        t[phase1IdOf(f_value)] = generatedRow(@fromBackingInt(@intCast(f_value)));
     }
     // Lowered-direct rows append in declaration order.
     for (logical.lowered_direct, 0..) |e, k| {
@@ -646,8 +646,8 @@ pub const opcode_info: [op_info_len]Info = blk: {
 /// assertions prove the two agree).
 fn formForId(comptime id: u8) ?logical.LogicalOpcode {
     comptime {
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-            if (f.value < logical.temp_base and f.value == id) return @enumFromInt(f.value);
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+            if (f_value < logical.temp_base and f_value == id) return @fromBackingInt(@intCast(f_value));
         }
         return null;
     }
@@ -1001,16 +1001,16 @@ comptime {
     // Every final logical form names a claimed physical id, and every
     // claimed id has exactly one final form. This is what makes the two
     // halves one instruction set rather than two lists.
-    var seen = [_]bool{false} ** 256;
-    for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-        if (f.value >= logical.temp_base) continue; // compiler-only or cold-plane form
-        if (f.value > 255)
+    var seen: [256]bool = @splat(false);
+    for (@typeInfo(logical.LogicalOpcode).@"enum".field_names, @typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_name, f_value| {
+        if (f_value >= logical.temp_base) continue; // compiler-only or cold-plane form
+        if (f_value > 255)
             @compileError("final logical form has a value outside the 8-bit id space");
-        const id: u8 = @intCast(f.value);
+        const id: u8 = @intCast(f_value);
         if (physical.stateOf(id) != .claimed)
             @compileError("final logical form names an id that is not claimed");
         const info = finalInfo(id).?;
-        if (!std.mem.eql(u8, info.name, f.name))
+        if (!std.mem.eql(u8, info.name, f_name))
             @compileError("final logical form and physical row disagree on the name");
         if (seen[id]) @compileError("two final logical forms claim the same id");
         seen[id] = true;
@@ -1026,7 +1026,7 @@ comptime {
     // nothing. This is what proves the templates describe the encoding
     // that actually ships, and it is why kind and width are separate
     // axes -- `loc8` is a local in one byte, `loc` a local in two.
-    for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
+    for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
         // Three ranges: final forms below 300 own a physical id;
         // compiler-only forms at 300+ have their row at their temp id in
         // the phase-1 view (four of the operand overrides are temp forms,
@@ -1035,10 +1035,10 @@ comptime {
         // are checked separately -- except the lowered-direct ones,
         // whose phase-1 row must agree with the declaration like any
         // other lowered form's.
-        if (f.value >= logical.sub_base and decode.loweredDirectIdOf(f.value) == null) continue;
-        const id = phase1IdOf(f.value);
-        const info = if (f.value >= logical.temp_base) phase1Info(id).? else finalInfo(id).?;
-        const form: logical.LogicalOpcode = @enumFromInt(f.value);
+        if (f_value >= logical.sub_base and decode.loweredDirectIdOf(f_value) == null) continue;
+        const id = phase1IdOf(f_value);
+        const info = if (f_value >= logical.temp_base) phase1Info(id).? else finalInfo(id).?;
+        const form: logical.LogicalOpcode = @fromBackingInt(@intCast(f_value));
         const fmt = info.fmt;
         const operands = logical.operandsOf(form, fmt);
         var payload: usize = 0;
@@ -1066,7 +1066,7 @@ comptime {
     // truth per form. A format that is ambiguous must be overridden; a
     // format that is not must not be.
     for (logical.operand_overrides) |o| {
-        const raw: u16 = @intFromEnum(o.form);
+        const raw: u16 = @backingInt(o.form);
         if (raw >= logical.sub_base) @compileError("cold-plane form cannot use an operand override yet");
         const id = phase1IdOf(raw);
         const info = if (raw >= logical.temp_base) phase1Info(id).? else finalInfo(id).?;
@@ -1079,7 +1079,7 @@ comptime {
     // physical row's constant part, and the operand tables must cover
     // exactly the operand's accepted value set (assertion 17).
     for (logical.dynamic_stack) |d| {
-        const id: u8 = @intCast(@intFromEnum(d.form));
+        const id: u8 = @intCast(@backingInt(d.form));
         const info = finalInfo(id).?;
         switch (d.shape) {
             .affine => |expr| switch (expr) {
@@ -1153,9 +1153,9 @@ comptime {
     // uses. Without this the sixteen demoted opcodes are declared but
     // unanchored, which is the same blindness the demotion caused in the
     // first place -- a name in one place and a number in another.
-    for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-        if (f.value < logical.sub_base) continue;
-        const form: logical.LogicalOpcode = @enumFromInt(f.value);
+    for (@typeInfo(logical.LogicalOpcode).@"enum".field_names, @typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_name, f_value| {
+        if (f_value < logical.sub_base) continue;
+        const form: logical.LogicalOpcode = @fromBackingInt(@intCast(f_value));
         const plane = logical.planeOf(form);
         switch (plane) {
             .sub => |sub| {
@@ -1164,14 +1164,14 @@ comptime {
                 // The slot must match the `ext0_sub` constant of the
                 // form's name: demoted opcodes are `using_<sub>`,
                 // late-encoding residents keep their own name.
-                const bare = if (std.mem.startsWith(u8, f.name, "using_"))
-                    f.name["using_".len..]
+                const bare = if (std.mem.startsWith(u8, f_name, "using_"))
+                    f_name["using_".len..]
                 else
-                    f.name;
+                    f_name;
                 var matched = false;
-                for (@typeInfo(ext0_sub).@"struct".decls) |d| {
-                    if (!std.mem.eql(u8, d.name, bare)) continue;
-                    if (@field(ext0_sub, d.name) != sub.slot)
+                for (@typeInfo(ext0_sub).@"struct".decl_names) |d_name| {
+                    if (!std.mem.eql(u8, d_name, bare)) continue;
+                    if (@field(ext0_sub, d_name) != sub.slot)
                         @compileError("declared cold-plane slot disagrees with ext0_sub");
                     matched = true;
                 }
@@ -1206,20 +1206,20 @@ comptime {
         for (physical.executable_aliases) |a| {
             if (a.canonical == r.form) aliased = true;
         }
-        if (@intFromEnum(r.form) < 256) {
+        if (@backingInt(r.form) < 256) {
             // Window state.
-            const id: u8 = @intCast(@intFromEnum(r.form));
+            const id: u8 = @intCast(@backingInt(r.form));
             const info = finalInfo(id).?;
             if (ext0_sub.stackPop(r.slot) != info.n_pop or
                 ext0_sub.stackPush(r.slot) != info.n_push)
                 @compileError("carrier-resident stack effect disagrees with the direct row");
             if (!aliased)
                 @compileError("late-encoding resident has no executable alias for its direct id");
-        } else if (@intFromEnum(r.form) >= logical.sub_base) {
+        } else if (@backingInt(r.form) >= logical.sub_base) {
             // End state.
             if (aliased)
                 @compileError("closed late-encoding resident still has an executable alias");
-            if (decode.loweredDirectIdOf(@intFromEnum(r.form))) |lowered_id| {
+            if (decode.loweredDirectIdOf(@backingInt(r.form))) |lowered_id| {
                 const info = phase1Info(lowered_id).?;
                 if (!std.mem.eql(u8, info.name, @tagName(r.form)))
                     @compileError("lowered-direct row and its form disagree on the name");
@@ -1238,13 +1238,13 @@ comptime {
     // forms carry their temp id through the fixed 300+ offset. A
     // constant that drifts -- or a form added without its constant --
     // stops compiling here instead of emitting a neighbouring opcode.
-    for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-        if (f.value >= logical.sub_base) continue; // lowered-direct asserted below
-        if (!@hasDecl(op, f.name))
-            @compileError("form has no op emit constant: " ++ f.name);
-        const expected = phase1IdOf(f.value);
-        if (@field(op, f.name) != expected)
-            @compileError("op constant disagrees with the declaration: " ++ f.name);
+    for (@typeInfo(logical.LogicalOpcode).@"enum".field_names, @typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_name, f_value| {
+        if (f_value >= logical.sub_base) continue; // lowered-direct asserted below
+        if (!@hasDecl(op, f_name))
+            @compileError("form has no op emit constant: " ++ f_name);
+        const expected = phase1IdOf(f_value);
+        if (@field(op, f_name) != expected)
+            @compileError("op constant disagrees with the declaration: " ++ f_name);
     }
 
     // Every lowered-direct entry must belong to a late-encoding
@@ -1279,7 +1279,7 @@ comptime {
     // reverse -- an id that is aliased or moved to a carrier would leave
     // the reverse derivation undefined.
     for (logical.legacy_embedded) |run| {
-        const base_id: u16 = @intFromEnum(run.first);
+        const base_id: u16 = @backingInt(run.first);
         if (base_id >= logical.temp_base) @compileError("legacy embedded run starts at a compiler-only form");
         var k: u8 = 0;
         while (k < run.count) : (k += 1) {
@@ -1296,7 +1296,7 @@ comptime {
             // claimed and contiguous while silently spilling into the
             // next family. Verified by injection -- without this check
             // `get_loc0 count = 9` compiles clean.
-            const member: logical.LogicalOpcode = @enumFromInt(member_id);
+            const member: logical.LogicalOpcode = @fromBackingInt(@intCast(member_id));
             if (logical.familyOf(member) != logical.familyOf(run.first))
                 @compileError("legacy embedded run spills into another semantic family");
         }
@@ -1337,8 +1337,8 @@ pub const decode = struct {
 
     pub const max_operands = blk: {
         var m: usize = 0;
-        for (@typeInfo(logical.Format).@"enum".fields) |f| {
-            const fmt: logical.Format = @enumFromInt(f.value);
+        for (@typeInfo(logical.Format).@"enum".field_values) |f_value| {
+            const fmt: logical.Format = @fromBackingInt(@intCast(f_value));
             if (logical.operandTemplate(fmt)) |t| {
                 if (t.len > m) m = t.len;
             }
@@ -1372,8 +1372,8 @@ pub const decode = struct {
 
     pub const layout_table_len = blk: {
         var m: usize = 0;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-            if (f.value > m) m = f.value;
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+            if (f_value > m) m = f_value;
         }
         break :blk m + 1;
     };
@@ -1383,7 +1383,7 @@ pub const decode = struct {
     pub fn loweredDirectIdOf(comptime value: u16) ?u8 {
         comptime {
             for (logical.lowered_direct) |e| {
-                if (@intFromEnum(e.form) == value) return e.id;
+                if (@backingInt(e.form) == value) return e.id;
             }
             return null;
         }
@@ -1393,14 +1393,14 @@ pub const decode = struct {
     /// back a pointer rather than rebuilding a layout per decode.
     pub const layout_table: [layout_table_len]?OperandLayout = blk: {
         @setEvalBranchQuota(60000);
-        var table = [_]?OperandLayout{null} ** layout_table_len;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
+        var table: [layout_table_len]?OperandLayout = @splat(null);
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_names, @typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_name, f_value| {
             // Carrier residents have no row of their own -- except the
             // lowered-direct ones, whose phase-1 row is theirs.
-            if (f.value >= logical.sub_base and loweredDirectIdOf(f.value) == null) continue;
-            const id = phase1IdOf(f.value);
-            const info = if (f.value >= logical.temp_base) phase1Info(id).? else finalInfo(id).?;
-            const form: logical.LogicalOpcode = @enumFromInt(f.value);
+            if (f_value >= logical.sub_base and loweredDirectIdOf(f_value) == null) continue;
+            const id = phase1IdOf(f_value);
+            const info = if (f_value >= logical.temp_base) phase1Info(id).? else finalInfo(id).?;
+            const form: logical.LogicalOpcode = @fromBackingInt(@intCast(f_value));
             const fmt = info.fmt;
             const operands = logical.operandsOf(form, fmt);
             var layout = OperandLayout{ .len = @intCast(operands.len), .slots = undefined, .atom_slot = null, .var_ref_slot = null };
@@ -1430,21 +1430,21 @@ pub const decode = struct {
                         var resolved: ?i33 = null;
                         for (logical.legacy_embedded) |run| {
                             if (run.operand_index != i) continue;
-                            const base: u16 = @intFromEnum(run.first);
-                            if (f.value < base or f.value >= base + run.count) continue;
-                            resolved = run.base_value + @as(i33, f.value - base);
+                            const base: u16 = @backingInt(run.first);
+                            if (f_value < base or f_value >= base + run.count) continue;
+                            resolved = run.base_value + @as(i33, f_value - base);
                         }
                         const value = resolved orelse
-                            @compileError("burned-in operand has no legacy embedded run: " ++ f.name);
+                            @compileError("burned-in operand has no legacy embedded run: " ++ f_name);
                         // Cross-check against an authority that is not
                         // the legacy table: the opcode's own name, which
                         // comes from the physical row. `get_loc2`'s slot
                         // must be 2 whatever the run declares. Without
                         // this a wrong base_value is self-consistent and
                         // nothing catches it -- verified by injection.
-                        if (nameEncodedOperand(f.name)) |from_name| {
+                        if (nameEncodedOperand(f_name)) |from_name| {
                             if (from_name != value)
-                                @compileError("burned-in value disagrees with the opcode name: " ++ f.name);
+                                @compileError("burned-in value disagrees with the opcode name: " ++ f_name);
                         }
                         layout.slots[i] = .{
                             .kind = operand.kind,
@@ -1467,7 +1467,7 @@ pub const decode = struct {
                     else => {},
                 }
             }
-            table[f.value] = layout;
+            table[f_value] = layout;
         }
         break :blk table;
     };
@@ -1550,26 +1550,26 @@ pub const decode = struct {
 
     pub const form_row: [layout_table_len]FormRow = blk: {
         @setEvalBranchQuota(60000);
-        var t = [_]FormRow{.{ .size = 0, .pop = 0, .push = 0, .flags = 0 }} ** layout_table_len;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
+        var t: [layout_table_len]FormRow = @splat(.{ .size = 0, .pop = 0, .push = 0, .flags = 0 });
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_names, @typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_name, f_value| {
             // Same exception as layout_table: a lowered-direct resident
             // keeps a live row (the phase-1 view of its byte).
-            if (f.value >= logical.sub_base and loweredDirectIdOf(f.value) == null) continue;
-            const id = phase1IdOf(f.value);
-            const info = if (f.value >= logical.temp_base) phase1Info(id).? else finalCompactInfo(id).?;
+            if (f_value >= logical.sub_base and loweredDirectIdOf(f_value) == null) continue;
+            const id = phase1IdOf(f_value);
+            const info = if (f_value >= logical.temp_base) phase1Info(id).? else finalCompactInfo(id).?;
             var flags: u8 = 0;
-            if (f.value >= logical.temp_base or physical.stateOf(id) == .claimed)
+            if (f_value >= logical.temp_base or physical.stateOf(id) == .claimed)
                 flags |= FormRow.claimed_bit;
-            if (dynamic_by_form[f.value] != null) flags |= FormRow.dynamic_bit;
+            if (dynamic_by_form[f_value] != null) flags |= FormRow.dynamic_bit;
             switch (info.fmt) {
                 .atom, .atom_u8, .atom_cache_u8, .atom_u16, .atom_label_u8, .atom_label_u16 => {
                     flags |= FormRow.atom_bit;
                     // The atom_bit contract: pc+1 is the atom. Check it
                     // against the layout rather than assuming it.
-                    const lay = layout_table[f.value].?;
+                    const lay = layout_table[f_value].?;
                     if (lay.atom_slot == null or
                         lay.slots[lay.atom_slot.?].offset != 0)
-                        @compileError("atom operand not at payload offset 0 for " ++ f.name);
+                        @compileError("atom operand not at payload offset 0 for " ++ f_name);
                 },
                 else => {},
             }
@@ -1578,17 +1578,17 @@ pub const decode = struct {
                     flags |= FormRow.label_bit;
                     // Consumers derive the label's offset as
                     // 1 + (hasAtom ? 4 : 0); prove the layout agrees.
-                    const lay = layout_table[f.value].?;
+                    const lay = layout_table[f_value].?;
                     var found = false;
                     for (0..lay.len) |slot_i| {
                         if (lay.slots[slot_i].kind == .label) {
                             const want: u8 = if (flags & FormRow.atom_bit != 0) 4 else 0;
                             if (lay.slots[slot_i].offset != want)
-                                @compileError("label operand offset breaks the 1+4*atom rule for " ++ f.name);
+                                @compileError("label operand offset breaks the 1+4*atom rule for " ++ f_name);
                             found = true;
                         }
                     }
-                    if (!found) @compileError("label format without a label slot for " ++ f.name);
+                    if (!found) @compileError("label format without a label slot for " ++ f_name);
                 },
                 else => {},
             }
@@ -1601,12 +1601,12 @@ pub const decode = struct {
                 // The indexWidth contract mirrors atom_bit's: the index
                 // operand is the LEADING operand, so holders of a nonzero
                 // width may read at pc+1 without the wide layout.
-                const lay = layout_table[f.value].?;
+                const lay = layout_table[f_value].?;
                 if (lay.len == 0 or lay.slots[0].offset != 0)
-                    @compileError("index operand not at payload offset 0 for " ++ f.name);
+                    @compileError("index operand not at payload offset 0 for " ++ f_name);
             }
             flags |= index_width << FormRow.index_width_shift;
-            t[f.value] = .{
+            t[f_value] = .{
                 .size = info.size,
                 .pop = info.n_pop,
                 .push = info.n_push,
@@ -1658,14 +1658,14 @@ pub const decode = struct {
             // Compare by value: a reclaimed id has no enum tag, so the
             // conversion is illegal exactly on the inputs the sentinel
             // exists to reject (invariant 5, comptime edition).
-            const side_table = index == @intFromEnum(logical.LogicalOpcode.label) or
-                index == @intFromEnum(logical.LogicalOpcode.line_num);
+            const side_table = index == @backingInt(logical.LogicalOpcode.label) or
+                index == @backingInt(logical.LogicalOpcode.line_num);
             t[i] = domainRowFor(index, side_table);
         }
         // C0 end state: a lowered-direct id decodes as its carrier-plane
         // form in this domain, not as its reclaimed final slot.
         for (logical.lowered_direct) |e|
-            t[e.id] = domainRowFor(@intFromEnum(e.form), false);
+            t[e.id] = domainRowFor(@backingInt(e.form), false);
         break :blk t;
     };
 
@@ -1690,7 +1690,7 @@ pub const decode = struct {
             const operand = std.mem.readInt(u32, code[pc + 1 ..][0..4], .little);
             if (atom.Atom.fromRaw(operand) != atoms_ledger[atom_index]) return error.InvalidOpcode;
         }
-        return .{ .form = @enumFromInt(row.form_index), .instruction_pc = pc, .size = row.size, .flags = row.flags };
+        return .{ .form = @fromBackingInt(@intCast(row.form_index)), .instruction_pc = pc, .size = row.size, .flags = row.flags };
     }
 
     /// Contract 3, stage A for the slot/argc families: which SHORTER
@@ -1715,12 +1715,12 @@ pub const decode = struct {
             var sel = ShortSelection{ .burned = .{ null, null, null, null }, .byte = null };
             const fam = logical.familyOf(wide);
             // Carrier residents have no layout row and no ladder.
-            const wlay = layout_table[@intFromEnum(wide)] orelse return sel;
-            for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-                const form: logical.LogicalOpcode = @enumFromInt(f.value);
+            const wlay = layout_table[@backingInt(wide)] orelse return sel;
+            for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+                const form: logical.LogicalOpcode = @fromBackingInt(@intCast(f_value));
                 if (form == wide or logical.familyOf(form) != fam) continue;
-                if (f.value >= logical.temp_base) continue; // final forms only
-                const lay = layout_table[f.value] orelse continue;
+                if (f_value >= logical.temp_base) continue; // final forms only
+                const lay = layout_table[f_value] orelse continue;
                 // The short variant narrows or burns in the LEADING
                 // operand only; any trailing operands (the call family's
                 // `cache_idx` byte) must be carried unchanged, so a
@@ -1761,11 +1761,11 @@ pub const decode = struct {
 
     pub const jump_selection_table: [layout_table_len]JumpSelection = blk: {
         @setEvalBranchQuota(400000);
-        var t = [_]JumpSelection{.{ .narrow = null, .medium = null }} ** layout_table_len;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |wf| {
-            if (wf.value >= logical.temp_base) continue;
-            const wide: logical.LogicalOpcode = @enumFromInt(wf.value);
-            const wlay = layout_table[wf.value] orelse continue;
+        var t: [layout_table_len]JumpSelection = @splat(.{ .narrow = null, .medium = null });
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |wf_value| {
+            if (wf_value >= logical.temp_base) continue;
+            const wide: logical.LogicalOpcode = @fromBackingInt(@intCast(wf_value));
+            const wlay = layout_table[wf_value] orelse continue;
             // The wide rung is the family key: a four-byte label
             // operand. Declared as i32 (the S4 relative offset); an
             // equality test against u32 here was the assertion's first
@@ -1778,17 +1778,17 @@ pub const decode = struct {
             }
             if (!wide_has_label) continue;
             const fam = logical.familyOf(wide);
-            for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-                if (f.value >= logical.temp_base or f.value == wf.value) continue;
-                const form: logical.LogicalOpcode = @enumFromInt(f.value);
+            for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+                if (f_value >= logical.temp_base or f_value == wf_value) continue;
+                const form: logical.LogicalOpcode = @fromBackingInt(@intCast(f_value));
                 if (logical.familyOf(form) != fam) continue;
-                const lay = layout_table[f.value] orelse continue;
+                const lay = layout_table[f_value] orelse continue;
                 for (0..lay.len) |i| {
                     const slot = lay.slots[i];
                     if (slot.kind != .label) continue;
                     switch (slot.width orelse continue) {
-                        .i8 => t[wf.value].narrow = form,
-                        .i16 => t[wf.value].medium = form,
+                        .i8 => t[wf_value].narrow = form,
+                        .i16 => t[wf_value].medium = form,
                         else => {},
                     }
                 }
@@ -1801,7 +1801,7 @@ pub const decode = struct {
         wide: logical.LogicalOpcode,
         rung: enum { narrow, medium },
     ) ?logical.LogicalOpcode {
-        const sel = jump_selection_table[@intFromEnum(wide)];
+        const sel = jump_selection_table[@backingInt(wide)];
         return switch (rung) {
             .narrow => sel.narrow,
             .medium => sel.medium,
@@ -1815,12 +1815,12 @@ pub const decode = struct {
     /// shortener carried.
     pub const push_int_selection: [9]?logical.LogicalOpcode = blk: {
         @setEvalBranchQuota(200000);
-        var t = [_]?logical.LogicalOpcode{null} ** 9;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-            if (f.value >= logical.temp_base) continue;
-            const form: logical.LogicalOpcode = @enumFromInt(f.value);
+        var t: [9]?logical.LogicalOpcode = @splat(null);
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+            if (f_value >= logical.temp_base) continue;
+            const form: logical.LogicalOpcode = @fromBackingInt(@intCast(f_value));
             if (logical.familyOf(form) != .push_int) continue;
-            const lay = layout_table[f.value] orelse continue;
+            const lay = layout_table[f_value] orelse continue;
             if (lay.len != 1 or lay.slots[0].offset != null) continue;
             const v = lay.slots[0].fixed;
             if (v >= -1 and v <= 7) t[@intCast(v + 1)] = form;
@@ -1879,13 +1879,13 @@ pub const decode = struct {
             for (logical.final_carrier_residents) |r| {
                 if (r.form == form)
                     return .{ .carrier = .{
-                        .carrier = @intCast(@intFromEnum(r.carrier)),
+                        .carrier = @intCast(@backingInt(r.carrier)),
                         .tag = r.slot,
                     } };
             }
-            if (@intFromEnum(form) >= logical.temp_base)
+            if (@backingInt(form) >= logical.temp_base)
                 @compileError("finalEncodingOf asked about a non-final form");
-            return .{ .direct = @intCast(@intFromEnum(form)) };
+            return .{ .direct = @intCast(@backingInt(form)) };
         }
     }
 
@@ -1894,10 +1894,10 @@ pub const decode = struct {
     /// parameter). One row per form, built from `shortSelectionOf`.
     pub const short_selection_table: [layout_table_len]ShortSelection = blk: {
         @setEvalBranchQuota(400000);
-        var t = [_]ShortSelection{.{ .burned = .{ null, null, null, null }, .byte = null }} ** layout_table_len;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-            const form: logical.LogicalOpcode = @enumFromInt(f.value);
-            t[f.value] = shortSelectionOf(form);
+        var t: [layout_table_len]ShortSelection = @splat(.{ .burned = .{ null, null, null, null }, .byte = null });
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+            const form: logical.LogicalOpcode = @fromBackingInt(@intCast(f_value));
+            t[f_value] = shortSelectionOf(form);
         }
         break :blk t;
     };
@@ -1912,7 +1912,7 @@ pub const decode = struct {
         wide: logical.LogicalOpcode,
         idx: u16,
     ) ?logical.LogicalOpcode {
-        const sel = short_selection_table[@intFromEnum(wide)];
+        const sel = short_selection_table[@backingInt(wide)];
         if (idx < 4) {
             if (sel.burned[@intCast(idx)]) |short_form| return short_form;
         }
@@ -1926,7 +1926,7 @@ pub const decode = struct {
     /// Runtime matchers use it for their `next_pc` arithmetic so the
     /// increment cannot drift from the declaration.
     pub inline fn sizeOfForm(comptime form: logical.LogicalOpcode) u8 {
-        const size = comptime form_row[@intFromEnum(form)].size;
+        const size = comptime form_row[@backingInt(form)].size;
         comptime if (size == 0) @compileError("no size for " ++ @tagName(form));
         return size;
     }
@@ -1948,7 +1948,7 @@ pub const decode = struct {
         comptime T: type,
     ) u8 {
         comptime {
-            const lay = layout_table[@intFromEnum(form)] orelse
+            const lay = layout_table[@backingInt(form)] orelse
                 @compileError("no layout for " ++ @tagName(form));
             if (index >= lay.len)
                 @compileError("operand index out of range for " ++ @tagName(form));
@@ -1964,7 +1964,7 @@ pub const decode = struct {
     }
 
     pub fn layoutOf(form: logical.LogicalOpcode) *const OperandLayout {
-        return &(layout_table[@intFromEnum(form)].?);
+        return &(layout_table[@backingInt(form)].?);
     }
 
     /// Eight bytes, and that is the whole design constraint.
@@ -1998,7 +1998,7 @@ pub const decode = struct {
         /// value ranges are the declaration's plane encoding: final
         /// forms sit at their physical id, lowered-only forms at 300+.
         pub inline fn isLowered(self: Header) bool {
-            return @intFromEnum(self.form) >= logical.temp_base;
+            return @backingInt(self.form) >= logical.temp_base;
         }
         /// 0, 1 or 2 -- see `FormRow.index_width_shift`.
         pub inline fn indexWidth(self: Header) u8 {
@@ -2059,7 +2059,7 @@ pub const decode = struct {
             else
                 id;
         }
-        for (logical.lowered_direct) |e| t[e.id] = @intFromEnum(e.form);
+        for (logical.lowered_direct) |e| t[e.id] = @backingInt(e.form);
         break :blk t;
     };
 
@@ -2068,7 +2068,7 @@ pub const decode = struct {
     const s3_index_table: [256]u16 = blk: {
         var t: [256]u16 = undefined;
         for (0..256) |i| t[i] = @intCast(i);
-        for (logical.lowered_direct) |e| t[e.id] = @intFromEnum(e.form);
+        for (logical.lowered_direct) |e| t[e.id] = @backingInt(e.form);
         break :blk t;
     };
 
@@ -2077,7 +2077,7 @@ pub const decode = struct {
         const id = code[pc];
         if (id >= op.op_count) return error.InvalidOpcode;
         // The index is computed as a number and the row is consulted
-        // BEFORE `@enumFromInt`. A reclaimed id has no tag in
+        // BEFORE `@fromBackingInt`. A reclaimed id has no tag in
         // `LogicalOpcode`, so converting first and validating after
         // would be illegal behaviour on exactly the inputs invariant 5
         // exists to reject -- which is how the unit suite caught it.
@@ -2099,7 +2099,7 @@ pub const decode = struct {
         // four bytes. See `FormRow` for why that is the whole point.
         const row = form_row[index];
         if (!row.isClaimed()) return error.InvalidOpcode;
-        const form: logical.LogicalOpcode = @enumFromInt(index);
+        const form: logical.LogicalOpcode = @fromBackingInt(@intCast(index));
         const next = @as(usize, pc) + row.size;
         if (next > code.len) return error.BytecodeOverflow;
         return .{ .form = form, .instruction_pc = pc, .size = row.size, .flags = row.flags };
@@ -2133,13 +2133,13 @@ pub const decode = struct {
     /// that is how it reads; consulting it per instruction is not.
     pub const dynamic_by_form: [512]?logical.DynamicStack.Shape = blk: {
         @setEvalBranchQuota(20000);
-        var t = [_]?logical.DynamicStack.Shape{null} ** 512;
-        for (logical.dynamic_stack) |d| t[@intFromEnum(d.form)] = d.shape;
+        var t: [512]?logical.DynamicStack.Shape = @splat(null);
+        for (logical.dynamic_stack) |d| t[@backingInt(d.form)] = d.shape;
         break :blk t;
     };
 
     pub fn dynamicShape(form: logical.LogicalOpcode) ?logical.DynamicStack.Shape {
-        return dynamic_by_form[@intFromEnum(form)];
+        return dynamic_by_form[@backingInt(form)];
     }
 
     /// No domain parameter: the form already carries it, because the
@@ -2147,7 +2147,7 @@ pub const decode = struct {
     /// form. That the parameter became dead is a small confirmation
     /// that form, not the physical id, is the right key.
     pub fn stackEffect(h: Header, code: []const u8) Error!StackEffect {
-        const row = form_row[@intFromEnum(h.form)];
+        const row = form_row[@backingInt(h.form)];
         if (!row.isDynamic()) return .{ .pop = row.pop, .push = row.push };
         if (dynamicShape(h.form)) |shape| {
             switch (shape) {
@@ -2196,7 +2196,7 @@ pub const decode = struct {
     /// One byte compare for a direct form -- the hot matcher must not
     /// pay for the structured path (P1-1).
     pub inline fn matchesFormAt(code: []const u8, pc: u32, form: logical.LogicalOpcode) bool {
-        const raw = @intFromEnum(form);
+        const raw = @backingInt(form);
         if (raw >= logical.temp_base) return false;
         return pc < code.len and code[pc] == @as(u8, @intCast(raw));
     }
@@ -2218,11 +2218,11 @@ test "a demoted opcode keeps its scanner policy (5.2 clause 3)" {
 
     // Every resident is reachable from its tag, and a tag no resident
     // claims decodes to null rather than to something plausible.
-    inline for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-        if (f.value >= logical.sub_base) {
-            const tag: u8 = @intCast(f.value - logical.sub_base);
+    inline for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+        if (f_value >= logical.sub_base) {
+            const tag: u8 = @intCast(f_value - logical.sub_base);
             try std.testing.expectEqual(
-                @as(?logical.LogicalOpcode, @enumFromInt(f.value)),
+                @as(?logical.LogicalOpcode, @fromBackingInt(@intCast(f_value))),
                 logical.subForm(tag),
             );
         }
@@ -2236,9 +2236,9 @@ test "decode layer round-trips every direct form against the raw reads" {
     // one-instruction stream per form and compare.
     @setEvalBranchQuota(200000);
     var buf: [16]u8 = undefined;
-    inline for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-        if (f.value < logical.temp_base) {
-            const id: u8 = @intCast(f.value);
+    inline for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+        if (f_value < logical.temp_base) {
+            const id: u8 = @intCast(f_value);
             const info = finalInfo(id).?;
             @memset(&buf, 0);
             buf[0] = id;
@@ -2247,7 +2247,7 @@ test "decode layer round-trips every direct form against the raw reads" {
             const h = try opcode.decode.headerAt(.final, buf[0..info.size], 0);
             try std.testing.expectEqual(@as(u32, info.size), h.next_pc());
             try std.testing.expectEqual(@as(u32, 1), h.payload_pc());
-            try std.testing.expectEqual(f.value, @intFromEnum(h.form));
+            try std.testing.expectEqual(f_value, @backingInt(h.form));
 
             // Every payload operand must read back exactly what a raw
             // read at the same offset would give.
@@ -2270,7 +2270,7 @@ test "decode layer round-trips every direct form against the raw reads" {
 }
 
 test "decode layer restores burned-in operands and rejects bad input" {
-    var buf = [_]u8{0} ** 4;
+    var buf: [4]u8 = @splat(0);
 
     // A burned-in operand has no payload byte; the decoder must hand back
     // the declared value so consumers need not know which forms are
@@ -2307,8 +2307,8 @@ test "logical forms and physical rows are one instruction set" {
         var final_count: usize = 0;
         var temp_count: usize = 0;
         var sub_count: usize = 0;
-        for (@typeInfo(logical.LogicalOpcode).@"enum".fields) |f| {
-            if (f.value >= logical.sub_base) sub_count += 1 else if (f.value >= logical.temp_base) temp_count += 1 else final_count += 1;
+        for (@typeInfo(logical.LogicalOpcode).@"enum".field_values) |f_value| {
+            if (f_value >= logical.sub_base) sub_count += 1 else if (f_value >= logical.temp_base) temp_count += 1 else final_count += 1;
         }
         break :blk .{ .final = final_count, .temp = temp_count, .sub = sub_count };
     };
@@ -2351,11 +2351,11 @@ test "C0 closed: late-encoding end state, reclaimed id and decode fingerprint" {
     // The pilot resident's final encoding is the carrier tag.
     comptime {
         const enc = decode.finalEncodingOf(.to_propkey);
-        if (enc.carrier.carrier != @intFromEnum(logical.LogicalOpcode.ext0) or
+        if (enc.carrier.carrier != @backingInt(logical.LogicalOpcode.ext0) or
             enc.carrier.tag != ext0_sub.to_propkey)
             @compileError("C0 pilot final encoding drifted");
         const direct = decode.finalEncodingOf(.to_number);
-        if (direct.direct != @intFromEnum(logical.LogicalOpcode.to_number))
+        if (direct.direct != @backingInt(logical.LogicalOpcode.to_number))
             @compileError("direct final encoding drifted");
     }
     // subForm round-trips the residents and stays closed after them:
@@ -2511,8 +2511,8 @@ test "phase-1 view resolves temp forms in the overlap range" {
 }
 
 test "QuickJS opcode table has no host print opcode names" {
-    inline for (@typeInfo(op).@"struct".decls) |decl| {
-        try std.testing.expect(!std.mem.eql(u8, decl.name, "host_print"));
-        try std.testing.expect(!std.mem.eql(u8, decl.name, "host_print_n"));
+    inline for (@typeInfo(op).@"struct".decl_names) |decl_name| {
+        try std.testing.expect(!std.mem.eql(u8, decl_name, "host_print"));
+        try std.testing.expect(!std.mem.eql(u8, decl_name, "host_print_n"));
     }
 }

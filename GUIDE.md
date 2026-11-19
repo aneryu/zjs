@@ -58,12 +58,23 @@ QuickJS comparisons inform diagnosis and performance, not implementation form.
   manual rewrite.
 - Document API mappings and ABI assumptions where boundary code relies on them.
 
-### A.5 Zig 0.16.0
+### A.5 Zig 0.17.1
 
-- Pin **Zig 0.16.0**. Do not copy old blogs or master-doc patterns.
-- Use 0.16.0 I/O (`std.Io`, `main(init: std.process.Init)`). Do not copy
+- Pin **Zig 0.17.1**. Do not copy old blogs or master-doc patterns.
+- Use `std.Io` I/O (`main(init: std.process.Init)`). Do not copy
   old `std.io.getStdOut()` or old managed-container examples.
-- Keep `@cImport` centralized in `build.zig`.
+- `@cImport` no longer exists; C headers go through translate-c in
+  `build.zig`.
+- `@bitCast` reinterprets logical bits and rejects `extern` structs and
+  unions. Read their memory as another type with `core.reinterpret` (or a
+  `@ptrCast` of the address on a hot path).
+- `@hasDecl` sees public declarations only. A capability a generic probes
+  for (`gc_kind_tag`, visitor methods, `gc_visit_policy`) must be `pub`, or
+  the probe silently answers false.
+- Plain `struct` field order is the compiler's and changes between
+  releases; `std.ArrayList` carries a lock word in safety-checked builds.
+  Pin an offset only where the layout is a contract, and use `extern struct`
+  when it is.
 
 ### A.6 Build System
 
@@ -203,9 +214,12 @@ required. This section explains the instruments; it adds no gates.
 ```sh
 zig build check
 mise run test-fast -- 'test-name substring'
+zig build test-fast -Dtest-filter='test-name substring'
 ```
 
-`test-fast` uses the unified test root and compile-time `--test-filter`.
+`test-fast` uses the unified test root and compile-time `--test-filter`. The
+substring is the `-Dtest-filter` option: arguments after `--` reach a run
+step only when it executes, too late to select what is compiled.
 The unified root file-imports every non-CLI `src/` file that contains a column-0 `test "`, and `--test-filter` selects among those tests.
 Missing, empty, or unmatched filters fail. Use fully qualified substrings
 such as `tests.exec.` or `src.compiler.tests.`; titles containing `:` are
@@ -232,8 +246,9 @@ git diff --check
 `test` runs the engine suite (`test_root.zig`) and CLI tests
 (`src/cli/tests.zig`). Full tests strip DWARF by default; use
 `-Dtest-strip=false` for symbolic full-suite failure stacks. Filtered tests
-and `test-fast` keep DWARF. The build/test seed defaults to `0`; CLI `--seed`
-is unnecessary. Use `-Dzjs_test_seed=<u32>` for explicit randomized runs.
+and `test-fast` keep DWARF. The test seed is the build runner's: pass
+`zig build --seed=<u32>` to fix it; it is not part of the cache key, so
+repeated runs stay cached.
 Preserve exit status when piping output.
 
 **Aggregate checks.** Invoke gates through mise so they use the configured

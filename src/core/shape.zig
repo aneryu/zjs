@@ -61,7 +61,7 @@ pub const SharedShapeUse = enum {
     /// `{length, name}` of a nameless native closure (`function.nativeClosureWithPrototype`).
     native_closure,
 
-    pub const count = @typeInfo(SharedShapeUse).@"enum".fields.len;
+    pub const count = @typeInfo(SharedShapeUse).@"enum".field_names.len;
 };
 
 const SharedShapeMemo = struct {
@@ -145,7 +145,7 @@ pub const ShapeColdState = extern struct {
 };
 
 pub const Shape = extern struct {
-    pub const gc_kind_tag: u8 = @intFromEnum(gc.GcKind.shape);
+    pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.shape);
     comptime {
         // header at offset 0 is load-bearing: BlockHeader.meta() reads ptr-8 and
         // GC tracing recovers the Shape via @fieldParentPtr("header", ...).
@@ -521,7 +521,7 @@ pub const Registry = struct {
     /// property list every time (`use` names it): the previous answer is
     /// returned without hashing while it is still valid.
     pub inline fn sharedShapeFor(self: *Registry, rt: *JSRuntime, comptime use: SharedShapeUse, proto: ?*Object, comptime properties: []const InitialProperty) !*Shape {
-        const memo = &self.shared_shape_memo[@intFromEnum(use)];
+        const memo = &self.shared_shape_memo[@backingInt(use)];
         if (memo.shape) |shape| {
             if (memo.proto == proto and memo.epoch == self.release_epoch) return shape;
         }

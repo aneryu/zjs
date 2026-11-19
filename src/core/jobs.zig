@@ -24,7 +24,7 @@ pub const RunOneStatus = enum {
 pub const GenericPayload = struct {
     func: Func,
     argc: u3 = 0,
-    argv: [MaxArgs]core.JSValue = [_]core.JSValue{core.JSValue.undefinedValue()} ** MaxArgs,
+    argv: [MaxArgs]core.JSValue = @splat(core.JSValue.undefinedValue()),
 };
 
 pub const PromisePayload = struct {

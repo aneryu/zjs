@@ -59,7 +59,7 @@ fn expectUnsetCompletionWait(rt: *core.JSRuntime) !void {
 
 test "runtime init clears a prefilled host completion event" {
     var storage: [@sizeOf(core.JSRuntime)]u8 align(@alignOf(core.JSRuntime)) = undefined;
-    @memset(std.mem.bytesAsSlice(u32, &storage), @intFromEnum(std.Io.Event.is_set));
+    @memset(std.mem.bytesAsSlice(u32, &storage), @backingInt(std.Io.Event.is_set));
     var prefilled = PrefilledRuntimeAllocator{
         .body = &storage,
         .child = std.testing.allocator,

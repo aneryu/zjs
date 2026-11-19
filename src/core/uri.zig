@@ -41,7 +41,7 @@ pub const UriMethod = enum(u32) {
 };
 
 comptime {
-    std.debug.assert(@intFromEnum(UriMethod.decode_uri_component) + 1 == escape_id);
+    std.debug.assert(@backingInt(UriMethod.decode_uri_component) + 1 == escape_id);
     std.debug.assert(unescape_id == escape_id + 1);
 }
 

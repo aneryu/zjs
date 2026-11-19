@@ -511,7 +511,7 @@ pub inline fn fastArrayLengthValue(value: core.JSValue) ?core.JSValue {
 /// #name through OP_scope_get_private_field, quickjs.c, resolved at
 /// 27574 into the OP_get_private_field family).
 inline fn debugAssertNonPrivateFieldOperandAtom(rt: *const core.JSRuntime, atom_id: core.Atom) void {
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         const kind = rt.atoms.kind(atom_id) orelse .string;
         std.debug.assert(kind != .private);
     }
@@ -874,9 +874,9 @@ const PropertyFastValue = union(enum) {
 };
 inline fn typedArrayAccessorMethodId(atom_id: core.Atom) ?u32 {
     const TypedArrayAccessorMethod = method_ids.buffer.TypedArrayAccessorMethod;
-    if (atom_id == core.atom.ids.length) return @intFromEnum(TypedArrayAccessorMethod.length);
-    if (atom_id == atom_byte_length) return @intFromEnum(TypedArrayAccessorMethod.byte_length);
-    if (atom_id == atom_byte_offset) return @intFromEnum(TypedArrayAccessorMethod.byte_offset);
+    if (atom_id == core.atom.ids.length) return @backingInt(TypedArrayAccessorMethod.length);
+    if (atom_id == atom_byte_length) return @backingInt(TypedArrayAccessorMethod.byte_length);
+    if (atom_id == atom_byte_offset) return @backingInt(TypedArrayAccessorMethod.byte_offset);
     return null;
 }
 
@@ -1592,8 +1592,8 @@ noinline fn fastPrototypeMethodValue(
     const expected_id: u32 = switch (kind) {
         .regexp => blk: {
             if (object.class_id != core.class.ids.regexp) return null;
-            if (atom_id == atom.id("test")) break :blk @intFromEnum(RegExpMethod.test_);
-            if (atom_id == atom.id("exec")) break :blk @intFromEnum(RegExpMethod.exec);
+            if (atom_id == atom.id("test")) break :blk @backingInt(RegExpMethod.test_);
+            if (atom_id == atom.id("exec")) break :blk @backingInt(RegExpMethod.exec);
             return null;
         },
         .collection => blk: {
@@ -1602,13 +1602,13 @@ noinline fn fastPrototypeMethodValue(
                 core.class.ids.set, core.class.ids.weakset => false,
                 else => return null,
             };
-            if (atom_id == atom.id("has")) break :blk @intFromEnum(CollectionMethod.has);
-            if (atom_id == atom.id("delete")) break :blk @intFromEnum(CollectionMethod.delete);
+            if (atom_id == atom.id("has")) break :blk @backingInt(CollectionMethod.has);
+            if (atom_id == atom.id("delete")) break :blk @backingInt(CollectionMethod.delete);
             if (is_map) {
-                if (atom_id == atom.id("get")) break :blk @intFromEnum(CollectionMethod.get);
-                if (atom_id == atom.id("set")) break :blk @intFromEnum(CollectionMethod.set);
+                if (atom_id == atom.id("get")) break :blk @backingInt(CollectionMethod.get);
+                if (atom_id == atom.id("set")) break :blk @backingInt(CollectionMethod.set);
             } else {
-                if (atom_id == atom.id("add")) break :blk @intFromEnum(CollectionMethod.add);
+                if (atom_id == atom.id("add")) break :blk @backingInt(CollectionMethod.add);
             }
             return null;
         },
@@ -1664,14 +1664,14 @@ pub fn fastStringIndexValue(rt: *core.JSRuntime, value: core.JSValue, key: core.
 // does not use.
 
 pub const PropSiteCache = bytecode.PropSiteCache;
-const site_empty: u8 = @intFromEnum(PropSiteCache.State.empty);
-pub const site_own: u8 = @intFromEnum(PropSiteCache.State.own);
-pub const site_proto: u8 = @intFromEnum(PropSiteCache.State.proto);
-pub const site_proto2: u8 = @intFromEnum(PropSiteCache.State.proto2);
-const site_proto_accessor: u8 = @intFromEnum(PropSiteCache.State.proto_accessor);
-pub const site_own_add: u8 = @intFromEnum(PropSiteCache.State.own_add);
-pub const site_mega: u8 = @intFromEnum(PropSiteCache.State.mega);
-var no_prop_sites: [256]PropSiteCache = [_]PropSiteCache{.{ .state = site_mega }} ** 256;
+const site_empty: u8 = @backingInt(PropSiteCache.State.empty);
+pub const site_own: u8 = @backingInt(PropSiteCache.State.own);
+pub const site_proto: u8 = @backingInt(PropSiteCache.State.proto);
+pub const site_proto2: u8 = @backingInt(PropSiteCache.State.proto2);
+const site_proto_accessor: u8 = @backingInt(PropSiteCache.State.proto_accessor);
+pub const site_own_add: u8 = @backingInt(PropSiteCache.State.own_add);
+pub const site_mega: u8 = @backingInt(PropSiteCache.State.mega);
+var no_prop_sites: [256]PropSiteCache = @splat(.{ .state = site_mega });
 pub inline fn noPropSite() *PropSiteCache {
     return &no_prop_sites[0];
 }

@@ -32,7 +32,7 @@ their `tests.zig` for the same flag.
 ## Remaining test roots
 
 The engine suite (`test_root.zig`) is the only engine-bearing compile for
-package Zig unit tests and `tests/` integration tests. Focused work uses `test-fast -- '<substring>'`
+package Zig unit tests and `tests/` integration tests. Focused work uses `test-fast -Dtest-filter='<substring>'`
 (compile-time `--test-filter` on that root). Do not add a second compile
 root per engine subsystem. Host families (CLI, embedding, OOM)
 are separate compiles, the same shape as `test-embedding`.
@@ -82,7 +82,7 @@ import this package. The engine module does not export it.
 | `zjs` / `zjs-profile` / `zjs-size` | `src/cli/zjs.zig` | Follow `-Doptimize` |
 | `run-test262` | `src/cli/run_test262.zig` | Follow `-Doptimize` |
 | engine `test` | `test_root.zig` plus `src/cli/tests.zig` | Follows `-Doptimize`; two processes; optional `-Dgate-run-cpus` pin on the engine run |
-| `test-fast -- <substring>` | engine root, compile-time `--test-filter` | Missing, empty, or unmatched selection fails. Keeps DWARF. Engine suite only. |
+| `test-fast -Dtest-filter=<substring>` | engine root, compile-time `--test-filter` | Missing, empty, or unmatched selection fails. Keeps DWARF. Engine suite only. |
 | `test-embedding` | public `src/root.zig` | |
 | `test-oom` | `tests/oom.zig` attests `"oom-tests"` | |
 | `test-leak-census` | same root, `tools/leak_census_runner.zig` | Compile-time filter `tests.exec.`; two in-process passes |
@@ -94,7 +94,7 @@ Zig ORs multiple filters.
 
 | Target | How it selects |
 |---|---|
-| `test-fast -- '<substring>'` | `--test-filter <substring>` plus `zjs.pull_test_modules` on the engine root. Integration prefixes are `tests.public_api.`, `tests.core.`, `tests.exec.` |
+| `test-fast -Dtest-filter='<substring>'` | `--test-filter <substring>` plus `zjs.pull_test_modules` on the engine root. Integration prefixes are `tests.public_api.`, `tests.core.`, `tests.exec.` |
 | `test` | engine suite plus CLI tests; the unfiltered engine suite runs as `-Dtest-shards` (default 8) processes of `tools/sharded_test_runner.zig` (`ZJS_TEST_SHARD=k/n`) |
 | `test-gc-stress` | engine suite under GC diagnostic env, sharded the same way |
 | `test-leak-census` | `--test-filter tests.exec.`; runner repeats twice with `ZJS_LEAK_CENSUS=1` |

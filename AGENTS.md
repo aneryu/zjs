@@ -83,7 +83,7 @@ NaN-boxed `JSValue`, and `force_gc` / `ownership_audit` off.
 
 ## Engineering constraints
 
-- Use Zig 0.16.0 and the ownership, error, and style rules in GUIDE Part A.
+- Use Zig 0.17.1 and the ownership, error, and style rules in GUIDE Part A.
 - Preserve public API/ABI unless the task requires a change. Keep host, CLI,
   test262, and event-loop policy out of `src/core/`.
 - Preserve validation, error handling, security checks, and GC safety nets.

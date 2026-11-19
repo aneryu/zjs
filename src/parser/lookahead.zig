@@ -521,8 +521,9 @@ fn scanBalancedAfterOpening(s: *State, opening: tok.Kind, no_line_terminator: bo
     // The closers of the open delimiters, above an `.eof` sentinel; the
     // opening token has already advanced lex.pos. The scan is iterative, so
     // nesting is bounded only by the recursive parse that follows it.
-    var fallback = std.heap.stackFallback(256 * @sizeOf(tok.Kind), s.scratch);
-    const allocator = fallback.get();
+    var fallback_buffer: [256 * @sizeOf(tok.Kind)]u8 = undefined;
+    var fallback: std.heap.BufferFirstAllocator = .init(&fallback_buffer, s.scratch);
+    const allocator = fallback.allocator();
     var closers: std.ArrayList(tok.Kind) = .empty;
     defer closers.deinit(allocator);
     try closers.appendSlice(allocator, &.{ .eof, closerOf(opening) });
@@ -530,8 +531,9 @@ fn scanBalancedAfterOpening(s: *State, opening: tok.Kind, no_line_terminator: bo
     // regexp. A `)` ending an if/while/for/with head and a `}` ending a block
     // statement are followed by a statement, so `if (t) /re/.test(t)` and
     // `{} /re/g` hold regexps; after any other `)` or `}` a slash divides.
-    var fallback_flags = std.heap.stackFallback(256, s.scratch);
-    const flags_allocator = fallback_flags.get();
+    var fallback_flags_buffer: [256]u8 = undefined;
+    var fallback_flags: std.heap.BufferFirstAllocator = .init(&fallback_flags_buffer, s.scratch);
+    const flags_allocator = fallback_flags.allocator();
     var regexp_after_close: std.ArrayList(bool) = .empty;
     defer regexp_after_close.deinit(flags_allocator);
     try regexp_after_close.appendSlice(flags_allocator, &.{ false, false });
@@ -631,7 +633,7 @@ pub fn scanBalancedToken(s: *State, no_line_terminator: bool) Error!BalancedToke
     if (simple_token.balancedAfterOpen(
         s.lex.source,
         s.lex.pos,
-        @intCast(@intFromEnum(opening)),
+        @intCast(@backingInt(opening)),
         no_line_terminator,
     )) |simple| {
         const following: tok.Kind = switch (simple.following) {

@@ -281,7 +281,7 @@ const class_prototype_inline_capacity: usize = class.ids.init_count;
 /// in `error_names.zig`.
 pub const NativeErrorKind = @import("error_names.zig").NativeErrorKind;
 
-const native_error_kind_count: usize = @intFromEnum(NativeErrorKind.count);
+const native_error_kind_count: usize = @backingInt(NativeErrorKind.count);
 
 pub const RealmPublicationState = enum {
     constructing,
@@ -298,7 +298,7 @@ pub const UnhandledRejectionEntry = struct {
 };
 
 pub const RealmContext = struct {
-    pub const gc_kind_tag: u8 = @intFromEnum(gc.GcKind.realm_context);
+    pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.realm_context);
     pub const Options = ContextOptions;
     pub const EvalOptions = ContextEvalOptions;
     pub const EvalTiming = ContextEvalTiming;
@@ -314,8 +314,8 @@ pub const RealmContext = struct {
         std.debug.assert(trace_list_previous_offset == 1416);
         std.debug.assert(trace_list_previous_offset + @sizeOf(?*gc.Header) == @sizeOf(@This()));
         // The tail hole must not overlap a declared field.
-        for (@typeInfo(@This()).@"struct".fields) |field| {
-            std.debug.assert(@offsetOf(@This(), field.name) + @sizeOf(field.type) <= trace_list_previous_offset);
+        for (@typeInfo(@This()).@"struct".field_names, @typeInfo(@This()).@"struct".field_types) |field_name, field_type| {
+            std.debug.assert(@offsetOf(@This(), field_name) + @sizeOf(field_type) <= trace_list_previous_offset);
         }
     }
 
@@ -367,7 +367,7 @@ pub const RealmContext = struct {
     native_error_prototypes: [native_error_kind_count]JSValue = @splat(JSValue.nullValue()),
     cached_function_proto: ?*Object = null,
     cached_promise_proto: ?*Object = null,
-    cached_values: [@intFromEnum(RealmValueSlot.count)]?JSValue = @splat(null),
+    cached_values: [@backingInt(RealmValueSlot.count)]?JSValue = @splat(null),
     /// QuickJS's five context-owned initial shapes. Values live in each fresh
     /// object's property cells; the realm owns only these immutable layouts.
     array_shape: ?*shape.Shape = null,
@@ -677,14 +677,14 @@ pub const RealmContext = struct {
     pub fn setNativeErrorPrototype(self: *RealmContext, kind: NativeErrorKind, prototype: *Object) void {
         self.runtime.assertOwnerThread();
         std.debug.assert(kind != .count);
-        const slot = &self.native_error_prototypes[@intFromEnum(kind)];
+        const slot = &self.native_error_prototypes[@backingInt(kind)];
         slot.* = prototype.value();
         self.runtime.gc.generationalBarrier(&self.header, prototype.gcHeader());
     }
 
     pub fn nativeErrorPrototypeObject(self: *RealmContext, kind: NativeErrorKind) ?*Object {
         if (kind == .count) return null;
-        return objectFromValue(self.native_error_prototypes[@intFromEnum(kind)]);
+        return objectFromValue(self.native_error_prototypes[@backingInt(kind)]);
     }
 
     pub fn initializeInitialShapes(

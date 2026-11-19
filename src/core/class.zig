@@ -813,7 +813,7 @@ const standard_meta: [ids.init_count]StandardMeta = blk: {
         .{ .id = ids.global_object, .name = atom.ids.Object, .kind = .global },
     };
     var table: [ids.init_count]StandardMeta = undefined;
-    var seen = [_]bool{false} ** ids.init_count;
+    var seen: [ids.init_count]bool = @splat(false);
     for (items) |item| {
         if (seen[item.id]) @compileError(std.fmt.comptimePrint("duplicate standard class id {d}", .{item.id}));
         seen[item.id] = true;

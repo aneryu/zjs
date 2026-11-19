@@ -1430,7 +1430,7 @@ test "parent finalization moves an existing child FunctionBytecode cpool owner w
 
 test "stack_size accepts nested gosub return PCs" {
     const op = bytecode.opcode.op;
-    var code = [_]u8{0} ** 16;
+    var code: [16]u8 = @splat(0);
     code[0] = op.undefined;
     code[1] = op.gosub;
     std.mem.writeInt(i32, code[2..6], 6, .little); // target pc 8
@@ -1750,8 +1750,8 @@ test "final variable metadata matches pinned QuickJS physical ABI" {
 
     // Keep the upstream values stable because both final row types store 4
     // bits.
-    try std.testing.expectEqual(@as(u4, 5), @intFromEnum(VarKind.private_field));
-    try std.testing.expectEqual(@as(u4, 10), @intFromEnum(VarKind.global_function_decl));
+    try std.testing.expectEqual(@as(u4, 5), @backingInt(VarKind.private_field));
+    try std.testing.expectEqual(@as(u4, 10), @backingInt(VarKind.global_function_decl));
 
     // LP64 QuickJS: sizeof/alignof(JSClosureVar) == 8/4 and
     // sizeof/alignof(JSBytecodeVarDef) == 12/4.
@@ -1962,7 +1962,7 @@ test "function bytecode publishes exact-args leaf bytes by mode and geometry" {
             };
             child.* = function_def.FunctionDef.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, name);
             _ = try child.appendScope(-1);
-            var child_code = [_]u8{0} ** 9;
+            var child_code: [9]u8 = @splat(0);
             child_code[0] = bytecode.opcode.op.scope_get_var;
             std.mem.writeInt(u32, child_code[1..5], arg_name.raw(), .little);
             std.mem.writeInt(u16, child_code[5..7], 0, .little);
@@ -2175,7 +2175,7 @@ test "stack_size compute reports the return-balance proof" {
 test "stack_size scratch stays on stack through 256 positions and falls back at 257" {
     const op = bytecode.opcode.op;
 
-    var inline_code = [_]u8{op.nop} ** 256;
+    var inline_code: [256]u8 = @splat(op.nop);
     inline_code[inline_code.len - 1] = op.return_undef;
     var fail_inline = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectEqual(
@@ -2184,7 +2184,7 @@ test "stack_size scratch stays on stack through 256 positions and falls back at 
     );
     try std.testing.expect(!fail_inline.has_induced_failure);
 
-    var fallback_code = [_]u8{op.nop} ** 257;
+    var fallback_code: [257]u8 = @splat(op.nop);
     fallback_code[fallback_code.len - 1] = op.return_undef;
     var fail_fallback = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(
@@ -2224,7 +2224,7 @@ test "stack_size allocation-free LIFO handles multiple pending successors" {
 test "stack verifier rejects reachable end edges" {
     const op = bytecode.opcode.op;
 
-    var jump_to_end = [_]u8{0} ** 5;
+    var jump_to_end: [5]u8 = @splat(0);
     jump_to_end[0] = op.goto;
     std.mem.writeInt(i32, jump_to_end[1..5], 4, .little);
     try std.testing.expectError(error.ReachableFalloff, stack_size.compute(&jump_to_end, .{}));
@@ -2440,7 +2440,7 @@ test "sloppy function-name references lower to an uncaptured dummy object proper
     const fb_slice = try createTestFunctionBytecode(&fd, rt);
     const fb = &fb_slice[0];
 
-    var expected = [_]u8{0} ** 17;
+    var expected: [17]u8 = @splat(0);
     expected[0] = bytecode.opcode.op.special_object;
     expected[1] = 2; // SPECIAL_OBJECT_THIS_FUNC
     expected[2] = bytecode.opcode.op.put_loc0;

@@ -1528,7 +1528,7 @@ pub fn constructValueOrBytecode(
 
 /// `Object`'s own record id: `new Object()` with `new.target === Object`
 /// runs the call body (ToObject of the argument).
-const object_construct_id: u32 = @intFromEnum(core.host_function.builtin_method_ids.object.ConstructorMethod.call);
+const object_construct_id: u32 = @backingInt(core.host_function.builtin_method_ids.object.ConstructorMethod.call);
 
 // `new Array(...)` / `Array(...)` route through the Array construct record. The
 // Array constructor object carries no native id (its species recognition and
@@ -1538,7 +1538,7 @@ const object_construct_id: u32 = @intFromEnum(core.host_function.builtin_method_
 // single-number-length vs element-list semantics) with the threaded prototype.
 const array_construct_ref = core.function.NativeBuiltinRef{
     .domain = .array,
-    .id = @intFromEnum(core.host_function.builtin_method_ids.array.ConstructorMethod.construct),
+    .id = @backingInt(core.host_function.builtin_method_ids.array.ConstructorMethod.construct),
 };
 
 /// Route `(args, prototype)` through the Array construct record, mapping the
@@ -2346,7 +2346,7 @@ pub fn appendSpreadValuesEnumerate(
 ) !i32 {
     const rt = ctx.runtime;
     // Source, destination, method, iterator, next, current item, dense source.
-    var values = [_]core.JSValue{ source_value, target.value() } ++ ([_]core.JSValue{core.JSValue.undefinedValue()} ** 5);
+    var values = [_]core.JSValue{ source_value, target.value() } ++ (@as([5]core.JSValue, @splat(core.JSValue.undefinedValue())));
     var slots: []core.JSValue = &values;
     const globals = [_]core.JSValue{global.value()};
     const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &slots }, .{ .borrowed = &globals } };
@@ -3600,7 +3600,7 @@ fn redirectYieldStarAfterNext(
 ) void {
     state.pc = loop_pc + 1;
     payload.yield_star_suspended = false;
-    payload.suspend_kind = @intFromEnum(core.object.GeneratorSuspendKind.yield);
+    payload.suspend_kind = @backingInt(core.object.GeneratorSuspendKind.yield);
 }
 
 /// The `iterator_next` a sync `yield*` loops back to, read off the fixed

@@ -1,5 +1,7 @@
 [tools]
-zig = "0.16.0"
+zig = "0.17.1"
+# ZLS releases follow Zig minors; the prefix takes the newest 0.17.x.
+zls = "0.17"
 node = "24"
 bun = "1"
 
@@ -25,7 +27,9 @@ run = 'zig build checkpoint-gate "$ZJS_BUILD_JOBS" --summary all'
 
 [tasks.test-fast]
 description = "Run tests whose names contain a required substring (mise run test-fast -- name)"
-run = 'zig build test-fast "$ZJS_BUILD_JOBS" --summary all --'
+# mise appends the task arguments to the last command, so the substrings
+# arrive as the function's arguments; each becomes one `-Dtest-filter`.
+run = 'test_fast() { for f in "$@"; do set -- "$@" "-Dtest-filter=$f"; shift; done; zig build test-fast "$ZJS_BUILD_JOBS" --summary all "$@"; }; test_fast'
 
 # Reclaim build-cache and worktree debris. The Zig local cache has no
 # garbage collection; on 2026-08-30 it had grown to 137 GB in this repo

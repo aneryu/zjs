@@ -85,7 +85,7 @@ fn decodeInstruction(code: []const u8, position: u32) Error!Instruction {
 /// Every reader->writer crossing goes through here so that F0c can find
 /// them all with one grep.
 inline fn opId(form: Form) u8 {
-    return @intCast(@intFromEnum(form));
+    return @intCast(@backingInt(form));
 }
 
 /// The seam's inverse: emission helpers still take physical ids (F0c
@@ -93,7 +93,7 @@ inline fn opId(form: Form) u8 {
 /// form's value. Guarded because a reclaimed id has no tag (invariant 5).
 inline fn formOf(op_id: u8) Form {
     std.debug.assert(opcode.physical.stateOf(op_id) == .claimed);
-    return @enumFromInt(op_id);
+    return @fromBackingInt(@intCast(op_id));
 }
 
 /// Operand offsets derived from the declaration (contract 2). The values are
@@ -222,14 +222,14 @@ const OpSet = std.StaticBitSet(256);
 
 /// Opcodes that start a fusion pair.
 const fusion_a: OpSet = set: {
-    var set = OpSet.initEmpty();
+    var set = OpSet.empty;
     for (fusion_rows, 0..) |row, id| if (row != null) set.set(id);
     break :set set;
 };
 
 /// Opcodes that may complete one.
 const fusion_b: OpSet = set: {
-    var set = OpSet.initEmpty();
+    var set = OpSet.empty;
     for (fusion_rows) |row| if (row) |r| for (r.fusions) |f| set.set(f.b);
     break :set set;
 };
@@ -1326,7 +1326,7 @@ const Resolver = struct {
         // ladder here to fall out of step with `putShortCode`.
         if (layout == .short) {
             if (opcode.decode.selectSlotShortForm(formOf(op_id), idx)) |short_form| {
-                return opcode.decode.form_row[@intFromEnum(short_form)].size;
+                return opcode.decode.form_row[@backingInt(short_form)].size;
             }
         }
         return opcode.decode.form_row[op_id].size;
@@ -1389,7 +1389,7 @@ const Resolver = struct {
                 // The byte-payload variants carry the index; whether the
                 // selected form has a payload is the row's fact, not a
                 // second identity list.
-                if (opcode.decode.form_row[@intFromEnum(short_form)].size == 2) {
+                if (opcode.decode.form_row[@backingInt(short_form)].size == 2) {
                     try self.appendByte(@intCast(idx));
                 }
                 return;
@@ -3216,7 +3216,7 @@ test "compiler.resolve_labels: backward goto selects exact i8 and i16 encodings"
         var product = try harness.resolve();
         defer product.deinitUncommitted();
         try run(.short, &harness.function, null, &product);
-        var expected = [_]u8{op.undefined} ** 133;
+        var expected: [133]u8 = @splat(op.undefined);
         expected[130] = op.goto16;
         expected[131] = 0x7d;
         expected[132] = 0xff;
@@ -4011,7 +4011,7 @@ test "compiler.resolve_labels: shared with probes resolve operand-relative done 
     try std.testing.expectEqual(op.dyn_env_probe, product.code[16]);
     try run(.short, &harness.function, null, &product);
 
-    var expected = [_]u8{0} ** 26;
+    var expected: [26]u8 = @splat(0);
     expected[0] = op.get_loc0;
     expected[1] = op.dyn_env_probe;
     std.mem.writeInt(u32, expected[2..6], name.raw(), .little);

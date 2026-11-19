@@ -47,10 +47,10 @@ fn throwUriErrorMessage(ctx: *core.JSContext, global: ?*core.Object, message: []
 /// present and falls back to the primitive-only bodies (`call`/`escape`/
 /// `unescape`) on bare runtimes.
 pub const internal_entries = [_]core.host_function.InternalEntry{
-    uriEntry("encodeURI", @intFromEnum(core.uri.UriMethod.encode_uri)),
-    uriEntry("encodeURIComponent", @intFromEnum(core.uri.UriMethod.encode_uri_component)),
-    uriEntry("decodeURI", @intFromEnum(core.uri.UriMethod.decode_uri)),
-    uriEntry("decodeURIComponent", @intFromEnum(core.uri.UriMethod.decode_uri_component)),
+    uriEntry("encodeURI", @backingInt(core.uri.UriMethod.encode_uri)),
+    uriEntry("encodeURIComponent", @backingInt(core.uri.UriMethod.encode_uri_component)),
+    uriEntry("decodeURI", @backingInt(core.uri.UriMethod.decode_uri)),
+    uriEntry("decodeURIComponent", @backingInt(core.uri.UriMethod.decode_uri_component)),
     uriNamedEntry("escape", escape_id),
     uriNamedEntry("unescape", unescape_id),
 };

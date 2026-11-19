@@ -2088,12 +2088,12 @@ test "reciprocal two-by-one division is exactly the wide division" {
 test "toFloat64 rounds to nearest even and overflows to infinity" {
     const allocator = std.testing.allocator;
     // 2^1024 - 2^970: exactly halfway between MAX_VALUE and 2^1024, ties to even -> Infinity.
-    var half = [_]Limb{0} ** 16;
+    var half: [16]Limb = @splat(0);
     half[15] = 0xFFFFFFFFFFFFFC00;
     try std.testing.expect(std.math.isPositiveInf((BigInt{ .limbs = &half, .allocator = allocator }).toFloat64()));
     try std.testing.expect(std.math.isNegativeInf((BigInt{ .limbs = &half, .negative = true, .allocator = allocator }).toFloat64()));
     // One below the halfway point rounds down to MAX_VALUE.
-    var below = [_]Limb{0xFFFFFFFFFFFFFFFF} ** 16;
+    var below: [16]Limb = @splat(0xFFFFFFFFFFFFFFFF);
     below[15] = 0xFFFFFFFFFFFFFBFF;
     try std.testing.expectEqual(std.math.floatMax(f64), (BigInt{ .limbs = &below, .allocator = allocator }).toFloat64());
     // (2^53 + 1) * 2^100 + 1: above the halfway point, rounds up.

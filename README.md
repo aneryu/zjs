@@ -12,7 +12,7 @@ test262 profile. QuickJS is a comparison reference and performance yardstick.
 The implementation follows Zig's types, explicit lifetimes, and error handling.
 
 The canonical project is [aneryu/zjs](https://github.com/aneryu/zjs).
-It requires **Zig 0.16.0** and is MIT licensed, with retained
+It requires **Zig 0.17.1** and is MIT licensed, with retained
 [QuickJS attribution](LICENSE).
 
 ## Try the CLI

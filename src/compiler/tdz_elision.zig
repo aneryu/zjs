@@ -65,8 +65,9 @@ fn runChecked(product: *resolve_variables.ResolvedProduct) !void {
     const code = product.code[0..product.code_len];
     // Most functions are small: keep the pass's tables on the stack. Every
     // compiled function runs it, and code-load benchmarks are mostly that.
-    var scratch = std.heap.stackFallback(16 * 1024, product.memory);
-    const allocator = scratch.get();
+    var scratch_buffer: [16 * 1024]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buffer, product.memory);
+    const allocator = scratch.allocator();
 
     // Only functions with a loop: that is where a removed check repeats and
     // where the plain forms let `resolve_labels` fuse `i++` and friends.

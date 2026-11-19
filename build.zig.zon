@@ -2,7 +2,7 @@
     .name = .zjs,
     .version = "0.2.0-dev",
     .fingerprint = 0xf039973f87e5b3a8,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "AGENTS.md",

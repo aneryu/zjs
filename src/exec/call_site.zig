@@ -874,7 +874,7 @@ pub const HostInvocation = struct {
         // two more per unpublish on every embedder crossing.
         rt.execution.pushBacktrace(&self.backtrace_frame);
         _ = rt.execution.enterInvocation(&self.invocation);
-        if (comptime builtin.mode == .Debug or builtin.mode == .ReleaseSafe) self.published = true;
+        if (comptime builtin.mode == .debug or builtin.mode == .safe) self.published = true;
     }
 
     pub inline fn unpublish(self: *HostInvocation, rt: *core.JSRuntime) void {
@@ -885,6 +885,6 @@ pub const HostInvocation = struct {
         // The idle Machine is not traced; a result left here would dangle by
         // the next publish, which traces it again.
         self.machine.vm.return_value = core.JSValue.undefinedValue();
-        if (comptime builtin.mode == .Debug or builtin.mode == .ReleaseSafe) self.published = false;
+        if (comptime builtin.mode == .debug or builtin.mode == .safe) self.published = false;
     }
 };

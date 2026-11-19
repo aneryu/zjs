@@ -61,7 +61,7 @@ pub const Reporter = struct {
     reports_dir: ?[]const u8,
     mode: Mode = .normal,
     failure_log: std.ArrayList(u8) = .empty,
-    buckets: [@typeInfo(Bucket).@"enum".fields.len]usize = @splat(0),
+    buckets: [@typeInfo(Bucket).@"enum".field_names.len]usize = @splat(0),
     by_dir: std.ArrayList(DirEntry) = .empty,
     skipped_by_feature: std.ArrayList(SkippedFeatureEntry) = .empty,
 
@@ -116,7 +116,7 @@ pub const Reporter = struct {
             .failed => {
                 if (is_known) entry.known_failed += 1 else entry.failed += 1;
                 const bucket = classifyBucket(stderr_text);
-                self.buckets[@intFromEnum(bucket)] += 1;
+                self.buckets[@backingInt(bucket)] += 1;
                 try self.appendFailureLine(test_path, bucket, stderr_text);
             },
             .skipped => {},
@@ -237,14 +237,14 @@ fn firstTwoComponents(path: []const u8) []const u8 {
 fn renderBucketsJson(
     allocator: std.mem.Allocator,
     buffer: *std.ArrayList(u8),
-    counts: *const [@typeInfo(Reporter.Bucket).@"enum".fields.len]usize,
+    counts: *const [@typeInfo(Reporter.Bucket).@"enum".field_names.len]usize,
 ) !void {
     var total: usize = 0;
     for (counts) |c| total += c;
     try buffer.print(allocator, "{{\n  \"total_failed\": {d},\n  \"buckets\": {{\n", .{total});
-    inline for (@typeInfo(Reporter.Bucket).@"enum".fields, 0..) |field, i| {
-        const tag: Reporter.Bucket = @enumFromInt(field.value);
-        const sep = if (i == @typeInfo(Reporter.Bucket).@"enum".fields.len - 1) "" else ",";
+    inline for (@typeInfo(Reporter.Bucket).@"enum".field_values, 0..) |field_value, i| {
+        const tag: Reporter.Bucket = @fromBackingInt(@intCast(field_value));
+        const sep = if (i == @typeInfo(Reporter.Bucket).@"enum".field_names.len - 1) "" else ",";
         try buffer.print(allocator, "    \"{s}\": {d}{s}\n", .{ tag.name(), counts[i], sep });
     }
     try buffer.appendSlice(allocator, "  }\n}\n");

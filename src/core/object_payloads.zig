@@ -1245,7 +1245,7 @@ pub const BytecodeFunctionStorage = extern struct {
     pub inline fn captureSlice(self: *const BytecodeFunctionStorage) []*var_ref_mod.VarRef {
         const fb = self.function_bytecode orelse return &.{};
         const slots = self.captureSlots();
-        if (builtin.mode == .Debug or builtin.mode == .ReleaseSafe) {
+        if (builtin.mode == .debug or builtin.mode == .safe) {
             std.debug.assert(slots.len == fb.closureVarCount());
             for (slots) |slot| std.debug.assert(slot != null);
         }

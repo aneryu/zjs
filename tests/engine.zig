@@ -2,7 +2,7 @@
 //!
 //! Unit tests stay next to the implementation. This file only pulls
 //! multi-module system tests: public API, runtime/GC, and VM/eval.
-//! Zig 0.16 names these `tests.public_api.`, `tests.core.`, `tests.exec.`.
+//! Zig names these `tests.public_api.`, `tests.core.`, `tests.exec.`.
 pub const public_api = @import("public_api.zig");
 pub const core = @import("core.zig");
 pub const exec = @import("exec.zig");
@@ -23,6 +23,7 @@ test {
     _ = core.microtasks;
     _ = core.value_root_buffer;
     _ = core.regressions;
+    _ = @import("harness/repeat.zig");
     _ = exec;
     // A `pub const` import does not collect that file's tests. Reference
     // each area from this existing test so the suite does not grow one.

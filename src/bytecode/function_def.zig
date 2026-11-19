@@ -976,7 +976,7 @@ pub const FunctionDefImpl = struct {
     }
 
     fn closureSourceKey(closure_type: ClosureType, var_idx: u16) u32 {
-        return @as(u32, @intFromEnum(closure_type)) << 16 | var_idx;
+        return @as(u32, @backingInt(closure_type)) << 16 | var_idx;
     }
 
     /// The rows naming a dynamic environment object, in row order.

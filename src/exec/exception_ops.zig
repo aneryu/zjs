@@ -862,11 +862,11 @@ pub const StaticMethod = enum(u32) {
 pub const internal_entries = errorEntries: {
     const Entry = core.host_function.InternalEntry;
     break :errorEntries [_]Entry{
-        errorEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string), &errorCall),
-        errorEntry("get stack", 1, @intFromEnum(PrototypeMethod.stack_getter), &errorCall),
-        errorEntry("set stack", 1, @intFromEnum(PrototypeMethod.stack_setter), &errorCall),
-        errorEntry("captureStackTrace", 1, @intFromEnum(StaticMethod.capture_stack_trace), &errorCall),
-        errorEntry("isError", 1, @intFromEnum(StaticMethod.is_error), &errorCall),
+        errorEntry("toString", 0, @backingInt(PrototypeMethod.to_string), &errorCall),
+        errorEntry("get stack", 1, @backingInt(PrototypeMethod.stack_getter), &errorCall),
+        errorEntry("set stack", 1, @backingInt(PrototypeMethod.stack_setter), &errorCall),
+        errorEntry("captureStackTrace", 1, @backingInt(StaticMethod.capture_stack_trace), &errorCall),
+        errorEntry("isError", 1, @backingInt(StaticMethod.is_error), &errorCall),
     };
 };
 const errorEntry = builtin_dispatch.entryWithHandler;
@@ -889,16 +889,16 @@ fn errorCall(
 
     // Like V8 and QuickJS-ng, captureStackTrace ignores its receiver, so
     // subclasses (`AppError.captureStackTrace`) and unbound calls work.
-    if (id == @intFromEnum(StaticMethod.capture_stack_trace)) {
+    if (id == @backingInt(StaticMethod.capture_stack_trace)) {
         return errorCaptureStackTrace(ctx, output, realm.global, args);
     }
-    if (id == @intFromEnum(StaticMethod.is_error)) return errorIsError(args);
+    if (id == @backingInt(StaticMethod.is_error)) return errorIsError(args);
 
     const func_obj = host_call.func_obj;
     return switch (id) {
-        @intFromEnum(PrototypeMethod.to_string) => string_ops.errorToStringCall(ctx, output, realm.global, this_value, caller_function, caller_frame),
-        @intFromEnum(PrototypeMethod.stack_getter) => errorStackGetter(ctx, output, realm.global, this_value),
-        @intFromEnum(PrototypeMethod.stack_setter) => blk: {
+        @backingInt(PrototypeMethod.to_string) => string_ops.errorToStringCall(ctx, output, realm.global, this_value, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.stack_getter) => errorStackGetter(ctx, output, realm.global, this_value),
+        @backingInt(PrototypeMethod.stack_setter) => blk: {
             const setter_func = func_obj orelse return error.TypeError;
             break :blk errorStackSetter(ctx, output, realm.global, this_value, setter_func, args, caller_function, caller_frame);
         },
@@ -1250,7 +1250,7 @@ fn errorStackSetter(
 fn isErrorStackSetterValue(value: core.JSValue) bool {
     const object = object_ops.objectFromValue(value) orelse return false;
     const native_ref = core.function.decodeNativeBuiltinId(object.nativeFunctionId()) orelse return false;
-    return native_ref.domain == .error_object and native_ref.id == @intFromEnum(method_ids.error_object.PrototypeMethod.stack_setter);
+    return native_ref.domain == .error_object and native_ref.id == @backingInt(method_ids.error_object.PrototypeMethod.stack_setter);
 }
 
 fn errorIsError(args: []const core.JSValue) core.JSValue {

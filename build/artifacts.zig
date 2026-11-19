@@ -69,10 +69,10 @@ fn addInstallStep(b: *std.Build, name: []const u8, desc: []const u8, install: *s
     step.dependOn(&install.step);
 }
 
-fn omitFramePointer(optimize: std.builtin.OptimizeMode) bool {
+fn omitFramePointer(optimize: std.builtin.Optimize) bool {
     return switch (optimize) {
-        .ReleaseFast, .ReleaseSmall => true,
-        .Debug, .ReleaseSafe => false,
+        .fast, .small => true,
+        .debug, .safe => false,
     };
 }
 

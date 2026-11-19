@@ -33,7 +33,7 @@ const HostError = exception_ops.HostError;
 // keeps construction routed through the String native-record owner.
 const string_construct_ref = core.function.NativeBuiltinRef{
     .domain = .string,
-    .id = @intFromEnum(core.host_function.builtin_method_ids.string.ConstructorMethod.call),
+    .id = @backingInt(core.host_function.builtin_method_ids.string.ConstructorMethod.call),
 };
 
 fn hostResult(result: anytype) HostError!switch (@typeInfo(@TypeOf(result))) {
@@ -162,16 +162,16 @@ pub fn callEngineHelperRecord(
     id: u32,
 ) HostError!core.JSValue {
     return switch (id) {
-        @intFromEnum(core.function.EngineHelperMethod.species_getter) => this_value,
-        @intFromEnum(core.function.EngineHelperMethod.callsite_get_function),
-        @intFromEnum(core.function.EngineHelperMethod.callsite_get_function_name),
-        @intFromEnum(core.function.EngineHelperMethod.callsite_get_file_name),
-        @intFromEnum(core.function.EngineHelperMethod.callsite_get_line_number),
-        @intFromEnum(core.function.EngineHelperMethod.callsite_get_column_number),
-        @intFromEnum(core.function.EngineHelperMethod.callsite_is_native),
+        @backingInt(core.function.EngineHelperMethod.species_getter) => this_value,
+        @backingInt(core.function.EngineHelperMethod.callsite_get_function),
+        @backingInt(core.function.EngineHelperMethod.callsite_get_function_name),
+        @backingInt(core.function.EngineHelperMethod.callsite_get_file_name),
+        @backingInt(core.function.EngineHelperMethod.callsite_get_line_number),
+        @backingInt(core.function.EngineHelperMethod.callsite_get_column_number),
+        @backingInt(core.function.EngineHelperMethod.callsite_is_native),
         => {
             const receiver = thisObject(this_value) orelse return callSiteReceiverError(ctx, global);
-            return exception_ops.callSiteMethodById(receiver, @enumFromInt(id)) orelse callSiteReceiverError(ctx, global);
+            return exception_ops.callSiteMethodById(receiver, @fromBackingInt(@intCast(id))) orelse callSiteReceiverError(ctx, global);
         },
         else => error.TypeError,
     };
@@ -420,11 +420,11 @@ test "callValueOrBytecodeRoot roots inline args before bound argument merge" {
 
     const target = try core.function.nativeFunction(ctx, "get [Symbol.species]", 0);
     const target_object = thisObject(target) orelse return error.TypeError;
-    target_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.engine_helper, @intFromEnum(core.function.EngineHelperMethod.species_getter)));
+    target_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.engine_helper, @backingInt(core.function.EngineHelperMethod.species_getter)));
 
     // More bound arguments than the merge stages inline, so the combined
     // list is a native allocation and the probe below fires inside it.
-    const bound_args = [_]core.JSValue{core.JSValue.int32(0)} ** 8;
+    const bound_args: [8]core.JSValue = @splat(core.JSValue.int32(0));
     const bound_value = try createBoundFunction(
         ctx,
         null,

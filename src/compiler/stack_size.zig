@@ -234,8 +234,9 @@ pub fn compute(bytecode: []const u8, options: Options) Error!u16 {
     _ = std.math.mul(usize, scratch_bytes_per_position, bytecode.len) catch
         return error.OutOfMemory;
 
-    var stack_fallback = std.heap.stackFallback(stack_scratch_bytes, options.scratch_allocator);
-    const scratch_allocator = stack_fallback.get();
+    var stack_fallback_buffer: [stack_scratch_bytes]u8 = undefined;
+    var stack_fallback: std.heap.BufferFirstAllocator = .init(&stack_fallback_buffer, options.scratch_allocator);
+    const scratch_allocator = stack_fallback.allocator();
     var scratch = try std.MultiArrayList(ScratchRow).initCapacity(scratch_allocator, bytecode.len);
     defer scratch.deinit(scratch_allocator);
     scratch.len = bytecode.len;
@@ -427,7 +428,7 @@ test "stack_size: empty bytecode is reachable falloff" {
 
 test "stack_size: fused final artifact proof accepts owners and var refs" {
     const owned_atom: u32 = 700;
-    var bc = [_]u8{0} ** 10;
+    var bc: [10]u8 = @splat(0);
     bc[0] = opcode.op.push_atom_value;
     std.mem.writeInt(u32, bc[1..5], owned_atom, .little);
     bc[5] = opcode.op.drop;
@@ -446,7 +447,7 @@ test "stack_size: fused final artifact proof accepts owners and var refs" {
 test "stack_size: fused final artifact proof validates unreachable tail" {
     const encoded_atom: u32 = 701;
     const wrong_owner: u32 = 702;
-    var bc = [_]u8{0} ** 6;
+    var bc: [6]u8 = @splat(0);
     bc[0] = opcode.op.return_undef;
     bc[1] = opcode.op.push_atom_value;
     std.mem.writeInt(u32, bc[2..6], encoded_atom, .little);
@@ -494,7 +495,7 @@ test "stack_size: fused final artifact proof preserves stack diagnostic priority
 
     const encoded_atom: u32 = 703;
     const wrong_owner: u32 = 704;
-    var earlier_artifact_mismatch = [_]u8{0} ** 8;
+    var earlier_artifact_mismatch: [8]u8 = @splat(0);
     earlier_artifact_mismatch[0] = opcode.op.push_atom_value;
     std.mem.writeInt(u32, earlier_artifact_mismatch[1..5], encoded_atom, .little);
     earlier_artifact_mismatch[5] = opcode.op.drop;
@@ -509,7 +510,7 @@ test "stack_size: simple push + return_undef gives stack=1" {
     const op = opcode.op;
 
     // push_i32 <42> ; return_undef
-    var bc = [_]u8{0} ** 6;
+    var bc: [6]u8 = @splat(0);
     bc[0] = op.push_i32;
     std.mem.writeInt(i32, bc[1..5], 42, .little);
     bc[5] = op.return_undef;
@@ -522,7 +523,7 @@ test "stack_size: push push add return gives stack=2" {
     const op = opcode.op;
 
     // push_i32 1 ; push_i32 2 ; add ; return_undef
-    var bc = [_]u8{0} ** 12;
+    var bc: [12]u8 = @splat(0);
     bc[0] = op.push_i32;
     std.mem.writeInt(i32, bc[1..5], 1, .little);
     bc[5] = op.push_i32;
@@ -550,7 +551,7 @@ test "stack_size: relative goto explored" {
     // Layout (pc): 0: push_i32, 5: goto, 10: drop, 11: return_undef.
     // Goto operand at pc+1 = 6, target = pos + 1 + diff. We want to
     // reach pc=11, so diff = 11 - (5 + 1) = 5.
-    var bc = [_]u8{0} ** 12;
+    var bc: [12]u8 = @splat(0);
     bc[0] = op.push_i32;
     std.mem.writeInt(i32, bc[1..5], 7, .little);
     bc[5] = op.goto;
@@ -570,7 +571,7 @@ test "stack_size: catch handler edge contributes to max stack" {
     // The normal fallthrough only reaches stack depth 1 from the catch marker.
     // The exception edge reaches the handler with the thrown value on the
     // stack, then push_i32 raises the required max stack to 2.
-    var bc = [_]u8{0} ** 12;
+    var bc: [12]u8 = @splat(0);
     bc[0] = op.@"catch";
     std.mem.writeInt(i32, bc[1..5], 5, .little);
     bc[5] = op.return_undef;
@@ -586,7 +587,7 @@ test "stack_size: indexed method call QuickJS shape is strict-computable" {
     const op = opcode.op;
 
     // get_var obj ; get_var key ; get_array_el2 ; get_var arg ; call_method 1 idx ; drop ; return_undef
-    var bc = [_]u8{0} ** 15;
+    var bc: [15]u8 = @splat(0);
     bc[0] = op.get_var;
     std.mem.writeInt(u16, bc[1..3], 0, .little);
     bc[3] = op.get_var;
@@ -608,7 +609,7 @@ test "stack_size: indexed compound assignment QuickJS shape is strict-computable
 
     // get_var obj ; get_var key ; get_array_el3 ;
     // get_var rhs ; add ; insert3 ; put_array_el ; undefined ; return
-    var bc = [_]u8{0} ** 15;
+    var bc: [15]u8 = @splat(0);
     bc[0] = op.get_var;
     std.mem.writeInt(u16, bc[1..3], 0, .little);
     bc[3] = op.get_var;
@@ -630,7 +631,7 @@ test "stack_size: regexp literal QuickJS shape is strict-computable" {
     const op = opcode.op;
 
     // push_atom_value "a" ; push_const compiled_bytecode ; regexp ; return_undef
-    var bc = [_]u8{0} ** 12;
+    var bc: [12]u8 = @splat(0);
     bc[0] = op.push_atom_value;
     bc[5] = op.push_const;
     bc[10] = op.regexp;
@@ -644,7 +645,7 @@ test "stack_size: bare new expression QuickJS shape is strict-computable" {
     const op = opcode.op;
 
     // get_var X ; dup ; call_constructor 0 ; drop ; return_undef
-    var bc = [_]u8{0} ** 9;
+    var bc: [9]u8 = @splat(0);
     bc[0] = op.get_var;
     std.mem.writeInt(u16, bc[1..3], 0, .little);
     bc[3] = op.dup;
@@ -662,7 +663,7 @@ test "stack_size: super method call shape is strict-computable" {
 
     // push_this ; special_object home ; get_super ; push_atom_value x ;
     // get_array_el ; tail_call_method 0 idx
-    var bc = [_]u8{0} ** 16;
+    var bc: [16]u8 = @splat(0);
     bc[0] = op.push_this;
     bc[1] = op.special_object;
     bc[2] = 4;
@@ -682,7 +683,7 @@ test "stack_size: super property value shape is strict-computable" {
 
     // push_this ; special_object home ; get_super ; push_atom_value x ;
     // get_super_value ; return
-    var bc = [_]u8{0} ** 12;
+    var bc: [12]u8 = @splat(0);
     bc[0] = op.push_this;
     bc[1] = op.special_object;
     bc[2] = 4;
@@ -701,7 +702,7 @@ test "stack_size: base class declaration QuickJS shape is strict-computable" {
     // set_loc_uninitialized C ; undefined ; set_loc_uninitialized <class_fields_init> ;
     // push_const ctor ; define_class ; undefined ; put_loc fields ; drop ;
     // set_loc C ; close_loc fields ; put_var_ref C ; return_undef
-    var bc = [_]u8{0} ** 35;
+    var bc: [35]u8 = @splat(0);
     bc[0] = op.set_loc_uninitialized;
     std.mem.writeInt(u16, bc[1..3], 0, .little);
     bc[3] = op.undefined;
@@ -732,7 +733,7 @@ test "stack_size: default derived constructor QuickJS shape is strict-computable
     // get_var_ref_check <class_fields_init> ; dup ; if_false8 9 ;
     // get_loc_check this ; swap ; call_method 0 idx ; drop ;
     // get_loc_checkthis this ; return
-    var bc = [_]u8{0} ** 25;
+    var bc: [25]u8 = @splat(0);
     bc[0] = op.set_loc_uninitialized;
     std.mem.writeInt(u16, bc[1..3], 0, .little);
     bc[3] = op.init_ctor;
@@ -763,7 +764,7 @@ test "stack_size: for-of iterator close catch position is strict-computable" {
     // array_from 0 ; for_of_start ; goto next ; body: put_loc0 ; goto next ;
     // exit: drop ; iterator_close ; return_undef ;
     // next: for_of_next 0 ; if_false body ; drop ; iterator_close ; return_undef
-    var bc = [_]u8{0} ** 19;
+    var bc: [19]u8 = @splat(0);
     bc[0] = op.array_from;
     std.mem.writeInt(u16, bc[1..3], 0, .little);
     bc[3] = op.for_of_start;

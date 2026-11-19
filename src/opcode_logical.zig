@@ -394,7 +394,7 @@ pub const Plane = union(enum) {
 };
 
 pub fn planeOf(form: LogicalOpcode) Plane {
-    const raw = @intFromEnum(form);
+    const raw = @backingInt(form);
     if (raw < sub_base) return .main;
     return .{ .sub = .{ .carrier = .ext0, .slot = @intCast(raw - sub_base) } };
 }
@@ -1292,10 +1292,10 @@ pub fn subForm(tag: u8) ?LogicalOpcode {
     // runtime tag, and a linear scan per lookup would put a loop on a
     // scanner path.
     const table = comptime blk: {
-        var t = [_]?LogicalOpcode{null} ** 256;
-        for (@typeInfo(LogicalOpcode).@"enum".fields) |f| {
-            if (f.value < sub_base) continue;
-            t[f.value - sub_base] = @enumFromInt(f.value);
+        var t: [256]?LogicalOpcode = @splat(null);
+        for (@typeInfo(LogicalOpcode).@"enum".field_values) |f_value| {
+            if (f_value < sub_base) continue;
+            t[f_value - sub_base] = @fromBackingInt(@intCast(f_value));
         }
         for (final_carrier_residents) |r| {
             // A resident that has reached the 400+ plane (window closed) is
@@ -1656,12 +1656,12 @@ pub const form_decls: []const FormDecl = &.{
 comptime {
     const max_id: usize = max_id: {
         var m: usize = 0;
-        for (@typeInfo(LogicalOpcode).@"enum".fields) |f| m = @max(m, f.value);
+        for (@typeInfo(LogicalOpcode).@"enum".field_values) |f_value| m = @max(m, f_value);
         break :max_id m;
     };
-    var seen = [_]bool{false} ** (max_id + 1);
+    var seen: [max_id + 1]bool = @splat(false);
     for (form_decls) |decl| {
-        const id = @intFromEnum(decl.form);
+        const id = @backingInt(decl.form);
         if (seen[id]) @compileError("duplicate form_decls row: " ++ @tagName(decl.form));
         seen[id] = true;
     }

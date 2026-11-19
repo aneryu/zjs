@@ -468,7 +468,7 @@ comptime {
 }
 
 pub const Object = extern struct {
-    pub const gc_kind_tag: u8 = @intFromEnum(gc.GcKind.object);
+    pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.object);
     /// Property entries an object may keep in its own cell, after the head:
     /// two (a 64-byte cell in release builds, the form `{}` literals with one
     /// or two keys and small constructors take) or four (96 bytes, for three
@@ -512,7 +512,7 @@ pub const Object = extern struct {
         // arm classes must NOT fall into the 48-byte class (whose 64-byte-grid
         // phase costs 1.5 lines/object -- a net regression for 33% of the
         // traced population).
-        if (builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSmall) {
+        if (builtin.mode == .fast or builtin.mode == .small) {
             std.debug.assert(inline_narrow_bytes == 32);
             std.debug.assert(objectBodyBytes(class.ids.object, inline_capacity_narrow) == 56);
             std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.object, inline_capacity_narrow) == 64);
@@ -789,10 +789,10 @@ pub const Object = extern struct {
     comptime {
         std.debug.assert(trace_shape_summary_storage_mask | gc.trace_remembered_mask == std.math.maxInt(u8));
         std.debug.assert(trace_shape_summary_storage_mask & gc.trace_remembered_mask == 0);
-        std.debug.assert(@intFromEnum(property.Kind.data) == 0);
-        std.debug.assert(@intFromEnum(property.Kind.accessor) == 1);
-        std.debug.assert(@intFromEnum(property.Kind.var_ref) == 2);
-        std.debug.assert(@intFromEnum(property.Kind.auto_init) == 3);
+        std.debug.assert(@backingInt(property.Kind.data) == 0);
+        std.debug.assert(@backingInt(property.Kind.accessor) == 1);
+        std.debug.assert(@backingInt(property.Kind.var_ref) == 2);
+        std.debug.assert(@backingInt(property.Kind.auto_init) == 3);
         std.debug.assert(trace_shape_slot_deleted_state == 4);
         const max_exact_summary =
             ((trace_shape_slot_state_radix * trace_shape_slot_state_radix - 1) << trace_shape_summary_payload_shift) |
@@ -835,7 +835,7 @@ pub const Object = extern struct {
         return if (flags.deleted)
             trace_shape_slot_deleted_state
         else
-            @intFromEnum(flags.kind);
+            @backingInt(flags.kind);
     }
 
     fn shapeSummaryFor(shape_ref: *const shape.Shape) u8 {
@@ -1259,7 +1259,7 @@ pub const Object = extern struct {
 
     inline fn createArrayFromInitialShapeWithTail(rt: *JSRuntime, initial_shape: *shape.Shape, comptime inline_elements: usize) !*Object {
         std.debug.assert(initial_shape.prop_count == 0);
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             // The hardcoded layout facts below must stay in lockstep with the
             // registered array class definition the generic path consults.
             const definition = rt.classes.standardPlan(class.ids.array);
@@ -1337,7 +1337,7 @@ pub const Object = extern struct {
     fn createArrayWithThreeDataSlots(rt: *JSRuntime, shape_ref: *shape.Shape, first: JSValue) !*Object {
         std.debug.assert(shape_ref.prop_count == 3);
         std.debug.assert(!first.isHeapReference());
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class.ids.array);
             std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .none);
@@ -1405,7 +1405,7 @@ pub const Object = extern struct {
     /// templates. Non-plain classes and capacity/template forms keep the
     /// general constructor.
     pub fn createPlainObject(rt: *JSRuntime, prototype: ?*Object) !*Object {
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             // The hardcoded layout facts below must stay in lockstep with the
             // registered object class definition the generic path consults.
             const definition = rt.classes.standardPlan(class.ids.object);
@@ -1475,7 +1475,7 @@ pub const Object = extern struct {
     ) !*Object {
         std.debug.assert(class.isBytecodeFunctionClass(class_id));
         std.debug.assert(entries.len == shape_ref.prop_count and entries.len != 0);
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class_id);
             std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .function);
@@ -1531,7 +1531,7 @@ pub const Object = extern struct {
     ) !*Object {
         const class_id = class.ids.c_function_data;
         std.debug.assert(entries.len == shape_ref.prop_count and entries.len != 0);
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class_id);
             std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .function);
@@ -1588,7 +1588,7 @@ pub const Object = extern struct {
     /// construction with the promise state inline in the object cell
     /// (`objectTailBytes`), initialized pending.
     pub fn createPromiseShell(rt: *JSRuntime, prototype: ?*Object) !*Object {
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class.ids.promise);
             std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .promise);
@@ -1639,7 +1639,7 @@ pub const Object = extern struct {
     /// cell, minted immediately before the object cell. The caller fills the
     /// payload (target, index, kind).
     pub fn createIteratorShell(rt: *JSRuntime, comptime class_id: class.ClassId, prototype: ?*Object) !*Object {
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class_id);
             std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .iterator);
@@ -1698,7 +1698,7 @@ pub const Object = extern struct {
     /// class (`objectBodyBytes(ids.object, 0)`).
     pub fn createPlainObjectInline(rt: *JSRuntime, prototype: ?*Object, comptime capacity: usize) !*Object {
         comptime std.debug.assert(capacity == inline_capacity_narrow or capacity == inline_capacity_wide);
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class.ids.object);
             std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .ordinary);
@@ -1865,7 +1865,7 @@ pub const Object = extern struct {
     ) !*Object {
         std.debug.assert(class_id == class.ids.arguments or class_id == class.ids.mapped_arguments);
         std.debug.assert(entries.len == initial_shape.prop_count);
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             // The hardcoded layout facts below must stay in lockstep with the
             // registered arguments class definitions the generic path
             // (createInternal) consults: `.ordinary` declared payload attaches
@@ -3104,7 +3104,7 @@ pub const Object = extern struct {
     /// old, already-marked realm and never reaches the young value.
     pub fn setCachedRealmValue(self: *Object, rt: *JSRuntime, slot: RealmValueSlot, next_value: ?JSValue) !void {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return error.InvalidBuiltinRegistry;
-        const cached = &ctx.cached_values[@intFromEnum(slot)];
+        const cached = &ctx.cached_values[@backingInt(slot)];
         cached.* = next_value;
         if (next_value) |stored| {
             if (ctx.header.metaConst().alloc_info.heap_accounted) rt.gc.generationalBarrier(&ctx.header, stored.cycleMarkHeader());
@@ -3131,7 +3131,7 @@ pub const Object = extern struct {
 
     pub fn cachedRealmValue(self: *const Object, rt: *const JSRuntime, slot: RealmValueSlot) ?JSValue {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return null;
-        return ctx.cached_values[@intFromEnum(slot)];
+        return ctx.cached_values[@backingInt(slot)];
     }
 
     pub fn cachedThrowTypeErrorIntrinsic(self: *const Object, rt: *const JSRuntime) ?JSValue {
@@ -3205,7 +3205,7 @@ pub const Object = extern struct {
     /// bit".
     pub fn destroyFromHeader(rt: *JSRuntime, header: *gc.Header) align(16) void {
         const self = fromHeader(header);
-        if (comptime builtin.mode == .Debug) auditNeedsFinalizerBit(rt, self);
+        if (comptime builtin.mode == .debug) auditNeedsFinalizerBit(rt, self);
         // TGC S4-d spec 2.4 deletion probe. The batch's whole claim is that an
         // ordinary object's death costs a bitmap bit, so the claim gets a
         // counter rather than an argument: `plain_object_destructor_calls`
@@ -5392,7 +5392,7 @@ pub const Object = extern struct {
     }
 
     pub fn generatorSuspendKind(self: *const Object) GeneratorSuspendKind {
-        return @enumFromInt((self.payloadOf(.generator) orelse return .none).suspend_kind);
+        return @fromBackingInt(@intCast((self.payloadOf(.generator) orelse return .none).suspend_kind));
     }
 
     pub fn asyncGeneratorStateSlot(self: *Object) *generator_state.AsyncGeneratorState {
@@ -5556,13 +5556,13 @@ pub const Object = extern struct {
     /// share one RealmContext lookup, mirroring a direct JSContext field read.
     pub inline fn installedRealmRegExpLegacyStatics(self: *Object, rt: *JSRuntime) ?*RegExpLegacyStatics {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return null;
-        if (ctx.cached_values[@intFromEnum(RealmValueSlot.regexp_constructor)] == null) return null;
+        if (ctx.cached_values[@backingInt(RealmValueSlot.regexp_constructor)] == null) return null;
         return ctx.regexp_legacy_statics;
     }
 
     pub fn ensureInstalledRealmRegExpLegacyStatics(self: *Object, rt: *JSRuntime) !?*RegExpLegacyStatics {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return null;
-        if (ctx.cached_values[@intFromEnum(RealmValueSlot.regexp_constructor)] == null) return null;
+        if (ctx.cached_values[@backingInt(RealmValueSlot.regexp_constructor)] == null) return null;
         if (ctx.regexp_legacy_statics) |legacy| return legacy;
         const legacy = try rt.createNative(RegExpLegacyStatics);
         legacy.* = .{};
@@ -6516,7 +6516,7 @@ pub const Object = extern struct {
     }
 
     fn PayloadPtr(comptime Self: type, comptime kind: class.PayloadKind) type {
-        return if (@typeInfo(Self).pointer.is_const) *const PayloadStorage(kind) else *PayloadStorage(kind);
+        return if (@typeInfo(Self).pointer.attrs.@"const") *const PayloadStorage(kind) else *PayloadStorage(kind);
     }
 
     /// This object's payload as `kind`, or null when it carries another kind
@@ -6751,7 +6751,7 @@ pub const Object = extern struct {
     inline fn prefetchTraceTarget(entry: *const property.Entry) void {
         // Raw bits: the slot may hold an accessor pair, whose words a
         // prefetch reads harmlessly; only a heap-reference pattern is used.
-        gc_visit.prefetchTarget(@bitCast(@as(*const [@sizeOf(JSValue)]u8, @ptrCast(&entry.slot)).*));
+        gc_visit.prefetchTarget(@as(*align(1) const JSValue, @ptrCast(&entry.slot)).*);
     }
 
     inline fn tracePropertyEntriesFallible(
@@ -10479,7 +10479,7 @@ inline fn registerObjectWithBytes(rt: *JSRuntime, object: *Object, bytes: usize)
 /// payload-owned storage.
 fn unregisterObjectWithBytes(rt: *JSRuntime, object: *Object, bytes: usize) void {
     if (comptime std.debug.runtime_safety) std.debug.assert(rt.isOwnerThread());
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         // Catch any future payload finalizer that re-registers mid-teardown.
         if (object.weakReferenceHolderLink()) |link| std.debug.assert(!link.registered);
         std.debug.assert(!object.flags.is_borrowed_reference_holder);

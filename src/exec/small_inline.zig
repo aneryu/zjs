@@ -420,7 +420,7 @@ fn isForwardForbiddenOp(opc: u8) bool {
     // replaces was the second of the two hand-maintained identity tables
     // that 5.2 clause 3 is about.
     if (bytecode.opcode.physical.stateOf(opc) != .claimed) return true;
-    const form: bytecode.opcode.logical.LogicalOpcode = @enumFromInt(opc);
+    const form: bytecode.opcode.logical.LogicalOpcode = @fromBackingInt(@intCast(opc));
     return bytecode.opcode.logical.traitsOf(form).forward_policy == .forbidden;
 }
 
@@ -624,13 +624,13 @@ fn emitLocOp(out: *Rewrite, get: bool, slot: u16) bool {
     const decode = bytecode.opcode.decode;
     const wide: bytecode.opcode.logical.LogicalOpcode = if (get) .get_loc else .put_loc;
     if (decode.selectSlotShortForm(wide, slot)) |short_form| {
-        const opc: u8 = @intCast(@intFromEnum(short_form));
+        const opc: u8 = @intCast(@backingInt(short_form));
         if (!emitByte(out, opc)) return false;
-        if (decode.form_row[@intFromEnum(short_form)].size == 2)
+        if (decode.form_row[@backingInt(short_form)].size == 2)
             return emitByte(out, @intCast(slot));
         return true;
     }
-    if (!emitByte(out, @intCast(@intFromEnum(wide)))) return false;
+    if (!emitByte(out, @intCast(@backingInt(wide)))) return false;
     var buf: [2]u8 = undefined;
     std.mem.writeInt(u16, &buf, slot, .little);
     return emitSlice(out, &buf);
@@ -1403,7 +1403,7 @@ fn realmFunctionApply(global: *Object) ?*Object {
 fn isFunctionApplyBuiltin(obj: *const Object) bool {
     if (obj.class_id != core.class.ids.c_function) return false;
     const ref = core.function.decodeNativeBuiltinId(obj.nativeFunctionId()) orelse return false;
-    return ref.domain == .function and ref.id == @intFromEnum(function_ops.PrototypeMethod.apply);
+    return ref.domain == .function and ref.id == @backingInt(function_ops.PrototypeMethod.apply);
 }
 
 fn lookupProtoChainDataFunction(start: *Object, atom_id: core.Atom) ?*Object {

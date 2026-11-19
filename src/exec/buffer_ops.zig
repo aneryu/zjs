@@ -49,11 +49,11 @@ const uint8_array_prototype_names = std.StaticStringMap(Uint8ArrayPrototypeMetho
 });
 
 pub fn uint8ArrayStaticMethodId(name: []const u8) ?u32 {
-    return @intFromEnum(uint8_array_static_names.get(name) orelse return null);
+    return @backingInt(uint8_array_static_names.get(name) orelse return null);
 }
 
 pub fn uint8ArrayPrototypeMethodId(name: []const u8) ?u32 {
-    return @intFromEnum(uint8_array_prototype_names.get(name) orelse return null);
+    return @backingInt(uint8_array_prototype_names.get(name) orelse return null);
 }
 
 const buffer_id_lookup = core.host_function.builtin_method_id_lookup.buffer;
@@ -64,21 +64,21 @@ pub const dataViewGetKindFromRecordId = buffer_id_lookup.dataViewGetKindFromReco
 pub const arrayBufferAccessorNameFromRecordId = buffer_id_lookup.arrayBufferAccessorNameFromRecordId;
 
 pub fn staticMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "isView")) return @intFromEnum(StaticMethod.is_view);
+    if (std.mem.eql(u8, name, "isView")) return @backingInt(StaticMethod.is_view);
     return null;
 }
 
 pub fn arrayBufferPrototypeMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "slice")) return @intFromEnum(ArrayBufferPrototypeMethod.slice);
-    if (std.mem.eql(u8, name, "resize")) return @intFromEnum(ArrayBufferPrototypeMethod.resize);
-    if (std.mem.eql(u8, name, "transfer")) return @intFromEnum(ArrayBufferPrototypeMethod.transfer);
-    if (std.mem.eql(u8, name, "transferToFixedLength")) return @intFromEnum(ArrayBufferPrototypeMethod.transfer_to_fixed_length);
+    if (std.mem.eql(u8, name, "slice")) return @backingInt(ArrayBufferPrototypeMethod.slice);
+    if (std.mem.eql(u8, name, "resize")) return @backingInt(ArrayBufferPrototypeMethod.resize);
+    if (std.mem.eql(u8, name, "transfer")) return @backingInt(ArrayBufferPrototypeMethod.transfer);
+    if (std.mem.eql(u8, name, "transferToFixedLength")) return @backingInt(ArrayBufferPrototypeMethod.transfer_to_fixed_length);
     return null;
 }
 
 pub fn sharedArrayBufferPrototypeMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "slice")) return @intFromEnum(SharedArrayBufferPrototypeMethod.slice);
-    if (std.mem.eql(u8, name, "grow")) return @intFromEnum(SharedArrayBufferPrototypeMethod.grow);
+    if (std.mem.eql(u8, name, "slice")) return @backingInt(SharedArrayBufferPrototypeMethod.slice);
+    if (std.mem.eql(u8, name, "grow")) return @backingInt(SharedArrayBufferPrototypeMethod.grow);
     return null;
 }
 
@@ -107,66 +107,66 @@ pub fn dataViewPrototypeMethodId(name: []const u8) ?u32 {
 pub const internal_entries = bufferEntries: {
     const Entry = core.host_function.InternalEntry;
     break :bufferEntries [_]Entry{
-        bufferDirectEntry("isView", 1, @intFromEnum(StaticMethod.is_view)),
+        bufferDirectEntry("isView", 1, @backingInt(StaticMethod.is_view)),
         // ArrayBuffer.prototype methods.
-        bufferDirectEntry("slice", 2, @intFromEnum(ArrayBufferPrototypeMethod.slice)),
-        bufferDirectEntry("resize", 1, @intFromEnum(ArrayBufferPrototypeMethod.resize)),
-        bufferDirectEntry("transfer", 0, @intFromEnum(ArrayBufferPrototypeMethod.transfer)),
-        bufferDirectEntry("transferToFixedLength", 0, @intFromEnum(ArrayBufferPrototypeMethod.transfer_to_fixed_length)),
+        bufferDirectEntry("slice", 2, @backingInt(ArrayBufferPrototypeMethod.slice)),
+        bufferDirectEntry("resize", 1, @backingInt(ArrayBufferPrototypeMethod.resize)),
+        bufferDirectEntry("transfer", 0, @backingInt(ArrayBufferPrototypeMethod.transfer)),
+        bufferDirectEntry("transferToFixedLength", 0, @backingInt(ArrayBufferPrototypeMethod.transfer_to_fixed_length)),
         // SharedArrayBuffer.prototype methods.
-        bufferDirectEntry("slice", 2, @intFromEnum(SharedArrayBufferPrototypeMethod.slice)),
-        bufferDirectEntry("grow", 1, @intFromEnum(SharedArrayBufferPrototypeMethod.grow)),
+        bufferDirectEntry("slice", 2, @backingInt(SharedArrayBufferPrototypeMethod.slice)),
+        bufferDirectEntry("grow", 1, @backingInt(SharedArrayBufferPrototypeMethod.grow)),
         // DataView.prototype get methods.
-        bufferDirectEntry("getInt8", 1, @intFromEnum(DataViewGetMethod.int8)),
-        bufferDirectEntry("getUint8", 1, @intFromEnum(DataViewGetMethod.uint8)),
-        bufferDirectEntry("getInt16", 1, @intFromEnum(DataViewGetMethod.int16)),
-        bufferDirectEntry("getUint16", 1, @intFromEnum(DataViewGetMethod.uint16)),
-        bufferDirectEntry("getInt32", 1, @intFromEnum(DataViewGetMethod.int32)),
-        bufferDirectEntry("getUint32", 1, @intFromEnum(DataViewGetMethod.uint32)),
-        bufferDirectEntry("getFloat16", 1, @intFromEnum(DataViewGetMethod.float16)),
-        bufferDirectEntry("getFloat32", 1, @intFromEnum(DataViewGetMethod.float32)),
-        bufferDirectEntry("getFloat64", 1, @intFromEnum(DataViewGetMethod.float64)),
-        bufferDirectEntry("getBigInt64", 1, @intFromEnum(DataViewGetMethod.big_int64)),
-        bufferDirectEntry("getBigUint64", 1, @intFromEnum(DataViewGetMethod.big_uint64)),
+        bufferDirectEntry("getInt8", 1, @backingInt(DataViewGetMethod.int8)),
+        bufferDirectEntry("getUint8", 1, @backingInt(DataViewGetMethod.uint8)),
+        bufferDirectEntry("getInt16", 1, @backingInt(DataViewGetMethod.int16)),
+        bufferDirectEntry("getUint16", 1, @backingInt(DataViewGetMethod.uint16)),
+        bufferDirectEntry("getInt32", 1, @backingInt(DataViewGetMethod.int32)),
+        bufferDirectEntry("getUint32", 1, @backingInt(DataViewGetMethod.uint32)),
+        bufferDirectEntry("getFloat16", 1, @backingInt(DataViewGetMethod.float16)),
+        bufferDirectEntry("getFloat32", 1, @backingInt(DataViewGetMethod.float32)),
+        bufferDirectEntry("getFloat64", 1, @backingInt(DataViewGetMethod.float64)),
+        bufferDirectEntry("getBigInt64", 1, @backingInt(DataViewGetMethod.big_int64)),
+        bufferDirectEntry("getBigUint64", 1, @backingInt(DataViewGetMethod.big_uint64)),
         // DataView.prototype set methods.
-        bufferDirectEntry("setInt8", 2, @intFromEnum(DataViewSetMethod.int8)),
-        bufferDirectEntry("setUint8", 2, @intFromEnum(DataViewSetMethod.uint8)),
-        bufferDirectEntry("setInt16", 2, @intFromEnum(DataViewSetMethod.int16)),
-        bufferDirectEntry("setUint16", 2, @intFromEnum(DataViewSetMethod.uint16)),
-        bufferDirectEntry("setInt32", 2, @intFromEnum(DataViewSetMethod.int32)),
-        bufferDirectEntry("setUint32", 2, @intFromEnum(DataViewSetMethod.uint32)),
-        bufferDirectEntry("setFloat16", 2, @intFromEnum(DataViewSetMethod.float16)),
-        bufferDirectEntry("setFloat32", 2, @intFromEnum(DataViewSetMethod.float32)),
-        bufferDirectEntry("setFloat64", 2, @intFromEnum(DataViewSetMethod.float64)),
-        bufferDirectEntry("setBigInt64", 2, @intFromEnum(DataViewSetMethod.big_int64)),
-        bufferDirectEntry("setBigUint64", 2, @intFromEnum(DataViewSetMethod.big_uint64)),
+        bufferDirectEntry("setInt8", 2, @backingInt(DataViewSetMethod.int8)),
+        bufferDirectEntry("setUint8", 2, @backingInt(DataViewSetMethod.uint8)),
+        bufferDirectEntry("setInt16", 2, @backingInt(DataViewSetMethod.int16)),
+        bufferDirectEntry("setUint16", 2, @backingInt(DataViewSetMethod.uint16)),
+        bufferDirectEntry("setInt32", 2, @backingInt(DataViewSetMethod.int32)),
+        bufferDirectEntry("setUint32", 2, @backingInt(DataViewSetMethod.uint32)),
+        bufferDirectEntry("setFloat16", 2, @backingInt(DataViewSetMethod.float16)),
+        bufferDirectEntry("setFloat32", 2, @backingInt(DataViewSetMethod.float32)),
+        bufferDirectEntry("setFloat64", 2, @backingInt(DataViewSetMethod.float64)),
+        bufferDirectEntry("setBigInt64", 2, @backingInt(DataViewSetMethod.big_int64)),
+        bufferDirectEntry("setBigUint64", 2, @backingInt(DataViewSetMethod.big_uint64)),
         // ArrayBuffer.prototype accessors (lazy native getters).
-        bufferDirectEntry("get byteLength", 0, @intFromEnum(ArrayBufferAccessorMethod.byte_length)),
-        bufferDirectEntry("get detached", 0, @intFromEnum(ArrayBufferAccessorMethod.detached)),
-        bufferDirectEntry("get maxByteLength", 0, @intFromEnum(ArrayBufferAccessorMethod.max_byte_length)),
-        bufferDirectEntry("get resizable", 0, @intFromEnum(ArrayBufferAccessorMethod.resizable)),
+        bufferDirectEntry("get byteLength", 0, @backingInt(ArrayBufferAccessorMethod.byte_length)),
+        bufferDirectEntry("get detached", 0, @backingInt(ArrayBufferAccessorMethod.detached)),
+        bufferDirectEntry("get maxByteLength", 0, @backingInt(ArrayBufferAccessorMethod.max_byte_length)),
+        bufferDirectEntry("get resizable", 0, @backingInt(ArrayBufferAccessorMethod.resizable)),
         // SharedArrayBuffer.prototype accessors.
-        bufferDirectEntry("get byteLength", 0, @intFromEnum(SharedArrayBufferAccessorMethod.byte_length)),
-        bufferDirectEntry("get maxByteLength", 0, @intFromEnum(SharedArrayBufferAccessorMethod.max_byte_length)),
-        bufferDirectEntry("get growable", 0, @intFromEnum(SharedArrayBufferAccessorMethod.growable)),
+        bufferDirectEntry("get byteLength", 0, @backingInt(SharedArrayBufferAccessorMethod.byte_length)),
+        bufferDirectEntry("get maxByteLength", 0, @backingInt(SharedArrayBufferAccessorMethod.max_byte_length)),
+        bufferDirectEntry("get growable", 0, @backingInt(SharedArrayBufferAccessorMethod.growable)),
         // DataView.prototype accessors.
-        bufferDirectEntry("get buffer", 0, @intFromEnum(DataViewAccessorMethod.buffer)),
-        bufferDirectEntry("get byteLength", 0, @intFromEnum(DataViewAccessorMethod.byte_length)),
-        bufferDirectEntry("get byteOffset", 0, @intFromEnum(DataViewAccessorMethod.byte_offset)),
+        bufferDirectEntry("get buffer", 0, @backingInt(DataViewAccessorMethod.buffer)),
+        bufferDirectEntry("get byteLength", 0, @backingInt(DataViewAccessorMethod.byte_length)),
+        bufferDirectEntry("get byteOffset", 0, @backingInt(DataViewAccessorMethod.byte_offset)),
         // %TypedArray%.prototype accessors.
-        bufferDirectEntry("get buffer", 0, @intFromEnum(TypedArrayAccessorMethod.buffer)),
-        bufferDirectEntry("get byteLength", 0, @intFromEnum(TypedArrayAccessorMethod.byte_length)),
-        bufferDirectEntry("get byteOffset", 0, @intFromEnum(TypedArrayAccessorMethod.byte_offset)),
-        bufferDirectEntry("get length", 0, @intFromEnum(TypedArrayAccessorMethod.length)),
-        bufferDirectEntry("get [Symbol.toStringTag]", 0, @intFromEnum(TypedArrayAccessorMethod.to_string_tag)),
+        bufferDirectEntry("get buffer", 0, @backingInt(TypedArrayAccessorMethod.buffer)),
+        bufferDirectEntry("get byteLength", 0, @backingInt(TypedArrayAccessorMethod.byte_length)),
+        bufferDirectEntry("get byteOffset", 0, @backingInt(TypedArrayAccessorMethod.byte_offset)),
+        bufferDirectEntry("get length", 0, @backingInt(TypedArrayAccessorMethod.length)),
+        bufferDirectEntry("get [Symbol.toStringTag]", 0, @backingInt(TypedArrayAccessorMethod.to_string_tag)),
         // Uint8Array base64/hex codecs: qjs js_uint8array_funcs
         // and js_uint8array_proto_funcs.
-        codecEntry("fromBase64", 1, @intFromEnum(Uint8ArrayStaticMethod.from_base64), &uint8ArrayCodecCall),
-        codecEntry("fromHex", 1, @intFromEnum(Uint8ArrayStaticMethod.from_hex), &uint8ArrayCodecCall),
-        codecEntry("toBase64", 0, @intFromEnum(Uint8ArrayPrototypeMethod.to_base64), &uint8ArrayCodecCall),
-        codecEntry("toHex", 0, @intFromEnum(Uint8ArrayPrototypeMethod.to_hex), &uint8ArrayCodecCall),
-        codecEntry("setFromBase64", 1, @intFromEnum(Uint8ArrayPrototypeMethod.set_from_base64), &uint8ArrayCodecCall),
-        codecEntry("setFromHex", 1, @intFromEnum(Uint8ArrayPrototypeMethod.set_from_hex), &uint8ArrayCodecCall),
+        codecEntry("fromBase64", 1, @backingInt(Uint8ArrayStaticMethod.from_base64), &uint8ArrayCodecCall),
+        codecEntry("fromHex", 1, @backingInt(Uint8ArrayStaticMethod.from_hex), &uint8ArrayCodecCall),
+        codecEntry("toBase64", 0, @backingInt(Uint8ArrayPrototypeMethod.to_base64), &uint8ArrayCodecCall),
+        codecEntry("toHex", 0, @backingInt(Uint8ArrayPrototypeMethod.to_hex), &uint8ArrayCodecCall),
+        codecEntry("setFromBase64", 1, @backingInt(Uint8ArrayPrototypeMethod.set_from_base64), &uint8ArrayCodecCall),
+        codecEntry("setFromHex", 1, @backingInt(Uint8ArrayPrototypeMethod.set_from_hex), &uint8ArrayCodecCall),
         // The two buffer constructor ids. `installStandardConstructor` stamps these
         // ids onto the live `ArrayBuffer` / `SharedArrayBuffer` objects
         // (standard_globals.zig), so they must resolve to a record; without
@@ -182,8 +182,8 @@ pub const internal_entries = bufferEntries: {
         // rather than a constructor cproto: a constructor cproto would also
         // make `callConstructRecordImpl` claim the construct path and route it
         // into the same TypeError.
-        bufferEntry("ArrayBuffer", 1, @intFromEnum(ConstructorMethod.array_buffer), &bufferCall),
-        bufferEntry("SharedArrayBuffer", 1, @intFromEnum(ConstructorMethod.shared_array_buffer), &bufferCall),
+        bufferEntry("ArrayBuffer", 1, @backingInt(ConstructorMethod.array_buffer), &bufferCall),
+        bufferEntry("SharedArrayBuffer", 1, @backingInt(ConstructorMethod.shared_array_buffer), &bufferCall),
     };
 };
 
@@ -230,7 +230,7 @@ fn bufferCall(
     // The constructor ids reach this record only as a plain call.
     const constructor_ids = [_]ConstructorMethod{ .array_buffer, .shared_array_buffer };
     for (constructor_ids) |id| {
-        if (host_call.magic != @intFromEnum(id)) continue;
+        if (host_call.magic != @backingInt(id)) continue;
         const global = host_call.ctx.global orelse return error.TypeError;
         _ = try exception_ops.throwTypeErrorMessage(host_call.ctx, global, "must be called with new");
         unreachable;
@@ -256,12 +256,12 @@ fn uint8ArrayCodecCall(
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const realm = try builtin_dispatch.callableRealm(host_call);
     const name: []const u8 = switch (host_call.magic) {
-        @intFromEnum(Uint8ArrayStaticMethod.from_base64) => "fromBase64",
-        @intFromEnum(Uint8ArrayStaticMethod.from_hex) => "fromHex",
-        @intFromEnum(Uint8ArrayPrototypeMethod.to_base64) => "toBase64",
-        @intFromEnum(Uint8ArrayPrototypeMethod.to_hex) => "toHex",
-        @intFromEnum(Uint8ArrayPrototypeMethod.set_from_base64) => "setFromBase64",
-        @intFromEnum(Uint8ArrayPrototypeMethod.set_from_hex) => "setFromHex",
+        @backingInt(Uint8ArrayStaticMethod.from_base64) => "fromBase64",
+        @backingInt(Uint8ArrayStaticMethod.from_hex) => "fromHex",
+        @backingInt(Uint8ArrayPrototypeMethod.to_base64) => "toBase64",
+        @backingInt(Uint8ArrayPrototypeMethod.to_hex) => "toHex",
+        @backingInt(Uint8ArrayPrototypeMethod.set_from_base64) => "setFromBase64",
+        @backingInt(Uint8ArrayPrototypeMethod.set_from_hex) => "setFromHex",
         else => return error.TypeError,
     };
     const result = try uint8array_codec.uint8ArrayCodecCall(

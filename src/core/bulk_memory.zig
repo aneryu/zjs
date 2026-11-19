@@ -18,7 +18,7 @@ pub noinline fn fillByte(bytes: []u8, value: u8) void {
 
 test "fillByte writes the complete slice" {
     const std = @import("std");
-    var bytes = [_]u8{0} ** 17;
+    var bytes: [17]u8 = @splat(0);
     fillByte(&bytes, 0xa5);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0xa5} ** bytes.len), &bytes);
+    try std.testing.expectEqualSlices(u8, &@as([bytes.len]u8, @splat(0xa5)), &bytes);
 }

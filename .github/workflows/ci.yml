@@ -22,7 +22,7 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - run: zig build zjs -Doptimize=ReleaseFast --summary all
       - run: zig build checkpoint-gate --summary all
       # test262 is a zero-failure gate, so it is the sharpest semantic-regression
@@ -39,7 +39,7 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - run: zig build zjs -Doptimize=ReleaseFast --summary all
       - run: zig build checkpoint-gate --summary all
 
@@ -52,7 +52,7 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - run: zig build zjs smoke -Doptimize=ReleaseFast --summary all
 
   windows-build-smoke:
@@ -64,5 +64,5 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - run: zig build zjs smoke -Doptimize=ReleaseFast --summary all

@@ -26,16 +26,16 @@ const value_ops = @import("value_ops.zig");
 pub const LegacyStaticMethod = core.host_function.builtin_method_ids.promise.LegacyStaticMethod;
 
 pub fn legacyStaticMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "resolve")) return @intFromEnum(LegacyStaticMethod.resolve);
-    if (std.mem.eql(u8, name, "all")) return @intFromEnum(LegacyStaticMethod.all);
-    if (std.mem.eql(u8, name, "race")) return @intFromEnum(LegacyStaticMethod.race);
-    if (std.mem.eql(u8, name, "reject")) return @intFromEnum(LegacyStaticMethod.reject);
-    if (std.mem.eql(u8, name, "allSettled")) return @intFromEnum(LegacyStaticMethod.all_settled);
-    if (std.mem.eql(u8, name, "any")) return @intFromEnum(LegacyStaticMethod.any);
-    if (std.mem.eql(u8, name, "try")) return @intFromEnum(LegacyStaticMethod.try_);
-    if (std.mem.eql(u8, name, "withResolvers")) return @intFromEnum(LegacyStaticMethod.with_resolvers);
-    if (std.mem.eql(u8, name, "allKeyed")) return @intFromEnum(LegacyStaticMethod.all_keyed);
-    if (std.mem.eql(u8, name, "allSettledKeyed")) return @intFromEnum(LegacyStaticMethod.all_settled_keyed);
+    if (std.mem.eql(u8, name, "resolve")) return @backingInt(LegacyStaticMethod.resolve);
+    if (std.mem.eql(u8, name, "all")) return @backingInt(LegacyStaticMethod.all);
+    if (std.mem.eql(u8, name, "race")) return @backingInt(LegacyStaticMethod.race);
+    if (std.mem.eql(u8, name, "reject")) return @backingInt(LegacyStaticMethod.reject);
+    if (std.mem.eql(u8, name, "allSettled")) return @backingInt(LegacyStaticMethod.all_settled);
+    if (std.mem.eql(u8, name, "any")) return @backingInt(LegacyStaticMethod.any);
+    if (std.mem.eql(u8, name, "try")) return @backingInt(LegacyStaticMethod.try_);
+    if (std.mem.eql(u8, name, "withResolvers")) return @backingInt(LegacyStaticMethod.with_resolvers);
+    if (std.mem.eql(u8, name, "allKeyed")) return @backingInt(LegacyStaticMethod.all_keyed);
+    if (std.mem.eql(u8, name, "allSettledKeyed")) return @backingInt(LegacyStaticMethod.all_settled_keyed);
     return null;
 }
 
@@ -111,12 +111,12 @@ pub fn asyncIteratorPrototypeFromGlobal(rt: *core.JSRuntime, global: *core.Objec
     var object_raw_owned = true;
     errdefer if (object_raw_owned) core.Object.destroyFromHeader(rt, object.gcHeader());
     const method = try core.function.nativeFunctionForGlobal(rt, global, "[Symbol.asyncIterator]", 0);
-    (objectFromValue(method) orelse return error.TypeError).setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @intFromEnum(IntrinsicMethod.async_iterator)));
+    (objectFromValue(method) orelse return error.TypeError).setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @backingInt(IntrinsicMethod.async_iterator)));
     const async_iterator_atom = core.atom.ids.Symbol_asyncIterator;
     try object.defineOwnProperty(rt, async_iterator_atom, core.Descriptor.data(method, .method));
     const dispose = try core.function.nativeFunctionForGlobal(rt, global, "[Symbol.asyncDispose]", 0);
     const dispose_object = objectFromValue(dispose) orelse return error.TypeError;
-    dispose_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @intFromEnum(IntrinsicMethod.async_iterator_async_dispose)));
+    dispose_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @backingInt(IntrinsicMethod.async_iterator_async_dispose)));
     try object.defineOwnProperty(rt, core.atom.ids.Symbol_asyncDispose, core.Descriptor.data(dispose, .method));
     const value = object.value();
     object_raw_owned = false;
@@ -154,7 +154,7 @@ pub inline fn defineAsyncGeneratorDataMethod(
     atom_id: core.Atom,
     method: IntrinsicMethod,
 ) !void {
-    return builtin_glue.defineNativeDataMethodWithNativeId(rt, global, object, atom_id, 1, core.function.nativeBuiltinId(.iterator, @intFromEnum(method)));
+    return builtin_glue.defineNativeDataMethodWithNativeId(rt, global, object, atom_id, 1, core.function.nativeBuiltinId(.iterator, @backingInt(method)));
 }
 
 pub fn defaultPromiseCapability(
@@ -412,7 +412,7 @@ test "internalPromiseCapability passes a null prototype through" {
     try std.testing.expectEqual(
         core.function.nativeBuiltinId(
             .promise,
-            @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.then),
+            @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.then),
         ),
         then_function.nativeFunctionId(),
     );
@@ -433,7 +433,7 @@ test "no-proto Promise then/catch dispatch by nativeFunctionIdSlot" {
     try std.testing.expectEqual(
         core.function.nativeBuiltinId(
             .promise,
-            @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.then),
+            @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.then),
         ),
         then_function.nativeFunctionId(),
     );
@@ -445,7 +445,7 @@ test "no-proto Promise then/catch dispatch by nativeFunctionIdSlot" {
     try std.testing.expectEqual(
         core.function.nativeBuiltinId(
             .promise,
-            @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.catch_),
+            @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.catch_),
         ),
         catch_function.nativeFunctionId(),
     );
@@ -1809,13 +1809,13 @@ pub fn promiseCombinatorElementCall(
 ) !?core.JSValue {
     const mode: PromiseCombinatorCallbackMode = switch (function_object.functionPromiseCombinatorMode()) {
         0 => return null,
-        @intFromEnum(PromiseCombinatorCallbackMode.all_resolve) => .all_resolve,
-        @intFromEnum(PromiseCombinatorCallbackMode.all_settled_fulfill) => .all_settled_fulfill,
-        @intFromEnum(PromiseCombinatorCallbackMode.all_settled_reject) => .all_settled_reject,
-        @intFromEnum(PromiseCombinatorCallbackMode.any_reject) => .any_reject,
-        @intFromEnum(PromiseCombinatorCallbackMode.all_keyed_resolve) => .all_keyed_resolve,
-        @intFromEnum(PromiseCombinatorCallbackMode.all_settled_keyed_fulfill) => .all_settled_keyed_fulfill,
-        @intFromEnum(PromiseCombinatorCallbackMode.all_settled_keyed_reject) => .all_settled_keyed_reject,
+        @backingInt(PromiseCombinatorCallbackMode.all_resolve) => .all_resolve,
+        @backingInt(PromiseCombinatorCallbackMode.all_settled_fulfill) => .all_settled_fulfill,
+        @backingInt(PromiseCombinatorCallbackMode.all_settled_reject) => .all_settled_reject,
+        @backingInt(PromiseCombinatorCallbackMode.any_reject) => .any_reject,
+        @backingInt(PromiseCombinatorCallbackMode.all_keyed_resolve) => .all_keyed_resolve,
+        @backingInt(PromiseCombinatorCallbackMode.all_settled_keyed_fulfill) => .all_settled_keyed_fulfill,
+        @backingInt(PromiseCombinatorCallbackMode.all_settled_keyed_reject) => .all_settled_keyed_reject,
         else => return error.TypeError,
     };
 
@@ -2133,7 +2133,7 @@ pub fn promiseCombinatorCallback(
     index: u32,
 ) !core.JSValue {
     const callback_object = try builtin_glue.createInternalCallback(rt, global, 1, .promise_combinator_element);
-    (try callback_object.functionPromiseCombinatorModeSlot(rt)).* = @intFromEnum(mode);
+    (try callback_object.functionPromiseCombinatorModeSlot(rt)).* = @backingInt(mode);
     try callback_object.setFunctionPromiseCombinatorState(rt, state.value());
     (try callback_object.functionPromiseCombinatorIndexSlot(rt)).* = index;
     (try callback_object.functionPromiseCombinatorCalledSlot(rt)).* = false;
@@ -2283,7 +2283,7 @@ fn combinatorInvokeThen(
     // body runs no user code: the call is that body after the same entry
     // checks, with no native frame anything could observe.
     const next_promise = resolved: {
-        if (intrinsicPromiseMethod(ctx, global, promise_resolve, @intFromEnum(LegacyStaticMethod.resolve))) |resolve_function| {
+        if (intrinsicPromiseMethod(ctx, global, promise_resolve, @backingInt(LegacyStaticMethod.resolve))) |resolve_function| {
             if (intrinsicPromisePrototype(ctx.runtime, global, constructor_value)) |prototype| {
                 const own_promise = if (objectFromValue(value)) |object|
                     object.class_id == core.class.ids.promise and
@@ -2309,7 +2309,7 @@ fn combinatorInvokeThen(
         try getValueProperty(ctx, output, global, next_promise, core.atom.ids.then, caller_function, caller_frame);
     if (!isCallableValue(then_value)) return error.NotAFunction;
     if (native_promise) {
-        if (intrinsicPromiseMethod(ctx, global, then_value, @intFromEnum(PrototypeMethod.then))) |then_function| {
+        if (intrinsicPromiseMethod(ctx, global, then_value, @backingInt(PrototypeMethod.then))) |then_function| {
             const default_constructor = try promiseDefaultConstructor(ctx, global);
             if (object_ops.speciesIsDefault(next_object.?, default_constructor)) {
                 try exception_ops.pollInterrupt(ctx, global);
@@ -3028,7 +3028,7 @@ pub fn asyncFunctionResumeCallbackCall(
     const rejected = function_object.class_id == core.class.ids.async_function_reject;
     const resume_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     if (continuation.class_id == core.class.ids.async_generator) {
-        const action: ResolveAction = @enumFromInt(function_object.asyncResumeAction());
+        const action: ResolveAction = @fromBackingInt(@intCast(function_object.asyncResumeAction()));
         return asyncGeneratorResolve(ctx, output, global, continuation, action, rejected, resume_value);
     }
     try asyncFunctionRunAndSettle(ctx, output, objectRealmGlobal(continuation) orelse global, continuation, resume_value, rejected);
@@ -3728,7 +3728,7 @@ pub fn asyncFromSyncIteratorUnwrap(
     done: bool,
 ) !core.JSValue {
     const callback_object = try builtin_glue.createInternalCallback(rt, global, 1, .async_from_sync_iterator_unwrap);
-    (try callback_object.functionAsyncFromSyncUnwrapDoneSlot(rt)).* = @intFromEnum(if (done) AsyncFromSyncUnwrap.done_true else AsyncFromSyncUnwrap.done_false);
+    (try callback_object.functionAsyncFromSyncUnwrapDoneSlot(rt)).* = @backingInt(if (done) AsyncFromSyncUnwrap.done_true else AsyncFromSyncUnwrap.done_false);
     return callback_object.value();
 }
 
@@ -3736,7 +3736,7 @@ pub fn asyncFromSyncIteratorUnwrap(
 /// (§27.1.4.1 step 6.e): fulfils with undefined whatever `return()` gave.
 pub fn asyncIteratorDisposeUnwrap(rt: *core.JSRuntime, global: *core.Object) !core.JSValue {
     const callback_object = try builtin_glue.createInternalCallback(rt, global, 1, .async_from_sync_iterator_unwrap);
-    (try callback_object.functionAsyncFromSyncUnwrapDoneSlot(rt)).* = @intFromEnum(AsyncFromSyncUnwrap.to_undefined);
+    (try callback_object.functionAsyncFromSyncUnwrapDoneSlot(rt)).* = @backingInt(AsyncFromSyncUnwrap.to_undefined);
     return callback_object.value();
 }
 
@@ -3855,7 +3855,7 @@ pub fn promiseFinallyCallback(
     defer root_frame.deactivate(rt);
 
     const callback_object = try builtin_glue.createInternalCallback(rt, global, if (mode == .fulfill or mode == .reject) 1 else 0, .promise_finally_callback);
-    (try callback_object.functionPromiseFinallyModeSlot(rt)).* = @intFromEnum(mode);
+    (try callback_object.functionPromiseFinallyModeSlot(rt)).* = @backingInt(mode);
     if (payload != null) try callback_object.setFunctionPromiseFinallyPayload(rt, rooted_payload);
     if (on_finally != null) try callback_object.setFunctionPromiseFinallyCallback(rt, rooted_on_finally);
     if (constructor_value != null) try callback_object.setFunctionPromiseFinallyConstructor(rt, rooted_constructor);
@@ -3904,10 +3904,10 @@ pub fn promiseFinallyCallbackCall(
 ) !?core.JSValue {
     const mode: PromiseFinallyCallbackMode = switch (function_object.functionPromiseFinallyMode()) {
         0 => return null,
-        @intFromEnum(PromiseFinallyCallbackMode.fulfill) => .fulfill,
-        @intFromEnum(PromiseFinallyCallbackMode.reject) => .reject,
-        @intFromEnum(PromiseFinallyCallbackMode.return_value) => .return_value,
-        @intFromEnum(PromiseFinallyCallbackMode.throw_reason) => .throw_reason,
+        @backingInt(PromiseFinallyCallbackMode.fulfill) => .fulfill,
+        @backingInt(PromiseFinallyCallbackMode.reject) => .reject,
+        @backingInt(PromiseFinallyCallbackMode.return_value) => .return_value,
+        @backingInt(PromiseFinallyCallbackMode.throw_reason) => .throw_reason,
         else => return error.TypeError,
     };
 
@@ -4553,8 +4553,8 @@ pub const internal_entries = [_]core.host_function.InternalEntry{
     .{
         .name = "resolve",
         .length = 1,
-        .id = @intFromEnum(LegacyStaticMethod.resolve),
-        .magic = @intFromEnum(LegacyStaticMethod.resolve),
+        .id = @backingInt(LegacyStaticMethod.resolve),
+        .magic = @backingInt(LegacyStaticMethod.resolve),
         .cproto = .generic_magic,
         .native_function = builtin_dispatch.genericMagicFunction(&promiseResolveCall),
         .managed = &promiseResolveDirect,
@@ -4578,7 +4578,7 @@ fn promiseStaticEntry(
     comptime length: u8,
     comptime method: LegacyStaticMethod,
 ) core.host_function.InternalEntry {
-    const id: u32 = @intFromEnum(method);
+    const id: u32 = @backingInt(method);
     return .{
         .name = name,
         .length = length,
@@ -4595,7 +4595,7 @@ fn promisePrototypeEntry(
     comptime length: u8,
     comptime method: PrototypeMethod,
 ) core.host_function.InternalEntry {
-    const id: u32 = @intFromEnum(method);
+    const id: u32 = @backingInt(method);
     return .{
         .name = name,
         .length = length,
@@ -4624,9 +4624,9 @@ fn promisePrototypeCall(
     const caller_function = builtin_dispatch.callerBytecode(host_call);
     const caller_frame = builtin_dispatch.callerFrame(host_call);
     return switch (host_call.magic) {
-        @intFromEnum(PrototypeMethod.then) => promiseThen(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args, caller_function, caller_frame),
-        @intFromEnum(PrototypeMethod.catch_) => promiseCatchGeneric(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args),
-        @intFromEnum(PrototypeMethod.finally) => promiseFinally(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.then) => promiseThen(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.catch_) => promiseCatchGeneric(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args),
+        @backingInt(PrototypeMethod.finally) => promiseFinally(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args, caller_function, caller_frame),
         else => error.TypeError,
     };
 }
@@ -4647,9 +4647,9 @@ noinline fn promisePrototypeDirect(
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
     const view = builtin_dispatch.vmCallerView(ctx);
     return builtin_dispatch.hostResultToValue(ctx, switch (entry.magic) {
-        @intFromEnum(PrototypeMethod.then) => promiseThen(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame),
-        @intFromEnum(PrototypeMethod.catch_) => promiseCatchGeneric(ctx, view.output, global, this_value, args),
-        @intFromEnum(PrototypeMethod.finally) => promiseFinally(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame),
+        @backingInt(PrototypeMethod.then) => promiseThen(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame),
+        @backingInt(PrototypeMethod.catch_) => promiseCatchGeneric(ctx, view.output, global, this_value, args),
+        @backingInt(PrototypeMethod.finally) => promiseFinally(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame),
         else => error.TypeError,
     });
 }
@@ -4682,15 +4682,15 @@ noinline fn promiseStaticDirect(
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
     const view = builtin_dispatch.vmCallerView(ctx);
     const mode: PromiseStaticMode = switch (entry.magic) {
-        @intFromEnum(LegacyStaticMethod.all) => .all,
-        @intFromEnum(LegacyStaticMethod.race) => .race,
-        @intFromEnum(LegacyStaticMethod.reject) => .reject,
-        @intFromEnum(LegacyStaticMethod.all_settled) => .all_settled,
-        @intFromEnum(LegacyStaticMethod.any) => .any,
-        @intFromEnum(LegacyStaticMethod.try_) => .try_,
-        @intFromEnum(LegacyStaticMethod.with_resolvers) => .with_resolvers,
-        @intFromEnum(LegacyStaticMethod.all_keyed) => .all_keyed,
-        @intFromEnum(LegacyStaticMethod.all_settled_keyed) => .all_settled_keyed,
+        @backingInt(LegacyStaticMethod.all) => .all,
+        @backingInt(LegacyStaticMethod.race) => .race,
+        @backingInt(LegacyStaticMethod.reject) => .reject,
+        @backingInt(LegacyStaticMethod.all_settled) => .all_settled,
+        @backingInt(LegacyStaticMethod.any) => .any,
+        @backingInt(LegacyStaticMethod.try_) => .try_,
+        @backingInt(LegacyStaticMethod.with_resolvers) => .with_resolvers,
+        @backingInt(LegacyStaticMethod.all_keyed) => .all_keyed,
+        @backingInt(LegacyStaticMethod.all_settled_keyed) => .all_settled_keyed,
         else => return builtin_dispatch.hostErrorToValue(ctx, global, error.TypeError),
     };
     return builtin_dispatch.hostResultToValue(ctx, promiseStaticCall(ctx, view.output, global, this_value, args, mode, view.caller_function, view.caller_frame));
@@ -4726,15 +4726,15 @@ fn promiseStaticCallNative(
     const realm = try builtin_dispatch.callableRealm(host_call);
     std.debug.assert(realm.realm == host_call.ctx);
     const mode: PromiseStaticMode = switch (host_call.magic) {
-        @intFromEnum(LegacyStaticMethod.all) => .all,
-        @intFromEnum(LegacyStaticMethod.race) => .race,
-        @intFromEnum(LegacyStaticMethod.reject) => .reject,
-        @intFromEnum(LegacyStaticMethod.all_settled) => .all_settled,
-        @intFromEnum(LegacyStaticMethod.any) => .any,
-        @intFromEnum(LegacyStaticMethod.try_) => .try_,
-        @intFromEnum(LegacyStaticMethod.with_resolvers) => .with_resolvers,
-        @intFromEnum(LegacyStaticMethod.all_keyed) => .all_keyed,
-        @intFromEnum(LegacyStaticMethod.all_settled_keyed) => .all_settled_keyed,
+        @backingInt(LegacyStaticMethod.all) => .all,
+        @backingInt(LegacyStaticMethod.race) => .race,
+        @backingInt(LegacyStaticMethod.reject) => .reject,
+        @backingInt(LegacyStaticMethod.all_settled) => .all_settled,
+        @backingInt(LegacyStaticMethod.any) => .any,
+        @backingInt(LegacyStaticMethod.try_) => .try_,
+        @backingInt(LegacyStaticMethod.with_resolvers) => .with_resolvers,
+        @backingInt(LegacyStaticMethod.all_keyed) => .all_keyed,
+        @backingInt(LegacyStaticMethod.all_settled_keyed) => .all_settled_keyed,
         else => return error.TypeError,
     };
     return promiseStaticCall(
@@ -4891,7 +4891,7 @@ fn resolveFunction(
     // async function's payload-free form: the generator in Object.u and the
     // action beside it, the class naming fulfillment or rejection.
     const callback = try asyncFunctionResumeCallback(rt, global, gen, is_reject);
-    objectFromValue(callback).?.setAsyncResumeAction(@intFromEnum(action));
+    objectFromValue(callback).?.setAsyncResumeAction(@backingInt(action));
     return callback;
 }
 

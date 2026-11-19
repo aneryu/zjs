@@ -192,12 +192,12 @@ pub const RealmAndAutoInitId = extern struct {
         std.debug.assert(realm_header.metaConst().flags.kind == .realm_context);
         const address = @intFromPtr(realm_header);
         std.debug.assert(address & id_mask == 0);
-        return .{ .raw = address | @intFromEnum(init_id) };
+        return .{ .raw = address | @backingInt(init_id) };
     }
 
     pub fn id(self: RealmAndAutoInitId) AutoInitId {
         std.debug.assert(self.raw != 0);
-        return @enumFromInt(self.raw & id_mask);
+        return @fromBackingInt(@intCast(self.raw & id_mask));
     }
 
     pub fn realmHeader(self: RealmAndAutoInitId) ?*gc.Header {
@@ -210,7 +210,7 @@ pub const RealmAndAutoInitId = extern struct {
         const address = @intFromPtr(realm_header);
         std.debug.assert(address & id_mask == 0);
         const init_id = self.id();
-        self.raw = address | @intFromEnum(init_id);
+        self.raw = address | @backingInt(init_id);
     }
 };
 
@@ -330,7 +330,7 @@ comptime {
     // bare unions under Debug/ReleaseSafe, so the 16B invariant is only exact in
     // the optimized (shipping) builds; assert it there.
     const mode = @import("builtin").mode;
-    if (mode == .ReleaseFast or mode == .ReleaseSmall) {
+    if (mode == .fast or mode == .small) {
         std.debug.assert(@sizeOf(Slot) == 16);
     }
 }

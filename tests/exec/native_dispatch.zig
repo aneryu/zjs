@@ -2493,9 +2493,9 @@ test "generator instances inherit shared prototype methods" {
     const generator_prototype = try property_ops.expectObject(generator_prototype_value);
     const IntrinsicMethod = core.host_function.builtin_method_ids.iterator.IntrinsicMethod;
     const generator_methods = [_]struct { name: []const u8, id: u32 }{
-        .{ .name = "next", .id = @intFromEnum(IntrinsicMethod.generator_next) },
-        .{ .name = "return", .id = @intFromEnum(IntrinsicMethod.generator_return) },
-        .{ .name = "throw", .id = @intFromEnum(IntrinsicMethod.generator_throw) },
+        .{ .name = "next", .id = @backingInt(IntrinsicMethod.generator_next) },
+        .{ .name = "return", .id = @backingInt(IntrinsicMethod.generator_return) },
+        .{ .name = "throw", .id = @backingInt(IntrinsicMethod.generator_throw) },
     };
     for (generator_methods) |method| {
         const key = try js.runtime.internAtom(method.name);
@@ -2515,7 +2515,7 @@ test "generator instances inherit shared prototype methods" {
     const next_function = try property_ops.expectObject(next_value);
     const next_ref = core.function.decodeNativeBuiltinId(next_function.nativeFunctionIdSlot().*) orelse return error.InvalidBuiltinRegistry;
     try std.testing.expectEqual(core.function.NativeBuiltinDomain.iterator, next_ref.domain);
-    try std.testing.expectEqual(@intFromEnum(IntrinsicMethod.array_iterator_next), next_ref.id);
+    try std.testing.expectEqual(@backingInt(IntrinsicMethod.array_iterator_next), next_ref.id);
     try std.testing.expect(next_function.nativeEntry() != null);
 }
 
@@ -4313,7 +4313,7 @@ test "vm host native builtin records dispatch by id before name fallback" {
     const fake_species = try engine.core.function.nativeFunctionWithPrototypeAndCapacity(ctx, null, "notSpeciesGetter", 0, 2);
     const fake_species_object = core.Object.fromHeader(fake_species.refHeader().?);
     fake_species_object.setNativeBuiltinIdAndRecord(
-        core.function.nativeBuiltinId(.engine_helper, @intFromEnum(core.function.EngineHelperMethod.species_getter)),
+        core.function.nativeBuiltinId(.engine_helper, @backingInt(core.function.EngineHelperMethod.species_getter)),
     );
     const native_ref = core.function.decodeNativeBuiltinId(fake_species_object.nativeFunctionId()).?;
 

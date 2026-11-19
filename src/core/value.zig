@@ -84,7 +84,7 @@ pub const JSValue = extern struct {
     comptime {
         std.debug.assert(@sizeOf(JSValue) == 8);
         std.debug.assert(@alignOf(JSValue) == 8);
-        std.debug.assert(@intFromEnum(Kind.int) == 0);
+        std.debug.assert(@backingInt(Kind.int) == 0);
         std.debug.assert(boxedPrefix(.symbol) == 0xFFF1);
         std.debug.assert(boxedPrefix(.string_rope) == 0xFFF3);
         std.debug.assert(boxedPrefix(.big_int) == 0xFFF4);
@@ -98,11 +98,11 @@ pub const JSValue = extern struct {
     }
 
     fn boxedPrefix(comptime kind: Kind) u64 {
-        return encoding.boxedPrefix(@intFromEnum(kind));
+        return encoding.boxedPrefix(@backingInt(kind));
     }
 
     fn box(comptime kind: Kind, raw: u64) u64 {
-        return encoding.box(@intFromEnum(kind), raw);
+        return encoding.box(@backingInt(kind), raw);
     }
 
     fn Payload(comptime kind: Kind) type {
@@ -154,7 +154,7 @@ pub const JSValue = extern struct {
     }
 
     pub inline fn is(self: JSValue, comptime kind: Kind) bool {
-        return encoding.isKind(self.bits, @intFromEnum(kind));
+        return encoding.isKind(self.bits, @backingInt(kind));
     }
 
     pub fn as(self: JSValue, comptime kind: Kind) ?Payload(kind) {
@@ -533,22 +533,22 @@ pub const JSValue = extern struct {
 
 /// i32 tag numbers for switches on `tagOf()`. Prefer `JSValue.Kind` / `is(.int)`.
 pub const Tag = struct {
-    pub const symbol: i32 = @intFromEnum(JSValue.Kind.symbol);
-    pub const string: i32 = @intFromEnum(JSValue.Kind.string);
-    pub const string_rope: i32 = @intFromEnum(JSValue.Kind.string_rope);
-    pub const big_int: i32 = @intFromEnum(JSValue.Kind.big_int);
-    pub const module: i32 = @intFromEnum(JSValue.Kind.module);
-    pub const function_bytecode: i32 = @intFromEnum(JSValue.Kind.function_bytecode);
-    pub const object: i32 = @intFromEnum(JSValue.Kind.object);
-    pub const int: i32 = @intFromEnum(JSValue.Kind.int);
-    pub const boolean: i32 = @intFromEnum(JSValue.Kind.boolean);
-    pub const null_value: i32 = @intFromEnum(JSValue.Kind.null_value);
-    pub const undefined_value: i32 = @intFromEnum(JSValue.Kind.undefined_value);
-    pub const uninitialized: i32 = @intFromEnum(JSValue.Kind.uninitialized);
-    pub const catch_offset: i32 = @intFromEnum(JSValue.Kind.catch_offset);
-    pub const exception: i32 = @intFromEnum(JSValue.Kind.exception);
-    pub const short_big_int: i32 = @intFromEnum(JSValue.Kind.short_big_int);
-    pub const float64: i32 = @intFromEnum(JSValue.Kind.float64);
+    pub const symbol: i32 = @backingInt(JSValue.Kind.symbol);
+    pub const string: i32 = @backingInt(JSValue.Kind.string);
+    pub const string_rope: i32 = @backingInt(JSValue.Kind.string_rope);
+    pub const big_int: i32 = @backingInt(JSValue.Kind.big_int);
+    pub const module: i32 = @backingInt(JSValue.Kind.module);
+    pub const function_bytecode: i32 = @backingInt(JSValue.Kind.function_bytecode);
+    pub const object: i32 = @backingInt(JSValue.Kind.object);
+    pub const int: i32 = @backingInt(JSValue.Kind.int);
+    pub const boolean: i32 = @backingInt(JSValue.Kind.boolean);
+    pub const null_value: i32 = @backingInt(JSValue.Kind.null_value);
+    pub const undefined_value: i32 = @backingInt(JSValue.Kind.undefined_value);
+    pub const uninitialized: i32 = @backingInt(JSValue.Kind.uninitialized);
+    pub const catch_offset: i32 = @backingInt(JSValue.Kind.catch_offset);
+    pub const exception: i32 = @backingInt(JSValue.Kind.exception);
+    pub const short_big_int: i32 = @backingInt(JSValue.Kind.short_big_int);
+    pub const float64: i32 = @backingInt(JSValue.Kind.float64);
 };
 
 pub fn isZeroBigInt(value: JSValue) ?bool {
@@ -794,7 +794,7 @@ test "heap reference round trips all tags and preserves relocation bits" {
         const value = JSValue.fromHeapReference(kind, first);
         try t.expect(value.isHeapReference());
         try t.expectEqual(first, value.heapReference().?);
-        try t.expectEqual(@intFromEnum(kind), value.tagOf());
+        try t.expectEqual(@backingInt(kind), value.tagOf());
         const moved = heap_layout.replacePayload(value, second);
         try t.expectEqual(second, moved.heapReference().?);
         try t.expectEqual(value.bits & ~heap_refs.payload_mask, moved.bits & ~heap_refs.payload_mask);

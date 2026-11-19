@@ -36,6 +36,6 @@ pub inline fn decode(payload: u64) ?HeapRef {
 /// that never returns -- makes each handler save and restore its link
 /// register on every execution. Safety builds keep the message.
 inline fn invalid(comptime format: []const u8, err: AddressError) noreturn {
-    if (comptime builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSmall) @trap();
+    if (comptime builtin.mode == .fast or builtin.mode == .small) @trap();
     std.debug.panic(format, .{@errorName(err)});
 }

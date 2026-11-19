@@ -3,7 +3,7 @@
 const builtin = @import("builtin");
 const JSRuntime = @import("../runtime.zig").JSRuntime;
 
-pub const checks_enabled = builtin.mode == .Debug or builtin.is_test;
+pub const checks_enabled = builtin.mode == .debug or builtin.is_test;
 
 /// Activate at the final stack address; active scopes must not be copied.
 /// Native allocation remains allowed. Collection requests panic at entry,

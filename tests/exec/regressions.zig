@@ -1,6 +1,7 @@
 //! Exec integration tests: regressions.
 const std = @import("std");
 const zjs = @import("zjs");
+const repeat = @import("../harness/repeat.zig").repeat;
 const engine = zjs;
 const core = zjs.core;
 const helpers = @import("../harness.zig");
@@ -869,9 +870,9 @@ test "500-deep parenthesized, array and object nesting parses within the default
     // capped parenthesization near 330 levels.
     const depth = 500;
     try helpers.expectPrints(
-        "print(" ++ "(" ** depth ++ "1" ++ ")" ** depth ++ ", " ++
-            "[" ** depth ++ "]" ** depth ++ ".length, " ++
-            "typeof " ++ "{a:" ** depth ++ "1" ++ "}" ** depth ++ ");",
+        "print(" ++ &@as([depth]u8, @splat('(')) ++ "1" ++ &@as([depth]u8, @splat(')')) ++ ", " ++
+            &@as([depth]u8, @splat('[')) ++ &@as([depth]u8, @splat(']')) ++ ".length, " ++
+            "typeof " ++ repeat("{a:", depth) ++ "1" ++ &@as([depth]u8, @splat('}')) ++ ");",
         "1 1 object\n",
     );
 }

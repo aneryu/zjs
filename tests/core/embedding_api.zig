@@ -1,6 +1,7 @@
 //! Core integration tests: embedding_api.
 const std = @import("std");
 const zjs = @import("zjs");
+const repeat = @import("../harness/repeat.zig").repeat;
 const engine = zjs;
 const core = zjs.core;
 const helpers = @import("../harness.zig");
@@ -208,7 +209,7 @@ test "host print quotes property names longer than its stack buffer" {
         \\print({ ['é'.repeat(300)]: 2 });
     , .{ .output = &output });
 
-    const expected = "{ \"" ++ "-" ** 300 ++ "\": 1 }\n" ++ "{ \"" ++ "\u{e9}" ** 300 ++ "\": 2 }\n";
+    const expected = "{ \"" ++ &@as([300]u8, @splat('-')) ++ "\": 1 }\n" ++ "{ \"" ++ repeat("\u{e9}", 300) ++ "\": 2 }\n";
     try std.testing.expectEqualStrings(expected, output.buffered());
 }
 

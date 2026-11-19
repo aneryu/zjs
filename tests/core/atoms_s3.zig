@@ -1,6 +1,7 @@
 //! Core integration tests: atoms_s3.
 const std = @import("std");
 const zjs = @import("zjs");
+const repeat = @import("../harness/repeat.zig").repeat;
 const core = zjs.core;
 const helpers = @import("../harness.zig");
 const runtime_owner = @import("zjs").core.runtime;
@@ -107,7 +108,7 @@ test "symbol inline extent survives id roots and leaves a weak shell on collecti
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
     rt.forcePreciseRootScanForTest();
-    const text = "long-description" ** 1024;
+    const text = repeat("long-description", 1024);
     const value = try rt.newSymbolValue(text);
     const id = value.asSymbolAtom().?;
     try std.testing.expect(!core.gc.Registry.isBlockCellHeader(value.asSymbolBody().?.header()));
@@ -130,7 +131,7 @@ test "symbol registry roots preserve inline identity across major collections" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
     rt.forcePreciseRootScanForTest();
-    const key = "registry-description" ** 512;
+    const key = repeat("registry-description", 512);
     const value = try rt.globalSymbolValue(key);
     const id = value.asSymbolAtom().?;
     const body = value.asSymbolBody().?;

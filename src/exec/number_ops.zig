@@ -24,21 +24,21 @@ pub const StaticMethod = core.host_function.builtin_method_ids.number.StaticMeth
 pub const PrototypeMethod = core.host_function.builtin_method_ids.number.PrototypeMethod;
 
 pub fn staticMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "parseInt")) return @intFromEnum(StaticMethod.parse_int);
-    if (std.mem.eql(u8, name, "parseFloat")) return @intFromEnum(StaticMethod.parse_float);
-    if (std.mem.eql(u8, name, "isNaN")) return @intFromEnum(StaticMethod.is_nan);
-    if (std.mem.eql(u8, name, "isFinite")) return @intFromEnum(StaticMethod.is_finite);
-    if (std.mem.eql(u8, name, "isInteger")) return @intFromEnum(StaticMethod.is_integer);
-    if (std.mem.eql(u8, name, "isSafeInteger")) return @intFromEnum(StaticMethod.is_safe_integer);
+    if (std.mem.eql(u8, name, "parseInt")) return @backingInt(StaticMethod.parse_int);
+    if (std.mem.eql(u8, name, "parseFloat")) return @backingInt(StaticMethod.parse_float);
+    if (std.mem.eql(u8, name, "isNaN")) return @backingInt(StaticMethod.is_nan);
+    if (std.mem.eql(u8, name, "isFinite")) return @backingInt(StaticMethod.is_finite);
+    if (std.mem.eql(u8, name, "isInteger")) return @backingInt(StaticMethod.is_integer);
+    if (std.mem.eql(u8, name, "isSafeInteger")) return @backingInt(StaticMethod.is_safe_integer);
     return null;
 }
 
 pub fn prototypeMethodId(name: []const u8) ?u32 {
-    if (std.mem.eql(u8, name, "toString")) return @intFromEnum(PrototypeMethod.to_string);
-    if (std.mem.eql(u8, name, "toLocaleString")) return @intFromEnum(PrototypeMethod.to_locale_string);
-    if (std.mem.eql(u8, name, "toFixed")) return @intFromEnum(PrototypeMethod.to_fixed);
-    if (std.mem.eql(u8, name, "toExponential")) return @intFromEnum(PrototypeMethod.to_exponential);
-    if (std.mem.eql(u8, name, "toPrecision")) return @intFromEnum(PrototypeMethod.to_precision);
+    if (std.mem.eql(u8, name, "toString")) return @backingInt(PrototypeMethod.to_string);
+    if (std.mem.eql(u8, name, "toLocaleString")) return @backingInt(PrototypeMethod.to_locale_string);
+    if (std.mem.eql(u8, name, "toFixed")) return @backingInt(PrototypeMethod.to_fixed);
+    if (std.mem.eql(u8, name, "toExponential")) return @backingInt(PrototypeMethod.to_exponential);
+    if (std.mem.eql(u8, name, "toPrecision")) return @backingInt(PrototypeMethod.to_precision);
     return null;
 }
 
@@ -50,19 +50,19 @@ pub fn prototypeMethodId(name: []const u8) ?u32 {
 /// `builtin_glue`/`object_ops` (shared with the fast-call entry points);
 /// bare-runtime parse callers use the primitive-only `parse*Value` fallback.
 pub const internal_entries = [_]core.host_function.InternalEntry{
-    numberParseEntry("parseInt", 2, @intFromEnum(StaticMethod.parse_int)),
-    numberParseEntry("parseFloat", 1, @intFromEnum(StaticMethod.parse_float)),
-    numberPredicateEntry("isNaN", @intFromEnum(StaticMethod.is_nan)),
-    numberPredicateEntry("isFinite", @intFromEnum(StaticMethod.is_finite)),
-    numberPredicateEntry("isNaN", @intFromEnum(StaticMethod.global_is_nan)),
-    numberPredicateEntry("isFinite", @intFromEnum(StaticMethod.global_is_finite)),
-    numberPredicateEntry("isInteger", @intFromEnum(StaticMethod.is_integer)),
-    numberPredicateEntry("isSafeInteger", @intFromEnum(StaticMethod.is_safe_integer)),
-    numberPrototypeEntry("toString", 1, @intFromEnum(PrototypeMethod.to_string)),
-    numberPrototypeEntry("toLocaleString", 0, @intFromEnum(PrototypeMethod.to_locale_string)),
-    numberPrototypeEntry("toFixed", 1, @intFromEnum(PrototypeMethod.to_fixed)),
-    numberPrototypeEntry("toExponential", 1, @intFromEnum(PrototypeMethod.to_exponential)),
-    numberPrototypeEntry("toPrecision", 1, @intFromEnum(PrototypeMethod.to_precision)),
+    numberParseEntry("parseInt", 2, @backingInt(StaticMethod.parse_int)),
+    numberParseEntry("parseFloat", 1, @backingInt(StaticMethod.parse_float)),
+    numberPredicateEntry("isNaN", @backingInt(StaticMethod.is_nan)),
+    numberPredicateEntry("isFinite", @backingInt(StaticMethod.is_finite)),
+    numberPredicateEntry("isNaN", @backingInt(StaticMethod.global_is_nan)),
+    numberPredicateEntry("isFinite", @backingInt(StaticMethod.global_is_finite)),
+    numberPredicateEntry("isInteger", @backingInt(StaticMethod.is_integer)),
+    numberPredicateEntry("isSafeInteger", @backingInt(StaticMethod.is_safe_integer)),
+    numberPrototypeEntry("toString", 1, @backingInt(PrototypeMethod.to_string)),
+    numberPrototypeEntry("toLocaleString", 0, @backingInt(PrototypeMethod.to_locale_string)),
+    numberPrototypeEntry("toFixed", 1, @backingInt(PrototypeMethod.to_fixed)),
+    numberPrototypeEntry("toExponential", 1, @backingInt(PrototypeMethod.to_exponential)),
+    numberPrototypeEntry("toPrecision", 1, @backingInt(PrototypeMethod.to_precision)),
 };
 
 const numberEntry = builtin_dispatch.entryWithHandler;
@@ -90,7 +90,7 @@ noinline fn numberParseDirect(
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, numberCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
     const view = builtin_dispatch.vmCallerView(ctx);
-    return builtin_dispatch.hostResultToValue(ctx, if (entry.magic == @intFromEnum(StaticMethod.parse_int))
+    return builtin_dispatch.hostResultToValue(ctx, if (entry.magic == @backingInt(StaticMethod.parse_int))
         builtin_glue.globalParseInt(ctx, view.output, global, args, view.caller_function, view.caller_frame)
     else
         builtin_glue.globalParseFloat(ctx, view.output, global, args, view.caller_function, view.caller_frame));
@@ -140,12 +140,12 @@ noinline fn numberPredicateDirect(
     const value = value_ops.argOrUndefined(args, 0);
     const number = value_ops.numberValue(value);
     return switch (@as(u32, @intCast(entry.magic))) {
-        @intFromEnum(StaticMethod.is_nan) => core.JSValue.boolean(number != null and std.math.isNan(number.?)),
-        @intFromEnum(StaticMethod.is_finite) => core.JSValue.boolean(number != null and std.math.isFinite(number.?)),
-        @intFromEnum(StaticMethod.is_integer) => core.JSValue.boolean(numberIsInteger(value)),
-        @intFromEnum(StaticMethod.is_safe_integer) => core.JSValue.boolean(numberIsInteger(value) and @abs(number.?) <= 9007199254740991.0),
-        @intFromEnum(StaticMethod.global_is_nan), @intFromEnum(StaticMethod.global_is_finite) => {
-            const is_nan = entry.magic == @intFromEnum(StaticMethod.global_is_nan);
+        @backingInt(StaticMethod.is_nan) => core.JSValue.boolean(number != null and std.math.isNan(number.?)),
+        @backingInt(StaticMethod.is_finite) => core.JSValue.boolean(number != null and std.math.isFinite(number.?)),
+        @backingInt(StaticMethod.is_integer) => core.JSValue.boolean(numberIsInteger(value)),
+        @backingInt(StaticMethod.is_safe_integer) => core.JSValue.boolean(numberIsInteger(value) and @abs(number.?) <= 9007199254740991.0),
+        @backingInt(StaticMethod.global_is_nan), @backingInt(StaticMethod.global_is_finite) => {
+            const is_nan = entry.magic == @backingInt(StaticMethod.global_is_nan);
             // A Number needs no ToNumber; anything else may run user code.
             if (number) |n| return core.JSValue.boolean(if (is_nan) std.math.isNan(n) else std.math.isFinite(n));
             const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
@@ -181,44 +181,44 @@ fn numberCall(
     const caller_function = builtin_dispatch.callerBytecode(host_call);
     const caller_frame = builtin_dispatch.callerFrame(host_call);
     return switch (id) {
-        @intFromEnum(StaticMethod.parse_int) => {
+        @backingInt(StaticMethod.parse_int) => {
             if (call_global) |global| return builtin_glue.globalParseInt(ctx, host_call.output, global, args, caller_function, caller_frame);
             const input = value_ops.argOrUndefined(args, 0);
             const radix = if (args.len >= 2) args[1] else null;
             return value_ops.numberToValue(try parseIntValue(ctx.runtime, input, radix));
         },
-        @intFromEnum(StaticMethod.parse_float) => {
+        @backingInt(StaticMethod.parse_float) => {
             if (call_global) |global| return builtin_glue.globalParseFloat(ctx, host_call.output, global, args, caller_function, caller_frame);
             const input = value_ops.argOrUndefined(args, 0);
             return value_ops.numberToValue(try parseFloatValue(ctx.runtime, input));
         },
-        @intFromEnum(StaticMethod.is_nan) => {
+        @backingInt(StaticMethod.is_nan) => {
             const value = value_ops.argOrUndefined(args, 0);
             return core.JSValue.boolean(value.isNumber() and std.math.isNan(value_ops.numberValue(value).?));
         },
-        @intFromEnum(StaticMethod.is_finite) => {
+        @backingInt(StaticMethod.is_finite) => {
             const value = value_ops.argOrUndefined(args, 0);
             return core.JSValue.boolean(value.isNumber() and std.math.isFinite(value_ops.numberValue(value).?));
         },
-        @intFromEnum(StaticMethod.global_is_nan), @intFromEnum(StaticMethod.global_is_finite) => {
+        @backingInt(StaticMethod.global_is_nan), @backingInt(StaticMethod.global_is_finite) => {
             const global = call_global orelse return error.TypeError;
-            return builtin_glue.globalIsNaNOrFinite(ctx, host_call.output, global, args, id == @intFromEnum(StaticMethod.global_is_nan));
+            return builtin_glue.globalIsNaNOrFinite(ctx, host_call.output, global, args, id == @backingInt(StaticMethod.global_is_nan));
         },
-        @intFromEnum(StaticMethod.is_integer) => {
+        @backingInt(StaticMethod.is_integer) => {
             const value = value_ops.argOrUndefined(args, 0);
             return core.JSValue.boolean(numberIsInteger(value));
         },
-        @intFromEnum(StaticMethod.is_safe_integer) => {
+        @backingInt(StaticMethod.is_safe_integer) => {
             const value = value_ops.argOrUndefined(args, 0);
             if (!numberIsInteger(value)) return core.JSValue.boolean(false);
             const number = value_ops.numberValue(value).?;
             return core.JSValue.boolean(@abs(number) <= 9007199254740991.0);
         },
-        @intFromEnum(PrototypeMethod.to_string),
-        @intFromEnum(PrototypeMethod.to_locale_string),
-        @intFromEnum(PrototypeMethod.to_fixed),
-        @intFromEnum(PrototypeMethod.to_exponential),
-        @intFromEnum(PrototypeMethod.to_precision),
+        @backingInt(PrototypeMethod.to_string),
+        @backingInt(PrototypeMethod.to_locale_string),
+        @backingInt(PrototypeMethod.to_fixed),
+        @backingInt(PrototypeMethod.to_exponential),
+        @backingInt(PrototypeMethod.to_precision),
         => {
             const global = call_global orelse return error.TypeError;
             return numberPrototypeMethod(ctx, host_call.output, global, host_call.this_value, id, args);
@@ -244,7 +244,7 @@ fn numberPrototypeMethod(
     const primitive = object_ops.primitivePrototypeThisValue(this_value, 1) catch |err| switch (err) {
         error.TypeError => return exception_ops.throwTypeErrorMessage(ctx, global, "not a number"),
     };
-    const coerced_arg: ?core.JSValue = if (id == @intFromEnum(PrototypeMethod.to_locale_string))
+    const coerced_arg: ?core.JSValue = if (id == @backingInt(PrototypeMethod.to_locale_string))
         null
     else
         try value_ops.coerceOptionalNumberMethodArgument(ctx, output, global, args);
@@ -254,11 +254,11 @@ fn numberPrototypeMethod(
         break :blk coerced_storage[0..];
     } else args;
     return (switch (id) {
-        @intFromEnum(PrototypeMethod.to_string) => toStringMethod(rt, primitive, method_args),
-        @intFromEnum(PrototypeMethod.to_locale_string) => toStringMethod(rt, primitive, &.{}),
-        @intFromEnum(PrototypeMethod.to_fixed) => toFixed(rt, primitive, method_args),
-        @intFromEnum(PrototypeMethod.to_exponential) => toExponential(rt, primitive, method_args),
-        @intFromEnum(PrototypeMethod.to_precision) => toPrecision(rt, primitive, method_args),
+        @backingInt(PrototypeMethod.to_string) => toStringMethod(rt, primitive, method_args),
+        @backingInt(PrototypeMethod.to_locale_string) => toStringMethod(rt, primitive, &.{}),
+        @backingInt(PrototypeMethod.to_fixed) => toFixed(rt, primitive, method_args),
+        @backingInt(PrototypeMethod.to_exponential) => toExponential(rt, primitive, method_args),
+        @backingInt(PrototypeMethod.to_precision) => toPrecision(rt, primitive, method_args),
         else => error.TypeError,
     }) catch |err| switch (err) {
         error.TypeError => return exception_ops.throwTypeErrorMessage(ctx, global, "not a number"),

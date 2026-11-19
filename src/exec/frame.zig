@@ -571,7 +571,7 @@ pub const Frame = struct {
     pub fn captureLocal(self: *Frame, rt: anytype, local_idx: usize) !*core.VarRef {
         std.debug.assert(local_idx < self.locals.len);
         std.debug.assert(local_idx < self.function.varDefs().len);
-        if (builtin.mode == .Debug or builtin.mode == .ReleaseSafe) {
+        if (builtin.mode == .debug or builtin.mode == .safe) {
             if (core.VarRef.fromValue(self.locals[local_idx]) != null) return error.InvalidBytecode;
         }
         const binding_idx = self.function.localOpenBindingIndex(local_idx).?;
@@ -582,7 +582,7 @@ pub const Frame = struct {
         // InvalidBytecode so the slot is not cellified.
         if (index >= self.open_var_refs.len) return error.InvalidBytecode;
         if (self.open_var_refs[index]) |cell| {
-            if (builtin.mode == .Debug or builtin.mode == .ReleaseSafe) {
+            if (builtin.mode == .debug or builtin.mode == .safe) {
                 if (!cell.is_open or cell.pvalue != &self.locals[local_idx]) return error.InvalidBytecode;
             }
             return cell;
@@ -598,7 +598,7 @@ pub const Frame = struct {
 
     pub fn captureArg(self: *Frame, rt: anytype, arg_idx: usize) !*core.VarRef {
         std.debug.assert(arg_idx < self.args.len);
-        if (builtin.mode == .Debug or builtin.mode == .ReleaseSafe) {
+        if (builtin.mode == .debug or builtin.mode == .safe) {
             if (core.VarRef.fromValue(self.args[arg_idx]) != null) return error.InvalidBytecode;
         }
         const binding_idx = self.function.argOpenBindingIndex(arg_idx).?;
@@ -607,7 +607,7 @@ pub const Frame = struct {
         // open-ref window instead of asserting (exec.zig mapped-args fixture).
         if (index >= self.open_var_refs.len) return error.InvalidBytecode;
         if (self.open_var_refs[index]) |cell| {
-            if (builtin.mode == .Debug or builtin.mode == .ReleaseSafe) {
+            if (builtin.mode == .debug or builtin.mode == .safe) {
                 if (!cell.is_open or cell.pvalue != &self.args[arg_idx]) return error.InvalidBytecode;
             }
             return cell;

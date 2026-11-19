@@ -44,7 +44,7 @@ pub fn objectFromValue(value: JSValue) ?*object.Object {
 pub inline fn objectFromValueTrustedExpression(value: JSValue) ?*object.Object {
     if (!value.is(.object)) return null;
     const header = value.refHeaderAssumeObject();
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         std.debug.assert(header.meta().flags.kind == .object);
     }
     return object.Object.fromHeader(header);

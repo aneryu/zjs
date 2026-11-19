@@ -13,7 +13,7 @@ pub const LabelId = enum(u32) {
     _,
 
     pub fn index(self: LabelId) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 

@@ -42,7 +42,7 @@ const AccessorMethod = core.host_function.builtin_method_ids.regexp.AccessorMeth
 pub const LegacyAccessorMethod = core.host_function.builtin_method_ids.regexp.LegacyAccessorMethod;
 
 pub fn prototypeMethodId(name: []const u8) ?u32 {
-    return @intFromEnum(prototype_method_names.get(name) orelse return null);
+    return @backingInt(prototype_method_names.get(name) orelse return null);
 }
 
 // Pure accessor/legacy-accessor id<->name(/kind) mappers relocated to engine
@@ -67,45 +67,45 @@ pub const internal_entries = regexpEntries: {
     const Entry = core.host_function.InternalEntry;
     break :regexpEntries [_]Entry{
         // Constructor + static.
-        regexpConstructorEntry("RegExp", 2, @intFromEnum(ConstructorMethod.construct)),
-        regexpEntry("escape", 1, @intFromEnum(StaticMethod.escape)),
+        regexpConstructorEntry("RegExp", 2, @backingInt(ConstructorMethod.construct)),
+        regexpEntry("escape", 1, @backingInt(StaticMethod.escape)),
         // Prototype methods (the subset `prototypeMethodId` maps).
-        regexpEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
-        regexpEntry("test", 1, @intFromEnum(PrototypeMethod.test_)),
-        regexpGenericEntry("exec", 1, @intFromEnum(PrototypeMethod.exec), builtin_dispatch.realmMethod(regExpExecMethod), builtin_dispatch.realmMethodManaged(regExpExecMethod)),
-        regexpEntry("[Symbol.search]", 1, @intFromEnum(PrototypeMethod.symbol_search)),
-        regexpGenericEntry("[Symbol.match]", 1, @intFromEnum(PrototypeMethod.symbol_match), builtin_dispatch.realmMethod(string_ops.regExpSymbolMatch), builtin_dispatch.realmMethodManaged(string_ops.regExpSymbolMatch)),
-        regexpEntry("[Symbol.matchAll]", 1, @intFromEnum(PrototypeMethod.symbol_match_all)),
-        regexpEntry("[Symbol.replace]", 2, @intFromEnum(PrototypeMethod.symbol_replace)),
-        regexpGenericEntry("[Symbol.split]", 2, @intFromEnum(PrototypeMethod.symbol_split), builtin_dispatch.realmMethod(string_ops.regExpSymbolSplit), builtin_dispatch.realmMethodManaged(string_ops.regExpSymbolSplit)),
-        regexpEntry("compile", 2, @intFromEnum(PrototypeMethod.compile)),
+        regexpEntry("toString", 0, @backingInt(PrototypeMethod.to_string)),
+        regexpEntry("test", 1, @backingInt(PrototypeMethod.test_)),
+        regexpGenericEntry("exec", 1, @backingInt(PrototypeMethod.exec), builtin_dispatch.realmMethod(regExpExecMethod), builtin_dispatch.realmMethodManaged(regExpExecMethod)),
+        regexpEntry("[Symbol.search]", 1, @backingInt(PrototypeMethod.symbol_search)),
+        regexpGenericEntry("[Symbol.match]", 1, @backingInt(PrototypeMethod.symbol_match), builtin_dispatch.realmMethod(string_ops.regExpSymbolMatch), builtin_dispatch.realmMethodManaged(string_ops.regExpSymbolMatch)),
+        regexpEntry("[Symbol.matchAll]", 1, @backingInt(PrototypeMethod.symbol_match_all)),
+        regexpEntry("[Symbol.replace]", 2, @backingInt(PrototypeMethod.symbol_replace)),
+        regexpGenericEntry("[Symbol.split]", 2, @backingInt(PrototypeMethod.symbol_split), builtin_dispatch.realmMethod(string_ops.regExpSymbolSplit), builtin_dispatch.realmMethodManaged(string_ops.regExpSymbolSplit)),
+        regexpEntry("compile", 2, @backingInt(PrototypeMethod.compile)),
         // Flag/source accessor getters.
-        regexpGetterEntry("get source", @intFromEnum(AccessorMethod.source), &regexpSourceAccessorCall),
-        regexpGetterEntry("get flags", @intFromEnum(AccessorMethod.flags), &regexpFlagsAccessorCall),
-        regexpFlagGetterEntry("get global", @intFromEnum(AccessorMethod.global), .{ .global = true }),
-        regexpFlagGetterEntry("get ignoreCase", @intFromEnum(AccessorMethod.ignore_case), .{ .ignore_case = true }),
-        regexpFlagGetterEntry("get multiline", @intFromEnum(AccessorMethod.multiline), .{ .multiline = true }),
-        regexpFlagGetterEntry("get dotAll", @intFromEnum(AccessorMethod.dot_all), .{ .dot_all = true }),
-        regexpFlagGetterEntry("get unicode", @intFromEnum(AccessorMethod.unicode), .{ .unicode = true }),
-        regexpFlagGetterEntry("get sticky", @intFromEnum(AccessorMethod.sticky), .{ .sticky = true }),
-        regexpFlagGetterEntry("get hasIndices", @intFromEnum(AccessorMethod.has_indices), .{ .indices = true }),
-        regexpFlagGetterEntry("get unicodeSets", @intFromEnum(AccessorMethod.unicode_sets), .{ .unicode_sets = true }),
+        regexpGetterEntry("get source", @backingInt(AccessorMethod.source), &regexpSourceAccessorCall),
+        regexpGetterEntry("get flags", @backingInt(AccessorMethod.flags), &regexpFlagsAccessorCall),
+        regexpFlagGetterEntry("get global", @backingInt(AccessorMethod.global), .{ .global = true }),
+        regexpFlagGetterEntry("get ignoreCase", @backingInt(AccessorMethod.ignore_case), .{ .ignore_case = true }),
+        regexpFlagGetterEntry("get multiline", @backingInt(AccessorMethod.multiline), .{ .multiline = true }),
+        regexpFlagGetterEntry("get dotAll", @backingInt(AccessorMethod.dot_all), .{ .dot_all = true }),
+        regexpFlagGetterEntry("get unicode", @backingInt(AccessorMethod.unicode), .{ .unicode = true }),
+        regexpFlagGetterEntry("get sticky", @backingInt(AccessorMethod.sticky), .{ .sticky = true }),
+        regexpFlagGetterEntry("get hasIndices", @backingInt(AccessorMethod.has_indices), .{ .indices = true }),
+        regexpFlagGetterEntry("get unicodeSets", @backingInt(AccessorMethod.unicode_sets), .{ .unicode_sets = true }),
         // Legacy static RegExp accessors (input/$_, lastMatch, capture groups).
-        regexpEntry("get input", 0, @intFromEnum(LegacyAccessorMethod.get_input)),
-        regexpEntry("set input", 1, @intFromEnum(LegacyAccessorMethod.set_input)),
-        regexpEntry("get lastMatch", 0, @intFromEnum(LegacyAccessorMethod.get_last_match)),
-        regexpEntry("get lastParen", 0, @intFromEnum(LegacyAccessorMethod.get_last_paren)),
-        regexpEntry("get leftContext", 0, @intFromEnum(LegacyAccessorMethod.get_left_context)),
-        regexpEntry("get rightContext", 0, @intFromEnum(LegacyAccessorMethod.get_right_context)),
-        regexpEntry("get $1", 0, @intFromEnum(LegacyAccessorMethod.get_capture_1)),
-        regexpEntry("get $2", 0, @intFromEnum(LegacyAccessorMethod.get_capture_2)),
-        regexpEntry("get $3", 0, @intFromEnum(LegacyAccessorMethod.get_capture_3)),
-        regexpEntry("get $4", 0, @intFromEnum(LegacyAccessorMethod.get_capture_4)),
-        regexpEntry("get $5", 0, @intFromEnum(LegacyAccessorMethod.get_capture_5)),
-        regexpEntry("get $6", 0, @intFromEnum(LegacyAccessorMethod.get_capture_6)),
-        regexpEntry("get $7", 0, @intFromEnum(LegacyAccessorMethod.get_capture_7)),
-        regexpEntry("get $8", 0, @intFromEnum(LegacyAccessorMethod.get_capture_8)),
-        regexpEntry("get $9", 0, @intFromEnum(LegacyAccessorMethod.get_capture_9)),
+        regexpEntry("get input", 0, @backingInt(LegacyAccessorMethod.get_input)),
+        regexpEntry("set input", 1, @backingInt(LegacyAccessorMethod.set_input)),
+        regexpEntry("get lastMatch", 0, @backingInt(LegacyAccessorMethod.get_last_match)),
+        regexpEntry("get lastParen", 0, @backingInt(LegacyAccessorMethod.get_last_paren)),
+        regexpEntry("get leftContext", 0, @backingInt(LegacyAccessorMethod.get_left_context)),
+        regexpEntry("get rightContext", 0, @backingInt(LegacyAccessorMethod.get_right_context)),
+        regexpEntry("get $1", 0, @backingInt(LegacyAccessorMethod.get_capture_1)),
+        regexpEntry("get $2", 0, @backingInt(LegacyAccessorMethod.get_capture_2)),
+        regexpEntry("get $3", 0, @backingInt(LegacyAccessorMethod.get_capture_3)),
+        regexpEntry("get $4", 0, @backingInt(LegacyAccessorMethod.get_capture_4)),
+        regexpEntry("get $5", 0, @backingInt(LegacyAccessorMethod.get_capture_5)),
+        regexpEntry("get $6", 0, @backingInt(LegacyAccessorMethod.get_capture_6)),
+        regexpEntry("get $7", 0, @backingInt(LegacyAccessorMethod.get_capture_7)),
+        regexpEntry("get $8", 0, @backingInt(LegacyAccessorMethod.get_capture_8)),
+        regexpEntry("get $9", 0, @backingInt(LegacyAccessorMethod.get_capture_9)),
     };
 };
 
@@ -247,7 +247,7 @@ fn regexpCall(
     const caller_function = builtin_dispatch.callerBytecode(host_call);
     const caller_frame = builtin_dispatch.callerFrame(host_call);
 
-    if (id == @intFromEnum(ConstructorMethod.construct)) {
+    if (id == @backingInt(ConstructorMethod.construct)) {
         // `new RegExp(pattern, flags)` arrives through the construct record
         // path with `is_constructor` set and the resolved instance prototype
         // in `new_target`. The construct branch reads only `args`/`new_target`,
@@ -288,7 +288,7 @@ inline fn regexpRecordBody(
     caller_function: ?*const bytecode_mod.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
-    if (id == @intFromEnum(StaticMethod.escape)) return escape(ctx.runtime, args);
+    if (id == @backingInt(StaticMethod.escape)) return escape(ctx.runtime, args);
     if (legacyAccessorMethodFromId(id)) |method| {
         return regExpLegacyAccessor(ctx, output, active_global, this_value, function_object, method, args, caller_function, caller_frame);
     }
@@ -1038,7 +1038,7 @@ test "JavaScript RegExp adapter preserves multiple named capture groups" {
 // RegExp builtin integration helpers and VM-backed fast paths.
 const regexp_construct_ref = core.function.NativeBuiltinRef{
     .domain = .regexp,
-    .id = @intFromEnum(core.host_function.builtin_method_ids.regexp.ConstructorMethod.construct),
+    .id = @backingInt(core.host_function.builtin_method_ids.regexp.ConstructorMethod.construct),
 };
 fn constructRegExpRecordInNativeScope(
     ctx: *core.JSContext,

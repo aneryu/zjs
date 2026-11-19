@@ -17,7 +17,7 @@ fn descriptor(comptime name: []const u8, comptime length: u8, comptime f: anytyp
     const Adapter = struct {
         fn call(c: *zjs.Call) !zjs.Value {
             // Argument-free host functions omit the `args` parameter.
-            if (comptime @typeInfo(@TypeOf(f)).@"fn".params.len == 2) return f(c.ctx.core, c.global());
+            if (comptime @typeInfo(@TypeOf(f)).@"fn".param_types.len == 2) return f(c.ctx.core, c.global());
             return f(c.ctx.core, c.global(), c.args());
         }
         const entry: core.NativeEntry = blk: {

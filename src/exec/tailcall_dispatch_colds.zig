@@ -80,7 +80,7 @@ pub const BuiltTable = struct {
 };
 
 pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
-    var t: [256]Handler = [_]Handler{s.op_invalid} ** 256;
+    var t: [256]Handler = @splat(s.op_invalid);
     var keep: [12]Handler = .{
         s.op_invalid, s.op_invalid, s.op_invalid, s.op_invalid,
         s.op_invalid, s.op_invalid, s.op_invalid, s.op_invalid,

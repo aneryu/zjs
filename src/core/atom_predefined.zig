@@ -819,7 +819,7 @@ const PredefinedIds = blk: {
     const n = predefined_spec.len + predefined_id_aliases.len;
     var field_names: [n][]const u8 = undefined;
     var field_types: [n]type = @splat(Atom);
-    var field_attrs: [n]std.builtin.Type.StructField.Attributes = undefined;
+    var field_attrs: [n]std.builtin.Type.Struct.FieldAttributes = undefined;
     for (predefined_spec, 0..) |_, i| {
         field_names[i] = predefinedFieldName(i);
         field_attrs[i] = .{
@@ -911,7 +911,7 @@ comptime {
 const predefined_string_hash_mask = predefined_string_hash_capacity - 1;
 const predefined_string_hash_table = blk: {
     @setEvalBranchQuota(100000);
-    var slots = [_]Atom{null_atom} ** predefined_string_hash_capacity;
+    var slots: [predefined_string_hash_capacity]Atom = @splat(null_atom);
     for (predefined_atoms) |entry| {
         if (entry.kind != .string) continue;
         std.debug.assert(parseArrayIndex(entry.name) == null);

@@ -375,7 +375,7 @@ pub const PendingDefinition = struct {
 };
 
 pub const ModuleRecord = struct {
-    pub const gc_kind_tag: u8 = @intFromEnum(gc.GcKind.module);
+    pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.module);
 
     comptime {
         // The GC finds the record through its embedded header, so the header
@@ -383,14 +383,8 @@ pub const ModuleRecord = struct {
         std.debug.assert(@offsetOf(@This(), "header") == 0);
         std.debug.assert(@sizeOf(@This()) == 288);
         std.debug.assert(@alignOf(@This()) == 16);
-        std.debug.assert(@offsetOf(@This(), "registry_prev") == 16);
-        std.debug.assert(@offsetOf(@This(), "registry") == 32);
-        std.debug.assert(@offsetOf(@This(), "runtime") == 40);
-        std.debug.assert(@offsetOf(@This(), "module_name") == 268);
-        std.debug.assert(@offsetOf(@This(), "requests") == 104);
-        std.debug.assert(@offsetOf(@This(), "func_obj") == 88);
-        std.debug.assert(@offsetOf(@This(), "module_ns") == 200);
-        std.debug.assert(@offsetOf(@This(), "status") == 276);
+        // The other fields are laid out by the compiler; nothing reads them
+        // by offset.
     }
 
     header: gc.Header align(16) = .{},

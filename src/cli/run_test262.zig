@@ -703,7 +703,7 @@ fn runEmbeddedEngine(
         // `ZJS_T262_ERRTRACE=1` on the Debug runner prints the Zig error
         // return trace of an engine-level failure (OutOfMemory etc.), which
         // the one-word report line cannot carry.
-        if (@import("builtin").mode == .Debug) {
+        if (@import("builtin").mode == .debug) {
             if (std.c.getenv("ZJS_T262_ERRTRACE") != null) {
                 if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
             }

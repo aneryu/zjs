@@ -3254,7 +3254,7 @@ test "indexOfLatin1 and countLatin1 agree with the standard library on every nee
         "the quick brown fox jumps over the lazy dog the",
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
         "abababababababababababababababababababababab",
-        "x" ** 70 ++ "needle of more than sixteen bytes" ++ "y" ** 5,
+        &@as([70]u8, @splat('x')) ++ "needle of more than sixteen bytes" ++ &@as([5]u8, @splat('y')),
     };
     const needles = [_][]const u8{ "", "a", "b", "the", "ab", "aab", "ba", " ", "dog the", "zz", "needle of more than sixteen bytes", "aaaaaaaaaaaaaaaab" };
     for (haystacks) |haystack| {

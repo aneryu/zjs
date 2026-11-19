@@ -125,7 +125,7 @@ pub const BytecodeVarDef = extern struct {
                 (if (value.is_lexical) is_lexical_mask else 0) |
                 (if (value.is_captured) is_captured_mask else 0) |
                 (if (value.has_scope) has_scope_mask else 0) |
-                (@as(u8, @intFromEnum(value.var_kind)) << var_kind_shift),
+                (@as(u8, @backingInt(value.var_kind)) << var_kind_shift),
             .var_ref_idx = if (value.is_captured) value.var_ref_idx else 0,
         };
     }
@@ -163,7 +163,7 @@ pub const BytecodeVarDef = extern struct {
     }
 
     pub inline fn varKind(self: BytecodeVarDef) VarKind {
-        return @enumFromInt((self.flags & var_kind_mask) >> var_kind_shift);
+        return @fromBackingInt(@intCast((self.flags & var_kind_mask) >> var_kind_shift));
     }
 };
 
@@ -192,17 +192,17 @@ pub const ClosureVar = extern struct {
 
     pub fn init(value: Init) ClosureVar {
         return .{
-            .flags = @as(u8, @intFromEnum(value.closure_type)) |
+            .flags = @as(u8, @backingInt(value.closure_type)) |
                 (if (value.is_lexical) is_lexical_mask else 0) |
                 (if (value.is_const) is_const_mask else 0),
-            .kind_flags = @intFromEnum(value.var_kind),
+            .kind_flags = @backingInt(value.var_kind),
             .var_idx = value.var_idx,
             .var_name = value.var_name,
         };
     }
 
     pub inline fn closureType(self: ClosureVar) ClosureType {
-        return @enumFromInt(self.flags & closure_type_mask);
+        return @fromBackingInt(@intCast(self.flags & closure_type_mask));
     }
 
     pub inline fn isLexical(self: ClosureVar) bool {
@@ -214,7 +214,7 @@ pub const ClosureVar = extern struct {
     }
 
     pub inline fn varKind(self: ClosureVar) VarKind {
-        return @enumFromInt(self.kind_flags & var_kind_mask);
+        return @fromBackingInt(@intCast(self.kind_flags & var_kind_mask));
     }
 };
 
@@ -385,7 +385,7 @@ pub const PropSiteCache = extern struct {
     slot: u16 = 0,
     /// Receiver `class_id` for the arms that need it (see above).
     class_id: u16 = 0,
-    state: u8 = @intFromEnum(State.empty),
+    state: u8 = @backingInt(State.empty),
     /// Overwrites charged toward `miss_budget`, packed with the shape
     /// release epoch they were charged in (`vm_property.noteSiteMiss`).
     misses: u8 = 0,
@@ -507,7 +507,7 @@ pub const FunctionBytecodeHotExtension = extern struct {
 /// Optional debug metadata and zjs-only state are addressed as inline FAM
 /// tails and therefore cannot perturb any core offset.
 pub const FunctionBytecodeImpl = extern struct {
-    pub const gc_kind_tag: u8 = @intFromEnum(gc.GcKind.function_bytecode);
+    pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.function_bytecode);
 
     /// Logical initialization carrier only. The physical representation is
     /// `js_mode` plus the two explicit integer bytes below; accessors apply
@@ -722,7 +722,7 @@ pub const FunctionBytecodeImpl = extern struct {
         std.debug.assert(self.hasExtension());
         std.debug.assert(self.byte_code != null);
         std.debug.assert(self.byte_code_len > 0);
-        if (comptime builtin.mode == .Debug) {
+        if (comptime builtin.mode == .debug) {
             @setRuntimeSafety(false);
             const code_ptr = self.byte_code.?;
             const code_len: usize = @intCast(self.byte_code_len);
@@ -741,7 +741,7 @@ pub const FunctionBytecodeImpl = extern struct {
         assignBit(&self.flag_byte17, byte17_derived_constructor_mask, flags.is_derived_class_constructor);
         assignBit(&self.flag_byte17, byte17_need_home_object_mask, flags.need_home_object);
         self.flag_byte17 = (self.flag_byte17 & ~byte17_func_kind_mask) |
-            (@as(u8, @intFromEnum(flags.func_kind)) << byte17_func_kind_shift);
+            (@as(u8, @backingInt(flags.func_kind)) << byte17_func_kind_shift);
         assignBit(&self.flag_byte17, byte17_new_target_mask, flags.new_target_allowed);
         assignBit(&self.flag_byte17, byte17_super_call_mask, flags.super_call_allowed);
         assignBit(&self.flag_byte18, byte18_super_mask, flags.super_allowed);
@@ -751,7 +751,7 @@ pub const FunctionBytecodeImpl = extern struct {
     }
 
     pub inline fn functionKind(self: *const FunctionBytecodeImpl) FunctionKind {
-        return @enumFromInt((self.flag_byte17 & byte17_func_kind_mask) >> byte17_func_kind_shift);
+        return @fromBackingInt(@intCast((self.flag_byte17 & byte17_func_kind_mask) >> byte17_func_kind_shift));
     }
     pub inline fn hasPrototype(self: *const FunctionBytecodeImpl) bool {
         return bit(self.flag_byte17, byte17_has_prototype_mask);

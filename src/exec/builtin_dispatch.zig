@@ -27,14 +27,14 @@ const NativeValue = core.JSValue;
 
 /// Integer overlay for the noinline assume terminal. Zig's auto ABI srets
 /// the 16B extern `JSValue`; a same-width unsigned int returns in x0+x1.
-pub const NativeBits = std.meta.Int(.unsigned, @bitSizeOf(core.JSValue));
+pub const NativeBits = @Int(.unsigned, 8 * @sizeOf(core.JSValue));
 
 inline fn nativeToBits(v: NativeValue) NativeBits {
-    return @bitCast(v);
+    return core.reinterpret(NativeBits, v);
 }
 
 pub inline fn nativeFromBits(b: NativeBits) NativeValue {
-    return @bitCast(b);
+    return core.reinterpret(NativeValue, b);
 }
 
 inline fn nativeExc() NativeValue {
@@ -349,7 +349,7 @@ pub inline fn activeGlobalOrNull(call: NativeCall) HostError!?*core.Object {
 /// `body` is `(ctx, output, global, this, args, caller, frame)`.
 /// The wrapper is `NativeGenericFn` and passes magic 0.
 pub fn realmMethod(comptime body: anytype) core.host_function.NativeGenericFn {
-    if (@typeInfo(@TypeOf(body)).@"fn".params.len != 7) @compileError("realmMethod body must take 7 parameters");
+    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 7) @compileError("realmMethod body must take 7 parameters");
     const Wrapper = struct {
         fn generic(
             native_ctx: *core.JSContext,
@@ -404,7 +404,7 @@ pub fn realmMethodManaged(comptime body: anytype) core.native_entry.ManagedFn {
 /// without a function object is a synthetic record reuse and keeps `record`,
 /// which reads the environment its caller published.
 pub fn realmMagicMethodManaged(comptime body: anytype, comptime record: core.host_function.NativeGenericMagicFn) core.native_entry.ManagedFn {
-    if (@typeInfo(@TypeOf(body)).@"fn".params.len != 6) @compileError("realmMagicMethodManaged body must take 6 parameters");
+    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 6) @compileError("realmMagicMethodManaged body must take 6 parameters");
     return &struct {
         fn thunk(
             ctx: *core.JSContext,
@@ -427,7 +427,7 @@ pub fn realmMagicMethodManaged(comptime body: anytype, comptime record: core.hos
 /// `body` is `(ctx, output, global, args, caller, frame)` and omits `this`.
 /// The wrapper is `NativeGenericMagicFn` and forwards magic.
 pub fn realmMagicMethod(comptime body: anytype) core.host_function.NativeGenericMagicFn {
-    if (@typeInfo(@TypeOf(body)).@"fn".params.len != 6) @compileError("realmMagicMethod body must take 6 parameters");
+    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 6) @compileError("realmMagicMethod body must take 6 parameters");
     const Wrapper = struct {
         fn genericMagic(
             native_ctx: *core.JSContext,

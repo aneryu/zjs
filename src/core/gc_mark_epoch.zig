@@ -21,7 +21,7 @@ pub const Morgue = struct {
     /// bytecode before var_refs before shapes. Bucketing at condemnation
     /// costs nothing extra -- that pass already visits every corpse -- and
     /// lets destruction visit each exactly once. Indexed by
-    /// `@intFromEnum(kind)`.
+    /// `@backingInt(kind)`.
     by_kind: [gc.gc_kind_count]registry_lists.IntrusiveHeaderList = @splat(.{}),
 
     /// Bind the per-kind cyclic sentinels. Must run before any condemnation,

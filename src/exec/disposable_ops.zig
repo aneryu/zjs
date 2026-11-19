@@ -71,11 +71,11 @@ pub fn prototypeMethodId(name: []const u8, is_async: bool) ?u32 {
         .async_dispose_async
     else
         return null;
-    return @intFromEnum(method);
+    return @backingInt(method);
 }
 
 fn disposableEntry(comptime name: []const u8, comptime length: u8, comptime method: Method) core.host_function.InternalEntry {
-    const id: u32 = @intFromEnum(method);
+    const id: u32 = @backingInt(method);
     return .{
         .name = name,
         .length = length,

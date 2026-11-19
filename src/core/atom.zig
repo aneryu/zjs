@@ -30,11 +30,11 @@ pub const Atom = enum(u32) {
     _,
 
     pub inline fn raw(self: Atom) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     pub inline fn fromRaw(n: u32) Atom {
-        return @enumFromInt(n);
+        return @fromBackingInt(@intCast(n));
     }
 
     pub inline fn isEmpty(self: Atom) bool {
@@ -995,7 +995,7 @@ pub const AtomTable = struct {
                 // reach here, so `atom_audit_stale_edge` is the authority and
                 // a panic would only turn every unrelated test in the same
                 // binary red. `-Dzjs_ownership_audit` is the arm that traps.
-                if (comptime builtin.mode == .Debug) {
+                if (comptime builtin.mode == .debug) {
                     std.debug.print(
                         "gc: ATOM AUDIT stale edge id={d} kind={s}\n",
                         .{ entry.id, @tagName(entry.kind) },

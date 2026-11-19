@@ -44,10 +44,10 @@ const StaticMethod = core.host_function.builtin_method_ids.json.StaticMethod;
 
 /// Declaration table: one entry per `JSON.*` method.
 pub const internal_entries = [_]core.host_function.InternalEntry{
-    jsonEntry("isRawJSON", 1, @intFromEnum(StaticMethod.is_raw_json), &jsonIsRawJsonCall),
-    jsonDirectEntry("parse", 2, @intFromEnum(StaticMethod.parse), &jsonParseRecordCall, builtin_dispatch.realmMagicMethodManaged(jsonParseCall, &jsonParseRecordCall)),
-    jsonEntry("rawJSON", 1, @intFromEnum(StaticMethod.raw_json), &jsonRawJsonCall),
-    jsonDirectEntry("stringify", 3, @intFromEnum(StaticMethod.stringify), builtin_dispatch.realmMagicMethod(jsonStringifyCall), builtin_dispatch.realmMagicMethodManaged(jsonStringifyCall, builtin_dispatch.realmMagicMethod(jsonStringifyCall))),
+    jsonEntry("isRawJSON", 1, @backingInt(StaticMethod.is_raw_json), &jsonIsRawJsonCall),
+    jsonDirectEntry("parse", 2, @backingInt(StaticMethod.parse), &jsonParseRecordCall, builtin_dispatch.realmMagicMethodManaged(jsonParseCall, &jsonParseRecordCall)),
+    jsonEntry("rawJSON", 1, @backingInt(StaticMethod.raw_json), &jsonRawJsonCall),
+    jsonDirectEntry("stringify", 3, @backingInt(StaticMethod.stringify), builtin_dispatch.realmMagicMethod(jsonStringifyCall), builtin_dispatch.realmMagicMethodManaged(jsonStringifyCall, builtin_dispatch.realmMagicMethod(jsonStringifyCall))),
 };
 
 fn jsonEntry(

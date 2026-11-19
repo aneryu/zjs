@@ -41,7 +41,7 @@ comptime {
 /// the fields are held directly here and handed out only as an explicitly
 /// borrowed view.
 pub const BigInt = struct {
-    pub const gc_kind_tag: u8 = @intFromEnum(gc.GcKind.big_int);
+    pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.big_int);
 
     header: gc.Header,
     /// Null only for the zero value, which owns no limbs in either mode.

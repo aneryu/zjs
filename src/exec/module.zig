@@ -1241,7 +1241,7 @@ pub fn initializeSyntheticFileModule(
             // misses here.
             const json_parse_ref = core.function.NativeBuiltinRef{
                 .domain = .json,
-                .id = @intFromEnum(core.host_function.builtin_method_ids.json.StaticMethod.parse),
+                .id = @backingInt(core.host_function.builtin_method_ids.json.StaticMethod.parse),
             };
             break :blk (try builtin_dispatch.callInternalRecord(
                 ctx,

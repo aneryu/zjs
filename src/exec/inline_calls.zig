@@ -170,7 +170,7 @@ inline fn resolveInlineFunctionImpl(comptime call_free: bool, global: *core.Obje
     // contract). The empty-leaf arms never touch captures, so the hot plain
     // call keeps one load where the checked slice cost a csel chain.
     const captures_raw: [*]*core.VarRef = @ptrCast(function_data.var_refs);
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         const checked = function_data.captureSlice();
         std.debug.assert(checked.len == fb.closureVarCount());
         std.debug.assert(checked.len == 0 or checked.ptr == captures_raw);
@@ -213,7 +213,7 @@ pub fn resolveNoSuspendAsync(ctx: *core.JSContext, global: *core.Object, func: c
     const fb = data.function_bytecode orelse return null;
     if (fb.functionKind() != .async) return null;
     const ext = fb.hotExtensionCanonical() orelse return null;
-    if (ext.async_execution_policy != @intFromEnum(bytecode.function_bytecode.AsyncExecutionPolicy.no_suspend)) return null;
+    if (ext.async_execution_policy != @backingInt(bytecode.function_bytecode.AsyncExecutionPolicy.no_suspend)) return null;
     const realm = fb.realmContext() orelse return null;
     if (realm.global != global) return null;
     return .{ .var_refs = @ptrCast(data.var_refs), .callable = func, .fb = fb, .call_facts = fb.canonicalCallFacts(), .this_value = core.JSValue.undefinedValue() };
@@ -230,7 +230,7 @@ pub inline fn resolveInlineDirectConstructorFunction(global: *core.Object, func:
     const function_data = function_object.bytecodeFunctionStoragePtr();
     const fb = function_data.function_bytecode orelse return null;
     const captures_raw: [*]*core.VarRef = @ptrCast(function_data.var_refs);
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         const checked = function_data.captureSlice();
         std.debug.assert(checked.len == fb.closureVarCount());
         std.debug.assert(checked.len == 0 or checked.ptr == captures_raw);
@@ -258,7 +258,7 @@ pub inline fn resolveInlineSpreadConstructorFunction(global: *core.Object, func:
     const function_data = function_object.bytecodeFunctionStoragePtr();
     const fb = function_data.function_bytecode orelse return null;
     const captures_raw: [*]*core.VarRef = @ptrCast(function_data.var_refs);
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         const checked = function_data.captureSlice();
         std.debug.assert(checked.len == fb.closureVarCount());
         std.debug.assert(checked.len == 0 or checked.ptr == captures_raw);
@@ -927,7 +927,7 @@ pub const MachineBacktraceView = struct {
             // A live segment reads Machine.top, never frozen_top. Nested
             // native reentry calls freeze before flipping `live`, so the
             // field is initialized before its first possible read.
-            .frozen_top = if (comptime builtin.mode == .ReleaseFast) undefined else null,
+            .frozen_top = if (comptime builtin.mode == .fast) undefined else null,
             .bottom_exclusive = bottom_exclusive,
             .include_l0 = false,
         };
@@ -1046,7 +1046,7 @@ pub inline fn activeInvocation(rt: *core.JSRuntime) ?*ActiveInvocation {
     return rt.execution.active_invocation;
 }
 
-const NativeBoundaryValidation = if (builtin.mode == .Debug or builtin.mode == .ReleaseSafe) struct {
+const NativeBoundaryValidation = if (builtin.mode == .debug or builtin.mode == .safe) struct {
     stack_top: [*]core.JSValue,
     stack_len: usize,
     arena_mark: core.VmStackArena.Mark,
@@ -1097,7 +1097,7 @@ pub const NativeBoundaryScope = struct {
             .fence_depth = machine.depth,
             .vm_entry = machine.vm.saveEntryState(),
             .pending_call_region = machine.pending_call_region,
-            .validation = if (comptime builtin.mode == .Debug or builtin.mode == .ReleaseSafe) blk: {
+            .validation = if (comptime builtin.mode == .debug or builtin.mode == .safe) blk: {
                 const stack = machine.currentLevel().stack;
                 break :blk .{
                     .stack_top = stack.topPtr(),
@@ -1124,7 +1124,7 @@ pub const NativeBoundaryScope = struct {
         self.fence_depth = machine.depth;
         self.vm_entry = machine.vm.saveEntryState();
         self.pending_call_region = machine.pending_call_region;
-        self.validation = if (comptime builtin.mode == .Debug or builtin.mode == .ReleaseSafe) blk: {
+        self.validation = if (comptime builtin.mode == .debug or builtin.mode == .safe) blk: {
             const stack = machine.currentLevel().stack;
             break :blk .{
                 .stack_top = stack.topPtr(),
@@ -1155,7 +1155,7 @@ pub const NativeBoundaryScope = struct {
         }
         std.debug.assert(machine.depth == self.fence_depth);
         std.debug.assert(machine.top == self.view.bottom_exclusive);
-        if (comptime builtin.mode == .Debug or builtin.mode == .ReleaseSafe) {
+        if (comptime builtin.mode == .debug or builtin.mode == .safe) {
             const stack = machine.currentLevel().stack;
             std.debug.assert(stack.len() == self.validation.stack_len);
             std.debug.assert(stack.topPtr() == self.validation.stack_top);
@@ -1179,7 +1179,7 @@ pub const NativeBoundaryScope = struct {
         const machine = self.invocation.machine;
         std.debug.assert(machine.depth == self.fence_depth);
         std.debug.assert(machine.top == self.view.bottom_exclusive);
-        if (comptime builtin.mode == .Debug or builtin.mode == .ReleaseSafe) {
+        if (comptime builtin.mode == .debug or builtin.mode == .safe) {
             const stack = machine.currentLevel().stack;
             std.debug.assert(stack.len() == self.validation.stack_len);
             std.debug.assert(stack.topPtr() == self.validation.stack_top);
@@ -1236,7 +1236,7 @@ pub const NativeBoundaryScope = struct {
     }
 
     inline fn popBacktrace(self: *NativeBoundaryScope) void {
-        if (comptime builtin.mode == .ReleaseFast) {
+        if (comptime builtin.mode == .fast) {
             // Successful and error exits both unlink this stack-local node
             // permanently. Avoid clearing dead fields on the ReleaseFast hot
             // leg; the next freeze overwrites `frozen_top`, and a live view
@@ -4812,7 +4812,7 @@ pub const Machine = struct {
         const words: *const [2]u64 = @ptrCast(@alignCast(slot));
         const lo = words[0];
         const hi = words[1];
-        return @bitCast([2]u64{ lo, hi });
+        return core.reinterpret(core.JSValue, [2]u64{ lo, hi });
     }
 
     /// Warm, allocation-free borrowed-iterator `next()` construction — the
@@ -5302,7 +5302,7 @@ pub const Machine = struct {
         std.debug.assert(dying.continuation_payload == 0);
         std.debug.assert(dying.teardown.simple);
         std.debug.assert(!dying.teardown.constructor_completion or dying.frame.locals.ptr + dying.frame.locals.len == dying.stack.values);
-        if (comptime builtin.mode == .Debug) {
+        if (comptime builtin.mode == .debug) {
             if (!dying.teardown.constructor_completion and !dying.isEmptyLeaf() and !dying.isExactArgsLeaf())
                 for (dying.frame.open_var_refs) |cell| std.debug.assert(cell == null);
         }

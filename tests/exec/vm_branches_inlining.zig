@@ -1,6 +1,7 @@
 //! Exec integration tests: vm_branches_inlining.
 const std = @import("std");
 const zjs = @import("zjs");
+const repeat = @import("../harness/repeat.zig").repeat;
 const engine = zjs;
 const core = zjs.core;
 const helpers = @import("../harness.zig");
@@ -685,7 +686,7 @@ test "K2 warm leaf miss retreat keeps call accounting balanced across chunk and 
     // carve-miss retreat there (and the entries-chunk 16-boundary miss ~150
     // times on the way down). bigleaf covers the empty-leaf family, bigleaf1
     // the exact-args family, cap the capture family.
-    const deep_expr = ("1+(" ** 96) ++ "1" ++ (")" ** 96);
+    const deep_expr = repeat("1+(", 96) ++ "1" ++ &@as([96]u8, @splat(')'));
     const source =
         "function bigleaf(){ return " ++ deep_expr ++ "; }\n" ++
         "function bigleaf1(x){ return " ++ deep_expr ++ "; }\n" ++

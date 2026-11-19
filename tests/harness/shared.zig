@@ -197,7 +197,7 @@ var isolation_root_token: u8 = 0;
 var isolation_roots_registered: bool = false;
 
 comptime {
-    std.debug.assert(native_error_labels.len == @intFromEnum(core.error_names.NativeErrorKind.count));
+    std.debug.assert(native_error_labels.len == @backingInt(core.error_names.NativeErrorKind.count));
 }
 
 fn isolationLabel(watched: *const IsolationObject) []const u8 {
@@ -252,7 +252,7 @@ fn fingerprintSlot(object: *core.Object, index: usize) struct { a: u64, b: u64 }
         .auto_init => blk: {
             const slot = object.propertyEntry(index).*.slot.auto_init;
             break :blk .{
-                .a = @intFromEnum(slot.realm_and_id.id()),
+                .a = @backingInt(slot.realm_and_id.id()),
                 .b = if (slot.opaque_ptr) |pointer| @intFromPtr(pointer) else 0,
             };
         },
@@ -363,7 +363,7 @@ fn installSlotRoots(object: *core.Object, index: usize, base: *IsolationSlot) vo
         },
         .auto_init => {
             const slot = object.propertyEntry(index).*.slot.auto_init;
-            base.a = @intFromEnum(slot.realm_and_id.id());
+            base.a = @backingInt(slot.realm_and_id.id());
             base.b = if (slot.opaque_ptr) |pointer| @intFromPtr(pointer) else 0;
         },
     }
@@ -426,13 +426,13 @@ fn eachIntrinsic(eng: *TestEngine, visit: IntrinsicVisit) void {
     }
     var kind_index: usize = 0;
     while (kind_index < native_error_labels.len) : (kind_index += 1) {
-        const kind: core.error_names.NativeErrorKind = @enumFromInt(kind_index);
+        const kind: core.error_names.NativeErrorKind = @fromBackingInt(@intCast(kind_index));
         const object = ctx.nativeErrorPrototypeObject(kind) orelse continue;
         if (object == global) continue;
         visit(object, native_error_labels[kind_index]);
     }
     for (cached_prototypes) |entry| {
-        const stored = ctx.cached_values[@intFromEnum(entry.slot)] orelse continue;
+        const stored = ctx.cached_values[@backingInt(entry.slot)] orelse continue;
         const object = core.value_semantics.objectFromValue(stored) orelse continue;
         if (object == global) continue;
         visit(object, entry.label);

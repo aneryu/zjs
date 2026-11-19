@@ -86,8 +86,8 @@ const default_has_instance_target = builtin_dispatch.entryFromInternal(functionH
 pub const internal_entries = [_]core.host_function.InternalEntry{
     functionCallEntry(),
     functionApplyEntry(),
-    functionRecordDirectEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
-    functionRecordDirectEntry("bind", 1, @intFromEnum(PrototypeMethod.bind)),
+    functionRecordDirectEntry("toString", 0, @backingInt(PrototypeMethod.to_string)),
+    functionRecordDirectEntry("bind", 1, @backingInt(PrototypeMethod.bind)),
     // qjs:41395 `JS_CFUNC_DEF("[Symbol.hasInstance]", 1, js_function_hasInstance)`.
     // Every `instanceof` whose RHS does not override `Symbol.hasInstance` lands
     // here.
@@ -98,15 +98,15 @@ pub const internal_entries = [_]core.host_function.InternalEntry{
     // `instanceof` path out of `functionCall`'s magic switch, which the hot
     // `apply`/`bind`/`toString` trio shares.
     functionHasInstanceEntry(),
-    functionEntry("eval", 1, @intFromEnum(IntrinsicMethod.eval)),
-    functionEntry("", 0, @intFromEnum(IntrinsicMethod.function_prototype)),
+    functionEntry("eval", 1, @backingInt(IntrinsicMethod.eval)),
+    functionEntry("", 0, @backingInt(IntrinsicMethod.function_prototype)),
 };
 
 fn functionHasInstanceEntry() core.host_function.InternalEntry {
     return .{
         .name = "[Symbol.hasInstance]",
         .length = 1,
-        .id = @intFromEnum(PrototypeMethod.has_instance),
+        .id = @backingInt(PrototypeMethod.has_instance),
         .magic = 0,
         .cproto = .generic,
         .native_function = .{ .generic = &functionHasInstance },
@@ -195,14 +195,14 @@ noinline fn functionRecordDirect(
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, functionCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
     return builtin_dispatch.hostResultToValue(ctx, switch (entry.magic) {
-        @intFromEnum(PrototypeMethod.to_string) => call.functionToStringValue(ctx.runtime, this_value),
-        @intFromEnum(PrototypeMethod.bind) => call.functionBindCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, this_value, args),
+        @backingInt(PrototypeMethod.to_string) => call.functionToStringValue(ctx.runtime, this_value),
+        @backingInt(PrototypeMethod.bind) => call.functionBindCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, this_value, args),
         else => error.TypeError,
     });
 }
 
 fn functionCallEntry() core.host_function.InternalEntry {
-    const id = @intFromEnum(PrototypeMethod.call);
+    const id = @backingInt(PrototypeMethod.call);
     return .{
         .name = "call",
         .length = 1,
@@ -226,7 +226,7 @@ fn functionCallEntry() core.host_function.InternalEntry {
 /// apart by `apply_entry_target`, spreads a dense argument list into the
 /// operand window itself, and leaves every other array-like to this body.
 fn functionApplyEntry() core.host_function.InternalEntry {
-    const id = @intFromEnum(PrototypeMethod.apply);
+    const id = @backingInt(PrototypeMethod.apply);
     return .{
         .name = "apply",
         .length = 2,
@@ -247,7 +247,7 @@ fn functionApplyEntry() core.host_function.InternalEntry {
 test "Function.call has a dedicated native record handler" {
     var call_handler: ?core.host_function.NativeGenericMagicFn = null;
     for (internal_entries) |entry| {
-        if (entry.id == @intFromEnum(PrototypeMethod.call)) {
+        if (entry.id == @backingInt(PrototypeMethod.call)) {
             const native = entry.native_function orelse continue;
             call_handler = switch (native) {
                 .generic_magic => |handler| handler,
@@ -258,7 +258,7 @@ test "Function.call has a dedicated native record handler" {
     try std.testing.expect(call_handler != null);
     try std.testing.expect(call_handler.? == &functionCallRecord);
     for (internal_entries) |entry| {
-        if (entry.id == @intFromEnum(PrototypeMethod.call)) {
+        if (entry.id == @backingInt(PrototypeMethod.call)) {
             try std.testing.expect(entry.forwards_call);
             return;
         }
@@ -286,7 +286,7 @@ test "call/apply entry identity is the target code pointer" {
 test "Function.apply has a dedicated forwarding native record handler" {
     var apply_handler: ?core.host_function.NativeGenericMagicFn = null;
     for (internal_entries) |entry| {
-        if (entry.id == @intFromEnum(PrototypeMethod.apply)) {
+        if (entry.id == @backingInt(PrototypeMethod.apply)) {
             const native = entry.native_function orelse continue;
             apply_handler = switch (native) {
                 .generic_magic => |handler| handler,
@@ -297,7 +297,7 @@ test "Function.apply has a dedicated forwarding native record handler" {
     try std.testing.expect(apply_handler != null);
     try std.testing.expect(apply_handler.? == &functionApplyRecord);
     for (internal_entries) |entry| {
-        if (entry.id == @intFromEnum(PrototypeMethod.apply)) {
+        if (entry.id == @backingInt(PrototypeMethod.apply)) {
             // apply takes op_call_method's forwarding branch (design §5.4);
             // the VM's apply arm is selected by `apply_entry_target`.
             try std.testing.expect(entry.forwards_call);
@@ -326,14 +326,14 @@ fn functionCall(
     const ctx = host_call.ctx;
     const id: u32 = host_call.magic;
     return switch (id) {
-        @intFromEnum(PrototypeMethod.to_string) => call.functionToStringValue(ctx.runtime, host_call.this_value),
-        @intFromEnum(PrototypeMethod.bind) => {
+        @backingInt(PrototypeMethod.to_string) => call.functionToStringValue(ctx.runtime, host_call.this_value),
+        @backingInt(PrototypeMethod.bind) => {
             const realm = try builtin_dispatch.callableRealm(host_call);
             std.debug.assert(realm.realm == ctx);
             return call.functionBindCall(ctx, host_call.output, realm.global, host_call.this_value, host_call.args);
         },
-        @intFromEnum(IntrinsicMethod.function_prototype) => core.JSValue.undefinedValue(),
-        @intFromEnum(IntrinsicMethod.eval) => {
+        @backingInt(IntrinsicMethod.function_prototype) => core.JSValue.undefinedValue(),
+        @backingInt(IntrinsicMethod.eval) => {
             const realm = try builtin_dispatch.callableRealm(host_call);
             return call_runtime.indirectEval(realm.realm, host_call.output, realm.global, host_call.args, builtin_dispatch.callerBytecode(host_call));
         },
@@ -756,7 +756,7 @@ fn collectionConstructorId(kind: core.host_function.NativeConstructorKind) u32 {
         .weak_set => .weak_set,
         else => unreachable, // the caller's arm admits only the four collections
     };
-    return @intFromEnum(collection);
+    return @backingInt(collection);
 }
 
 /// `new Promise(executor)`: GetPrototypeFromConstructor runs a VM `[[Get]]`

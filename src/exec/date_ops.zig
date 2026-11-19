@@ -32,7 +32,7 @@ pub fn callDateBody(
     method: PrototypeMethod,
     args: []const core.JSValue,
 ) !core.JSValue {
-    const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @intFromEnum(method) };
+    const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @backingInt(method) };
     return (try builtin_dispatch.callInternalRecord(ctx, null, null, &.{}, null, this_value, native_ref, args, null, null)) orelse error.TypeError;
 }
 
@@ -43,7 +43,7 @@ fn callDateStaticBody(
     method: StaticMethod,
     args: []const core.JSValue,
 ) !core.JSValue {
-    const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @intFromEnum(method) };
+    const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @backingInt(method) };
     return (try builtin_dispatch.callInternalRecord(ctx, null, null, &.{}, null, core.JSValue.undefinedValue(), native_ref, args, null, null)) orelse error.TypeError;
 }
 
@@ -202,58 +202,58 @@ pub const PrototypeMethod = core.host_function.builtin_method_ids.date.Prototype
 pub const internal_entries = dateEntries: {
     const Entry = core.host_function.InternalEntry;
     break :dateEntries [_]Entry{
-        dateStaticDirectEntry("UTC", 7, @intFromEnum(StaticMethod.utc)),
-        dateEntry("parse", 1, @intFromEnum(StaticMethod.parse)),
-        dateStaticDirectEntry("now", 0, @intFromEnum(StaticMethod.now)),
-        dateConstructorEntry("Date", 7, @intFromEnum(ConstructorMethod.construct)),
-        dateGetterEntry("getTime", @intFromEnum(PrototypeMethod.get_time)),
-        dateGetterEntry("valueOf", @intFromEnum(PrototypeMethod.value_of)),
-        dateGetterEntry("getFullYear", @intFromEnum(PrototypeMethod.get_full_year)),
-        dateGetterEntry("getMonth", @intFromEnum(PrototypeMethod.get_month)),
-        dateGetterEntry("getDate", @intFromEnum(PrototypeMethod.get_date)),
-        dateGetterEntry("getHours", @intFromEnum(PrototypeMethod.get_hours)),
-        dateGetterEntry("getMinutes", @intFromEnum(PrototypeMethod.get_minutes)),
-        dateGetterEntry("getSeconds", @intFromEnum(PrototypeMethod.get_seconds)),
-        dateGetterEntry("getMilliseconds", @intFromEnum(PrototypeMethod.get_milliseconds)),
-        dateEntry("toISOString", 0, @intFromEnum(PrototypeMethod.to_iso_string)),
-        dateEntry("toJSON", 1, @intFromEnum(PrototypeMethod.to_json)),
-        dateGetterEntry("getUTCFullYear", @intFromEnum(PrototypeMethod.get_utc_full_year)),
-        dateGetterEntry("getUTCMonth", @intFromEnum(PrototypeMethod.get_utc_month)),
-        dateGetterEntry("getUTCDate", @intFromEnum(PrototypeMethod.get_utc_date)),
-        dateGetterEntry("getUTCHours", @intFromEnum(PrototypeMethod.get_utc_hours)),
-        dateGetterEntry("getUTCMinutes", @intFromEnum(PrototypeMethod.get_utc_minutes)),
-        dateGetterEntry("getUTCSeconds", @intFromEnum(PrototypeMethod.get_utc_seconds)),
-        dateGetterEntry("getUTCMilliseconds", @intFromEnum(PrototypeMethod.get_utc_milliseconds)),
-        dateGetterEntry("getDay", @intFromEnum(PrototypeMethod.get_day)),
-        dateEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
-        dateEntry("toUTCString", 0, @intFromEnum(PrototypeMethod.to_utc_string)),
-        dateGetterEntry("getYear", @intFromEnum(PrototypeMethod.get_year)),
-        dateEntry("setYear", 1, @intFromEnum(PrototypeMethod.set_year)),
-        dateEntry("setTime", 1, @intFromEnum(PrototypeMethod.set_time)),
-        dateEntry("setMilliseconds", 1, @intFromEnum(PrototypeMethod.set_milliseconds)),
-        dateEntry("setSeconds", 2, @intFromEnum(PrototypeMethod.set_seconds)),
-        dateEntry("setMinutes", 3, @intFromEnum(PrototypeMethod.set_minutes)),
-        dateEntry("setHours", 4, @intFromEnum(PrototypeMethod.set_hours)),
-        dateEntry("setDate", 1, @intFromEnum(PrototypeMethod.set_date)),
-        dateEntry("setMonth", 2, @intFromEnum(PrototypeMethod.set_month)),
-        dateEntry("setFullYear", 3, @intFromEnum(PrototypeMethod.set_full_year)),
-        dateGetterEntry("getTimezoneOffset", @intFromEnum(PrototypeMethod.get_timezone_offset)),
-        dateEntry("toDateString", 0, @intFromEnum(PrototypeMethod.to_date_string)),
-        dateEntry("toTimeString", 0, @intFromEnum(PrototypeMethod.to_time_string)),
-        dateEntry("[Symbol.toPrimitive]", 1, @intFromEnum(PrototypeMethod.to_primitive)),
+        dateStaticDirectEntry("UTC", 7, @backingInt(StaticMethod.utc)),
+        dateEntry("parse", 1, @backingInt(StaticMethod.parse)),
+        dateStaticDirectEntry("now", 0, @backingInt(StaticMethod.now)),
+        dateConstructorEntry("Date", 7, @backingInt(ConstructorMethod.construct)),
+        dateGetterEntry("getTime", @backingInt(PrototypeMethod.get_time)),
+        dateGetterEntry("valueOf", @backingInt(PrototypeMethod.value_of)),
+        dateGetterEntry("getFullYear", @backingInt(PrototypeMethod.get_full_year)),
+        dateGetterEntry("getMonth", @backingInt(PrototypeMethod.get_month)),
+        dateGetterEntry("getDate", @backingInt(PrototypeMethod.get_date)),
+        dateGetterEntry("getHours", @backingInt(PrototypeMethod.get_hours)),
+        dateGetterEntry("getMinutes", @backingInt(PrototypeMethod.get_minutes)),
+        dateGetterEntry("getSeconds", @backingInt(PrototypeMethod.get_seconds)),
+        dateGetterEntry("getMilliseconds", @backingInt(PrototypeMethod.get_milliseconds)),
+        dateEntry("toISOString", 0, @backingInt(PrototypeMethod.to_iso_string)),
+        dateEntry("toJSON", 1, @backingInt(PrototypeMethod.to_json)),
+        dateGetterEntry("getUTCFullYear", @backingInt(PrototypeMethod.get_utc_full_year)),
+        dateGetterEntry("getUTCMonth", @backingInt(PrototypeMethod.get_utc_month)),
+        dateGetterEntry("getUTCDate", @backingInt(PrototypeMethod.get_utc_date)),
+        dateGetterEntry("getUTCHours", @backingInt(PrototypeMethod.get_utc_hours)),
+        dateGetterEntry("getUTCMinutes", @backingInt(PrototypeMethod.get_utc_minutes)),
+        dateGetterEntry("getUTCSeconds", @backingInt(PrototypeMethod.get_utc_seconds)),
+        dateGetterEntry("getUTCMilliseconds", @backingInt(PrototypeMethod.get_utc_milliseconds)),
+        dateGetterEntry("getDay", @backingInt(PrototypeMethod.get_day)),
+        dateEntry("toString", 0, @backingInt(PrototypeMethod.to_string)),
+        dateEntry("toUTCString", 0, @backingInt(PrototypeMethod.to_utc_string)),
+        dateGetterEntry("getYear", @backingInt(PrototypeMethod.get_year)),
+        dateEntry("setYear", 1, @backingInt(PrototypeMethod.set_year)),
+        dateEntry("setTime", 1, @backingInt(PrototypeMethod.set_time)),
+        dateEntry("setMilliseconds", 1, @backingInt(PrototypeMethod.set_milliseconds)),
+        dateEntry("setSeconds", 2, @backingInt(PrototypeMethod.set_seconds)),
+        dateEntry("setMinutes", 3, @backingInt(PrototypeMethod.set_minutes)),
+        dateEntry("setHours", 4, @backingInt(PrototypeMethod.set_hours)),
+        dateEntry("setDate", 1, @backingInt(PrototypeMethod.set_date)),
+        dateEntry("setMonth", 2, @backingInt(PrototypeMethod.set_month)),
+        dateEntry("setFullYear", 3, @backingInt(PrototypeMethod.set_full_year)),
+        dateGetterEntry("getTimezoneOffset", @backingInt(PrototypeMethod.get_timezone_offset)),
+        dateEntry("toDateString", 0, @backingInt(PrototypeMethod.to_date_string)),
+        dateEntry("toTimeString", 0, @backingInt(PrototypeMethod.to_time_string)),
+        dateEntry("[Symbol.toPrimitive]", 1, @backingInt(PrototypeMethod.to_primitive)),
         // Local/UTC field setters and qjs fmt=3 locale shapes (see
         // `isBuiltinsLocalMethod`); handled entirely inside `dateCall`.
-        dateEntry("getUTCDay", 0, @intFromEnum(PrototypeMethod.get_utc_day)),
-        dateEntry("setUTCMilliseconds", 1, @intFromEnum(PrototypeMethod.set_utc_milliseconds)),
-        dateEntry("setUTCSeconds", 2, @intFromEnum(PrototypeMethod.set_utc_seconds)),
-        dateEntry("setUTCMinutes", 3, @intFromEnum(PrototypeMethod.set_utc_minutes)),
-        dateEntry("setUTCHours", 4, @intFromEnum(PrototypeMethod.set_utc_hours)),
-        dateEntry("setUTCDate", 1, @intFromEnum(PrototypeMethod.set_utc_date)),
-        dateEntry("setUTCMonth", 2, @intFromEnum(PrototypeMethod.set_utc_month)),
-        dateEntry("setUTCFullYear", 3, @intFromEnum(PrototypeMethod.set_utc_full_year)),
-        dateEntry("toLocaleString", 0, @intFromEnum(PrototypeMethod.to_locale_string)),
-        dateEntry("toLocaleDateString", 0, @intFromEnum(PrototypeMethod.to_locale_date_string)),
-        dateEntry("toLocaleTimeString", 0, @intFromEnum(PrototypeMethod.to_locale_time_string)),
+        dateEntry("getUTCDay", 0, @backingInt(PrototypeMethod.get_utc_day)),
+        dateEntry("setUTCMilliseconds", 1, @backingInt(PrototypeMethod.set_utc_milliseconds)),
+        dateEntry("setUTCSeconds", 2, @backingInt(PrototypeMethod.set_utc_seconds)),
+        dateEntry("setUTCMinutes", 3, @backingInt(PrototypeMethod.set_utc_minutes)),
+        dateEntry("setUTCHours", 4, @backingInt(PrototypeMethod.set_utc_hours)),
+        dateEntry("setUTCDate", 1, @backingInt(PrototypeMethod.set_utc_date)),
+        dateEntry("setUTCMonth", 2, @backingInt(PrototypeMethod.set_utc_month)),
+        dateEntry("setUTCFullYear", 3, @backingInt(PrototypeMethod.set_utc_full_year)),
+        dateEntry("toLocaleString", 0, @backingInt(PrototypeMethod.to_locale_string)),
+        dateEntry("toLocaleDateString", 0, @backingInt(PrototypeMethod.to_locale_date_string)),
+        dateEntry("toLocaleTimeString", 0, @backingInt(PrototypeMethod.to_locale_time_string)),
     };
 };
 
@@ -261,7 +261,7 @@ pub const internal_entries = dateEntries: {
 /// pure getter on a Date receiver (no coercion, no code run); any other
 /// receiver, or a body error, takes the record's coercing path unchanged.
 fn dateGetterEntry(comptime name: []const u8, comptime id: u32) core.host_function.InternalEntry {
-    comptime std.debug.assert(!isBuiltinsLocalMethod(@enumFromInt(id)));
+    comptime std.debug.assert(!isBuiltinsLocalMethod(@fromBackingInt(@intCast(id))));
     var entry = dateEntry(name, 0, id);
     entry.managed = &dateGetterDirect;
     return entry;
@@ -277,7 +277,7 @@ noinline fn dateGetterDirect(
 ) callconv(.c) core.JSValue {
     _ = argv;
     _ = argc;
-    const method: PrototypeMethod = @enumFromInt(entry.magic);
+    const method: PrototypeMethod = @fromBackingInt(@intCast(entry.magic));
     // The record body itself (the internal record dispatch reaches this
     // managed arm too, so the fallback must not re-enter it); its errors
     // carry the messages `object_ops.datePrototypeMethod` attaches.
@@ -307,7 +307,7 @@ noinline fn dateStaticDirect(
     entry: *const core.NativeEntry,
     _: ?*core.Object,
 ) callconv(.c) core.JSValue {
-    if (entry.magic == @intFromEnum(StaticMethod.now)) return core.JSValue.float64(currentTimeMs());
+    if (entry.magic == @backingInt(StaticMethod.now)) return core.JSValue.float64(currentTimeMs());
     const args = argv[0..argc];
     const fields = args[0..@min(args.len, 7)];
     numbers: {
@@ -355,7 +355,7 @@ fn dateCall(
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const callable_global = try builtin_dispatch.activeGlobalOrNull(host_call);
     const id: u32 = host_call.magic;
-    if (id == @intFromEnum(ConstructorMethod.construct)) return dateConstructorCall(host_call);
+    if (id == @backingInt(ConstructorMethod.construct)) return dateConstructorCall(host_call);
     if (isInternalBodyCall(host_call)) {
         return dateInternalBodyCall(host_call.ctx.runtime, id, host_call.this_value, host_call.args);
     }
@@ -397,15 +397,15 @@ fn dateStaticOrPrototypeCall(host_call: builtin_dispatch.NativeCall, callable_gl
     const caller_function = builtin_dispatch.callerBytecode(host_call);
     const caller_frame = builtin_dispatch.callerFrame(host_call);
 
-    if (id == @intFromEnum(PrototypeMethod.to_primitive)) {
+    if (id == @backingInt(PrototypeMethod.to_primitive)) {
         const active_global = callable_global orelse return error.InvalidBuiltinRegistry;
         return dateToPrimitiveCall(ctx, output, active_global, host_call.this_value, args, caller_function, caller_frame);
     }
-    if (id == @intFromEnum(StaticMethod.utc)) {
+    if (id == @backingInt(StaticMethod.utc)) {
         const active_global = callable_global orelse return error.InvalidBuiltinRegistry;
         return dateUtcCall(ctx, output, active_global, args);
     }
-    if (id == @intFromEnum(StaticMethod.parse)) {
+    if (id == @backingInt(StaticMethod.parse)) {
         // js_Date_parse ToString-coerces its argument (never
         // a TypeError arity/type gate); the coercion runs in VM context so a
         // user `toString`/`Symbol.toPrimitive` executes with the caller frame.
@@ -533,7 +533,7 @@ fn datePrototypeNamePairs() [date_prototype_name_count]DatePrototypeName {
 const prototype_method_names = std.StaticStringMap(PrototypeMethod).initComptime(datePrototypeNamePairs());
 
 pub fn prototypeMethodId(name: []const u8) ?u32 {
-    return @intFromEnum(prototype_method_names.get(name) orelse return null);
+    return @backingInt(prototype_method_names.get(name) orelse return null);
 }
 
 /// QuickJS source map: Date as a function. `js_date_constructor` with
@@ -642,7 +642,7 @@ const SetterSpan = struct {
 
     /// How many arguments the setter consumes.
     fn count(self: SetterSpan) usize {
-        return @intFromEnum(self.end) - @intFromEnum(self.first);
+        return @backingInt(self.end) - @backingInt(self.first);
     }
 };
 
@@ -682,7 +682,7 @@ fn setDateFieldBody(object: *core.Object, captured_ms: f64, args: []const core.J
     var res = decomposed != null;
 
     // Argument coercion is observable and must be done unconditionally.
-    const first = @intFromEnum(span.first);
+    const first = @backingInt(span.first);
     const n = @min(args.len, span.count());
     for (0..n) |i| {
         const a = toNumber(args[i]) orelse return error.TypeError;
@@ -952,7 +952,7 @@ fn yearFromDays(days: *i64) i64 {
 const DateField = enum(u8) { year, month, day, hours, minutes, seconds, milliseconds, weekday, tz_minutes };
 const DateFieldValues = std.EnumArray(DateField, f64);
 /// year .. milliseconds: the fields a constructor / setter argument can set.
-const settable_field_count = @intFromEnum(DateField.weekday);
+const settable_field_count = @backingInt(DateField.weekday);
 
 const TimeZone = enum { utc, local };
 

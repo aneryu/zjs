@@ -101,7 +101,7 @@ fn setRequiredMethodNativeBuiltinId(
 /// runtime?" is answerable while the method tables are still being built.
 fn comptimeInternalRecordExists(comptime encoded_id: i32) bool {
     const native_ref = core.function.decodeNativeBuiltinId(encoded_id) orelse return false;
-    const domain_index: usize = @intCast(@intFromEnum(native_ref.domain));
+    const domain_index: usize = @intCast(@backingInt(native_ref.domain));
     if (domain_index >= internal_builtins.table.len) return false;
     const records = internal_builtins.table[domain_index];
     return records.get(native_ref.id) != null;
@@ -172,7 +172,7 @@ fn preparedMethods(comptime source: anytype, comptime table_kind: MethodTableKin
             .proxy_static => setRequiredMethodNativeBuiltinId(method, .reflect, internalEntryId(&reflect_builtin.internal_entries, name)),
             .error_prototype => setRequiredMethodNativeBuiltinId(method, .error_object, internalEntryId(&error_builtin.internal_entries, name)),
             .error_static => setRequiredMethodNativeBuiltinId(method, .error_object, internalEntryId(&error_builtin.internal_entries, name)),
-            .date_static => setRequiredMethodNativeBuiltinId(method, .date, if (date_builtin.staticMethod(name)) |m| @intFromEnum(m) else null),
+            .date_static => setRequiredMethodNativeBuiltinId(method, .date, if (date_builtin.staticMethod(name)) |m| @backingInt(m) else null),
             .date_prototype => setRequiredMethodNativeBuiltinId(method, .date, date_builtin.prototypeMethodId(name)),
             .regexp_prototype => setRequiredMethodNativeBuiltinId(method, .regexp, regexp_builtin.prototypeMethodId(name)),
             .promise_static => setRequiredMethodNativeBuiltinId(method, .promise, promise_ops.legacyStaticMethodId(name)),
@@ -233,11 +233,11 @@ fn preparedMethod(comptime source: Method, comptime table_kind: MethodTableKind)
 }
 
 const global_function_methods = preparedMethods([_]Method{
-    .{ .name = "parseInt", .length = 2, .native_builtin_id = core.function.nativeBuiltinId(.number, @intFromEnum(number_builtin.StaticMethod.parse_int)) },
-    .{ .name = "parseFloat", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.number, @intFromEnum(number_builtin.StaticMethod.parse_float)) },
-    .{ .name = "isNaN", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.number, @intFromEnum(number_builtin.StaticMethod.global_is_nan)) },
-    .{ .name = "isFinite", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.number, @intFromEnum(number_builtin.StaticMethod.global_is_finite)) },
-    .{ .name = "eval", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.function, @intFromEnum(function_ops.IntrinsicMethod.eval)) },
+    .{ .name = "parseInt", .length = 2, .native_builtin_id = core.function.nativeBuiltinId(.number, @backingInt(number_builtin.StaticMethod.parse_int)) },
+    .{ .name = "parseFloat", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.number, @backingInt(number_builtin.StaticMethod.parse_float)) },
+    .{ .name = "isNaN", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.number, @backingInt(number_builtin.StaticMethod.global_is_nan)) },
+    .{ .name = "isFinite", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.number, @backingInt(number_builtin.StaticMethod.global_is_finite)) },
+    .{ .name = "eval", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.function, @backingInt(function_ops.IntrinsicMethod.eval)) },
     .{ .name = "encodeURI", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.uri, uri_builtin.methodId("encodeURI").?) },
     .{ .name = "decodeURI", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.uri, uri_builtin.methodId("decodeURI").?) },
     .{ .name = "encodeURIComponent", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.uri, uri_builtin.methodId("encodeURIComponent").?) },
@@ -257,11 +257,11 @@ const array_unscopables_auto_init = Method{ .name = "[Symbol.unscopables]", .len
 // through `preparedMethod` so the `.standalone_auto_init` arm of the
 // native-record gate covers them too.
 const symbol_to_primitive_auto_init = preparedMethod(.{ .name = "[Symbol.toPrimitive]", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.primitive, primitive_symbol_to_primitive_id) }, .standalone_auto_init);
-const date_to_primitive_auto_init = preparedMethod(.{ .name = "[Symbol.toPrimitive]", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.date, @intFromEnum(date_builtin.PrototypeMethod.to_primitive)) }, .standalone_auto_init);
-const function_has_instance_auto_init = preparedMethod(.{ .name = "[Symbol.hasInstance]", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.function, @intFromEnum(function_ops.PrototypeMethod.has_instance)) }, .standalone_auto_init);
-const iterator_dispose_auto_init = preparedMethod(.{ .name = "[Symbol.dispose]", .length = 0, .native_builtin_id = core.function.nativeBuiltinId(.iterator, @intFromEnum(iterator_builtin.PrototypeMethod.dispose)) }, .standalone_auto_init);
-const string_iterator_auto_init = preparedMethod(.{ .name = "[Symbol.iterator]", .length = 0, .native_builtin_id = core.function.nativeBuiltinId(.string, @intFromEnum(string_builtin.PrototypeMethod.iterator)) }, .standalone_auto_init);
-const regexp_escape_auto_init = preparedMethod(.{ .name = "escape", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.regexp, @intFromEnum(regexp_builtin.StaticMethod.escape)) }, .standalone_auto_init);
+const date_to_primitive_auto_init = preparedMethod(.{ .name = "[Symbol.toPrimitive]", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.date, @backingInt(date_builtin.PrototypeMethod.to_primitive)) }, .standalone_auto_init);
+const function_has_instance_auto_init = preparedMethod(.{ .name = "[Symbol.hasInstance]", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.function, @backingInt(function_ops.PrototypeMethod.has_instance)) }, .standalone_auto_init);
+const iterator_dispose_auto_init = preparedMethod(.{ .name = "[Symbol.dispose]", .length = 0, .native_builtin_id = core.function.nativeBuiltinId(.iterator, @backingInt(iterator_builtin.PrototypeMethod.dispose)) }, .standalone_auto_init);
+const string_iterator_auto_init = preparedMethod(.{ .name = "[Symbol.iterator]", .length = 0, .native_builtin_id = core.function.nativeBuiltinId(.string, @backingInt(string_builtin.PrototypeMethod.iterator)) }, .standalone_auto_init);
+const regexp_escape_auto_init = preparedMethod(.{ .name = "escape", .length = 1, .native_builtin_id = core.function.nativeBuiltinId(.regexp, @backingInt(regexp_builtin.StaticMethod.escape)) }, .standalone_auto_init);
 
 const regexp_symbol_auto_init = [_]struct {
     symbol: []const u8,
@@ -363,7 +363,7 @@ const ConstructorKind = enum {
     iterator,
 };
 
-const constructor_kind_count = @typeInfo(ConstructorKind).@"enum".fields.len;
+const constructor_kind_count = @typeInfo(ConstructorKind).@"enum".field_names.len;
 
 /// Record the realm's intrinsic typed-array constructor for `kind` (read by
 /// TypedArraySpeciesCreate / TypedArrayCreateSameType, which must not consult
@@ -376,7 +376,7 @@ fn cacheTypedArrayConstructor(rt: *core.JSRuntime, global: *core.Object, kind: c
         try global.setCachedRealmValue(rt, .typed_array_constructors, array.value());
         break :table array;
     };
-    try table.defineOwnProperty(rt, core.Atom.taggedInt(@intFromEnum(kind)), core.Descriptor.data(constructor.value(), .all));
+    try table.defineOwnProperty(rt, core.Atom.taggedInt(@backingInt(kind)), core.Descriptor.data(constructor.value(), .all));
 }
 
 fn nativeConstructorKind(kind: ConstructorKind) core.host_function.NativeConstructorKind {
@@ -751,7 +751,7 @@ fn publishTypedArrayToStringAlias(
 ) !void {
     const value = try source.getProperty(atom_id);
     if (!value.is(.object)) return error.InvalidBuiltinRegistry;
-    if (!array_builtin.isArrayPrototypeRecord(expectObjectAssumeBootstrap(value), @intFromEnum(array_builtin.PrototypeMethod.to_string))) return error.InvalidBuiltinRegistry;
+    if (!array_builtin.isArrayPrototypeRecord(expectObjectAssumeBootstrap(value), @backingInt(array_builtin.PrototypeMethod.to_string))) return error.InvalidBuiltinRegistry;
     try publishMethodAliasValue(rt, target, atom_id, value, true);
 }
 
@@ -1104,7 +1104,7 @@ fn expectObjectAssumeBootstrap(value: core.JSValue) *core.Object {
 }
 
 fn installedConstructor(constructors: []const ?*core.Object, kind: ConstructorKind) ?*core.Object {
-    return constructors[@intFromEnum(kind)];
+    return constructors[@backingInt(kind)];
 }
 
 fn constructorPrototypeObject(ctor: *core.Object) ?*core.Object {
@@ -1176,7 +1176,7 @@ fn installStandardConstructorWithPrototype(
     );
     const constructor = expectObjectAssumeBootstrap(constructor_value);
     constructor.setNativeConstructorKind(nativeConstructorKind(kind));
-    constructors[@intFromEnum(kind)] = constructor;
+    constructors[@backingInt(kind)] = constructor;
 
     const realm = rt.contexts.forGlobal(global, .include_constructing) orelse return error.InvalidBuiltinRegistry;
     const prototype = constructorPrototypeObject(constructor);
@@ -1230,14 +1230,14 @@ fn prototypeCacheSlot(kind: ConstructorKind) ?core.context.RealmValueSlot {
 
 fn constructorCallBuiltin(kind: ConstructorKind) ?ConstructorCallBuiltin {
     return switch (kind) {
-        .object => .{ .domain = .object, .id = @intFromEnum(object_builtin.ConstructorMethod.call) },
+        .object => .{ .domain = .object, .id = @backingInt(object_builtin.ConstructorMethod.call) },
         .symbol => .{ .domain = .primitive, .id = primitive_symbol_ctor_call_id },
         .boolean => .{ .domain = .primitive, .id = primitive_boolean_ctor_call_id },
-        .string => .{ .domain = .string, .id = @intFromEnum(string_builtin.ConstructorMethod.call) },
-        .regexp => .{ .domain = .regexp, .id = @intFromEnum(regexp_builtin.ConstructorMethod.construct) },
-        .date => .{ .domain = .date, .id = @intFromEnum(date_builtin.ConstructorMethod.construct) },
-        .array_buffer => .{ .domain = .buffer, .id = @intFromEnum(buffer_ops.ConstructorMethod.array_buffer) },
-        .shared_array_buffer => .{ .domain = .buffer, .id = @intFromEnum(buffer_ops.ConstructorMethod.shared_array_buffer) },
+        .string => .{ .domain = .string, .id = @backingInt(string_builtin.ConstructorMethod.call) },
+        .regexp => .{ .domain = .regexp, .id = @backingInt(regexp_builtin.ConstructorMethod.construct) },
+        .date => .{ .domain = .date, .id = @backingInt(date_builtin.ConstructorMethod.construct) },
+        .array_buffer => .{ .domain = .buffer, .id = @backingInt(buffer_ops.ConstructorMethod.array_buffer) },
+        .shared_array_buffer => .{ .domain = .buffer, .id = @backingInt(buffer_ops.ConstructorMethod.shared_array_buffer) },
         else => null,
     };
 }
@@ -1342,7 +1342,7 @@ fn installStandardConstructors(
     function_proto_roots.activate(rt);
     defer function_proto_roots.deactivate(rt);
     const function_proto = expectObjectAssumeBootstrap(live_function_proto);
-    function_proto.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.function, @intFromEnum(function_ops.IntrinsicMethod.function_prototype)));
+    function_proto.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.function, @backingInt(function_ops.IntrinsicMethod.function_prototype)));
     try global.setCachedFunctionProto(rt, function_proto);
 
     try installStandardConstructorWithPrototype(rt, global, constructors, "Object", .object, 1, &object_static, &object_prototype, object_proto);
@@ -1547,7 +1547,7 @@ fn defineCollectionPrototypeMethodsAssumingNew(rt: *core.JSRuntime, global: *cor
 
 fn defineCollectionSizeAccessorAssumingNew(rt: *core.JSRuntime, global: *core.Object, proto: *core.Object, owner_class: core.ClassId) !void {
     const size_atom = comptime core.atom.predefinedId("size", .string).?;
-    const native_id = core.function.nativeBuiltinId(.collection, @intFromEnum(collection_builtin.PrototypeMethod.size_getter));
+    const native_id = core.function.nativeBuiltinId(.collection, @backingInt(collection_builtin.PrototypeMethod.size_getter));
     try defineLazyNativeGetterAtomWithRealmAndMetadata(
         rt,
         proto,
@@ -1591,7 +1591,7 @@ fn installUint8ArrayCodecExtras(rt: *core.JSRuntime, global: *core.Object, ctor:
 fn installTypedArrayPrototypeAccessors(rt: *core.JSRuntime, global: *core.Object, proto: *core.Object) !void {
     const flags: Flags = .{ .configurable = true };
     try installPredefinedStringAccessors(rt, global, proto, &typed_array_prototype_accessors, 1);
-    try defineLazyNativeGetterAtomWithRealm(rt, proto, core.atom.predefinedId("Symbol.toStringTag", .symbol).?, "get [Symbol.toStringTag]", bufferAccessorNativeId(@intFromEnum(buffer_ops.TypedArrayAccessorMethod.to_string_tag)), flags, global);
+    try defineLazyNativeGetterAtomWithRealm(rt, proto, core.atom.predefinedId("Symbol.toStringTag", .symbol).?, "get [Symbol.toStringTag]", bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.to_string_tag)), flags, global);
 }
 
 // Object's constructor properties mirror QuickJS `js_object_funcs` order. The
@@ -2094,7 +2094,7 @@ const iterator_prototype = preparedMethods([_]Method{
 const iterator_identity_method = Method{
     .name = "[Symbol.iterator]",
     .length = 0,
-    .native_builtin_id = core.function.nativeBuiltinId(.iterator, @intFromEnum(core.host_function.builtin_method_ids.iterator.IntrinsicMethod.iterator)),
+    .native_builtin_id = core.function.nativeBuiltinId(.iterator, @backingInt(core.host_function.builtin_method_ids.iterator.IntrinsicMethod.iterator)),
 };
 
 // Math/JSON method declarations live with their implementations
@@ -2143,8 +2143,8 @@ fn countInternalEntriesWhere(
 }
 
 fn reflectNamespaceEntry(id: u32) bool {
-    return id != @intFromEnum(reflect_builtin.StaticMethod.proxy_revocable) and
-        id != @intFromEnum(reflect_builtin.StaticMethod.proxy_revoke);
+    return id != @backingInt(reflect_builtin.StaticMethod.proxy_revocable) and
+        id != @backingInt(reflect_builtin.StaticMethod.proxy_revoke);
 }
 
 /// Reflect.* install order is the internal_entries order without Proxy's
@@ -2204,7 +2204,7 @@ fn installArrayPrototypeSymbols(rt: *core.JSRuntime, global: *core.Object, ctor:
         species_atom,
         "get [Symbol.species]",
         .{
-            .native_builtin_id = core.function.nativeBuiltinId(.engine_helper, @intFromEnum(core.function.EngineHelperMethod.species_getter)),
+            .native_builtin_id = core.function.nativeBuiltinId(.engine_helper, @backingInt(core.function.EngineHelperMethod.species_getter)),
             .tag = .{ .array_builtin = .species_getter },
         },
         accessor_flags,
@@ -2236,10 +2236,10 @@ fn bufferAccessorNativeId(id: u32) i32 {
 }
 
 const typed_array_prototype_accessors = [_]BufferCtorAccessor{
-    .{ .property_name = "buffer", .getter_name = "get buffer", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.TypedArrayAccessorMethod.buffer)) },
-    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.TypedArrayAccessorMethod.byte_length)) },
-    .{ .property_name = "byteOffset", .getter_name = "get byteOffset", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.TypedArrayAccessorMethod.byte_offset)) },
-    .{ .property_name = "length", .getter_name = "get length", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.TypedArrayAccessorMethod.length)) },
+    .{ .property_name = "buffer", .getter_name = "get buffer", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.buffer)) },
+    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.byte_length)) },
+    .{ .property_name = "byteOffset", .getter_name = "get byteOffset", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.byte_offset)) },
+    .{ .property_name = "length", .getter_name = "get length", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.length)) },
 };
 
 /// Predefined string-atom getters shared by TypedArray.prototype and the
@@ -2261,22 +2261,22 @@ fn installPredefinedStringAccessors(
 }
 
 const array_buffer_ctor_accessors = [_]BufferCtorAccessor{
-    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.ArrayBufferAccessorMethod.byte_length)) },
-    .{ .property_name = "maxByteLength", .getter_name = "get maxByteLength", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.ArrayBufferAccessorMethod.max_byte_length)) },
-    .{ .property_name = "resizable", .getter_name = "get resizable", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.ArrayBufferAccessorMethod.resizable)) },
-    .{ .property_name = "detached", .getter_name = "get detached", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.ArrayBufferAccessorMethod.detached)) },
+    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.ArrayBufferAccessorMethod.byte_length)) },
+    .{ .property_name = "maxByteLength", .getter_name = "get maxByteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.ArrayBufferAccessorMethod.max_byte_length)) },
+    .{ .property_name = "resizable", .getter_name = "get resizable", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.ArrayBufferAccessorMethod.resizable)) },
+    .{ .property_name = "detached", .getter_name = "get detached", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.ArrayBufferAccessorMethod.detached)) },
 };
 
 const shared_array_buffer_ctor_accessors = [_]BufferCtorAccessor{
-    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.SharedArrayBufferAccessorMethod.byte_length)) },
-    .{ .property_name = "maxByteLength", .getter_name = "get maxByteLength", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.SharedArrayBufferAccessorMethod.max_byte_length)) },
-    .{ .property_name = "growable", .getter_name = "get growable", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.SharedArrayBufferAccessorMethod.growable)) },
+    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.SharedArrayBufferAccessorMethod.byte_length)) },
+    .{ .property_name = "maxByteLength", .getter_name = "get maxByteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.SharedArrayBufferAccessorMethod.max_byte_length)) },
+    .{ .property_name = "growable", .getter_name = "get growable", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.SharedArrayBufferAccessorMethod.growable)) },
 };
 
 const data_view_accessors = [_]BufferCtorAccessor{
-    .{ .property_name = "buffer", .getter_name = "get buffer", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.DataViewAccessorMethod.buffer)) },
-    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.DataViewAccessorMethod.byte_length)) },
-    .{ .property_name = "byteOffset", .getter_name = "get byteOffset", .native_id = bufferAccessorNativeId(@intFromEnum(buffer_ops.DataViewAccessorMethod.byte_offset)) },
+    .{ .property_name = "buffer", .getter_name = "get buffer", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.DataViewAccessorMethod.buffer)) },
+    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.DataViewAccessorMethod.byte_length)) },
+    .{ .property_name = "byteOffset", .getter_name = "get byteOffset", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.DataViewAccessorMethod.byte_offset)) },
 };
 
 inline fn installArrayBufferExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Object) !void {
@@ -2335,7 +2335,7 @@ noinline fn installBufferConstructorExtras(
     const accessor_flags: Flags = .{ .configurable = true };
     if (install_species) {
         try ctor.reserveOwnPropertyCapacityAssumingPlain(rt, ctor.shape_ref.prop_count + 1);
-        try defineLazyNativeGetterAtom(rt, ctor, core.atom.predefinedId("Symbol.species", .symbol).?, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @intFromEnum(core.function.EngineHelperMethod.species_getter)), accessor_flags);
+        try defineLazyNativeGetterAtom(rt, ctor, core.atom.predefinedId("Symbol.species", .symbol).?, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @backingInt(core.function.EngineHelperMethod.species_getter)), accessor_flags);
     }
 
     const proto = constructorPrototypeObject(ctor) orelse return error.InvalidBuiltinRegistry;
@@ -2416,9 +2416,9 @@ fn installErrorPrototypeExtras(rt: *core.JSRuntime, global: *core.Object, ctor: 
         proto,
         stack_key,
         "get stack",
-        core.function.nativeBuiltinId(.error_object, @intFromEnum(error_builtin.PrototypeMethod.stack_getter)),
+        core.function.nativeBuiltinId(.error_object, @backingInt(error_builtin.PrototypeMethod.stack_getter)),
         1,
-        core.function.nativeBuiltinId(.error_object, @intFromEnum(error_builtin.PrototypeMethod.stack_setter)),
+        core.function.nativeBuiltinId(.error_object, @backingInt(error_builtin.PrototypeMethod.stack_setter)),
         .{ .configurable = true },
         global,
     );
@@ -2427,7 +2427,7 @@ fn installErrorPrototypeExtras(rt: *core.JSRuntime, global: *core.Object, ctor: 
 fn installPromiseExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Object) !void {
     const species_atom = comptime core.atom.predefinedId("Symbol.species", .symbol).?;
     try ctor.reserveOwnPropertyCapacityAssumingPlain(rt, ctor.shape_ref.prop_count + 1);
-    try defineLazyNativeGetterAtom(rt, ctor, species_atom, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @intFromEnum(core.function.EngineHelperMethod.species_getter)), .{ .configurable = true });
+    try defineLazyNativeGetterAtom(rt, ctor, species_atom, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @backingInt(core.function.EngineHelperMethod.species_getter)), .{ .configurable = true });
     try global.setCachedPromiseProto(rt, constructorPrototypeObject(ctor));
     // Mirror qjs ctx->promise_ctor (JS_AddIntrinsicPromise quickjs.c):
     // the realm retains the intrinsic constructor so await / the default
@@ -2451,9 +2451,9 @@ fn installIteratorExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.
         proto,
         core.atom.ids.constructor,
         "get constructor",
-        core.function.nativeBuiltinId(.iterator, @intFromEnum(iterator_builtin.AccessorMethod.constructor_getter)),
+        core.function.nativeBuiltinId(.iterator, @backingInt(iterator_builtin.AccessorMethod.constructor_getter)),
         1,
-        core.function.nativeBuiltinId(.iterator, @intFromEnum(iterator_builtin.AccessorMethod.constructor_setter)),
+        core.function.nativeBuiltinId(.iterator, @backingInt(iterator_builtin.AccessorMethod.constructor_setter)),
         accessor_flags,
         global,
     );
@@ -2463,9 +2463,9 @@ fn installIteratorExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.
         proto,
         core.atom.predefinedId("Symbol.toStringTag", .symbol).?,
         "get [Symbol.toStringTag]",
-        core.function.nativeBuiltinId(.iterator, @intFromEnum(iterator_builtin.AccessorMethod.to_string_tag_getter)),
+        core.function.nativeBuiltinId(.iterator, @backingInt(iterator_builtin.AccessorMethod.to_string_tag_getter)),
         1,
-        core.function.nativeBuiltinId(.iterator, @intFromEnum(iterator_builtin.AccessorMethod.to_string_tag_setter)),
+        core.function.nativeBuiltinId(.iterator, @backingInt(iterator_builtin.AccessorMethod.to_string_tag_setter)),
         accessor_flags,
         global,
     );
@@ -2491,9 +2491,9 @@ fn defineObjectPrototypeMethodsAssumingNew(rt: *core.JSRuntime, global: *core.Ob
         proto,
         proto_key,
         "get __proto__",
-        core.function.nativeBuiltinId(.object, @intFromEnum(object_builtin.PrototypeMethod.proto_getter)),
+        core.function.nativeBuiltinId(.object, @backingInt(object_builtin.PrototypeMethod.proto_getter)),
         1,
-        core.function.nativeBuiltinId(.object, @intFromEnum(object_builtin.PrototypeMethod.proto_setter)),
+        core.function.nativeBuiltinId(.object, @backingInt(object_builtin.PrototypeMethod.proto_setter)),
         .{ .configurable = true },
         global,
     );
@@ -2547,7 +2547,7 @@ fn installRegExpExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Ob
         try defineLazyNativeGetterAtomWithRealm(rt, proto, key, accessor.getter_name, native_id, accessor_flags, global);
     }
 
-    try defineLazyNativeGetterAtom(rt, ctor, core.atom.predefinedId("Symbol.species", .symbol).?, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @intFromEnum(core.function.EngineHelperMethod.species_getter)), accessor_flags);
+    try defineLazyNativeGetterAtom(rt, ctor, core.atom.predefinedId("Symbol.species", .symbol).?, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @backingInt(core.function.EngineHelperMethod.species_getter)), accessor_flags);
 
     try installRegExpLegacyAccessors(rt, ctor);
 }
@@ -2598,7 +2598,7 @@ fn defineRegExpLegacyAccessor(
     const realm_global = ctor.nativeFunctionRealmGlobalPtr() orelse return error.InvalidBuiltinRegistry;
     const key = try temporaryStringAtom(rt, name);
     defer freeTemporaryStringAtom(rt, key);
-    const getter_id = core.function.nativeBuiltinId(.regexp, @intFromEnum(getter_method));
+    const getter_id = core.function.nativeBuiltinId(.regexp, @backingInt(getter_method));
     if (setter_method) |method| {
         try defineLazyNativeAccessorPairAtom(
             rt,
@@ -2607,7 +2607,7 @@ fn defineRegExpLegacyAccessor(
             getter_name,
             getter_id,
             1,
-            core.function.nativeBuiltinId(.regexp, @intFromEnum(method)),
+            core.function.nativeBuiltinId(.regexp, @backingInt(method)),
             flags,
             realm_global,
         );
@@ -2637,7 +2637,7 @@ fn installCollectionExtras(rt: *core.JSRuntime, global: *core.Object, name: []co
 fn installSpeciesGetter(rt: *core.JSRuntime, ctor: *core.Object) !void {
     const species_atom = comptime core.atom.predefinedId("Symbol.species", .symbol).?;
     try ctor.reserveOwnPropertyCapacityAssumingPlain(rt, ctor.shape_ref.prop_count + 1);
-    try defineLazyNativeGetterAtom(rt, ctor, species_atom, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @intFromEnum(core.function.EngineHelperMethod.species_getter)), .{ .configurable = true });
+    try defineLazyNativeGetterAtom(rt, ctor, species_atom, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @backingInt(core.function.EngineHelperMethod.species_getter)), .{ .configurable = true });
 }
 
 fn installCollectionPrototypeSymbols(rt: *core.JSRuntime, global: *core.Object, name: []const u8, ctor: *core.Object) !void {
@@ -2674,7 +2674,7 @@ inline fn installDisposableStackExtras(rt: *core.JSRuntime, global: *core.Object
         rt,
         global,
         ctor,
-        .{ .native_builtin_id = core.function.nativeBuiltinId(.disposable, @intFromEnum(disposable_ops.Method.disposed_get)) },
+        .{ .native_builtin_id = core.function.nativeBuiltinId(.disposable, @backingInt(disposable_ops.Method.disposed_get)) },
         core.atom.predefinedId("dispose", .string).?,
         core.atom.ids.Symbol_dispose,
         "DisposableStack",
@@ -2686,7 +2686,7 @@ inline fn installAsyncDisposableStackExtras(rt: *core.JSRuntime, global: *core.O
         rt,
         global,
         ctor,
-        .{ .native_builtin_id = core.function.nativeBuiltinId(.disposable, @intFromEnum(disposable_ops.Method.async_disposed_get)) },
+        .{ .native_builtin_id = core.function.nativeBuiltinId(.disposable, @backingInt(disposable_ops.Method.async_disposed_get)) },
         core.atom.ids.disposeAsync,
         core.atom.ids.Symbol_asyncDispose,
         "AsyncDisposableStack",
@@ -2763,25 +2763,25 @@ fn methodDescriptor(methods: []const Method, name: []const u8) ?*const Method {
 
 comptime {
     // V4: first-match lookup must keep the ids the handwritten chains installed.
-    std.debug.assert(internalEntryId(&function_ops.internal_entries, "call").? == @intFromEnum(function_ops.PrototypeMethod.call));
-    std.debug.assert(internalEntryId(&function_ops.internal_entries, "apply").? == @intFromEnum(function_ops.PrototypeMethod.apply));
-    std.debug.assert(internalEntryId(&function_ops.internal_entries, "bind").? == @intFromEnum(function_ops.PrototypeMethod.bind));
-    std.debug.assert(internalEntryId(&function_ops.internal_entries, "toString").? == @intFromEnum(function_ops.PrototypeMethod.to_string));
+    std.debug.assert(internalEntryId(&function_ops.internal_entries, "call").? == @backingInt(function_ops.PrototypeMethod.call));
+    std.debug.assert(internalEntryId(&function_ops.internal_entries, "apply").? == @backingInt(function_ops.PrototypeMethod.apply));
+    std.debug.assert(internalEntryId(&function_ops.internal_entries, "bind").? == @backingInt(function_ops.PrototypeMethod.bind));
+    std.debug.assert(internalEntryId(&function_ops.internal_entries, "toString").? == @backingInt(function_ops.PrototypeMethod.to_string));
     std.debug.assert(internalEntryId(&primitive_builtin.bigint_static_entries, "asIntN").? == primitive_builtin.bigint_asintn_id);
     std.debug.assert(internalEntryId(&primitive_builtin.bigint_static_entries, "asUintN").? == primitive_builtin.bigint_asuintn_id);
     std.debug.assert(internalEntryId(&primitive_builtin.symbol_static_entries, "for").? == primitive_builtin.symbol_for_id);
     std.debug.assert(internalEntryId(&primitive_builtin.symbol_static_entries, "keyFor").? == primitive_builtin.symbol_key_for_id);
-    std.debug.assert(internalEntryId(&reflect_builtin.internal_entries, "revocable").? == @intFromEnum(reflect_builtin.StaticMethod.proxy_revocable));
-    std.debug.assert(internalEntryId(&error_builtin.internal_entries, "toString").? == @intFromEnum(error_builtin.PrototypeMethod.to_string));
-    std.debug.assert(internalEntryId(&error_builtin.internal_entries, "captureStackTrace").? == @intFromEnum(error_builtin.StaticMethod.capture_stack_trace));
-    std.debug.assert(internalEntryId(&error_builtin.internal_entries, "isError").? == @intFromEnum(error_builtin.StaticMethod.is_error));
-    std.debug.assert(internalEntryId(&promise_ops.internal_entries, "then").? == @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.then));
-    std.debug.assert(internalEntryId(&promise_ops.internal_entries, "catch").? == @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.catch_));
-    std.debug.assert(internalEntryId(&promise_ops.internal_entries, "finally").? == @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.finally));
-    std.debug.assert(internalEntryId(&builtin_glue.internal_entries, "deref").? == @intFromEnum(core.host_function.builtin_method_ids.weak_ref.PrototypeMethod.deref));
-    std.debug.assert(internalEntryId(&builtin_glue.internal_entries, "register").? == @intFromEnum(core.host_function.builtin_method_ids.weak_ref.PrototypeMethod.finrec_register));
-    std.debug.assert(internalEntryId(&builtin_glue.internal_entries, "unregister").? == @intFromEnum(core.host_function.builtin_method_ids.weak_ref.PrototypeMethod.finrec_unregister));
-    std.debug.assert(internalEntryId(&array_builtin.internal_entries, "toString").? == @intFromEnum(array_builtin.PrototypeMethod.to_string));
+    std.debug.assert(internalEntryId(&reflect_builtin.internal_entries, "revocable").? == @backingInt(reflect_builtin.StaticMethod.proxy_revocable));
+    std.debug.assert(internalEntryId(&error_builtin.internal_entries, "toString").? == @backingInt(error_builtin.PrototypeMethod.to_string));
+    std.debug.assert(internalEntryId(&error_builtin.internal_entries, "captureStackTrace").? == @backingInt(error_builtin.StaticMethod.capture_stack_trace));
+    std.debug.assert(internalEntryId(&error_builtin.internal_entries, "isError").? == @backingInt(error_builtin.StaticMethod.is_error));
+    std.debug.assert(internalEntryId(&promise_ops.internal_entries, "then").? == @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.then));
+    std.debug.assert(internalEntryId(&promise_ops.internal_entries, "catch").? == @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.catch_));
+    std.debug.assert(internalEntryId(&promise_ops.internal_entries, "finally").? == @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.finally));
+    std.debug.assert(internalEntryId(&builtin_glue.internal_entries, "deref").? == @backingInt(core.host_function.builtin_method_ids.weak_ref.PrototypeMethod.deref));
+    std.debug.assert(internalEntryId(&builtin_glue.internal_entries, "register").? == @backingInt(core.host_function.builtin_method_ids.weak_ref.PrototypeMethod.finrec_register));
+    std.debug.assert(internalEntryId(&builtin_glue.internal_entries, "unregister").? == @backingInt(core.host_function.builtin_method_ids.weak_ref.PrototypeMethod.finrec_unregister));
+    std.debug.assert(internalEntryId(&array_builtin.internal_entries, "toString").? == @backingInt(array_builtin.PrototypeMethod.to_string));
 
     const object_create = methodDescriptor(&object_static, "create") orelse @compileError("missing Object.create descriptor");
     std.debug.assert(object_create.native_builtin_id ==
@@ -2797,7 +2797,7 @@ comptime {
 
     const typed_array_values = methodDescriptor(&typed_array_prototype, "values") orelse @compileError("missing TypedArray.prototype.values descriptor");
     std.debug.assert(typed_array_values.native_builtin_id ==
-        core.function.nativeBuiltinId(.array, @intFromEnum(array_builtin.TypedArrayMethod.values)));
+        core.function.nativeBuiltinId(.array, @backingInt(array_builtin.TypedArrayMethod.values)));
 
     const map_set = methodDescriptor(&map_prototype, "set") orelse @compileError("missing Map.prototype.set descriptor");
     std.debug.assert(map_set.native_builtin_id ==
@@ -2806,11 +2806,11 @@ comptime {
 
     const disposable_move = methodDescriptor(&disposable_stack_prototype, "move") orelse @compileError("missing DisposableStack.prototype.move descriptor");
     std.debug.assert(disposable_move.native_builtin_id ==
-        core.function.nativeBuiltinId(.disposable, @intFromEnum(disposable_ops.Method.move)));
+        core.function.nativeBuiltinId(.disposable, @backingInt(disposable_ops.Method.move)));
 
     const async_dispose = methodDescriptor(&async_disposable_stack_prototype, "disposeAsync") orelse @compileError("missing AsyncDisposableStack.prototype.disposeAsync descriptor");
     std.debug.assert(async_dispose.native_builtin_id ==
-        core.function.nativeBuiltinId(.disposable, @intFromEnum(disposable_ops.Method.async_dispose_async)));
+        core.function.nativeBuiltinId(.disposable, @backingInt(disposable_ops.Method.async_dispose_async)));
 
     // methodsFromInternalEntriesWhere copies each entry's id onto the descriptor.
     // Materialization reads that field; there is no second runtime write.
@@ -2956,10 +2956,10 @@ test "lazy standard functions attach typed records for every formerly exceptiona
         id: u32,
     };
     const expected = [_]Expected{
-        .{ .owner = "Atomics", .method = "waitAsync", .domain = .atomics, .id = @intFromEnum(atomics_builtin.StaticMethod.wait_async) },
-        .{ .owner = "Promise", .method = "all", .domain = .promise, .id = @intFromEnum(promise_ops.LegacyStaticMethod.all) },
-        .{ .owner = "Promise", .method = "allKeyed", .domain = .promise, .id = @intFromEnum(promise_ops.LegacyStaticMethod.all_keyed) },
-        .{ .owner = "Promise", .method = "withResolvers", .domain = .promise, .id = @intFromEnum(promise_ops.LegacyStaticMethod.with_resolvers) },
+        .{ .owner = "Atomics", .method = "waitAsync", .domain = .atomics, .id = @backingInt(atomics_builtin.StaticMethod.wait_async) },
+        .{ .owner = "Promise", .method = "all", .domain = .promise, .id = @backingInt(promise_ops.LegacyStaticMethod.all) },
+        .{ .owner = "Promise", .method = "allKeyed", .domain = .promise, .id = @backingInt(promise_ops.LegacyStaticMethod.all_keyed) },
+        .{ .owner = "Promise", .method = "withResolvers", .domain = .promise, .id = @backingInt(promise_ops.LegacyStaticMethod.with_resolvers) },
     };
 
     for (expected) |item| {
@@ -3097,7 +3097,7 @@ test "Realm bootstrap publishes eager and alias function metadata without repair
     const typed_array_to_string = try typed_array_proto.getProperty(to_string_atom);
     try std.testing.expect(array_to_string.sameValue(typed_array_to_string));
     const shared_to_string = expectObjectAssumeBootstrap(typed_array_to_string);
-    try std.testing.expect(array_builtin.isArrayPrototypeRecord(shared_to_string, @intFromEnum(array_builtin.PrototypeMethod.to_string)));
+    try std.testing.expect(array_builtin.isArrayPrototypeRecord(shared_to_string, @backingInt(array_builtin.PrototypeMethod.to_string)));
 
     const values_atom = comptime core.atom.predefinedId("values", .string).?;
     const iterator_atom = comptime core.atom.predefinedId("Symbol.iterator", .symbol).?;
@@ -3122,7 +3122,7 @@ test "Realm bootstrap publishes eager and alias function metadata without repair
         defer freeTemporaryStringAtom(rt, atom_id);
         const value = try typed_array_proto.getProperty(atom_id);
         const function_object = expectObjectAssumeBootstrap(value);
-        try std.testing.expectEqual(core.function.nativeBuiltinId(.array, @intFromEnum(expected.method)), function_object.nativeFunctionId());
+        try std.testing.expectEqual(core.function.nativeBuiltinId(.array, @backingInt(expected.method)), function_object.nativeFunctionId());
         try std.testing.expect(array_builtin.isTypedArrayPrototypeMethod(function_object));
     }
     try std.testing.expect(!array_builtin.isTypedArrayPrototypeMethod(shared_to_string));
@@ -3141,7 +3141,7 @@ test "Realm bootstrap publishes eager and alias function metadata without repair
         const atom_id = try temporaryStringAtom(rt, expected.name);
         defer freeTemporaryStringAtom(rt, atom_id);
         const value = try typed_array.getProperty(atom_id);
-        try std.testing.expectEqual(core.function.nativeBuiltinId(.array, @intFromEnum(expected.method)), expectObjectAssumeBootstrap(value).nativeFunctionId());
+        try std.testing.expectEqual(core.function.nativeBuiltinId(.array, @backingInt(expected.method)), expectObjectAssumeBootstrap(value).nativeFunctionId());
     }
 
     const CollectionMethod = struct {
@@ -3177,7 +3177,7 @@ test "Realm bootstrap publishes eager and alias function metadata without repair
         const getter_object = expectObjectAssumeBootstrap(getter);
         try std.testing.expectEqual(expected.owner_class, getter_object.collectionMethodOwnerClass());
         try std.testing.expectEqual(
-            core.function.nativeBuiltinId(.collection, @intFromEnum(collection_builtin.PrototypeMethod.size_getter)),
+            core.function.nativeBuiltinId(.collection, @backingInt(collection_builtin.PrototypeMethod.size_getter)),
             getter_object.nativeFunctionId(),
         );
     }
@@ -3203,7 +3203,7 @@ test "Realm bootstrap publishes eager and alias function metadata without repair
         try std.testing.expect(method.sameValue(symbol_method));
         const dispose_method: disposable_ops.Method = if (expected.is_async) .async_dispose_async else .dispose;
         try std.testing.expectEqual(
-            core.function.nativeBuiltinId(.disposable, @intFromEnum(dispose_method)),
+            core.function.nativeBuiltinId(.disposable, @backingInt(dispose_method)),
             expectObjectAssumeBootstrap(method).nativeFunctionId(),
         );
 
@@ -3214,7 +3214,7 @@ test "Realm bootstrap publishes eager and alias function metadata without repair
         const getter = proto.propertyEntry(property_index).*.slot.accessor.getterValue();
         const disposed_method: disposable_ops.Method = if (expected.is_async) .async_disposed_get else .disposed_get;
         try std.testing.expectEqual(
-            core.function.nativeBuiltinId(.disposable, @intFromEnum(disposed_method)),
+            core.function.nativeBuiltinId(.disposable, @backingInt(disposed_method)),
             expectObjectAssumeBootstrap(getter).nativeFunctionId(),
         );
     }

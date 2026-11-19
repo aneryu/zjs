@@ -5,6 +5,21 @@ roadmaps, plans, and measurement snapshots are available in Git history.
 
 ## Unreleased
 
+- **Toolchain:** the engine builds with Zig 0.17.1 (was 0.16.0). The build
+  script follows the configure/make split: `test-fast` takes its substring
+  as a repeatable `-Dtest-filter=<substring>` (arguments after `--` no longer reach the
+  build script; `mise run test-fast -- <substring>` is unchanged), and the
+  test seed is the build runner's `--seed=<u32>` (not a cache input), so
+  `-Dzjs_test_seed` is gone.
+  Source follows the language changes: `@splat` for array repetition,
+  struct-of-arrays `@typeInfo`, `core.reinterpret` where `@bitCast` no longer
+  accepts an `extern` struct, `std.heap.BufferFirstAllocator` for the removed
+  `stackFallback`, and `@backingInt`/`@fromBackingInt`. Large GC extents go
+  back to the backing allocator with the page alignment they were requested
+  at; the 0.17 test allocator rejects the mismatch the old one let through.
+  The three RegExp interpreter instances are separate functions: inlined into
+  one, the new register allocation kept the bytecode pointer in a stack slot
+  (regexp-octane 1.17x the 0.16 build; 0.92x once split).
 - **Memory limit:** array element storage runs the heap-limit collection
   retry like objects and strings do; it used to fail with `out of memory`
   while the budget was full of garbage (16 of 1000 short-lived 1000-element

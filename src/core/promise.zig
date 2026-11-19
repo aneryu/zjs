@@ -15,13 +15,13 @@ pub fn constructWithPrototype(realm: *core.RealmContext, prototype: ?*core.Objec
         const then_fn = try core.Object.expect(then_value);
         then_fn.nativeFunctionIdSlot().* = core.function.nativeBuiltinId(
             .promise,
-            @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.then),
+            @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.then),
         );
         const catch_value = try core.function.defineNativeMethod(realm, object, "catch", 1);
         const catch_fn = try core.Object.expect(catch_value);
         catch_fn.nativeFunctionIdSlot().* = core.function.nativeBuiltinId(
             .promise,
-            @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.catch_),
+            @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.catch_),
         );
     }
     return object.value();
@@ -84,7 +84,7 @@ test "fulfilledWithPrototype roots direct function bytecode result while constru
     try std.testing.expectEqual(
         core.function.nativeBuiltinId(
             .promise,
-            @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.then),
+            @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.then),
         ),
         then_function.nativeFunctionId(),
     );
@@ -97,7 +97,7 @@ test "fulfilledWithPrototype roots direct function bytecode result while constru
     try std.testing.expectEqual(
         core.function.nativeBuiltinId(
             .promise,
-            @intFromEnum(core.host_function.builtin_method_ids.promise.PrototypeMethod.catch_),
+            @backingInt(core.host_function.builtin_method_ids.promise.PrototypeMethod.catch_),
         ),
         catch_function.nativeFunctionId(),
     );

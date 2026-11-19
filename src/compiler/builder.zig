@@ -306,7 +306,7 @@ pub const Builder = struct {
         const label_index = self.label_len;
         self.label_slots[label_index] = .{};
         self.label_len += 1;
-        return @enumFromInt(label_index);
+        return @fromBackingInt(@intCast(label_index));
     }
 
     /// Emit a jump-format opcode referencing `label`; appends a RelocEntry
@@ -491,7 +491,7 @@ pub const Builder = struct {
     pub fn firstUnboundLabel(self: *const Builder) ?LabelId {
         var label_index: u32 = 0;
         while (label_index < self.label_len) : (label_index += 1) {
-            if (!self.label_slots[label_index].flags.bound) return @enumFromInt(label_index);
+            if (!self.label_slots[label_index].flags.bound) return @fromBackingInt(@intCast(label_index));
         }
         return null;
     }
@@ -785,7 +785,7 @@ pub const Builder = struct {
 
     pub fn addSourceMarker(self: *Builder, line: i32, col: i32) Error!void {
         if (line <= 0 or col <= 0) return;
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             std.debug.assert(self.source_len == 0 or
                 self.source_slots[self.source_len - 1].temp_offset <= self.code_len);
         }
@@ -827,7 +827,7 @@ pub const Builder = struct {
     pub fn rollback(self: *Builder, snap: Snapshot) void {
         self.atom_len = snap.atom_len;
 
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             var label_index = snap.label_len;
             while (label_index < self.label_len) : (label_index += 1) {
                 var head = self.label_slots[label_index].first_reloc;
@@ -1128,7 +1128,7 @@ pub const Builder = struct {
         for (seg.sources) |source| {
             var shifted = source;
             shifted.temp_offset += new_base;
-            if (builtin.mode == .Debug) {
+            if (builtin.mode == .debug) {
                 std.debug.assert(self.source_len == 0 or
                     self.source_slots[self.source_len - 1].temp_offset <= shifted.temp_offset);
             }
@@ -1268,7 +1268,7 @@ test "compiler.builder: jump emission, bind, reloc chains" {
     try std.testing.expectEqual(labels.no_reloc, b.relocs[0].next);
     try std.testing.expect(b.label_slots[label.index()].flags.backward_target);
 
-    try std.testing.expectError(error.InvalidBytecode, b.emitJump(0x21, @enumFromInt(99)));
+    try std.testing.expectError(error.InvalidBytecode, b.emitJump(0x21, @fromBackingInt(@intCast(99))));
 }
 
 test "compiler.builder: retargetLabelRefs merges a pending identity into a bound one" {
@@ -1330,7 +1330,7 @@ test "compiler.builder: retargetLabelRefs merges a pending identity into a bound
     try std.testing.expectError(error.InvalidBytecode, b.retargetLabelRefs(fresh, unbound_dest));
     try std.testing.expectError(
         error.InvalidBytecode,
-        b.retargetLabelRefs(fresh, @as(LabelId, @enumFromInt(99))),
+        b.retargetLabelRefs(fresh, @as(LabelId, @fromBackingInt(@intCast(99)))),
     );
 }
 
@@ -1389,7 +1389,7 @@ test "compiler.builder: s2g4 scope ref owns atom and chains aux relocation" {
     const invalid_owned_atom = atom_id;
     try std.testing.expectError(
         error.InvalidBytecode,
-        b.emitScopeRefOpOwned(0xd3, invalid_owned_atom, @enumFromInt(99), 0),
+        b.emitScopeRefOpOwned(0xd3, invalid_owned_atom, @fromBackingInt(@intCast(99)), 0),
     );
     try std.testing.expectEqual(code_len_before_invalid, b.code_len);
     try std.testing.expectEqual(reloc_len_before_invalid, b.reloc_len);

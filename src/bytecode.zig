@@ -109,7 +109,7 @@ const SparseDecodeTestOracle = struct {
         @setEvalBranchQuota(2000000);
         var rows: [layout_table_len]OperandLayout = undefined;
         var count: usize = 0;
-        var indices = [_]u16{no_layout} ** layout_table_len;
+        var indices: [layout_table_len]u16 = @splat(no_layout);
         for (layout_table, 0..) |optional, form| {
             const layout = optional orelse continue;
             var index: usize = 0;
@@ -126,7 +126,7 @@ const SparseDecodeTestOracle = struct {
     };
 
     fn layoutOf(form: logical.LogicalOpcode) *const OperandLayout {
-        const index = runtime_layouts.indices[@intFromEnum(form)];
+        const index = runtime_layouts.indices[@backingInt(form)];
         std.debug.assert(index != no_layout);
         return &runtime_layouts.rows[index];
     }
@@ -134,13 +134,13 @@ const SparseDecodeTestOracle = struct {
     const no_dynamic_shape = std.math.maxInt(u8);
     const dynamic_shape_indices = blk: {
         if (logical.dynamic_stack.len >= no_dynamic_shape) @compileError("too many dynamic stack shapes");
-        var indices = [_]u8{no_dynamic_shape} ** 512;
-        for (logical.dynamic_stack, 0..) |d, i| indices[@intFromEnum(d.form)] = @intCast(i);
+        var indices: [512]u8 = @splat(no_dynamic_shape);
+        for (logical.dynamic_stack, 0..) |d, i| indices[@backingInt(d.form)] = @intCast(i);
         break :blk indices;
     };
 
     fn dynamicShape(form: logical.LogicalOpcode) ?logical.DynamicStack.Shape {
-        const index = dynamic_shape_indices[@intFromEnum(form)];
+        const index = dynamic_shape_indices[@backingInt(form)];
         if (index == no_dynamic_shape) return null;
         return logical.dynamic_stack[index].shape;
     }
@@ -151,8 +151,8 @@ test "operand layout pool preserves every declared layout and absent row" {
     for (D.layout_table, 0..) |optional, id| {
         if (optional) |expected| {
             for ([_]*const D.OperandLayout{
-                D.layoutOf(@enumFromInt(id)),
-                SparseDecodeTestOracle.layoutOf(@enumFromInt(id)),
+                D.layoutOf(@fromBackingInt(@intCast(id))),
+                SparseDecodeTestOracle.layoutOf(@fromBackingInt(@intCast(id))),
             }) |actual| {
                 try std.testing.expectEqual(expected.len, actual.len);
                 try std.testing.expectEqual(expected.atom_slot, actual.atom_slot);
@@ -180,8 +180,8 @@ test "dynamic shape index preserves all declared effects and absent forms" {
         }
     }
     for (std.enums.values(opcode.logical.LogicalOpcode)) |form| {
-        try std.testing.expectEqualDeep(D.dynamic_by_form[@intFromEnum(form)], D.dynamicShape(form));
-        try std.testing.expectEqualDeep(D.dynamic_by_form[@intFromEnum(form)], SparseDecodeTestOracle.dynamicShape(form));
+        try std.testing.expectEqualDeep(D.dynamic_by_form[@backingInt(form)], D.dynamicShape(form));
+        try std.testing.expectEqualDeep(D.dynamic_by_form[@backingInt(form)], SparseDecodeTestOracle.dynamicShape(form));
     }
 }
 

@@ -661,7 +661,7 @@ pub fn adapterValueBorrow(slot: core.JSValue) callconv(.c) core.JSValue {
     // the plain value (qjs bare `*var_ref->pvalue`, quickjs.c).
     const cell = varRefCellFromValue(slot) orelse return slot;
     const value = cell.varRefValue();
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         std.debug.assert(varRefCellFromValue(value) == null);
     }
     return value;

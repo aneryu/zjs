@@ -5,7 +5,7 @@ const std = @import("std");
 const atom = @import("core/atom.zig");
 
 /// Token kinds. A single-byte punctuator is its own ASCII byte, so the lexer
-/// can `@enumFromInt` it directly; every other kind is numbered from 0x80 up.
+/// can `@fromBackingInt` it directly; every other kind is numbered from 0x80 up.
 /// The keywords `kw_null..kw_await` are contiguous and follow the predefined
 /// atom table's keyword block row for row (see `keywordAtom`).
 pub const Kind = enum(u8) {
@@ -131,37 +131,37 @@ pub const Kind = enum(u8) {
     const last_keyword: Kind = .kw_await;
 
     pub fn isKeyword(kind: Kind) bool {
-        const raw = @intFromEnum(kind);
-        return raw >= @intFromEnum(first_keyword) and raw <= @intFromEnum(last_keyword);
+        const raw = @backingInt(kind);
+        return raw >= @backingInt(first_keyword) and raw <= @backingInt(last_keyword);
     }
 
     /// The source byte of a single-byte punctuator, or null for every other
     /// kind.
     pub fn punctuatorByte(kind: Kind) ?u8 {
-        const raw = @intFromEnum(kind);
+        const raw = @backingInt(kind);
         return if (raw < 0x80) raw else null;
     }
 
     /// The predefined atom naming a keyword kind.
     pub fn keywordAtom(kind: Kind) atom.Atom {
         std.debug.assert(kind.isKeyword());
-        return atom.Atom.fromRaw(atom.ids.null_.raw() + @intFromEnum(kind) - @intFromEnum(first_keyword));
+        return atom.Atom.fromRaw(atom.ids.null_.raw() + @backingInt(kind) - @backingInt(first_keyword));
     }
 
     /// Keyword spellings by length, generated from the `kw_*` tag names.
     const keywords_by_len = blk: {
         @setEvalBranchQuota(10_000);
         const max_len = 10;
-        var counts = [_]usize{0} ** (max_len + 1);
-        for (@intFromEnum(first_keyword)..@intFromEnum(last_keyword) + 1) |raw| {
-            counts[keywordSpelling(@enumFromInt(raw)).len] += 1;
+        var counts: [max_len + 1]usize = @splat(0);
+        for (@backingInt(first_keyword)..@backingInt(last_keyword) + 1) |raw| {
+            counts[keywordSpelling(@fromBackingInt(@intCast(raw))).len] += 1;
         }
         var table: [max_len + 1][]const Kind = undefined;
         for (&table, counts, 0..) |*row, count, len| {
             var kinds: [count]Kind = undefined;
             var i: usize = 0;
-            for (@intFromEnum(first_keyword)..@intFromEnum(last_keyword) + 1) |raw| {
-                const kind: Kind = @enumFromInt(raw);
+            for (@backingInt(first_keyword)..@backingInt(last_keyword) + 1) |raw| {
+                const kind: Kind = @fromBackingInt(@intCast(raw));
                 if (keywordSpelling(kind).len != len) continue;
                 kinds[i] = kind;
                 i += 1;
@@ -195,8 +195,8 @@ pub const Kind = enum(u8) {
         // must fail the build instead of misnaming keywords.
         @setEvalBranchQuota(10_000);
         std.debug.assert(atom.last_keyword == keywordAtom(last_keyword));
-        for (@intFromEnum(first_keyword)..@intFromEnum(last_keyword) + 1) |raw| {
-            const kind: Kind = @enumFromInt(raw);
+        for (@backingInt(first_keyword)..@backingInt(last_keyword) + 1) |raw| {
+            const kind: Kind = @fromBackingInt(@intCast(raw));
             std.debug.assert(std.mem.eql(u8, atom.predefinedName(keywordAtom(kind)), keywordSpelling(kind)));
         }
     }

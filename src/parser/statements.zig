@@ -181,7 +181,7 @@ fn emitUsingAddResource(s: *State, kind: DisposalHint, stack_loc: u16, resource_
     // legacy stack/resource operand order and disposal hint.
     try Emitter.opU16(s, opcode.op.get_loc, stack_loc);
     try Emitter.opU16(s, opcode.op.get_loc, resource_loc);
-    try Emitter.opU8(s, opcode.op.ext0, opcode.ext0_sub.add(@intFromEnum(kind)));
+    try Emitter.opU8(s, opcode.op.ext0, opcode.ext0_sub.add(@backingInt(kind)));
 }
 
 /// `await using` scope exit: the dispose op left the first value to await

@@ -53,7 +53,7 @@ fn proxyRevocable(ctx: *core.JSContext, global: ?*core.Object, args: []const cor
     const revoke_object = thisObject(revoke) orelse return error.TypeError;
     // Data carriers deliberately do not populate the true-C-function record
     // cache; dispatch decodes this stable id in the final caller-data arm.
-    revoke_object.nativeFunctionIdSlot().* = core.function.nativeBuiltinId(.reflect, @intFromEnum(StaticMethod.proxy_revoke));
+    revoke_object.nativeFunctionIdSlot().* = core.function.nativeBuiltinId(.reflect, @backingInt(StaticMethod.proxy_revoke));
     try revoke_object.setOptionalValueSlot(rt, try revoke_object.functionProxyRevokeTargetSlot(rt), proxy.value());
     try defineObjectProperty(rt, object, core.atom.ids.revoke, revoke);
     return object.value();
@@ -82,24 +82,24 @@ fn reflectCallForNativeRecord(
     // Every Reflect method except apply/construct starts with "If target is
     // not an Object, throw a TypeError".
     switch (id) {
-        @intFromEnum(StaticMethod.apply), @intFromEnum(StaticMethod.construct) => {},
+        @backingInt(StaticMethod.apply), @backingInt(StaticMethod.construct) => {},
         else => if (args.len == 0 or !args[0].is(.object))
             return exception_ops.throwTypeErrorMessage(ctx, global, "not an object"),
     }
     return switch (id) {
-        @intFromEnum(StaticMethod.define_property) => (try object_ops.definePropertyWithKind(ctx, output, global, args, 2, caller_function, caller_frame)) orelse error.TypeError,
-        @intFromEnum(StaticMethod.get_own_property_descriptor) => try object_ops.reflectGetOwnPropertyDescriptorCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.delete_property) => try object_ops.reflectDeletePropertyCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.get) => try reflectGetCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.get_prototype_of) => try object_ops.reflectGetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.set) => try reflectSetCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.set_prototype_of) => try object_ops.reflectSetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.is_extensible) => try reflectIsExtensibleCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.prevent_extensions) => try reflectPreventExtensionsCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.has) => try reflectHasCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.own_keys) => try reflectOwnKeysCall(ctx, output, global, args),
-        @intFromEnum(StaticMethod.construct) => try reflectConstructCall(ctx, output, global, args, caller_function, caller_frame),
-        @intFromEnum(StaticMethod.apply) => try reflectApplyCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.define_property) => (try object_ops.definePropertyWithKind(ctx, output, global, args, 2, caller_function, caller_frame)) orelse error.TypeError,
+        @backingInt(StaticMethod.get_own_property_descriptor) => try object_ops.reflectGetOwnPropertyDescriptorCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.delete_property) => try object_ops.reflectDeletePropertyCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.get) => try reflectGetCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.get_prototype_of) => try object_ops.reflectGetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.set) => try reflectSetCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.set_prototype_of) => try object_ops.reflectSetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.is_extensible) => try reflectIsExtensibleCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.prevent_extensions) => try reflectPreventExtensionsCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.has) => try reflectHasCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.own_keys) => try reflectOwnKeysCall(ctx, output, global, args),
+        @backingInt(StaticMethod.construct) => try reflectConstructCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.apply) => try reflectApplyCall(ctx, output, global, args, caller_function, caller_frame),
         else => error.TypeError,
     };
 }
@@ -357,21 +357,21 @@ fn reflectOwnKeysCall(
 pub const internal_entries = reflectEntries: {
     const Entry = core.host_function.InternalEntry;
     break :reflectEntries [_]Entry{
-        reflectDirectEntry("apply", 3, @intFromEnum(StaticMethod.apply)),
-        reflectDirectEntry("construct", 2, @intFromEnum(StaticMethod.construct)),
-        reflectDirectEntry("defineProperty", 3, @intFromEnum(StaticMethod.define_property)),
-        reflectDirectEntry("deleteProperty", 2, @intFromEnum(StaticMethod.delete_property)),
+        reflectDirectEntry("apply", 3, @backingInt(StaticMethod.apply)),
+        reflectDirectEntry("construct", 2, @backingInt(StaticMethod.construct)),
+        reflectDirectEntry("defineProperty", 3, @backingInt(StaticMethod.define_property)),
+        reflectDirectEntry("deleteProperty", 2, @backingInt(StaticMethod.delete_property)),
         reflectGetEntry(),
-        reflectDirectEntry("getOwnPropertyDescriptor", 2, @intFromEnum(StaticMethod.get_own_property_descriptor)),
-        reflectDirectEntry("getPrototypeOf", 1, @intFromEnum(StaticMethod.get_prototype_of)),
-        reflectDirectEntry("has", 2, @intFromEnum(StaticMethod.has)),
-        reflectDirectEntry("isExtensible", 1, @intFromEnum(StaticMethod.is_extensible)),
-        reflectDirectEntry("ownKeys", 1, @intFromEnum(StaticMethod.own_keys)),
-        reflectDirectEntry("preventExtensions", 1, @intFromEnum(StaticMethod.prevent_extensions)),
-        reflectDirectEntry("set", 3, @intFromEnum(StaticMethod.set)),
-        reflectDirectEntry("setPrototypeOf", 2, @intFromEnum(StaticMethod.set_prototype_of)),
-        reflectEntry("revocable", 2, @intFromEnum(StaticMethod.proxy_revocable), &reflectCall),
-        reflectEntry("revoke", 0, @intFromEnum(StaticMethod.proxy_revoke), &reflectCall),
+        reflectDirectEntry("getOwnPropertyDescriptor", 2, @backingInt(StaticMethod.get_own_property_descriptor)),
+        reflectDirectEntry("getPrototypeOf", 1, @backingInt(StaticMethod.get_prototype_of)),
+        reflectDirectEntry("has", 2, @backingInt(StaticMethod.has)),
+        reflectDirectEntry("isExtensible", 1, @backingInt(StaticMethod.is_extensible)),
+        reflectDirectEntry("ownKeys", 1, @backingInt(StaticMethod.own_keys)),
+        reflectDirectEntry("preventExtensions", 1, @backingInt(StaticMethod.prevent_extensions)),
+        reflectDirectEntry("set", 3, @backingInt(StaticMethod.set)),
+        reflectDirectEntry("setPrototypeOf", 2, @backingInt(StaticMethod.set_prototype_of)),
+        reflectEntry("revocable", 2, @backingInt(StaticMethod.proxy_revocable), &reflectCall),
+        reflectEntry("revoke", 0, @backingInt(StaticMethod.proxy_revoke), &reflectCall),
     };
 };
 const reflectEntry = builtin_dispatch.entryWithHandler;
@@ -389,7 +389,7 @@ fn reflectDirectEntry(comptime name: []const u8, comptime length: u8, comptime i
 /// identity: as a forwarding entry, `op_call_method` answers a data property
 /// in place and runs a bytecode getter as a frame (`reflect_get_entry_target`).
 fn reflectGetEntry() core.host_function.InternalEntry {
-    var entry = reflectEntry("get", 2, @intFromEnum(StaticMethod.get), &reflectCall);
+    var entry = reflectEntry("get", 2, @backingInt(StaticMethod.get), &reflectCall);
     entry.managed = &reflectGetRecordDirect;
     entry.forwards_call = true;
     return entry;
@@ -452,11 +452,11 @@ fn reflectCall(
     const caller_function = builtin_dispatch.callerBytecode(host_call);
     const caller_frame = builtin_dispatch.callerFrame(host_call);
 
-    if (id == @intFromEnum(StaticMethod.proxy_revoke)) {
+    if (id == @backingInt(StaticMethod.proxy_revoke)) {
         const function_object = host_call.func_obj orelse return error.TypeError;
         return revokeProxy(ctx.runtime, function_object);
     }
-    if (id == @intFromEnum(StaticMethod.proxy_revocable)) {
+    if (id == @backingInt(StaticMethod.proxy_revocable)) {
         // qjs js_proxy_revocable is a plain JS_CFUNC_DEF that
         // never reads this_val: detached/rebound calls (`const {revocable} =
         // Proxy; revocable(t, h)`) work. No receiver validation.

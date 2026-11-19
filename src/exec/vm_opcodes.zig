@@ -1609,7 +1609,7 @@ noinline fn intrinsicNativeConstructKind(
 fn intrinsicDateConstructFast(ctx: *core.JSContext, global: *core.Object, func: core.JSValue, new_target: core.JSValue, args: []const core.JSValue) ?HostError!core.JSValue {
     if (!func.same(new_target)) return null;
     const object = object_ops.objectFromValue(func) orelse return null;
-    const date_construct = comptime core.function.nativeBuiltinId(.date, @intFromEnum(core.host_function.builtin_method_ids.date.ConstructorMethod.construct));
+    const date_construct = comptime core.function.nativeBuiltinId(.date, @backingInt(core.host_function.builtin_method_ids.date.ConstructorMethod.construct));
     if (object.nativeFunctionId() != date_construct) return null;
     if (object_ops.objectRealmGlobal(object) != global) return null;
     if (args.len > 7) return null;
@@ -2408,7 +2408,7 @@ noinline fn resumeExecutionStateRaw(
         payload.yield_star_suspended = false;
         payload.resume_completion = .next;
         stack.pushAssumeCapacity(resume_value orelse core.JSValue.undefinedValue());
-        stack.pushOwnedAssumeCapacity(core.JSValue.int32(@intFromEnum(completion)));
+        stack.pushOwnedAssumeCapacity(core.JSValue.int32(@backingInt(completion)));
     } else {
         if (completion == .throw) {
             payload.resume_completion = .next;
@@ -2483,7 +2483,7 @@ pub inline fn resumeResidentGeneratorNext(
     state.beginRunningAliases();
     if (started) stack.pushAssumeCapacity(resume_value);
     // `yield*` resumes with `[resume_value, completion]` (completion is NEXT).
-    if (yield_star) stack.pushOwnedAssumeCapacity(core.JSValue.int32(@intFromEnum(core.generator_state.ResumeCompletion.next)));
+    if (yield_star) stack.pushOwnedAssumeCapacity(core.JSValue.int32(@backingInt(core.generator_state.ResumeCompletion.next)));
     if (resume_needs_branch_false) stack.pushOwnedAssumeCapacity(core.JSValue.boolean(false));
     // The raw parked catch pc (`no_suspended_catch_target` for none): the
     // caller writes its own `?usize`. Returned as an optional struct, the
@@ -2606,7 +2606,7 @@ pub fn parkFreshGeneratorAtInitialYieldDirect(
     state.has_frame = true;
     state.resident_storage_owner = true;
     clearLiveExecutionViews(stack, frame);
-    payload.suspend_kind = @intFromEnum(core.object.GeneratorSuspendKind.none);
+    payload.suspend_kind = @backingInt(core.object.GeneratorSuspendKind.none);
     return true;
 }
 
@@ -2625,7 +2625,7 @@ pub fn parkGeneratorStartBoundary(
     // suspended-start control boundary, not a user-visible yield.
     if (!generator.generatorStarted()) try frame.closeParameterEnvironmentVarRefs(ctx.runtime);
     try saveGeneratorExecutionState(ctx, stack, frame, generator, pc, catch_target);
-    generator.generatorSuspendKindSlot().* = @intFromEnum(core.object.GeneratorSuspendKind.none);
+    generator.generatorSuspendKindSlot().* = @backingInt(core.object.GeneratorSuspendKind.none);
 }
 
 pub fn initialYield(vm: *Vm) !Result {
@@ -2768,7 +2768,7 @@ inline fn parkGeneratorStepYieldImpl(
     state.catch_target_pc = catch_target_pc;
     state.has_frame = true;
     state.running_aliases = false;
-    payload.suspend_kind = @intFromEnum(core.object.GeneratorSuspendKind.yield);
+    payload.suspend_kind = @backingInt(core.object.GeneratorSuspendKind.yield);
     payload.started = true;
     payload.just_yielded = true;
     // `yield` followed by the completion-magic test resumes with two pushes
@@ -2852,7 +2852,7 @@ pub inline fn resumeResidentGeneratorNextLive(
     stack.installBacking(parked.values, parked.capacity);
     state.beginRunningAliases();
     stack.pushAssumeCapacity(resume_value);
-    if (yield_star) stack.pushOwnedAssumeCapacity(core.JSValue.int32(@intFromEnum(core.generator_state.ResumeCompletion.next)));
+    if (yield_star) stack.pushOwnedAssumeCapacity(core.JSValue.int32(@backingInt(core.generator_state.ResumeCompletion.next)));
     if (resume_needs_branch_false) stack.pushOwnedAssumeCapacity(core.JSValue.boolean(false));
     return state.catch_target_pc;
 }
@@ -2868,7 +2868,7 @@ pub noinline fn yieldValue(vm: *Vm) !Result {
                 if (views_flag) |flag| flag.* = true;
             } else try saveGeneratorExecutionState(vm.ctx, stack, frame, generator_object, frame.pc, vm.catch_target.*);
             const payload = generator_object.generatorPayloadPtr();
-            payload.suspend_kind = @intFromEnum(core.object.GeneratorSuspendKind.yield);
+            payload.suspend_kind = @backingInt(core.object.GeneratorSuspendKind.yield);
             payload.started = true;
             payload.just_yielded = true;
         }
@@ -2910,7 +2910,7 @@ fn yieldStarRaw(
     if (stop_on_yield) {
         if (generator) |generator_object| {
             try saveGeneratorExecutionState(ctx, stack, frame, generator_object, frame.pc, catch_target);
-            generator_object.generatorSuspendKindSlot().* = @intFromEnum(core.object.GeneratorSuspendKind.yield_star);
+            generator_object.generatorSuspendKindSlot().* = @backingInt(core.object.GeneratorSuspendKind.yield_star);
             call_runtime.setGeneratorYieldStarSuspended(generator_object, true);
             generator_object.generatorStartedSlot().* = true;
             generator_object.generatorJustYieldedSlot().* = true;
@@ -2965,7 +2965,7 @@ fn awaitValueRaw(
     if (views_flag != null and parkResidentGeneratorYield(ctx.runtime, stack, frame, generator_object, frame.pc, catch_target, keep_views)) {
         if (keep_views) views_flag.?.* = true;
     } else try saveGeneratorExecutionState(ctx, stack, frame, generator_object, frame.pc, catch_target);
-    generator_object.generatorSuspendKindSlot().* = @intFromEnum(core.object.GeneratorSuspendKind.await_op);
+    generator_object.generatorSuspendKindSlot().* = @backingInt(core.object.GeneratorSuspendKind.await_op);
     generator_object.generatorStartedSlot().* = true;
     generator_object.generatorJustYieldedSlot().* = true;
     return .{ .return_value = awaited };
@@ -3065,7 +3065,7 @@ pub inline fn newPlainObjectInlineValue(ctx: *core.JSContext, global: *core.Obje
 /// push_this / any literal-start), never a make_ref cell pair, so the
 /// trusted-expression classification skips the header-kind re-load.
 pub inline fn defineFieldFast(rt: *core.JSRuntime, obj: core.JSValue, atom_id: core.Atom, value: core.JSValue) bool {
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         std.debug.assert(rt.atoms.kind(atom_id) != .private);
     }
     const target = object_ops.objectFromValueTrustedExpression(obj) orelse return false;
@@ -3451,7 +3451,7 @@ pub noinline fn rest(vm: *Vm) HostError!void {
 /// opcode already advanced.
 pub const Shape = enum { plain, method, bound };
 pub const Outcome = enum { hit, caught, miss };
-const string_function_call_id = core.function.nativeBuiltinId(.string, @intFromEnum(core.host_function.builtin_method_ids.string.ConstructorMethod.call));
+const string_function_call_id = core.function.nativeBuiltinId(.string, @backingInt(core.host_function.builtin_method_ids.string.ConstructorMethod.call));
 
 pub noinline fn dispatchNativeCall(
     vm: *Vm,
@@ -4384,8 +4384,8 @@ fn addResourceWithHint(vm: *Vm, hint_byte: u8) HostError!void {
     const ctx = vm.ctx;
     const stack = vm.stack;
     const hint: core.object.DisposalHint = switch (hint_byte) {
-        @intFromEnum(core.object.DisposalHint.sync) => .sync,
-        @intFromEnum(core.object.DisposalHint.async) => .async,
+        @backingInt(core.object.DisposalHint.sync) => .sync,
+        @backingInt(core.object.DisposalHint.async) => .async,
         else => return error.InvalidBytecode,
     };
     const stack_len = stack.len();

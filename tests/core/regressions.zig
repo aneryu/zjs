@@ -141,7 +141,7 @@ test "dense array in-capacity append remembers an old array" {
     core.gc.forensics.audit = .fatal;
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 2;
+    var values: [2]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
     var frame = core.runtime.ValueRootFrame{ .slices = &slices };

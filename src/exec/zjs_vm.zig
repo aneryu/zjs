@@ -1270,7 +1270,7 @@ noinline fn runActiveInvocationAfterNativeBoundaryError(
 }
 
 fn reserveEntryFrameCapacity(entry_stack: *stack_mod.Stack, entry_function: *const bytecode.FunctionBytecode) !void {
-    const frame_stack_size: usize = if (comptime builtin.mode == .Debug)
+    const frame_stack_size: usize = if (comptime builtin.mode == .debug)
         // Some colocated tests hand-build bytecode without running finalize's
         // stack-size pass. Keep those Debug-only fixtures checked at entry;
         // ReleaseFast relies on finalized bytecode's verified stack_size.

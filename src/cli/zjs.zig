@@ -651,8 +651,7 @@ fn fingerprintFunctionBytecode(hasher: *std.hash.Wyhash, fb: *const zjs.bytecode
                 }
             }
         } else {
-            const bits: u64 = @bitCast(value);
-            hasher.update(std.mem.asBytes(&bits));
+            hasher.update(std.mem.asBytes(&value));
         }
     }
 }
@@ -1298,7 +1297,7 @@ fn dumpOpcodeProfile(output: *std.Io.Writer, profile: *const zjs.OpcodeProfile) 
     for (profile.count, 0..) |c, id| {
         if (c == 0 or id >= zjs.bytecode.opcode.op.op_count) continue;
         if (zjs.bytecode.opcode.physical.stateOf(@intCast(id)) != .claimed) continue;
-        const form: zjs.bytecode.opcode.logical.LogicalOpcode = @enumFromInt(id);
+        const form: zjs.bytecode.opcode.logical.LogicalOpcode = @fromBackingInt(@intCast(id));
         family_counts.getPtr(zjs.bytecode.opcode.logical.familyOf(form)).* +|= c;
     }
     try output.print("\nFAMILY (rollup)         COUNT\n", .{});
@@ -1523,13 +1522,13 @@ test "zjs generation diagnostic lines preserve populated snapshot" {
     // Position-based fill so every counter prints a distinct value; the
     // minor phase array takes one position per phase.
     comptime var position: usize = 0;
-    inline for (@typeInfo(@TypeOf(registry.generation.stats)).@"struct".fields) |field| {
-        if (@typeInfo(field.type) == .int) {
-            @field(registry.generation.stats, field.name) = @intCast(position + 11);
+    inline for (@typeInfo(@TypeOf(registry.generation.stats)).@"struct".field_names, @typeInfo(@TypeOf(registry.generation.stats)).@"struct".field_types) |field_name, field_type| {
+        if (@typeInfo(field_type) == .int) {
+            @field(registry.generation.stats, field_name) = @intCast(position + 11);
             position += 1;
-        } else if (field.type == std.EnumArray(zjs.core.gc.generation.MinorPhase, u64)) {
-            inline for (0..@field(registry.generation.stats, field.name).values.len) |phase_index| {
-                @field(registry.generation.stats, field.name).values[phase_index] = position + 11;
+        } else if (field_type == std.EnumArray(zjs.core.gc.generation.MinorPhase, u64)) {
+            inline for (0..@field(registry.generation.stats, field_name).values.len) |phase_index| {
+                @field(registry.generation.stats, field_name).values[phase_index] = position + 11;
                 position += 1;
             }
         } else {
@@ -1537,7 +1536,8 @@ test "zjs generation diagnostic lines preserve populated snapshot" {
         }
     }
     var samples = [_]u64{ 7, 2, 5 };
-    registry.generation.minor_pause_samples = .{ .items = &samples, .capacity = samples.len };
+    registry.generation.minor_pause_samples = .initBuffer(&samples);
+    registry.generation.minor_pause_samples.items.len = samples.len;
     const old_verify = zjs.core.gc.forensics.verify;
     defer zjs.core.gc.forensics.verify = old_verify;
     zjs.core.gc.forensics.verify = .off;
@@ -1584,11 +1584,11 @@ test "zjs registry diagnostic panels preserve populated snapshot" {
     const memory = try runtime_owner.createAllocationTestRuntime(std.testing.allocator);
     defer memory.destroy();
     var registry: zjs.core.gc.Registry = .{ .runtime = memory, .allocator = std.testing.allocator };
-    inline for (@typeInfo(@TypeOf(registry.stats)).@"struct".fields, 0..) |field, i| {
-        if (@typeInfo(field.type) == .int) @field(registry.stats, field.name) = @intCast(i + 11);
+    inline for (@typeInfo(@TypeOf(registry.stats)).@"struct".field_names, @typeInfo(@TypeOf(registry.stats)).@"struct".field_types, 0..) |field_name, field_type, i| {
+        if (@typeInfo(field_type) == .int) @field(registry.stats, field_name) = @intCast(i + 11);
     }
-    inline for (@typeInfo(@TypeOf(registry.block_heap.stats)).@"struct".fields, 0..) |field, i| {
-        if (@typeInfo(field.type) == .int) @field(registry.block_heap.stats, field.name) = @intCast(i + 101);
+    inline for (@typeInfo(@TypeOf(registry.block_heap.stats)).@"struct".field_names, @typeInfo(@TypeOf(registry.block_heap.stats)).@"struct".field_types, 0..) |field_name, field_type, i| {
+        if (@typeInfo(field_type) == .int) @field(registry.block_heap.stats, field_name) = @intCast(i + 101);
     }
     registry.space_histogram.record(32);
     registry.space_histogram.record(128);

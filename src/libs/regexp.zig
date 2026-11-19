@@ -50,7 +50,7 @@ pub const Flags = packed struct(u16) {
     /// A `dgimsuvy` flag string in any order: repeats and unknown letters
     /// are InvalidPattern, and `u` excludes `v`.
     pub fn parse(flag_bytes: []const u8) CompileError!Flags {
-        var seen: [256]bool = [_]bool{false} ** 256;
+        var seen: [256]bool = @splat(false);
         var parsed: Flags = .{};
         for (flag_bytes) |flag| {
             if (seen[flag]) return error.InvalidPattern;
@@ -544,9 +544,7 @@ fn execCaptureSlotsParsed(
     fillSlots(capture[0..alloc_count], no_slot_value);
     const bytecode_end = header_len + header.bytecode_len;
     const matched = switch (cbuf_type) {
-        .latin1 => try lreExecBacktrack(.latin1, &ctx, capture.ptr, bytecode, bytecode_end, header_len, initial_cptr),
-        .utf16_units => try lreExecBacktrack(.utf16_units, &ctx, capture.ptr, bytecode, bytecode_end, header_len, initial_cptr),
-        .utf16_unicode => try lreExecBacktrack(.utf16_unicode, &ctx, capture.ptr, bytecode, bytecode_end, header_len, initial_cptr),
+        inline else => |kind| try @call(.never_inline, lreExecBacktrack, .{ kind, &ctx, capture.ptr, bytecode, bytecode_end, header_len, initial_cptr }),
     };
     return if (matched) .match else .no_match;
 }
@@ -707,7 +705,7 @@ const ExecState = struct {
     }
 
     inline fn frameType(frame: REBTFrame) REExecStateEnum {
-        return @enumFromInt(frame.typ);
+        return @fromBackingInt(@intCast(frame.typ));
     }
 
     inline fn pushExecState(self: *ExecState, pc: [*]const u8, typ: REExecStateEnum) !void {
@@ -717,7 +715,7 @@ const ExecState = struct {
             .pc_off = self.pcOffset(pc),
             .cptr = compactIndex(self.cptr),
             .undo_top = undo_top,
-            .typ = @intFromEnum(typ),
+            .typ = @backingInt(typ),
         };
         self.bt_len += 1;
     }
@@ -1047,7 +1045,7 @@ fn lreExecBacktrack(
 
     main: while (true) {
         dispatch_once: {
-            const opcode: REOPCodeEnum = @enumFromInt(st.getU8());
+            const opcode: REOPCodeEnum = @fromBackingInt(@intCast(st.getU8()));
             switch (opcode) {
                 .invalid => return error.BytecodeCorrupt,
                 .match => return true,
@@ -1188,7 +1186,7 @@ fn lreExecBacktrack(
                 },
                 .save_start, .save_end => {
                     const val = st.getU8();
-                    const idx = 2 * @as(usize, val) + @intFromEnum(opcode) - @intFromEnum(REOPCodeEnum.save_start);
+                    const idx = 2 * @as(usize, val) + @backingInt(opcode) - @backingInt(REOPCodeEnum.save_start);
                     try st.saveCapture(idx, st.cptr);
                     continue :main;
                 },
@@ -1498,8 +1496,8 @@ fn writeHeader(
 }
 
 inline fn decodeOp(byte: u8) ?REOPCodeEnum {
-    if (byte > @intFromEnum(REOPCodeEnum.loop_not_class8_g)) return null;
-    return @enumFromInt(byte);
+    if (byte > @backingInt(REOPCodeEnum.loop_not_class8_g)) return null;
+    return @fromBackingInt(@intCast(byte));
 }
 
 inline fn isLineTerminator(code_point: u21) bool {
@@ -2124,7 +2122,7 @@ const REParseState = struct {
         if (set.high and set.full()) return;
 
         const extra = class8_bitmap_len;
-        const zeros = [_]u8{0} ** extra;
+        const zeros: [extra]u8 = @splat(0);
         try self.byte_code.insertSlice(self.allocator, goto_at + opFixedSize(.goto_).?, &zeros);
         const patched = self.byte_code.items;
         std.mem.writeInt(u32, patched[prelude + 1 ..][0..4], @as(u32, @intCast(search_forward_jump + @as(i32, extra))), .little);
@@ -3995,7 +3993,7 @@ fn reNeedCheckAdvAndCaptureInit(code: []const u8) CompileError!AtomAnalysis {
     var need_check_advance = true;
     var need_capture_init = false;
     while (pos < code.len) {
-        const op: REOPCodeEnum = @enumFromInt(code[pos]);
+        const op: REOPCodeEnum = @fromBackingInt(@intCast(code[pos]));
         var len = opFixedSize(op) orelse return error.InvalidPattern;
         switch (op) {
             .range, .range_i => {
@@ -4046,7 +4044,7 @@ fn reComputeRegisterCount(code: []u8) CompileError!u8 {
     var stack_size: u16 = 0;
     var register_count: u16 = 0;
     while (pos < code.len) {
-        const op: REOPCodeEnum = @enumFromInt(code[pos]);
+        const op: REOPCodeEnum = @fromBackingInt(@intCast(code[pos]));
         var len = opFixedSize(op) orelse return error.InvalidPattern;
         switch (op) {
             .set_i32, .set_char_pos => {
@@ -4138,7 +4136,7 @@ fn canonicalizeLiteral(cp: u21, ignore_case: bool, is_unicode: bool) u21 {
 //=== Syntax & name helpers ================================================
 
 fn opByte(op: REOPCodeEnum) u8 {
-    return @intFromEnum(op);
+    return @backingInt(op);
 }
 
 fn isRegexSyntax(byte: u8) bool {

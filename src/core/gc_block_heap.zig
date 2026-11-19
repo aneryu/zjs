@@ -375,6 +375,10 @@ const Superblock = struct {
         if (carrier_audit_enabled) @splat(&.{}) else {},
 };
 
+/// A large extent's mapping. The alignment is part of the type so the bytes
+/// go back to the backing allocator with the alignment they were requested at.
+const LargeBytes = []align(page_bytes) u8;
+
 /// Extent mark storage (TGC S2). Neither extent kind has a block bitmap, so
 /// the mark lives in the table entry: an extent is marked in the current
 /// major iff `mark_epoch == Heap.mark_epoch`. Epoch 0 is newborn/unmarked
@@ -383,7 +387,7 @@ const Superblock = struct {
 /// cells reach `createExtent` too, and the sweep dispatches on the entry's
 /// `needs_finalizer` bit rather than on a kind.
 const LargeMap = struct {
-    bytes: []u8,
+    bytes: LargeBytes,
     /// Requested size; `bytes.len` is the page-rounded mapping. The sweep
     /// hands this to the destroy callback so accounting debits what was
     /// credited.
@@ -440,20 +444,20 @@ pub const BlockLink = enum(usize) {
 
     /// The link a block takes when pushed in front of `head`.
     pub fn before(head: ?*Block) BlockLink {
-        return if (head) |block| @enumFromInt(@intFromPtr(block)) else .tail;
+        return if (head) |block| @fromBackingInt(@intCast(@intFromPtr(block))) else .tail;
     }
 
     /// A link that points straight at `block` (unlinked when null); the
     /// cursor form used by iterators that start from a list head.
     pub fn at(block: ?*Block) BlockLink {
-        return if (block) |b| @enumFromInt(@intFromPtr(b)) else .unlinked;
+        return if (block) |b| @fromBackingInt(@intCast(@intFromPtr(b))) else .unlinked;
     }
 
     /// The following block, or null at the tail (or when unlinked).
     pub fn next(self: BlockLink) ?*Block {
         return switch (self) {
             .unlinked, .tail => null,
-            _ => @ptrFromInt(@intFromEnum(self)),
+            _ => @ptrFromInt(@backingInt(self)),
         };
     }
 };
@@ -1087,13 +1091,13 @@ pub const Heap = struct {
         return .{ .backing = backing };
     }
 
-    const LargeSpare = struct { bytes: []u8, free_time_ns: u64 };
+    const LargeSpare = struct { bytes: LargeBytes, free_time_ns: u64 };
     const large_spare_slots = 32;
     const large_spare_max_bytes: usize = 16 * 1024 * 1024;
     const large_spare_total_bytes: usize = 64 * 1024 * 1024;
 
     /// Keep a freed large mapping for reuse; false when it does not fit.
-    fn parkLargeSpare(self: *Heap, bytes: []u8) bool {
+    fn parkLargeSpare(self: *Heap, bytes: LargeBytes) bool {
         if (bytes.len > large_spare_max_bytes or self.large_spare_bytes + bytes.len > large_spare_total_bytes) return false;
         for (&self.large_spares) |*slot| {
             if (slot.* != null) continue;
@@ -1106,7 +1110,7 @@ pub const Heap = struct {
 
     /// A parked mapping of at least `aligned` bytes and at most a quarter
     /// more, zeroed over `n` as a fresh mapping would read.
-    fn takeLargeSpare(self: *Heap, aligned: usize, n: usize) ?[]u8 {
+    fn takeLargeSpare(self: *Heap, aligned: usize, n: usize) ?LargeBytes {
         for (&self.large_spares) |*slot| {
             const spare = slot.* orelse continue;
             if (spare.bytes.len < aligned or spare.bytes.len > aligned + aligned / 4) continue;
@@ -3082,7 +3086,7 @@ pub const Heap = struct {
         const addr = switch (link) {
             .tail => return null,
             .unlinked => return error.ListLinkOutOfHeap,
-            _ => @intFromEnum(link),
+            _ => @backingInt(link),
         };
         if (addr & (block_bytes - 1) != 0) return error.ListLinkOutOfHeap;
         const block: *Block = @ptrFromInt(addr);
@@ -3096,7 +3100,7 @@ pub const Heap = struct {
     fn blockFromFreeLink(self: *const Heap, link: usize) VerifyError!?*Block {
         if (link == 0) return null;
         if (link == 1) return error.ListLinkOutOfHeap;
-        return self.blockFromListLink(@enumFromInt(link));
+        return self.blockFromListLink(@fromBackingInt(@intCast(link)));
     }
 
     fn allocSmall(self: *Heap, class_idx: usize, user_bytes: usize) std.mem.Allocator.Error![]u8 {
@@ -3644,7 +3648,7 @@ pub const Heap = struct {
         self.stats.large_reserves += 1;
         try self.young_extents.ensureUnusedCapacity(self.backing, 1);
         const spare = self.takeLargeSpare(aligned, n);
-        const bytes = spare orelse try self.backing.alignedAlloc(u8, .fromByteUnits(page_bytes), aligned);
+        const bytes: LargeBytes = spare orelse try self.backing.alignedAlloc(u8, .fromByteUnits(page_bytes), aligned);
         errdefer if (spare == null) self.backing.free(bytes) else std.debug.assert(self.parkLargeSpare(bytes));
         try self.large.put(self.backing, @intFromPtr(bytes.ptr), .{ .bytes = bytes, .user_bytes = n });
         self.indexExtentPages(@intFromPtr(bytes.ptr), bytes.len, n);

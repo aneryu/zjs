@@ -51,7 +51,7 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -79,7 +79,7 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - run: zig build run-test262 -Doptimize=ReleaseSafe --prefix zig-out/gc-audit --summary all
       - name: test262, default collector, stress + fatal audit
         run: ZJS_GC_STRESS=64 ZJS_GC_AUDIT=fatal ./zig-out/gc-audit/bin/run-test262 -c test262.conf -d test262/test
@@ -100,7 +100,7 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -138,7 +138,7 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - run: zig build zjs smoke -Doptimize=ReleaseFast --summary all
       # Same stripping rationale as the Linux job. On arm64 macOS `strip`
       # invalidates the ad-hoc code signature the loader requires, so re-sign
@@ -171,7 +171,7 @@ jobs:
           submodules: true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
       - run: zig build zjs smoke -Doptimize=ReleaseFast --summary all
       - name: Verify benchmark CLI contract
         shell: pwsh

@@ -55,9 +55,9 @@ pub const default_native_stack_size = 4 * 1024 * 1024;
 // allowance so each represents roughly the logical recursion budget of the
 // shipped ReleaseFast build.
 const initial_native_stack_size = switch (builtin.mode) {
-    .Debug => default_native_stack_size * 4,
-    .ReleaseSafe => default_native_stack_size * 2,
-    .ReleaseFast, .ReleaseSmall => default_native_stack_size,
+    .debug => default_native_stack_size * 4,
+    .safe => default_native_stack_size * 2,
+    .fast, .small => default_native_stack_size,
 };
 
 pub const InterruptHandler = interrupt_mod.Handler;

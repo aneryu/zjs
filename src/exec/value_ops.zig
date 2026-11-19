@@ -1086,8 +1086,9 @@ pub fn binaryBigInt(rt: *core.JSRuntime, op: u8, a: core.JSValue, b: core.JSValu
     if ((op == bytecode.opcode.op.div or op == bytecode.opcode.op.mod) and
         lhs.limbs.len <= inline_bigint_result_limbs and rhs.limbs.len <= inline_bigint_result_limbs)
     {
-        var stack_memory = std.heap.stackFallback(2048, allocator);
-        const result_allocator = stack_memory.get();
+        var stack_memory_buffer: [2048]u8 = undefined;
+        var stack_memory: std.heap.BufferFirstAllocator = .init(&stack_memory_buffer, allocator);
+        const result_allocator = stack_memory.allocator();
         var lhs_view = lhs;
         lhs_view.allocator = result_allocator;
         var rhs_view = rhs;
@@ -1695,7 +1696,7 @@ fn toPrimitiveWithHint(
         // OrdinaryToPrimitive on any object receiver; run that directly.
         if (objectFromValue(values[2])) |method| {
             if (core.function.decodeNativeBuiltinId(method.nativeFunctionId())) |ref| {
-                if (ref.domain == .date and ref.id == @intFromEnum(core.host_function.builtin_method_ids.date.PrototypeMethod.to_primitive)) {
+                if (ref.domain == .date and ref.id == @backingInt(core.host_function.builtin_method_ids.date.PrototypeMethod.to_primitive)) {
                     return ordinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], comptime !std.mem.eql(u8, hint, "number"), caller_function, caller_frame);
                 }
             }
@@ -1765,7 +1766,7 @@ pub fn ordinaryToPrimitive(
             if (function.class_id == core.class.ids.bytecode_function) break :blk .bytecode;
             if (method == core.atom.ids.valueOf) {
                 if (core.function.decodeNativeBuiltinId(function.nativeFunctionId())) |ref| {
-                    if (ref.domain == .object and ref.id == @intFromEnum(object_ops.PrototypeMethod.value_of)) break :blk .object_value_of;
+                    if (ref.domain == .object and ref.id == @backingInt(object_ops.PrototypeMethod.value_of)) break :blk .object_value_of;
                 }
             }
             break :blk .other;

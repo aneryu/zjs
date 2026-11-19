@@ -441,18 +441,18 @@ const ResidentTailSlot = enum(usize) {
 };
 
 inline fn propertyTailHandler(vm: *const Vm, comptime slot: PropertyTailSlot) Handler {
-    return vm.property_tail_tbl[@intFromEnum(slot)];
+    return vm.property_tail_tbl[@backingInt(slot)];
 }
 
 inline fn residentTailHandler(vm: *const Vm, comptime slot: ResidentTailSlot) Handler {
-    return vm.resident_tail_tbl[@intFromEnum(slot)];
+    return vm.resident_tail_tbl[@backingInt(slot)];
 }
 
 /// Computed goto through `vm.active_dispatch_tbl` for the opcode at `pc[0]`.
 /// No bounds check: emission guarantees a terminator on every path (Debug asserts).
 /// Driver and jump entry point; opcode-to-opcode transitions use `cont`.
 fn next(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(.c) Outcome {
-    if (comptime builtin.mode == .Debug)
+    if (comptime builtin.mode == .debug)
         std.debug.assert(@intFromPtr(pc) < @intFromPtr(vm.function.byteCode().ptr + vm.function.byteCode().len));
     if (comptime enabled) noteDispatch(vm.ctx.runtime, pc);
     return @call(.always_tail, vm.active_dispatch_tbl[pc[0]], .{ pc, sp, var_buf, vm });
@@ -753,7 +753,7 @@ inline fn enterEntry(vm: *Vm, entry: *inline_calls.Entry, code_ptr: [*]const u8)
     // Debug only: the accessor's unmaterialized leg is a call, and a call
     // this assert keeps alive costs every handler that enters a frame its
     // frameless body.
-    if (comptime builtin.mode == .Debug) std.debug.assert(code_ptr == entry.frame.function.byteCode().ptr);
+    if (comptime builtin.mode == .debug) std.debug.assert(code_ptr == entry.frame.function.byteCode().ptr);
     vm.function = entry.frame.function;
     vm.publishPropSites(vm.function);
     vm.frame = &entry.frame;
@@ -779,7 +779,7 @@ inline fn enterEntry(vm: *Vm, entry: *inline_calls.Entry, code_ptr: [*]const u8)
 /// `enterEntry` for a frame a fast constructor has just built: its sp and
 /// var_buf arrive in registers instead of being read back out of the Entry.
 inline fn enterEntryFresh(vm: *Vm, entry: *inline_calls.Entry, code_ptr: [*]const u8, fresh: inline_calls.Machine.FreshRegs) Outcome {
-    if (comptime builtin.mode == .Debug) std.debug.assert(code_ptr == entry.frame.function.byteCode().ptr);
+    if (comptime builtin.mode == .debug) std.debug.assert(code_ptr == entry.frame.function.byteCode().ptr);
     std.debug.assert(fresh.sp == entry.stack.topPtr());
     std.debug.assert(fresh.var_buf == entry.frame.locals.ptr);
     std.debug.assert(entry.frame.pc == 0);
@@ -2348,7 +2348,7 @@ fn opCall(comptime argc_source: CallArgcSource) Handler {
                             .miss => {},
                         }
                     } else if (func_obj.class_id == core.class.ids.async_function) {
-                        return @call(.always_tail, async_call_handlers.get(@intFromEnum(argc_source)), .{ pc, sp, var_buf, vm });
+                        return @call(.always_tail, async_call_handlers.get(@backingInt(argc_source)), .{ pc, sp, var_buf, vm });
                     } else if (func_obj.class_id == core.class.ids.bound_function) {
                         return @call(.always_tail, Opaque(op_call_bound).get(), .{ pc, sp, var_buf, vm });
                     }
@@ -3135,7 +3135,7 @@ fn op_call_constructor(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm:
 /// function object, its payload and rare record are three cache lines a
 /// generator loop would otherwise touch every step), any realm's by flag.
 inline fn isIntrinsicGeneratorNext(vm: *Vm, method: JSValue) bool {
-    if (vm.ctx.cached_values[@intFromEnum(core.object.RealmValueSlot.generator_prototype_next)]) |intrinsic| {
+    if (vm.ctx.cached_values[@backingInt(core.object.RealmValueSlot.generator_prototype_next)]) |intrinsic| {
         if (method.same(intrinsic)) return true;
     }
     const next_function = object_ops.objectFromValueTrustedExpression(method) orelse return false;
@@ -5197,7 +5197,7 @@ fn op_put_field_barrier_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValu
 /// operands popped. `.slow`: nothing mutated, the cold twin's publish re-covers
 /// both operands (OOM is also `.slow`).
 fn op_put_field_add_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(.c) Outcome {
-    if (comptime builtin.mode == .Debug) std.debug.assert(pc[0] == op.put_field);
+    if (comptime builtin.mode == .debug) std.debug.assert(pc[0] == op.put_field);
     const receiver_value = (sp - 2)[0];
     const receiver = object_ops.objectFromValueTrustedExpression(receiver_value) orelse
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -5284,7 +5284,7 @@ fn op_put_field_own_add_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValu
     if (!vm_property.siteOwnAddHolds(receiver, site))
         return @call(.always_tail, propertyTailHandler(vm, .prop_site_capture), .{ pc, sp, var_buf, vm });
     const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
-    if (comptime builtin.mode == .Debug) std.debug.assert(vm_property.ownAddIsOrdinaryAppend(receiver, atom_id));
+    if (comptime builtin.mode == .debug) std.debug.assert(vm_property.ownAddIsOrdinaryAppend(receiver, atom_id));
     if (receiver.tryDefinePlainDataPropertyMemoized(vm.ctx.runtime, atom_id, (sp - 1)[0]))
         return cont(pc + 6, sp - 2, var_buf, vm);
     return @call(.always_tail, propertyTailHandler(vm, .put_field_add), .{ pc, sp, var_buf, vm });
@@ -7780,7 +7780,7 @@ pub fn op_put_var(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm)
     // store+release as a call and shrink-wraps a frame onto the hit leg.
     // `VarRef.setVarRefValue` written out: the store, then the barrier's slow
     // leg in a tail when due, so this handler stays a leaf.
-    if (comptime builtin.mode == .Debug) std.debug.assert(core.VarRef.fromValue((sp - 1)[0]) == null);
+    if (comptime builtin.mode == .debug) std.debug.assert(core.VarRef.fromValue((sp - 1)[0]) == null);
     cell.pvalue.* = (sp - 1)[0];
     if (barrierSlowDue(vm, cell.slotOwner(), (sp - 1)[0])) return @call(.always_tail, op_var_ref_store_barrier_tail, .{ pc, sp, var_buf, vm });
     return cont(pc + 3, sp - 1, var_buf, vm);
@@ -8543,6 +8543,6 @@ pub inline fn noteDispatch(rt: *core.JSRuntime, pc: [*]const u8) void {
     // Memory-only, no syscall: safe on the musttail path (the crash
     // precedent in the header was clock_gettime's frame, not a store).
     const bc = @import("../bytecode.zig");
-    if (opcode == comptime @intFromEnum(bc.opcode.logical.LogicalOpcode.ext0))
+    if (opcode == comptime @backingInt(bc.opcode.logical.LogicalOpcode.ext0))
         profile.noteCarrierSub(pc[1]);
 }

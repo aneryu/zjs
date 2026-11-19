@@ -152,7 +152,7 @@ pub const compile_entry = struct {
         artifact: RootArtifactImpl = .none,
         mode: ModeImpl,
         parse_path: CompilePathImpl = .normal,
-        features: std.EnumSet(FeatureImpl) = .initEmpty(),
+        features: std.EnumSet(FeatureImpl) = .empty,
         syntax_error: ?diagnostics_mod.SyntaxError = null,
         direct_eval: bool = false,
 
@@ -415,7 +415,7 @@ pub const compile_entry = struct {
             return result;
         }
 
-        var features = std.EnumSet(FeatureImpl).initEmpty();
+        var features = std.EnumSet(FeatureImpl).empty;
         var pending_diagnostic: ?parser_impl.PendingDiagnostic = null;
 
         var module_record: ?bytecode.module.Record = null;

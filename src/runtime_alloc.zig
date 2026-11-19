@@ -6,7 +6,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const JSRuntime = @import("runtime.zig").JSRuntime;
 
-pub const diagnostic_accounting_enabled = builtin.is_test or builtin.mode == .Debug;
+pub const diagnostic_accounting_enabled = builtin.is_test or builtin.mode == .debug;
 
 /// OOM-injection coverage (v1), gated by `-Dzjs_oom_coverage` (default
 /// false; the recording branches below are `comptime`-eliminated so the
@@ -172,6 +172,8 @@ pub const BlockCache = struct {
     /// Keep `bytes` for the next request of its class. False when the block
     /// is not one the cache holds (the caller frees it).
     inline fn give(self: *BlockCache, bytes: []u8, alignment: std.mem.Alignment) bool {
+        // Comptime: the usable-size query below exists only where the cache does.
+        if (!supported) return false;
         if (!self.eligible(bytes.len, alignment)) return false;
         const class = classOf(bytes.len);
         const size = classBytes(class);

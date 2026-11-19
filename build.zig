@@ -7,13 +7,6 @@ const gates = @import("build/gates.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    // Zig's CLI injects a random `--seed` into the build runner. That would
-    // change test-runner arguments and duplicate cache artifacts even when no
-    // source changed. Pin the graph seed here so child compile/test steps stay
-    // stable without requiring CLI `--seed`. Randomized runs remain available
-    // through `-Dzjs_test_seed`.
-    const zjs_test_seed = b.option(u32, "zjs_test_seed", "Seed passed to Zig test runners (defaults to 0 for reproducible cached builds)") orelse 0;
-    b.graph.random_seed = zjs_test_seed;
     const zjs_enable_opcode_profile = b.option(bool, "zjs_enable_opcode_profile", "Enable per-opcode profiling scopes") orelse false;
     // Final bytecode layout. `short` is the release configuration; `plain`
     // stays reachable as an A/B diagnostic.
@@ -60,16 +53,22 @@ pub fn build(b: *std.Build) void {
 fn writeUnitTestManifest(b: *std.Build) void {
     const gpa = b.allocator;
     const io = b.graph.io;
-    const root = b.build_root.handle;
+    // The manifest is a function of the `src/` tree, so the cached
+    // configuration is stale whenever a directory gains or loses an entry, a
+    // source file's contents change, or the manifest itself goes missing.
+    const root = b.root;
     var dir = root.openDir(io, "src", .{ .iterate = true }) catch fail("open src\n", .{});
     defer dir.close(io);
+    b.dependOnDirectoryContents(b.path("src"));
     var walker = dir.walk(gpa) catch fail("walk src\n", .{});
     defer walker.deinit();
     var paths: std.ArrayList([]const u8) = .empty;
     defer paths.deinit(gpa);
     while (walker.next(io) catch fail("walk src\n", .{})) |entry| {
+        if (entry.kind == .directory) b.dependOnDirectoryContents(b.path(b.pathJoin(&.{ "src", entry.path })));
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         if (std.mem.startsWith(u8, entry.path, "cli/")) continue;
+        b.dependOnFileContents(b.path(b.pathJoin(&.{ "src", entry.path })));
         const source = dir.readFileAlloc(io, entry.path, gpa, .limited(32 << 20)) catch fail("read src\n", .{});
         if (!hasColumnZeroNamedTest(source)) continue;
         paths.append(gpa, gpa.dupe(u8, entry.path) catch @panic("OOM")) catch @panic("OOM");
@@ -80,11 +79,14 @@ fn writeUnitTestManifest(b: *std.Build) void {
     for (paths.items) |rel| out.print(gpa, "    _ = @import(\"../src/{s}\");\n", .{rel}) catch @panic("OOM");
     out.appendSlice(gpa, "}\n") catch @panic("OOM");
     const manifest = "zig-out/unit_test_manifest.zig";
-    if (root.readFileAlloc(io, manifest, gpa, .limited(32 << 20))) |prev| {
+    b.dependOnFileContents(b.path(manifest));
+    var root_dir = root.openDir(io, ".", .{}) catch fail("open build root\n", .{});
+    defer root_dir.close(io);
+    if (root_dir.readFileAlloc(io, manifest, gpa, .limited(32 << 20))) |prev| {
         if (std.mem.eql(u8, prev, out.items)) return;
     } else |_| {}
-    root.createDirPath(io, "zig-out") catch fail("create zig-out\n", .{});
-    root.writeFile(io, .{ .sub_path = manifest, .data = out.items }) catch fail("write manifest\n", .{});
+    root_dir.createDirPath(io, "zig-out") catch fail("create zig-out\n", .{});
+    root_dir.writeFile(io, .{ .sub_path = manifest, .data = out.items }) catch fail("write manifest\n", .{});
 }
 
 fn hasColumnZeroNamedTest(source: []const u8) bool {

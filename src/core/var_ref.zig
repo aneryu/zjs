@@ -13,7 +13,7 @@ const gc = @import("gc.zig");
 const JSValue = @import("value.zig").JSValue;
 
 pub const VarRef = struct {
-    pub const gc_kind_tag: u8 = @intFromEnum(gc.GcKind.var_ref);
+    pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.var_ref);
     header: gc.Header = .{},
     // Closed: the binding value. Open: the optional parked-frame owner.
     // QuickJS stores the async-function-state pointer in the open-cell union;
@@ -146,7 +146,7 @@ pub const VarRef = struct {
         // (eval_entry.directEvalOuterVarRefView), so readers do qjs's bare
         // `*var_ref->pvalue` with no chase. Debug-resident
         // so a regression that would silently corrupt the read fast path traps.
-        if (comptime builtin.mode == .Debug) {
+        if (comptime builtin.mode == .debug) {
             std.debug.assert(fromValue(next_value) == null);
         }
         self.pvalue.* = next_value;

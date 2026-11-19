@@ -148,7 +148,7 @@ test "dyn_env_probe flags byte disassembles as kind[,with]" {
 
     const name = try rt.internAtom("probe-dump");
     // dyn_env_probe is `atom_label_u8`: opcode + atom + label + flags.
-    var code = [_]u8{0} ** 10;
+    var code: [10]u8 = @splat(0);
     code[0] = opcode.op.dyn_env_probe;
     std.mem.writeInt(u32, code[1..5], name.raw(), .little);
     std.mem.writeInt(i32, code[5..9], 0, .little);

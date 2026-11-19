@@ -122,7 +122,7 @@ pub const Lexer = struct {
         self.pos = tok.start + 1;
         self.line = tok.line_num;
         self.col = tok.col_num + 1;
-        tok.kind = @enumFromInt(byte);
+        tok.kind = @fromBackingInt(@intCast(byte));
         tok.end = self.pos;
         tok.payload = .none;
     }
@@ -1213,7 +1213,7 @@ pub const Lexer = struct {
             '?' => return self.lexQuestion(out),
             '~', '(', ')', '[', ']', '{', '}', ',', ';', ':' => {
                 self.bump();
-                self.emitPunct(out, @enumFromInt(c));
+                self.emitPunct(out, @fromBackingInt(@intCast(c)));
             },
             else => {
                 self.bump();

@@ -161,39 +161,39 @@ pub fn arrayPrototypeNativeRecord(
         else => {},
     };
     const method_id: u32 = if (typed_method) |method|
-        @intFromEnum(typedArraySharedMethod(method) orelse return error.TypeError)
+        @backingInt(typedArraySharedMethod(method) orelse return error.TypeError)
     else
         id;
     if (arrayIterationModeFromRecordId(method_id)) |mode| {
         return arrayIterationModeCall(ctx, output, global, receiver, kind, args, caller_function, caller_frame, mode);
     }
     return switch (method_id) {
-        @intFromEnum(array_mod.PrototypeMethod.to_string) => arrayToStringCall(ctx, output, global, receiver, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.to_locale_string) => arrayToLocaleStringCall(ctx, output, global, receiver, function_object_nonnull, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.reduce) => arrayReduceCall(ctx, output, global, receiver, kind, args, false),
-        @intFromEnum(array_mod.PrototypeMethod.reduce_right) => arrayReduceCall(ctx, output, global, receiver, kind, args, true),
-        @intFromEnum(array_mod.PrototypeMethod.at) => arrayAtCall(ctx, output, global, receiver, kind, args),
-        @intFromEnum(array_mod.PrototypeMethod.includes) => arraySearchCall(ctx, output, global, receiver, kind, args, .includes),
-        @intFromEnum(array_mod.PrototypeMethod.index_of) => arraySearchCall(ctx, output, global, receiver, kind, args, .index_of),
-        @intFromEnum(array_mod.PrototypeMethod.last_index_of) => arraySearchCall(ctx, output, global, receiver, kind, args, .last_index_of),
-        @intFromEnum(array_mod.PrototypeMethod.copy_within) => arrayCopyWithinCall(ctx, output, global, receiver, kind, args),
-        @intFromEnum(array_mod.PrototypeMethod.fill) => arrayFillCall(ctx, output, global, receiver, kind, args),
-        @intFromEnum(array_mod.PrototypeMethod.shift) => arrayShiftCall(ctx, output, global, receiver, function_object_nonnull.value()),
-        @intFromEnum(array_mod.PrototypeMethod.unshift) => arrayUnshiftCall(ctx, output, global, receiver, function_object_nonnull.value(), args),
-        @intFromEnum(array_mod.PrototypeMethod.reverse) => arrayReverseCall(ctx, output, global, receiver, kind, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.slice) => arraySliceCall(ctx, output, global, receiver, function_object_nonnull.value(), args),
-        @intFromEnum(array_mod.PrototypeMethod.join) => arrayJoinCall(ctx, output, global, receiver, kind, args, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.concat) => arrayConcatCall(ctx, output, global, receiver, function_object_nonnull.value(), args, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.sort) => arraySortCall(ctx, output, global, receiver, kind, args, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.flat) => arrayFlatCall(ctx, output, global, receiver, args, false, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.flat_map) => arrayFlatCall(ctx, output, global, receiver, args, true, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.to_reversed) => arrayByCopyCall(ctx, output, global, receiver, kind, args, .to_reversed, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.to_sorted) => arrayByCopyCall(ctx, output, global, receiver, kind, args, .to_sorted, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.to_spliced) => arrayByCopyCall(ctx, output, global, receiver, kind, args, .to_spliced, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.with_) => arrayByCopyCall(ctx, output, global, receiver, kind, args, .with_, caller_function, caller_frame),
-        @intFromEnum(array_mod.PrototypeMethod.keys),
-        @intFromEnum(array_mod.PrototypeMethod.values),
-        @intFromEnum(array_mod.PrototypeMethod.entries),
+        @backingInt(array_mod.PrototypeMethod.to_string) => arrayToStringCall(ctx, output, global, receiver, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.to_locale_string) => arrayToLocaleStringCall(ctx, output, global, receiver, function_object_nonnull, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.reduce) => arrayReduceCall(ctx, output, global, receiver, kind, args, false),
+        @backingInt(array_mod.PrototypeMethod.reduce_right) => arrayReduceCall(ctx, output, global, receiver, kind, args, true),
+        @backingInt(array_mod.PrototypeMethod.at) => arrayAtCall(ctx, output, global, receiver, kind, args),
+        @backingInt(array_mod.PrototypeMethod.includes) => arraySearchCall(ctx, output, global, receiver, kind, args, .includes),
+        @backingInt(array_mod.PrototypeMethod.index_of) => arraySearchCall(ctx, output, global, receiver, kind, args, .index_of),
+        @backingInt(array_mod.PrototypeMethod.last_index_of) => arraySearchCall(ctx, output, global, receiver, kind, args, .last_index_of),
+        @backingInt(array_mod.PrototypeMethod.copy_within) => arrayCopyWithinCall(ctx, output, global, receiver, kind, args),
+        @backingInt(array_mod.PrototypeMethod.fill) => arrayFillCall(ctx, output, global, receiver, kind, args),
+        @backingInt(array_mod.PrototypeMethod.shift) => arrayShiftCall(ctx, output, global, receiver, function_object_nonnull.value()),
+        @backingInt(array_mod.PrototypeMethod.unshift) => arrayUnshiftCall(ctx, output, global, receiver, function_object_nonnull.value(), args),
+        @backingInt(array_mod.PrototypeMethod.reverse) => arrayReverseCall(ctx, output, global, receiver, kind, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.slice) => arraySliceCall(ctx, output, global, receiver, function_object_nonnull.value(), args),
+        @backingInt(array_mod.PrototypeMethod.join) => arrayJoinCall(ctx, output, global, receiver, kind, args, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.concat) => arrayConcatCall(ctx, output, global, receiver, function_object_nonnull.value(), args, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.sort) => arraySortCall(ctx, output, global, receiver, kind, args, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.flat) => arrayFlatCall(ctx, output, global, receiver, args, false, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.flat_map) => arrayFlatCall(ctx, output, global, receiver, args, true, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.to_reversed) => arrayByCopyCall(ctx, output, global, receiver, kind, args, .to_reversed, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.to_sorted) => arrayByCopyCall(ctx, output, global, receiver, kind, args, .to_sorted, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.to_spliced) => arrayByCopyCall(ctx, output, global, receiver, kind, args, .to_spliced, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.with_) => arrayByCopyCall(ctx, output, global, receiver, kind, args, .with_, caller_function, caller_frame),
+        @backingInt(array_mod.PrototypeMethod.keys),
+        @backingInt(array_mod.PrototypeMethod.values),
+        @backingInt(array_mod.PrototypeMethod.entries),
         => arrayIteratorMethodRecord(ctx, global, receiver, function_object_nonnull, method_id),
         else => null,
     };
@@ -331,8 +331,8 @@ pub fn constructArrayBufferNativeRecord(
     const native_ref = core.function.decodeNativeBuiltinId(function_object.nativeFunctionId()) orelse return null;
     if (native_ref.domain != .buffer) return null;
     const shared = switch (native_ref.id) {
-        @intFromEnum(method_ids.buffer.ConstructorMethod.array_buffer) => false,
-        @intFromEnum(method_ids.buffer.ConstructorMethod.shared_array_buffer) => true,
+        @backingInt(method_ids.buffer.ConstructorMethod.array_buffer) => false,
+        @backingInt(method_ids.buffer.ConstructorMethod.shared_array_buffer) => true,
         else => return null,
     };
     if (!new_target.sameValue(func)) return null;
@@ -749,17 +749,17 @@ pub fn arrayBufferPrototypeNativeRecord(ctx: *core.JSContext, output: ?*std.Io.W
     const object = objectFromValue(receiver) orelse return if (is_method) error.IncompatibleReceiver else null;
     if (object.class_id == core.class.ids.shared_array_buffer) {
         return switch (id) {
-            @intFromEnum(method_ids.buffer.ArrayBufferPrototypeMethod.slice),
-            @intFromEnum(method_ids.buffer.ArrayBufferPrototypeMethod.resize),
-            @intFromEnum(method_ids.buffer.ArrayBufferPrototypeMethod.transfer),
-            @intFromEnum(method_ids.buffer.ArrayBufferPrototypeMethod.transfer_to_fixed_length),
+            @backingInt(method_ids.buffer.ArrayBufferPrototypeMethod.slice),
+            @backingInt(method_ids.buffer.ArrayBufferPrototypeMethod.resize),
+            @backingInt(method_ids.buffer.ArrayBufferPrototypeMethod.transfer),
+            @backingInt(method_ids.buffer.ArrayBufferPrototypeMethod.transfer_to_fixed_length),
             => error.IncompatibleReceiver,
-            @intFromEnum(method_ids.buffer.SharedArrayBufferPrototypeMethod.slice) => {
+            @backingInt(method_ids.buffer.SharedArrayBufferPrototypeMethod.slice) => {
                 const start = if (args.len >= 1) args[0] else core.JSValue.int32(0);
                 const end = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
                 return try arrayBufferSliceCall(ctx, output, receiver, object, start, end, true);
             },
-            @intFromEnum(method_ids.buffer.SharedArrayBufferPrototypeMethod.grow) => {
+            @backingInt(method_ids.buffer.SharedArrayBufferPrototypeMethod.grow) => {
                 const new_length = if (args.len >= 1) args[0] else core.JSValue.int32(0);
                 return try sharedArrayBufferGrowCall(ctx, output, receiver, new_length);
             },
@@ -768,23 +768,23 @@ pub fn arrayBufferPrototypeNativeRecord(ctx: *core.JSContext, output: ?*std.Io.W
     }
     if (object.class_id != core.class.ids.array_buffer) return if (is_method) error.IncompatibleReceiver else null;
     return switch (id) {
-        @intFromEnum(method_ids.buffer.SharedArrayBufferPrototypeMethod.slice),
-        @intFromEnum(method_ids.buffer.SharedArrayBufferPrototypeMethod.grow),
+        @backingInt(method_ids.buffer.SharedArrayBufferPrototypeMethod.slice),
+        @backingInt(method_ids.buffer.SharedArrayBufferPrototypeMethod.grow),
         => error.IncompatibleReceiver,
-        @intFromEnum(method_ids.buffer.ArrayBufferPrototypeMethod.slice) => {
+        @backingInt(method_ids.buffer.ArrayBufferPrototypeMethod.slice) => {
             const start = if (args.len >= 1) args[0] else core.JSValue.int32(0);
             const end = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
             return try arrayBufferSliceCall(ctx, output, receiver, object, start, end, false);
         },
-        @intFromEnum(method_ids.buffer.ArrayBufferPrototypeMethod.resize) => {
+        @backingInt(method_ids.buffer.ArrayBufferPrototypeMethod.resize) => {
             const new_length = if (args.len >= 1) args[0] else core.JSValue.int32(0);
             return try arrayBufferResizeCall(ctx, output, receiver, new_length);
         },
-        @intFromEnum(method_ids.buffer.ArrayBufferPrototypeMethod.transfer) => {
+        @backingInt(method_ids.buffer.ArrayBufferPrototypeMethod.transfer) => {
             const new_length = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
             return try arrayBufferTransferCall(ctx, output, receiver, new_length, false);
         },
-        @intFromEnum(method_ids.buffer.ArrayBufferPrototypeMethod.transfer_to_fixed_length) => {
+        @backingInt(method_ids.buffer.ArrayBufferPrototypeMethod.transfer_to_fixed_length) => {
             const new_length = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
             return try arrayBufferTransferCall(ctx, output, receiver, new_length, true);
         },
@@ -1190,15 +1190,15 @@ pub const ArrayIterationMode = enum {
 
 inline fn arrayIterationModeFromRecordId(record_id: u32) ?ArrayIterationMode {
     return switch (record_id) {
-        @intFromEnum(method_ids.array.PrototypeMethod.for_each) => .for_each,
-        @intFromEnum(method_ids.array.PrototypeMethod.map) => .map,
-        @intFromEnum(method_ids.array.PrototypeMethod.filter) => .filter,
-        @intFromEnum(method_ids.array.PrototypeMethod.some) => .some,
-        @intFromEnum(method_ids.array.PrototypeMethod.every) => .every,
-        @intFromEnum(method_ids.array.PrototypeMethod.find) => .find,
-        @intFromEnum(method_ids.array.PrototypeMethod.find_index) => .find_index,
-        @intFromEnum(method_ids.array.PrototypeMethod.find_last) => .find_last,
-        @intFromEnum(method_ids.array.PrototypeMethod.find_last_index) => .find_last_index,
+        @backingInt(method_ids.array.PrototypeMethod.for_each) => .for_each,
+        @backingInt(method_ids.array.PrototypeMethod.map) => .map,
+        @backingInt(method_ids.array.PrototypeMethod.filter) => .filter,
+        @backingInt(method_ids.array.PrototypeMethod.some) => .some,
+        @backingInt(method_ids.array.PrototypeMethod.every) => .every,
+        @backingInt(method_ids.array.PrototypeMethod.find) => .find,
+        @backingInt(method_ids.array.PrototypeMethod.find_index) => .find_index,
+        @backingInt(method_ids.array.PrototypeMethod.find_last) => .find_last,
+        @backingInt(method_ids.array.PrototypeMethod.find_last_index) => .find_last_index,
         else => null,
     };
 }
@@ -1800,7 +1800,7 @@ fn scanElem(comptime T: type, bytes: []const u8, k: usize, stop: usize, forward:
 }
 
 fn readFloat(comptime T: type, bytes: []const u8, index: usize) T {
-    const Bits = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const Bits = @Int(.unsigned, @bitSizeOf(T));
     const width = @sizeOf(T);
     return @bitCast(std.mem.readInt(Bits, bytes[index * width ..][0..width], .little));
 }
@@ -1987,7 +1987,7 @@ pub noinline fn arrayConcatCall(
     caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const function_object = callableObjectFromValue(func) orelse return null;
-    if (!isArrayPrototypeRecord(function_object, @intFromEnum(method_ids.array.PrototypeMethod.concat))) return null;
+    if (!isArrayPrototypeRecord(function_object, @backingInt(method_ids.array.PrototypeMethod.concat))) return null;
 
     const receiver_object_value = try toObjectReceiver(ctx, global, receiver);
 
@@ -2134,7 +2134,7 @@ pub noinline fn arraySliceCall(
 ) !?core.JSValue {
     const function_object = callableObjectFromValue(func) orelse return null;
     if (getStringPrototypeMethodId(function_object) != null) return null;
-    if (!isArrayPrototypeRecord(function_object, @intFromEnum(method_ids.array.PrototypeMethod.slice))) return null;
+    if (!isArrayPrototypeRecord(function_object, @backingInt(method_ids.array.PrototypeMethod.slice))) return null;
 
     // Array.prototype.slice is generic over ToObject(this).
     const receiver_object_value = try toObjectReceiver(ctx, global, receiver);
@@ -2346,7 +2346,7 @@ pub fn typedArrayConstructorForObject(rt: *core.JSRuntime, global: *core.Object,
     if (!kind.isNumeric() and !kind.isBigInt()) return error.NotATypedArray;
     const table = objectFromValue(global.cachedRealmValue(rt, .typed_array_constructors) orelse return error.InvalidBuiltinRegistry) orelse
         return error.InvalidBuiltinRegistry;
-    return table.getOwnDataPropertyValue(core.Atom.taggedInt(@intFromEnum(kind))) orelse error.InvalidBuiltinRegistry;
+    return table.getOwnDataPropertyValue(core.Atom.taggedInt(@backingInt(kind))) orelse error.InvalidBuiltinRegistry;
 }
 
 pub fn typedArraySpeciesConstructorForObject(
@@ -2930,7 +2930,7 @@ pub noinline fn arrayShiftCall(
     func: core.JSValue,
 ) !?core.JSValue {
     const function_object = callableObjectFromValue(func) orelse return null;
-    if (!isArrayPrototypeRecord(function_object, @intFromEnum(method_ids.array.PrototypeMethod.shift))) return null;
+    if (!isArrayPrototypeRecord(function_object, @backingInt(method_ids.array.PrototypeMethod.shift))) return null;
 
     const receiver_object_value = try toObjectReceiver(ctx, global, receiver);
     const object = objectFromValue(receiver_object_value) orelse return null;
@@ -3051,7 +3051,7 @@ pub noinline fn arrayUnshiftCall(
     args: []const core.JSValue,
 ) !?core.JSValue {
     const function_object = callableObjectFromValue(func) orelse return null;
-    if (!isArrayPrototypeRecord(function_object, @intFromEnum(method_ids.array.PrototypeMethod.unshift))) return null;
+    if (!isArrayPrototypeRecord(function_object, @backingInt(method_ids.array.PrototypeMethod.unshift))) return null;
 
     const receiver_object_value = try toObjectReceiver(ctx, global, receiver);
     const object = objectFromValue(receiver_object_value) orelse return null;
@@ -3441,7 +3441,7 @@ pub noinline fn arrayFromCall(
     caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const function_object = callableObjectFromValue(func) orelse return null;
-    if (!isArrayStaticRecord(function_object, @intFromEnum(method_ids.array.StaticMethod.from))) return null;
+    if (!isArrayStaticRecord(function_object, @backingInt(method_ids.array.StaticMethod.from))) return null;
     const map_fn: ?core.JSValue = if (args.len >= 2 and !args[1].is(.undefined_value)) blk: {
         if (!isCallableValue(args[1])) return try exception_ops.throwTypeErrorMessage(ctx, global, "not a function");
         break :blk args[1];
@@ -3479,7 +3479,7 @@ fn arrayFromPristineArrayCopy(
     if (constructor.nativeConstructorKind() != .array) return null;
     if (object_ops.objectRealmGlobal(constructor) != global) return null;
     const values_function = objectFromValue(iterator_method) orelse return null;
-    if (!isArrayStaticRecord(values_function, @intFromEnum(method_ids.array.PrototypeMethod.values))) return null;
+    if (!isArrayStaticRecord(values_function, @backingInt(method_ids.array.PrototypeMethod.values))) return null;
     if (object_ops.objectRealmGlobal(values_function) != global) return null;
     const array = objectFromValue(source) orelse return null;
     if (!array.isArray() or array.hasExoticMethods() or !array.flags.fast_array) return null;
@@ -3524,7 +3524,7 @@ fn arrayFromPristineTypedArrayCopy(
     if (constructor.nativeConstructorKind() != .array) return null;
     if (object_ops.objectRealmGlobal(constructor) != global) return null;
     const values_function = objectFromValue(iterator_method) orelse return null;
-    if (!isArrayStaticRecord(values_function, @intFromEnum(TypedArrayMethod.values))) return null;
+    if (!isArrayStaticRecord(values_function, @backingInt(TypedArrayMethod.values))) return null;
     if (object_ops.objectRealmGlobal(values_function) != global) return null;
     const view = objectFromValue(source) orelse return null;
     const payload = view.typedArrayPayloadFast() orelse return null;
@@ -3688,7 +3688,7 @@ pub noinline fn arrayFromAsyncCall(
     caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const function_object = callableObjectFromValue(func) orelse return null;
-    if (!isArrayStaticRecord(function_object, @intFromEnum(method_ids.array.StaticMethod.from_async))) return null;
+    if (!isArrayStaticRecord(function_object, @backingInt(method_ids.array.StaticMethod.from_async))) return null;
     const capability = try promise_ops.defaultPromiseCapability(ctx, output, global, caller_function, caller_frame);
     fromAsyncStart(ctx, output, global, constructor_value, args, capability.resolve, capability.reject, caller_function, caller_frame) catch |err| {
         try promise_ops.promiseRejectCapabilityForError(ctx, output, global, capability.reject, err, caller_function, caller_frame);
@@ -4390,7 +4390,7 @@ pub noinline fn arrayOfCall(
     caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const function_object = callableObjectFromValue(func) orelse return null;
-    if (!isArrayStaticRecord(function_object, @intFromEnum(method_ids.array.StaticMethod.of))) return null;
+    if (!isArrayStaticRecord(function_object, @backingInt(method_ids.array.StaticMethod.of))) return null;
     if (args.len > @as(usize, @intCast(std.math.maxInt(i32)))) return error.RangeError;
 
     const length_value = core.JSValue.int32(@intCast(args.len));
@@ -4426,26 +4426,26 @@ pub fn arrayPrototypeRecordId(function_object: *core.Object) ?u32 {
     const native_ref = core.function.decodeNativeBuiltinId(function_object.nativeFunctionId()) orelse return null;
     if (native_ref.domain != .array) return null;
     if (core.host_function.builtin_method_id_lookup.array.decodePrototypeMethodId(native_ref.id) == null and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.to_string) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.to_locale_string) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.map) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.for_each) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.reduce_right) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.copy_within) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.fill) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.shift) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.unshift) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.join) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.flat) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.flat_map) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.to_reversed) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.to_sorted) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.to_spliced) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.with_) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.find) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.find_index) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.find_last) and
-        native_ref.id != @intFromEnum(method_ids.array.PrototypeMethod.find_last_index))
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.to_string) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.to_locale_string) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.map) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.for_each) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.reduce_right) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.copy_within) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.fill) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.shift) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.unshift) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.join) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.flat) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.flat_map) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.to_reversed) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.to_sorted) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.to_spliced) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.with_) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.find) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.find_index) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.find_last) and
+        native_ref.id != @backingInt(method_ids.array.PrototypeMethod.find_last_index))
     {
         return null;
     }
@@ -6074,9 +6074,9 @@ fn materializeArgsFromArrayLike(
 
 pub noinline fn arrayIteratorMethodRecord(ctx: *core.JSContext, global: *core.Object, receiver: core.JSValue, function_object: *core.Object, method_id: u32) !?core.JSValue {
     const kind: u8 = switch (method_id) {
-        @intFromEnum(method_ids.array.PrototypeMethod.keys) => 1,
-        @intFromEnum(method_ids.array.PrototypeMethod.values) => 2,
-        @intFromEnum(method_ids.array.PrototypeMethod.entries) => 3,
+        @backingInt(method_ids.array.PrototypeMethod.keys) => 1,
+        @backingInt(method_ids.array.PrototypeMethod.values) => 2,
+        @backingInt(method_ids.array.PrototypeMethod.entries) => 3,
         else => return null,
     };
     const object_value = try toObjectReceiver(ctx, global, receiver);
@@ -6104,7 +6104,7 @@ pub noinline fn arrayIteratorMethodRecord(ctx: *core.JSContext, global: *core.Ob
 /// generic native call. Returns null (nothing done) for every other pairing.
 pub fn builtinArrayValuesIterator(ctx: *core.JSContext, global: *core.Object, iterable: core.JSValue, method: core.JSValue) !?core.JSValue {
     const object = core.value_semantics.objectFromValue(iterable) orelse return null;
-    const intrinsic = ctx.cached_values[@intFromEnum(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
+    const intrinsic = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
     if (method.same(intrinsic)) {
         // Array.prototype.values is CreateArrayIterator(ToObject(this)): any
         // object (an Array, an arguments object, an array-like) as is.
@@ -6113,7 +6113,7 @@ pub fn builtinArrayValuesIterator(ctx: *core.JSContext, global: *core.Object, it
         // ValidateTypedArray passes, then the same Array Iterator.
         if (!core.object.isTypedArrayObject(object)) return null;
         const values_function = objectFromValue(method) orelse return null;
-        if (!isArrayStaticRecord(values_function, @intFromEnum(TypedArrayMethod.values))) return null;
+        if (!isArrayStaticRecord(values_function, @backingInt(TypedArrayMethod.values))) return null;
         if (object_ops.objectRealmGlobal(values_function) != global) return null;
         if (try core.typed_array.typedArrayDetached(object)) return null;
         if (try core.typed_array.typedArrayOutOfBounds(object)) return null;
@@ -6394,7 +6394,7 @@ pub fn arrayToStringIsIntrinsicJoin(rt: *core.JSRuntime, value: core.JSValue) bo
         const method = property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(rt, value, pair[0]) orelse return false;
         const method_object = objectFromValue(method) orelse return false;
         const native_ref = core.function.decodeNativeBuiltinId(method_object.nativeFunctionId()) orelse return false;
-        if (native_ref.domain != .array or native_ref.id != @intFromEnum(pair[1])) return false;
+        if (native_ref.domain != .array or native_ref.id != @backingInt(pair[1])) return false;
     }
     return true;
 }
@@ -6907,51 +6907,51 @@ pub const internal_entries = arrayEntries: {
         // id (its call-as-function/species recognition stays on the existing
         // name + `arrayBuiltinMarker` paths), so this record is reached only
         // through `builtin_dispatch.callConstructRecord` with an explicit ref.
-        arrayConstructorEntry("Array", 1, @intFromEnum(ConstructorMethod.construct)),
+        arrayConstructorEntry("Array", 1, @backingInt(ConstructorMethod.construct)),
         // Array static methods.
-        arrayRecordEntry("from", 1, @intFromEnum(StaticMethod.from)),
-        arrayRecordEntry("fromAsync", 1, @intFromEnum(StaticMethod.from_async)),
+        arrayRecordEntry("from", 1, @backingInt(StaticMethod.from)),
+        arrayRecordEntry("fromAsync", 1, @backingInt(StaticMethod.from_async)),
         arrayIsArrayEntry(),
-        arrayRecordEntry("of", 0, @intFromEnum(StaticMethod.of)),
+        arrayRecordEntry("of", 0, @backingInt(StaticMethod.of)),
         // Array.prototype methods.
-        arrayRecordEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
-        arrayRecordEntry("toLocaleString", 0, @intFromEnum(PrototypeMethod.to_locale_string)),
-        arrayRecordEntry("map", 1, @intFromEnum(PrototypeMethod.map)),
-        arrayRecordEntry("filter", 1, @intFromEnum(PrototypeMethod.filter)),
-        arrayRecordEntry("reduce", 1, @intFromEnum(PrototypeMethod.reduce)),
-        arrayRecordEntry("reduceRight", 1, @intFromEnum(PrototypeMethod.reduce_right)),
-        arrayRecordEntry("forEach", 1, @intFromEnum(PrototypeMethod.for_each)),
-        arrayPushEntry("push", 1, @intFromEnum(PrototypeMethod.push)),
-        arrayPopEntry("pop", 0, @intFromEnum(PrototypeMethod.pop)),
-        arrayRecordEntry("shift", 0, @intFromEnum(PrototypeMethod.shift)),
-        arrayRecordEntry("unshift", 1, @intFromEnum(PrototypeMethod.unshift)),
-        arrayRecordEntry("some", 1, @intFromEnum(PrototypeMethod.some)),
-        arrayRecordEntry("every", 1, @intFromEnum(PrototypeMethod.every)),
-        arrayRecordEntry("find", 1, @intFromEnum(PrototypeMethod.find)),
-        arrayRecordEntry("findIndex", 1, @intFromEnum(PrototypeMethod.find_index)),
-        arrayRecordEntry("findLast", 1, @intFromEnum(PrototypeMethod.find_last)),
-        arrayRecordEntry("findLastIndex", 1, @intFromEnum(PrototypeMethod.find_last_index)),
-        arrayRecordEntry("includes", 1, @intFromEnum(PrototypeMethod.includes)),
-        arrayRecordEntry("indexOf", 1, @intFromEnum(PrototypeMethod.index_of)),
-        arrayRecordEntry("lastIndexOf", 1, @intFromEnum(PrototypeMethod.last_index_of)),
-        arrayRecordEntry("at", 1, @intFromEnum(PrototypeMethod.at)),
-        arrayRecordEntry("copyWithin", 2, @intFromEnum(PrototypeMethod.copy_within)),
-        arrayRecordEntry("fill", 1, @intFromEnum(PrototypeMethod.fill)),
-        arrayRecordEntry("slice", 2, @intFromEnum(PrototypeMethod.slice)),
-        arraySpliceEntry("splice", 2, @intFromEnum(PrototypeMethod.splice)),
-        arrayRecordEntry("join", 1, @intFromEnum(PrototypeMethod.join)),
-        arrayRecordEntry("concat", 1, @intFromEnum(PrototypeMethod.concat)),
-        arrayRecordEntry("reverse", 0, @intFromEnum(PrototypeMethod.reverse)),
-        arrayRecordEntry("sort", 1, @intFromEnum(PrototypeMethod.sort)),
-        arrayRecordEntry("flat", 0, @intFromEnum(PrototypeMethod.flat)),
-        arrayRecordEntry("flatMap", 1, @intFromEnum(PrototypeMethod.flat_map)),
-        arrayRecordEntry("toReversed", 0, @intFromEnum(PrototypeMethod.to_reversed)),
-        arrayRecordEntry("toSorted", 1, @intFromEnum(PrototypeMethod.to_sorted)),
-        arrayRecordEntry("toSpliced", 2, @intFromEnum(PrototypeMethod.to_spliced)),
-        arrayRecordEntry("with", 2, @intFromEnum(PrototypeMethod.with_)),
-        arrayRecordEntry("keys", 0, @intFromEnum(PrototypeMethod.keys)),
-        arrayRecordEntry("values", 0, @intFromEnum(PrototypeMethod.values)),
-        arrayRecordEntry("entries", 0, @intFromEnum(PrototypeMethod.entries)),
+        arrayRecordEntry("toString", 0, @backingInt(PrototypeMethod.to_string)),
+        arrayRecordEntry("toLocaleString", 0, @backingInt(PrototypeMethod.to_locale_string)),
+        arrayRecordEntry("map", 1, @backingInt(PrototypeMethod.map)),
+        arrayRecordEntry("filter", 1, @backingInt(PrototypeMethod.filter)),
+        arrayRecordEntry("reduce", 1, @backingInt(PrototypeMethod.reduce)),
+        arrayRecordEntry("reduceRight", 1, @backingInt(PrototypeMethod.reduce_right)),
+        arrayRecordEntry("forEach", 1, @backingInt(PrototypeMethod.for_each)),
+        arrayPushEntry("push", 1, @backingInt(PrototypeMethod.push)),
+        arrayPopEntry("pop", 0, @backingInt(PrototypeMethod.pop)),
+        arrayRecordEntry("shift", 0, @backingInt(PrototypeMethod.shift)),
+        arrayRecordEntry("unshift", 1, @backingInt(PrototypeMethod.unshift)),
+        arrayRecordEntry("some", 1, @backingInt(PrototypeMethod.some)),
+        arrayRecordEntry("every", 1, @backingInt(PrototypeMethod.every)),
+        arrayRecordEntry("find", 1, @backingInt(PrototypeMethod.find)),
+        arrayRecordEntry("findIndex", 1, @backingInt(PrototypeMethod.find_index)),
+        arrayRecordEntry("findLast", 1, @backingInt(PrototypeMethod.find_last)),
+        arrayRecordEntry("findLastIndex", 1, @backingInt(PrototypeMethod.find_last_index)),
+        arrayRecordEntry("includes", 1, @backingInt(PrototypeMethod.includes)),
+        arrayRecordEntry("indexOf", 1, @backingInt(PrototypeMethod.index_of)),
+        arrayRecordEntry("lastIndexOf", 1, @backingInt(PrototypeMethod.last_index_of)),
+        arrayRecordEntry("at", 1, @backingInt(PrototypeMethod.at)),
+        arrayRecordEntry("copyWithin", 2, @backingInt(PrototypeMethod.copy_within)),
+        arrayRecordEntry("fill", 1, @backingInt(PrototypeMethod.fill)),
+        arrayRecordEntry("slice", 2, @backingInt(PrototypeMethod.slice)),
+        arraySpliceEntry("splice", 2, @backingInt(PrototypeMethod.splice)),
+        arrayRecordEntry("join", 1, @backingInt(PrototypeMethod.join)),
+        arrayRecordEntry("concat", 1, @backingInt(PrototypeMethod.concat)),
+        arrayRecordEntry("reverse", 0, @backingInt(PrototypeMethod.reverse)),
+        arrayRecordEntry("sort", 1, @backingInt(PrototypeMethod.sort)),
+        arrayRecordEntry("flat", 0, @backingInt(PrototypeMethod.flat)),
+        arrayRecordEntry("flatMap", 1, @backingInt(PrototypeMethod.flat_map)),
+        arrayRecordEntry("toReversed", 0, @backingInt(PrototypeMethod.to_reversed)),
+        arrayRecordEntry("toSorted", 1, @backingInt(PrototypeMethod.to_sorted)),
+        arrayRecordEntry("toSpliced", 2, @backingInt(PrototypeMethod.to_spliced)),
+        arrayRecordEntry("with", 2, @backingInt(PrototypeMethod.with_)),
+        arrayRecordEntry("keys", 0, @backingInt(PrototypeMethod.keys)),
+        arrayRecordEntry("values", 0, @backingInt(PrototypeMethod.values)),
+        arrayRecordEntry("entries", 0, @backingInt(PrototypeMethod.entries)),
     } ++ typed_array_entries;
 };
 
@@ -6991,14 +6991,14 @@ const typed_array_entries = [_]core.host_function.InternalEntry{
 };
 
 fn typedArrayEntry(comptime name: []const u8, comptime length: u8, comptime method: TypedArrayMethod) core.host_function.InternalEntry {
-    return arrayRecordEntry(name, length, @intFromEnum(method));
+    return arrayRecordEntry(name, length, @backingInt(method));
 }
 
 /// Record id of the %TypedArray% static (`is_static`) or prototype method
 /// named `name`.
 pub fn typedArrayMethodId(name: []const u8, is_static: bool) ?u32 {
     for (typed_array_entries) |entry| {
-        const method: TypedArrayMethod = @enumFromInt(entry.id);
+        const method: TypedArrayMethod = @fromBackingInt(@intCast(entry.id));
         const entry_is_static = method == .from or method == .of;
         if (entry_is_static == is_static and std.mem.eql(u8, entry.name, name)) return entry.id;
     }
@@ -7039,7 +7039,7 @@ noinline fn arrayRecordDirect(
 /// `Array.isArray`: a class test, so it also gets an environment-free body
 /// (only a revoked Proxy can make it throw).
 fn arrayIsArrayEntry() core.host_function.InternalEntry {
-    var entry = arrayEntry("isArray", 1, @intFromEnum(StaticMethod.is_array));
+    var entry = arrayEntry("isArray", 1, @backingInt(StaticMethod.is_array));
     entry.managed = &arrayIsArrayDirect;
     return entry;
 }
@@ -7083,7 +7083,7 @@ const arrayEntryWithHandler = builtin_dispatch.entryWithHandler;
 test "Array.push has a dedicated native record handler" {
     var found = false;
     for (internal_entries) |entry| {
-        if (entry.id != @intFromEnum(PrototypeMethod.push)) continue;
+        if (entry.id != @backingInt(PrototypeMethod.push)) continue;
         found = true;
         try std.testing.expect(core.host_function.genericMagicHandler(entry).? == &arrayPushCallNative);
         try std.testing.expect(entry.managed != null);
@@ -7096,7 +7096,7 @@ test "Array.push has a dedicated native record handler" {
 test "Array.splice has a dedicated native record handler" {
     var found = false;
     for (internal_entries) |entry| {
-        if (entry.id != @intFromEnum(PrototypeMethod.splice)) continue;
+        if (entry.id != @backingInt(PrototypeMethod.splice)) continue;
         found = true;
         try std.testing.expect(core.host_function.genericMagicHandler(entry).? == &arraySpliceCallNative);
         try std.testing.expect(entry.managed != null);
@@ -7109,7 +7109,7 @@ test "Array.splice has a dedicated native record handler" {
 test "Array.pop has a dedicated native record handler" {
     var pop_call: ?core.host_function.NativeGenericMagicFn = null;
     for (internal_entries) |entry| {
-        if (entry.id == @intFromEnum(PrototypeMethod.pop)) pop_call = core.host_function.genericMagicHandler(entry);
+        if (entry.id == @backingInt(PrototypeMethod.pop)) pop_call = core.host_function.genericMagicHandler(entry);
     }
     try std.testing.expect(pop_call != null);
     try std.testing.expect(pop_call.? == &arrayPopCallNative);
@@ -7148,7 +7148,7 @@ fn arrayCall(
         break :blk realm.global;
     } else host_call.global;
     const id: u32 = host_call.magic;
-    if (id == @intFromEnum(ConstructorMethod.construct)) {
+    if (id == @backingInt(ConstructorMethod.construct)) {
         // `new Array(...)` arrives through the construct record path with
         // `is_constructor` set and the resolved instance prototype in
         // `new_target`. `Array(...)` called as a function behaves identically

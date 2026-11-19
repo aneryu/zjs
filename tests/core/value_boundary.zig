@@ -1,6 +1,7 @@
 //! Core integration tests: value_boundary.
 const std = @import("std");
 const zjs = @import("zjs");
+const repeat = @import("../harness/repeat.zig").repeat;
 const core = zjs.core;
 
 test "value boundary array length conversion does not materialize rope" {
@@ -328,7 +329,7 @@ test "json boundary quoting unwinds native output allocation failures" {
         const left = try roots.ref(0);
         const right = try roots.ref(1);
         const input = try roots.ref(2);
-        const prefix = [_]u16{0xd800} ** 128 ++ [_]u16{0xd83d};
+        const prefix = @as([128]u16, @splat(0xd800)) ++ [_]u16{0xd83d};
         try left.set(rt, (try core.string.String.createUtf16(rt, &prefix)).value());
         try right.set(rt, (try core.string.String.createUtf16(rt, &.{ 0xde00, 0, 0xdc00, 0xd800 })).value());
         const rope = try core.string.String.createRope(rt, try left.get(rt), try right.get(rt));
@@ -347,7 +348,7 @@ test "json boundary quoting unwinds native output allocation failures" {
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         if (result) |_| {
-            try std.testing.expectEqualStrings("\"" ++ "\\ud800" ** 128 ++ "\xf0\x9f\x98\x80\\u0000\\udc00\\ud800\"", bytes.items);
+            try std.testing.expectEqualStrings("\"" ++ repeat("\\ud800", 128) ++ "\xf0\x9f\x98\x80\\u0000\\udc00\\ud800\"", bytes.items);
             succeeded = true;
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);

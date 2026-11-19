@@ -802,8 +802,9 @@ fn foldStringLiteralAdd(s: *State, left: StringLiteralOperand) Error!bool {
     const left_bytes = s.atoms.name(left.atom) orelse return false;
     const right_bytes = s.atoms.name(right.atom) orelse return false;
     if (std.mem.indexOfScalar(u8, left_bytes, 0xED) != null or std.mem.indexOfScalar(u8, right_bytes, 0xED) != null) return false;
-    var fallback = std.heap.stackFallback(512, s.allocator);
-    const allocator = fallback.get();
+    var fallback_buffer: [512]u8 = undefined;
+    var fallback: std.heap.BufferFirstAllocator = .init(&fallback_buffer, s.allocator);
+    const allocator = fallback.allocator();
     const joined = try std.mem.concat(allocator, u8, &.{ left_bytes, right_bytes });
     defer allocator.free(joined);
     const builder = s.activeBuilder();
@@ -1322,7 +1323,7 @@ fn optionalChainExitAtEnd(s: *State) Error!compiler.LabelId {
         }
         if (!has_chain_goto) continue;
         if (found != null) return Error.ParserInvariant;
-        found = @enumFromInt(label_index);
+        found = @fromBackingInt(@intCast(label_index));
     }
     return found orelse Error.UnexpectedToken;
 }

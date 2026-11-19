@@ -41,8 +41,8 @@ const NativeBuiltinDomain = core.function.NativeBuiltinDomain;
 
 const domain_count = count: {
     var max_value: usize = 0;
-    for (@typeInfo(NativeBuiltinDomain).@"enum".fields) |field| {
-        max_value = @max(max_value, field.value);
+    for (@typeInfo(NativeBuiltinDomain).@"enum".field_values) |field_value| {
+        max_value = @max(max_value, field_value);
     }
     break :count max_value + 1;
 };
@@ -68,7 +68,7 @@ fn recordTable(comptime entries: []const InternalEntry) EntryTable {
             max_id = @max(max_id, entry.id);
         }
 
-        var occupied = [_]bool{false} ** (@as(usize, max_id) + 1);
+        var occupied: [@as(usize, max_id) + 1]bool = @splat(false);
         for (entries) |entry| {
             if (occupied[entry.id]) @compileError("duplicate internal builtin id: " ++ entry.name);
             occupied[entry.id] = true;
@@ -95,7 +95,7 @@ fn recordTable(comptime entries: []const InternalEntry) EntryTable {
             }
         }
 
-        var dense = [_]NativeEntry{core.native_entry.retired_entry} ** dense_len;
+        var dense: [dense_len]NativeEntry = @splat(core.native_entry.retired_entry);
         var sparse: [sparse_count]SparseEntry = undefined;
         var sparse_index: usize = 0;
         for (entries) |entry| {
@@ -136,34 +136,34 @@ const primitive_entries = primitive.boolean_entries ++ primitive.shared_entries 
 /// native domain contributes its record entries here; exec owns both the
 /// table and the JS-visible operation implementations it dispatches to.
 pub const table: [domain_count]EntryTable = build: {
-    var domains = [_]EntryTable{.{}} ** domain_count;
-    domains[@intFromEnum(NativeBuiltinDomain.math)] = recordTable(&math.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.json)] = recordTable(&json.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.uri)] = recordTable(&uri.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.number)] = recordTable(&number.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.date)] = recordTable(&date.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.error_object)] = recordTable(&error_object.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.function)] = recordTable(&function.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.primitive)] = recordTable(&primitive_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.promise)] = recordTable(&promise.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.atomics)] = recordTable(&atomics.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.iterator)] = recordTable(&iterator.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.collection)] = recordTable(&collection.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.reflect)] = recordTable(&reflect_proxy.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.buffer)] = recordTable(&buffer.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.string)] = recordTable(&string.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.object)] = recordTable(&object.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.array)] = recordTable(&array.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.regexp)] = recordTable(&regexp.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.weak_ref)] = recordTable(&builtin_glue.internal_entries);
-    domains[@intFromEnum(NativeBuiltinDomain.disposable)] = recordTable(&disposable.internal_entries);
+    var domains: [domain_count]EntryTable = @splat(.{});
+    domains[@backingInt(NativeBuiltinDomain.math)] = recordTable(&math.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.json)] = recordTable(&json.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.uri)] = recordTable(&uri.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.number)] = recordTable(&number.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.date)] = recordTable(&date.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.error_object)] = recordTable(&error_object.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.function)] = recordTable(&function.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.primitive)] = recordTable(&primitive_entries);
+    domains[@backingInt(NativeBuiltinDomain.promise)] = recordTable(&promise.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.atomics)] = recordTable(&atomics.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.iterator)] = recordTable(&iterator.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.collection)] = recordTable(&collection.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.reflect)] = recordTable(&reflect_proxy.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.buffer)] = recordTable(&buffer.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.string)] = recordTable(&string.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.object)] = recordTable(&object.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.array)] = recordTable(&array.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.regexp)] = recordTable(&regexp.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.weak_ref)] = recordTable(&builtin_glue.internal_entries);
+    domains[@backingInt(NativeBuiltinDomain.disposable)] = recordTable(&disposable.internal_entries);
     break :build domains;
 };
 
 /// Standard native record for `domain`/`id`; null for gap or out-of-range ids.
 /// `table` has a slot for every `NativeBuiltinDomain` value.
 pub fn lookup(domain: core.function.NativeBuiltinDomain, id: u32) ?*const core.NativeEntry {
-    return table[@intCast(@intFromEnum(domain))].get(id);
+    return table[@intCast(@backingInt(domain))].get(id);
 }
 
 /// A method-id enum plus the record domain its values index into.
@@ -189,11 +189,11 @@ const exec_side_id_enums = [_]IdEnumBinding{
 };
 
 fn assertIdEnumHasRecord(comptime binding: IdEnumBinding) void {
-    const records = table[@intFromEnum(binding.domain)];
-    for (@typeInfo(binding.Ids).@"enum".fields) |field| {
-        if (records.get(field.value) != null) continue;
-        @compileError("`" ++ binding.label ++ "." ++ field.name ++
-            "` (id " ++ std.fmt.comptimePrint("{d}", .{field.value}) ++
+    const records = table[@backingInt(binding.domain)];
+    for (@typeInfo(binding.Ids).@"enum".field_names, @typeInfo(binding.Ids).@"enum".field_values) |field_name, field_value| {
+        if (records.get(field_value) != null) continue;
+        @compileError("`" ++ binding.label ++ "." ++ field_name ++
+            "` (id " ++ std.fmt.comptimePrint("{d}", .{field_value}) ++
             ") has no callable record in the `." ++ @tagName(binding.domain) ++
             "` domain. `recordTable` derives each domain from its entries," ++
             " so an enum member with no `internal_entries` row has no record --" ++
@@ -214,17 +214,17 @@ fn assertIdEnumHasRecord(comptime binding: IdEnumBinding) void {
 // without resolving to a callable record.
 comptime {
     @setEvalBranchQuota(100_000);
-    for (@typeInfo(core.host_function.builtin_method_ids).@"struct".decls) |domain_decl| {
-        if (!@hasField(NativeBuiltinDomain, domain_decl.name)) continue;
-        const domain = @field(NativeBuiltinDomain, domain_decl.name);
-        const domain_ids = @field(core.host_function.builtin_method_ids, domain_decl.name);
-        for (@typeInfo(domain_ids).@"struct".decls) |id_decl| {
-            const candidate = @field(domain_ids, id_decl.name);
+    for (@typeInfo(core.host_function.builtin_method_ids).@"struct".decl_names) |domain_decl_name| {
+        if (!@hasField(NativeBuiltinDomain, domain_decl_name)) continue;
+        const domain = @field(NativeBuiltinDomain, domain_decl_name);
+        const domain_ids = @field(core.host_function.builtin_method_ids, domain_decl_name);
+        for (@typeInfo(domain_ids).@"struct".decl_names) |id_decl_name| {
+            const candidate = @field(domain_ids, id_decl_name);
             if (@TypeOf(candidate) != type) continue;
             if (@typeInfo(candidate) != .@"enum") continue;
             assertIdEnumHasRecord(.{
                 .domain = domain,
-                .label = "builtin_method_ids." ++ domain_decl.name ++ "." ++ id_decl.name,
+                .label = "builtin_method_ids." ++ domain_decl_name ++ "." ++ id_decl_name,
                 .Ids = candidate,
             });
         }
@@ -234,8 +234,8 @@ comptime {
 
 test "Promise.resolve has an internal record handler" {
     const testing = @import("std").testing;
-    const records = table[@intFromEnum(NativeBuiltinDomain.promise)];
-    const resolve_id = @intFromEnum(core.host_function.builtin_method_ids.promise.LegacyStaticMethod.resolve);
+    const records = table[@backingInt(NativeBuiltinDomain.promise)];
+    const resolve_id = @backingInt(core.host_function.builtin_method_ids.promise.LegacyStaticMethod.resolve);
     const record = records.get(resolve_id) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(core.native_entry.Kind.managed, record.kind);
     // Ordinary calls run the environment-free body; a call without a
@@ -245,8 +245,8 @@ test "Promise.resolve has an internal record handler" {
 
 test "Object constructor has a constructor-or-function internal record handler" {
     const testing = @import("std").testing;
-    const records = table[@intFromEnum(NativeBuiltinDomain.object)];
-    const call_id = @intFromEnum(core.host_function.builtin_method_ids.object.ConstructorMethod.call);
+    const records = table[@backingInt(NativeBuiltinDomain.object)];
+    const call_id = @backingInt(core.host_function.builtin_method_ids.object.ConstructorMethod.call);
     const record = records.get(call_id) orelse return error.TestUnexpectedResult;
     try testing.expect(record.isConstructor());
     try testing.expectEqual(core.native_entry.Kind.constructor_or_func, record.kind);
@@ -271,10 +271,10 @@ test "every occupied standard native entry is a well-formed NativeEntry" {
 
 test "every engine-owned standard native domain contributes a record table" {
     const testing = std.testing;
-    inline for (@typeInfo(NativeBuiltinDomain).@"enum".fields) |field| {
-        const domain: NativeBuiltinDomain = @enumFromInt(field.value);
+    inline for (@typeInfo(NativeBuiltinDomain).@"enum".field_values) |field_value| {
+        const domain: NativeBuiltinDomain = @fromBackingInt(@intCast(field_value));
         if (domain == .engine_helper) continue;
-        const records = table[field.value];
+        const records = table[field_value];
         try testing.expect(records.dense.len != 0 or records.sparse.len != 0);
     }
 }

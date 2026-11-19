@@ -84,8 +84,8 @@ fn addShardedEngineTestRuns(
 fn addSmokeStep(ctx: build_config.Ctx, artifacts: artifacts_mod.Artifacts) *std.Build.Step {
     const b = ctx.b;
     const options = b.addOptions();
-    options.addOption([]const u8, "zjs_executable_path", b.getInstallPath(.bin, artifacts.zjs_exe.out_filename));
-    options.addOption([]const u8, "zjs_profile_executable_path", b.getInstallPath(.bin, artifacts.zjs_profile_exe.out_filename));
+    options.addOptionPathUntracked("zjs_executable_path", b.graph.path(.install_bin, artifacts.zjs_exe.out_filename));
+    options.addOptionPathUntracked("zjs_profile_executable_path", b.graph.path(.install_bin, artifacts.zjs_profile_exe.out_filename));
     options.addOption(bool, "smoke_profile_checks", true);
     const tests = addZjsTest(ctx, "smoke-tests", b.createModule(.{
         .root_source_file = b.path("tests/smoke_test.zig"),
@@ -111,10 +111,22 @@ pub fn addTestGraph(ctx: build_config.Ctx, artifacts: artifacts_mod.Artifacts) T
 
     // Engine suite (`test_root.zig` is the test root; `@import("zjs")` is itself).
     // `-Dtest-filter` builds a separate, symbolised diagnostic selection.
-    // `test-fast -- <substring>` is the same kind of compile-time filter, as
-    // its own step. CLI tests are a separate compile so engine files never
+    // `test-fast` runs that same selection without the rest of `test`. CLI tests are a separate compile so engine files never
     // path-import `src/cli/`. `$262` is the `test262_host` module.
-    const test_filter = b.option([]const u8, "test-filter", "Only run engine tests whose name contains this substring");
+    // Repeat the option to select several substrings; a test matching any runs.
+    const test_filters: []const []const u8 = filters: {
+        const given = b.option([]const []const u8, "test-filter", "Only run engine tests whose name contains this substring (repeatable)") orelse break :filters &.{};
+        var nonempty: std.ArrayList([]const u8) = .empty;
+        for (given) |f| {
+            if (f.len != 0) nonempty.append(b.allocator, f) catch @panic("OOM");
+        }
+        // Keep the module-pull test in the binary so the suite is still
+        // discovered, and so an unmatched selection fails instead of
+        // passing with zero tests.
+        if (nonempty.items.len != 0) nonempty.append(b.allocator, "zjs.pull_test_modules") catch @panic("OOM");
+        break :filters nonempty.items;
+    };
+    const test_filter: ?[]const u8 = if (test_filters.len == 0) null else test_filters[0];
     // Strip by default on the full run (owner ruling 2026-09-06). A
     // `-Dtest-filter` run is a diagnosis and keeps DWARF. `-Dtest-strip=false`
     // forces DWARF on the full run. Both variants sit in the cache.
@@ -129,7 +141,7 @@ pub fn addTestGraph(ctx: build_config.Ctx, artifacts: artifacts_mod.Artifacts) T
         ctx,
         "unified-tests",
         unified_root,
-        if (test_filter) |f| &.{ f, "zjs.pull_test_modules" } else &.{},
+        test_filters,
     );
     unified_tests.root_module.strip = test_strip;
     // The full run shards across processes; a `-Dtest-filter` selection is
@@ -200,30 +212,17 @@ pub fn addTestGraph(ctx: build_config.Ctx, artifacts: artifacts_mod.Artifacts) T
     b.step("test-gc-visitor-contract", "Verify incomplete GC visitors fail compilation").dependOn(&incomplete_visitor.step);
     if (test_filter == null) test_step.dependOn(&incomplete_visitor.step);
 
-    const fast_test_step = b.step("test-fast", "Run engine tests whose names contain a required substring: test-fast -- <substring>");
-    const missing_fast_filter = "test-fast requires a nonempty substring: zig build test-fast -- '<name>'";
-    if (b.args) |args| {
-        var nonempty = false;
-        for (args) |arg| {
-            if (arg.len != 0) nonempty = true;
-        }
-        if (!nonempty) {
-            fast_test_step.dependOn(&b.addFail(missing_fast_filter).step);
-        } else {
-            const filters = b.allocator.alloc([]const u8, args.len + 1) catch @panic("OOM");
-            @memcpy(filters[0..args.len], args);
-            // Keep the module-pull test in the binary so `--test-filter`
-            // still discovers the suite, and so a typo fails instead of
-            // a green 0-test run.
-            filters[args.len] = "zjs.pull_test_modules";
-            const fast_tests = addZjsTest(ctx, "fast-tests", unified_root, filters);
-            fast_tests.root_module.strip = false;
-            const run_fast = runEngineTests(ctx, fast_tests, .normal);
-            run_fast.setEnvironmentVariable("ZJS_TEST_FILTER", args[0]);
-            fast_test_step.dependOn(&run_fast.step);
-        }
+    // Arguments after `--` reach only a Run step's argv at make time, so the
+    // selection has to be a configure-time option to act as a compile-time
+    // filter. `test-fast` is the filtered engine run alone, and refuses to run
+    // without a selection.
+    const fast_test_step = b.step("test-fast", "Run engine tests whose names contain a required substring: test-fast -Dtest-filter=<substring>");
+    if (test_filter) |f| {
+        const run_fast = runEngineTests(ctx, unified_tests, .normal);
+        run_fast.setEnvironmentVariable("ZJS_TEST_FILTER", f);
+        fast_test_step.dependOn(&run_fast.step);
     } else {
-        fast_test_step.dependOn(&b.addFail(missing_fast_filter).step);
+        fast_test_step.dependOn(&b.addFail("test-fast requires a nonempty substring: zig build test-fast -Dtest-filter='<name>'").step);
     }
 
     const gc_stress_step = b.step("test-gc-stress", "Run the engine suite under ZJS_GC_STRESS=1 ZJS_GC_VERIFY=fatal ZJS_GC_AUDIT=fatal (~1 min; part of checkpoint-gate)");

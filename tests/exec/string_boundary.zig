@@ -1,6 +1,7 @@
 //! Exec integration tests: string_boundary.
 const std = @import("std");
 const zjs = @import("zjs");
+const repeat = @import("../harness/repeat.zig").repeat;
 const engine = zjs;
 const core = zjs.core;
 const helpers = @import("../harness.zig");
@@ -91,7 +92,7 @@ test "JSON rawJSON native allocation failures release roots and native buffers" 
         const rt = try core.JSRuntime.create(failing.allocator(), .{});
         defer rt.destroy();
         rt.setGCThreshold(std.math.maxInt(usize));
-        const source = "\"" ++ "\\u0100" ** 100 ++ "\"";
+        const source = "\"" ++ repeat("\\u0100", 100) ++ "\"";
         const input = (try core.string.String.createAscii(rt, source)).value();
         failing.fail_index = failing.alloc_index + offset;
         failing.resize_fail_index = failing.resize_index;
@@ -333,7 +334,7 @@ test "regexp legacy statics materialization survives allocation GC" {
     const source = try roots.ref(0);
     try source.set(rt, (try core.string.String.createLatin1(rt, bytes)).value());
     const unset = std.math.maxInt(usize);
-    const captures = [_]usize{ 2, long_len + 2, long_len + 2, long_len + 4 } ++ [_]usize{unset} ** 14 ++ [_]usize{ long_len + 4, long_len + 6, unset, unset };
+    const captures = [_]usize{ 2, long_len + 2, long_len + 2, long_len + 4 } ++ @as([14]usize, @splat(unset)) ++ [_]usize{ long_len + 4, long_len + 6, unset, unset };
     // Ten groups: the last one ("CD") lies beyond $1..$9, so lastParen
     // needs its own rooted slot.
     const found = engine.exec.string_ops.RegExpMatch{ .index = 2, .len = long_len + 4, .capture_slots = &captures, .capture_count = 10 };
@@ -617,7 +618,7 @@ test "regexp execution retains bytecode snapshot during interrupt reentry" {
         try source.set(rt, (try core.string.String.createAscii(rt, "^(a+)+b$")).value());
         try receiver.set(rt, try engine.exec.regexp_ops.constructWithPrototype(rt, try source.get(rt), core.JSValue.undefinedValue(), null));
         try source.set(rt, (try core.string.String.createAscii(rt, "c$")).value());
-        try input.set(rt, (try core.string.String.createAscii(rt, "a" ** 16 ++ "c")).value());
+        try input.set(rt, (try core.string.String.createAscii(rt, &@as([16]u8, @splat('a')) ++ "c")).value());
         const object = core.value_semantics.objectFromValue(try receiver.get(rt)).?;
         var probe = Probe{ .receiver = object, .replacement = try source.get(rt), .compiled = compiled.bytecode, .old_program = object.regexpCompiledBytecodeValue().?.cycleMarkHeader().? };
         const before = rt.active_value_roots;
@@ -658,7 +659,7 @@ test "regexp compile OOM preserves source and compiled program together" {
     defer std.testing.allocator.free(old_bytecode);
     // A large source with a compact character-class program lets the old
     // bytecode allocation succeed, then makes source materialization fail.
-    const prefix = "[" ++ "a" ** 16384;
+    const prefix = "[" ++ &@as([16384]u8, @splat('a'));
     try source.set(rt, (try core.string.String.createAscii(rt, prefix)).value());
     try right.set(rt, (try core.string.String.createUtf16(rt, &.{ 0x100, ']' })).value());
     try source.set(rt, (try core.string.String.createRope(rt, try source.get(rt), try right.get(rt))).value());
@@ -1431,7 +1432,7 @@ test "primitive boxing boundary shares UTF16 indices and descriptors" {
 }
 
 test "primitive boxing boundary cleans partial wrappers on native allocation failure" {
-    const units = [_]u16{0x100} ** 256;
+    const units: [256]u16 = @splat(0x100);
     var saw_failure = false;
     var saw_success = false;
     for (0..128) |offset| {
@@ -3152,7 +3153,7 @@ test "no-suspend async final code policy includes hidden suspension and excludes
         const value = try global.getProperty(try js.runtime.internAtom(row[0]));
         const obj = try core.Object.expect(value);
         const fb = obj.bytecodeFunctionStoragePtr().function_bytecode.?;
-        try std.testing.expectEqual(@as(u16, @intFromEnum(row[1])), fb.hotExtensionCanonical().?.async_execution_policy);
+        try std.testing.expectEqual(@as(u16, @backingInt(row[1])), fb.hotExtensionCanonical().?.async_execution_policy);
         try std.testing.expectEqual(@as(@TypeOf(fb.functionKind()), .async), fb.functionKind());
     }
 }

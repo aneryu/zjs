@@ -232,12 +232,12 @@ pub fn installGeneratorPrototypeProperties(rt: *core.JSRuntime, global: *core.Ob
     const next_atom = core.atom.ids.next;
     const next = try core.function.nativeFunctionForGlobal(rt, global, "next", 1);
     const next_object = try property_ops.expectObject(next);
-    next_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @intFromEnum(IntrinsicMethod.generator_next)));
+    next_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @backingInt(IntrinsicMethod.generator_next)));
     try next_object.addGeneratorNextFunction(rt);
     try object.defineOwnProperty(rt, next_atom, core.Descriptor.data(next, .method));
     try storeRealmValue(rt, global, .generator_prototype_next, next);
-    try builtin_glue.defineNativeDataMethodWithNativeId(rt, global, object, core.atom.ids.return_, 1, core.function.nativeBuiltinId(.iterator, @intFromEnum(IntrinsicMethod.generator_return)));
-    try builtin_glue.defineNativeDataMethodWithNativeId(rt, global, object, core.atom.ids.throw, 1, core.function.nativeBuiltinId(.iterator, @intFromEnum(IntrinsicMethod.generator_throw)));
+    try builtin_glue.defineNativeDataMethodWithNativeId(rt, global, object, core.atom.ids.return_, 1, core.function.nativeBuiltinId(.iterator, @backingInt(IntrinsicMethod.generator_return)));
+    try builtin_glue.defineNativeDataMethodWithNativeId(rt, global, object, core.atom.ids.throw, 1, core.function.nativeBuiltinId(.iterator, @backingInt(IntrinsicMethod.generator_throw)));
 
     const tag_atom = comptime core.atom.predefinedId("Symbol.toStringTag", .symbol).?;
     const tag = try value_ops.createStringValue(rt, "Generator");
@@ -1029,7 +1029,7 @@ pub fn callSitePrototypeFromGlobal(rt: *core.JSRuntime, global: *core.Object) !*
         .{ .name = "isNative", .id = .callsite_is_native },
     };
     for (methods) |method| {
-        try builtin_glue.defineNativeDataMethodNamedWithNativeId(rt, global, objectFromValue(values[0]).?, method.name, 0, core.function.nativeBuiltinId(.engine_helper, @intFromEnum(method.id)));
+        try builtin_glue.defineNativeDataMethodNamedWithNativeId(rt, global, objectFromValue(values[0]).?, method.name, 0, core.function.nativeBuiltinId(.engine_helper, @backingInt(method.id)));
     }
     try defineToStringTag(rt, objectFromValue(values[0]).?, "CallSite");
 
@@ -1111,7 +1111,7 @@ pub fn regExpExecIsDefault(rt: *core.JSRuntime, object: *core.Object) bool {
 fn regExpExecIsDefaultOwnChecked(rt: *core.JSRuntime, object: *core.Object, owns_only_last_index: bool) bool {
     const found = regExpInheritedProbeSlot(rt, object, regexp_exec_atom, owns_only_last_index) orelse return false;
     const entry = found.holder.propertyEntry(found.index).*;
-    const expected_id = @intFromEnum(method_ids.regexp.PrototypeMethod.exec);
+    const expected_id = @backingInt(method_ids.regexp.PrototypeMethod.exec);
     return switch (found.holder.propKindAt(found.index)) {
         .data => regExpNativeBuiltinMatches(entry.slot.data, expected_id),
         .auto_init => regExpAutoInitBuiltinMatches(core.property.autoInit(entry.slot.auto_init).*, expected_id),
@@ -1123,7 +1123,7 @@ fn regExpGetterIsDefaultCached(rt: *core.JSRuntime, object: *core.Object, compti
     const atom_id = comptime regExpGetterAtom(getter);
     const found = regExpInheritedProbeSlot(rt, object, atom_id, owns_only_last_index) orelse return false;
     return switch (found.holder.propKindAt(found.index)) {
-        .accessor => regExpNativeBuiltinMatches(found.holder.propertyEntry(found.index).*.slot.accessor.getterValue(), @intFromEnum(getter)),
+        .accessor => regExpNativeBuiltinMatches(found.holder.propertyEntry(found.index).*.slot.accessor.getterValue(), @backingInt(getter)),
         .auto_init, .data, .var_ref => false,
     };
 }
@@ -1242,7 +1242,7 @@ pub fn datePrototypeMethod(
     // Local and UTC field setters never reach here: `dateCall` sends every
     // `setterSpan` method through `dateExtendedPrototypeCall`. What remains
     // runs `methodCallArgs` on the record table's func-object-free arm.
-    const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @intFromEnum(method) };
+    const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @backingInt(method) };
     const result = builtin_dispatch.callInternalRecord(ctx, output, null, &.{}, null, this_value, native_ref, args, caller_function, caller_frame) catch |err| switch (err) {
         error.TypeError => return throwTypeErrorMessage(ctx, global, "not a Date object"),
         error.RangeError => return throwRangeErrorMessage(ctx, global, "Date value is NaN"),
@@ -1289,8 +1289,9 @@ pub fn defineRegExpIndicesGroupsProperty(rt: *core.JSRuntime, global: *core.Obje
         const capture = found.captureAt(capture_index);
         // Group names are short: decode into a stack buffer rather than a
         // fresh heap list per group per exec.
-        var name_storage = std.heap.stackFallback(128, rt.nativeAllocator());
-        const name_allocator = name_storage.get();
+        var name_storage_buffer: [128]u8 = undefined;
+        var name_storage: std.heap.BufferFirstAllocator = .init(&name_storage_buffer, rt.nativeAllocator());
+        const name_allocator = name_storage.allocator();
         var decoded_name = std.ArrayList(u8).empty;
         defer decoded_name.deinit(name_allocator);
         try appendDecodedRegExpGroupName(name_allocator, &decoded_name, name);
@@ -1354,8 +1355,9 @@ pub noinline fn populateRegExpGroupsFromCaptureValues(
         const capture = found.captureAt(capture_index);
         // A name with no `\u` escape or WTF-8 surrogate half is its own key.
         const atom = if (std.mem.indexOfAny(u8, name, "\\\xED") == null) try rt.internAtom(name) else blk: {
-            var name_storage = std.heap.stackFallback(128, rt.nativeAllocator());
-            const name_allocator = name_storage.get();
+            var name_storage_buffer: [128]u8 = undefined;
+            var name_storage: std.heap.BufferFirstAllocator = .init(&name_storage_buffer, rt.nativeAllocator());
+            const name_allocator = name_storage.allocator();
             var decoded_name = std.ArrayList(u8).empty;
             defer decoded_name.deinit(name_allocator);
             try appendDecodedRegExpGroupName(name_allocator, &decoded_name, name);
@@ -1423,7 +1425,7 @@ pub const PrimitiveMethod = enum(i32) {
 /// `class * primitive_builtin_stride + method`. Install tables and record ids
 /// share this packing; the asserts pin the historical numeric results.
 pub fn primitiveBuiltinId(class: PrimitiveClass, method: PrimitiveMethod) u32 {
-    return @as(u32, @intCast(@intFromEnum(class))) * @as(u32, @intCast(primitive_builtin_stride)) + @as(u32, @intCast(@intFromEnum(method)));
+    return @as(u32, @intCast(@backingInt(class))) * @as(u32, @intCast(primitive_builtin_stride)) + @as(u32, @intCast(@backingInt(method)));
 }
 
 comptime {
@@ -1498,7 +1500,7 @@ pub fn primitivePrototypeMethod(
                 // record (`primitivePrototypeThisValue` is idempotent for a number,
                 // so the record's receiver re-check is a no-op) instead of naming
                 // the builtin from exec.
-                const native_ref = core.function.NativeBuiltinRef{ .domain = .number, .id = @intFromEnum(method_ids.number.PrototypeMethod.to_string) };
+                const native_ref = core.function.NativeBuiltinRef{ .domain = .number, .id = @backingInt(method_ids.number.PrototypeMethod.to_string) };
                 break :blk (try builtin_dispatch.callInternalRecord(ctx, output, global, &.{}, null, primitive, native_ref, args, caller_function, caller_frame)) orelse error.TypeError;
             },
             .big_int => bigIntPrototypeToString(ctx, output, global, primitive, args, caller_function, caller_frame),
@@ -1963,8 +1965,9 @@ pub fn objectRestOwnKeys(
     defer out.deinit(ctx.runtime);
     // One set serves duplicate detection and the later invariant checks.
     // A typical trap result's handful of keys fits the stack buffer.
-    var seen_fallback = std.heap.stackFallback(256, ctx.runtime.nativeAllocator());
-    const seen_allocator = seen_fallback.get();
+    var seen_fallback_buffer: [256]u8 = undefined;
+    var seen_fallback: std.heap.BufferFirstAllocator = .init(&seen_fallback_buffer, ctx.runtime.nativeAllocator());
+    const seen_allocator = seen_fallback.allocator();
     var seen: ProxyOwnKeySet = .empty;
     defer seen.deinit(seen_allocator);
     var has_duplicate = false;
@@ -2242,7 +2245,7 @@ pub fn tagIteratorWrapPrototypeMethod(
     defer roots.deactivate(rt);
     values[1] = try objectFromValue(values[0]).?.getProperty(key);
     const method_object = objectFromValue(values[1]) orelse return;
-    method_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @intFromEnum(method)));
+    method_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.iterator, @backingInt(method)));
     if (functionPrototypeForRealm(rt, global)) |function_proto| {
         try objectFromValue(values[1]).?.setPrototype(rt, function_proto);
     }
@@ -2328,7 +2331,7 @@ fn argumentsIteratorValueOwned(ctx: *core.JSContext, global: *core.Object) !core
     // bare-runtime frames may run before the cache is populated (or against a
     // caller-supplied global): fall back to the lookup path.
     if (ctx.global == global) {
-        if (ctx.cached_values[@intFromEnum(core.object.RealmValueSlot.array_prototype_values)]) |cached| {
+        if (ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_prototype_values)]) |cached| {
             return cached;
         }
     }
@@ -3847,7 +3850,7 @@ pub fn descriptorFromObject(
     // Inputs are borrowed through the by-value API; descriptor fields are
     // mutable roots because later getters can detach their original edges.
     const borrowed = [_]core.JSValue{ global.value(), desc_value, desc_object.value(), target.value() };
-    var fields = [_]core.JSValue{core.JSValue.undefinedValue()} ** 3;
+    var fields: [3]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &fields;
     const slices = [_]core.runtime.ValueRootSlice{ .{ .borrowed = &borrowed }, .{ .mutable = &live } };
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -5176,7 +5179,7 @@ pub fn speciesIsDefault(object: *core.Object, default_constructor: core.JSValue)
     if (!accessor.setterIsUndefined()) return false;
     const getter = accessor.getter orelse return false;
     const id = core.function.decodeNativeBuiltinId(getter.nativeFunctionId()) orelse return false;
-    return id.domain == .engine_helper and id.id == @intFromEnum(core.function.EngineHelperMethod.species_getter);
+    return id.domain == .engine_helper and id.id == @backingInt(core.function.EngineHelperMethod.species_getter);
 }
 
 pub fn speciesConstructor(
@@ -5631,7 +5634,7 @@ pub fn intrinsicOrdinaryToPrimitive(
     // arithmetic `d2 - d1`, `new Number(5) * 2`).
     if (!string_first) {
         const matches = switch (object.class_id) {
-            core.class.ids.date => intrinsicMethodAt(rt, value, core.atom.ids.valueOf, .date, @intFromEnum(core.host_function.builtin_method_ids.date.PrototypeMethod.value_of)),
+            core.class.ids.date => intrinsicMethodAt(rt, value, core.atom.ids.valueOf, .date, @backingInt(core.host_function.builtin_method_ids.date.PrototypeMethod.value_of)),
             core.class.ids.number => intrinsicMethodAt(rt, value, core.atom.ids.valueOf, .primitive, primitiveBuiltinId(.number, .value_of)),
             core.class.ids.boolean => intrinsicMethodAt(rt, value, core.atom.ids.valueOf, .primitive, primitiveBuiltinId(.boolean, .value_of)),
             else => false,
@@ -5666,7 +5669,7 @@ fn intrinsicObjectMethodAt(rt: *core.JSRuntime, value: core.JSValue, atom_id: co
     const found = property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(rt, value, atom_id) orelse return false;
     const function = objectFromValue(found) orelse return false;
     const native_ref = core.function.decodeNativeBuiltinId(function.nativeFunctionId()) orelse return false;
-    return native_ref.domain == .object and native_ref.id == @intFromEnum(method);
+    return native_ref.domain == .object and native_ref.id == @backingInt(method);
 }
 
 pub fn prototypeMethodId(name: []const u8) ?u32 {
@@ -5683,26 +5686,26 @@ pub fn prototypeMethodId(name: []const u8) ?u32 {
 
 pub fn prototypeMethodOrdinal(id: u32) ?i32 {
     return switch (id) {
-        @intFromEnum(PrototypeMethod.to_string) => 1,
-        @intFromEnum(PrototypeMethod.to_locale_string) => 2,
-        @intFromEnum(PrototypeMethod.value_of) => 3,
-        @intFromEnum(PrototypeMethod.has_own_property) => 4,
-        @intFromEnum(PrototypeMethod.is_prototype_of) => 5,
-        @intFromEnum(PrototypeMethod.property_is_enumerable) => 6,
-        @intFromEnum(PrototypeMethod.define_getter) => 7,
-        @intFromEnum(PrototypeMethod.define_setter) => 8,
-        @intFromEnum(PrototypeMethod.lookup_getter) => 9,
-        @intFromEnum(PrototypeMethod.lookup_setter) => 10,
+        @backingInt(PrototypeMethod.to_string) => 1,
+        @backingInt(PrototypeMethod.to_locale_string) => 2,
+        @backingInt(PrototypeMethod.value_of) => 3,
+        @backingInt(PrototypeMethod.has_own_property) => 4,
+        @backingInt(PrototypeMethod.is_prototype_of) => 5,
+        @backingInt(PrototypeMethod.property_is_enumerable) => 6,
+        @backingInt(PrototypeMethod.define_getter) => 7,
+        @backingInt(PrototypeMethod.define_setter) => 8,
+        @backingInt(PrototypeMethod.lookup_getter) => 9,
+        @backingInt(PrototypeMethod.lookup_setter) => 10,
         else => null,
     };
 }
 
 fn staticEntry(comptime name: []const u8, comptime length: u8, comptime method: StaticMethod) core.host_function.InternalEntry {
-    return objectEntry(name, length, @intFromEnum(method));
+    return objectEntry(name, length, @backingInt(method));
 }
 
 fn prototypeEntry(comptime name: []const u8, comptime length: u8, comptime method: PrototypeMethod) core.host_function.InternalEntry {
-    return objectEntry(name, length, @intFromEnum(method));
+    return objectEntry(name, length, @backingInt(method));
 }
 
 fn prototypeExecDirectEntry(
@@ -5752,7 +5755,7 @@ fn constructorEntry() core.host_function.InternalEntry {
     return .{
         .name = "Object",
         .length = 1,
-        .id = @intFromEnum(ConstructorMethod.call),
+        .id = @backingInt(ConstructorMethod.call),
         .cproto = .constructor_or_func_magic,
         .native_function = builtin_dispatch.constructorOrFunctionMagic(&objectConstructorCall),
     };
@@ -5860,45 +5863,45 @@ fn objectCallForNativeRecord(
     caller_frame: ?*builtin_dispatch.Frame,
 ) HostError!core.JSValue {
     return switch (id) {
-        @intFromEnum(StaticMethod.assign) => (try objectAssignCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.create) => (try objectCreateCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.define_property) => (try definePropertyWithKind(ctx, output, global, args, 1, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.define_properties) => (try call_runtime.definePropertiesCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.get_own_property_descriptor) => (try getOwnPropertyDescriptorCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.get_own_property_descriptors) => (try getOwnPropertyDescriptorsCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.get_own_property_names) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .own_names, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.get_own_property_symbols) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .own_symbols, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.get_prototype_of) => (try objectGetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.has_own) => (try objectHasOwnCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.is_extensible) => (try objectIsExtensibleCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.keys) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .keys, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.prevent_extensions) => (try objectPreventExtensionsCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.seal) => (try objectSetIntegrityCall(ctx, output, global, args, .sealed, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.is_sealed) => (try objectTestIntegrityCall(ctx, output, global, args, .sealed)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.is_frozen) => (try objectTestIntegrityCall(ctx, output, global, args, .frozen)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.set_prototype_of) => (try objectSetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.values) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .values, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.entries) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .entries, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.is) => {
+        @backingInt(StaticMethod.assign) => (try objectAssignCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.create) => (try objectCreateCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.define_property) => (try definePropertyWithKind(ctx, output, global, args, 1, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.define_properties) => (try call_runtime.definePropertiesCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_own_property_descriptor) => (try getOwnPropertyDescriptorCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_own_property_descriptors) => (try getOwnPropertyDescriptorsCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_own_property_names) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .own_names, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_own_property_symbols) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .own_symbols, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_prototype_of) => (try objectGetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.has_own) => (try objectHasOwnCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.is_extensible) => (try objectIsExtensibleCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.keys) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .keys, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.prevent_extensions) => (try objectPreventExtensionsCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.seal) => (try objectSetIntegrityCall(ctx, output, global, args, .sealed, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.is_sealed) => (try objectTestIntegrityCall(ctx, output, global, args, .sealed)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.is_frozen) => (try objectTestIntegrityCall(ctx, output, global, args, .frozen)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.set_prototype_of) => (try objectSetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.values) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .values, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.entries) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .entries, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.is) => {
             const lhs = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
             const rhs = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
             return core.JSValue.boolean(lhs.sameValue(rhs));
         },
-        @intFromEnum(StaticMethod.freeze) => (try objectSetIntegrityCall(ctx, output, global, args, .frozen, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.from_entries) => (try objectFromEntriesCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(StaticMethod.group_by) => (try objectGroupByCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(PrototypeMethod.to_string) => try string_ops.objectToStringCall(ctx, output, global, this_value, caller_function, caller_frame),
-        @intFromEnum(PrototypeMethod.to_locale_string) => try string_ops.objectToLocaleStringCall(ctx, output, global, this_value, caller_function, caller_frame),
-        @intFromEnum(PrototypeMethod.value_of) => try objectValueOfCall(ctx.runtime, global, this_value),
-        @intFromEnum(PrototypeMethod.has_own_property) => (try objectPrototypeOwnPropertyCall(ctx, output, global, this_value, id, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(PrototypeMethod.is_prototype_of) => try objectIsPrototypeOf(ctx, output, global, this_value, args, caller_function, caller_frame),
-        @intFromEnum(PrototypeMethod.property_is_enumerable) => (try objectPrototypeOwnPropertyCall(ctx, output, global, this_value, id, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(PrototypeMethod.define_getter) => (try objectPrototypeDefineAccessorCall(ctx, output, global, this_value, args, true, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(PrototypeMethod.define_setter) => (try objectPrototypeDefineAccessorCall(ctx, output, global, this_value, args, false, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(PrototypeMethod.lookup_getter) => (try objectPrototypeLookupAccessorCall(ctx, output, global, this_value, args, true, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(PrototypeMethod.lookup_setter) => (try objectPrototypeLookupAccessorCall(ctx, output, global, this_value, args, false, caller_function, caller_frame)) orelse error.NotAnObject,
-        @intFromEnum(PrototypeMethod.proto_getter) => try objectProtoGetterCall(ctx, output, global, this_value, caller_function, caller_frame),
-        @intFromEnum(PrototypeMethod.proto_setter) => try objectProtoSetterCall(ctx, output, global, this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue(), caller_function, caller_frame),
+        @backingInt(StaticMethod.freeze) => (try objectSetIntegrityCall(ctx, output, global, args, .frozen, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.from_entries) => (try objectFromEntriesCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.group_by) => (try objectGroupByCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.to_string) => try string_ops.objectToStringCall(ctx, output, global, this_value, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.to_locale_string) => try string_ops.objectToLocaleStringCall(ctx, output, global, this_value, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.value_of) => try objectValueOfCall(ctx.runtime, global, this_value),
+        @backingInt(PrototypeMethod.has_own_property) => (try objectPrototypeOwnPropertyCall(ctx, output, global, this_value, id, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.is_prototype_of) => try objectIsPrototypeOf(ctx, output, global, this_value, args, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.property_is_enumerable) => (try objectPrototypeOwnPropertyCall(ctx, output, global, this_value, id, args, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.define_getter) => (try objectPrototypeDefineAccessorCall(ctx, output, global, this_value, args, true, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.define_setter) => (try objectPrototypeDefineAccessorCall(ctx, output, global, this_value, args, false, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.lookup_getter) => (try objectPrototypeLookupAccessorCall(ctx, output, global, this_value, args, true, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.lookup_setter) => (try objectPrototypeLookupAccessorCall(ctx, output, global, this_value, args, false, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.proto_getter) => try objectProtoGetterCall(ctx, output, global, this_value, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.proto_setter) => try objectProtoSetterCall(ctx, output, global, this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue(), caller_function, caller_frame),
         else => error.TypeError,
     };
 }
@@ -5966,7 +5969,7 @@ pub fn objectAssignCall(
 ) !?core.JSValue {
     if (args.len < 1) return error.NullishToObject;
     const globals = [_]core.JSValue{global.value()};
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 2;
+    var values: [2]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{ .{ .borrowed = &globals }, .{ .borrowed = args }, .{ .mutable = &live } };
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -6199,7 +6202,7 @@ fn objectHasOwnPropertyHost(
         output,
         global,
         this_value,
-        @intFromEnum(PrototypeMethod.has_own_property),
+        @backingInt(PrototypeMethod.has_own_property),
         args,
         caller_function,
         caller_frame,
@@ -6209,7 +6212,7 @@ fn objectHasOwnPropertyHost(
 test "Object.prototype.hasOwnProperty uses exec_direct on the shared object handler" {
     var found = false;
     for (internal_entries) |entry| {
-        if (entry.id != @intFromEnum(PrototypeMethod.has_own_property)) continue;
+        if (entry.id != @backingInt(PrototypeMethod.has_own_property)) continue;
         found = true;
         try std.testing.expect(core.host_function.genericMagicHandler(entry).? == &objectCall);
         try std.testing.expect(entry.managed != null);
@@ -6228,7 +6231,7 @@ pub fn objectPrototypeOwnPropertyCall(
     caller_function: ?*const builtin_dispatch.Bytecode,
     caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
-    if (method_id != @intFromEnum(PrototypeMethod.has_own_property) and method_id != @intFromEnum(PrototypeMethod.property_is_enumerable)) return null;
+    if (method_id != @backingInt(PrototypeMethod.has_own_property) and method_id != @backingInt(PrototypeMethod.property_is_enumerable)) return null;
 
     const borrowed = [_]core.JSValue{ global.value(), this_value };
     var values = [_]core.JSValue{core.JSValue.undefinedValue()};
@@ -6252,7 +6255,7 @@ pub fn objectPrototypeOwnPropertyCall(
     // quickjs.c): probe presence with no descriptor materialization.
     // `propertyIsEnumerable` (qjs `js_object_propertyIsEnumerable`) still
     // needs the enumerable flag, so it keeps the full-descriptor path.
-    if (method_id == @intFromEnum(PrototypeMethod.has_own_property)) {
+    if (method_id == @backingInt(PrototypeMethod.has_own_property)) {
         const present = try proxyAwareExistsOwnProperty(ctx, output, global, object, atom_id, caller_function, caller_frame);
         return core.JSValue.boolean(present);
     }
@@ -6358,7 +6361,7 @@ pub fn objectFromEntriesCall(
     if (args.len < 1) return error.NotIterable;
     const globals = [_]core.JSValue{global.value()};
     // [0] result, [1] iterator, [2] entry, [3] key, [4] value, [5] next
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 6;
+    var values: [6]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{ .{ .borrowed = &globals }, .{ .borrowed = args }, .{ .mutable = &live } };
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -6483,7 +6486,7 @@ pub fn objectGroupByCall(
     if (args.len < 2 or !isCallableValue(args[1])) return error.NotAFunction;
     const globals = [_]core.JSValue{global.value()};
     // [0] result, [1] iterator, [2] value, [3] key, [4] next
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 5;
+    var values: [5]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{ .{ .borrowed = &globals }, .{ .borrowed = args }, .{ .mutable = &live } };
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -6785,7 +6788,7 @@ pub fn getOwnPropertyDescriptorsCall(
     // proxy traps, and allocations; reload each from its slot afterwards.
     // The result is published once created, so failure leaves it to the GC.
     const globals = [_]core.JSValue{global.value()};
-    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 3;
+    var values: [3]core.JSValue = @splat(core.JSValue.undefinedValue());
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{ .{ .borrowed = &globals }, .{ .borrowed = args }, .{ .mutable = &live } };
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };

@@ -763,7 +763,7 @@ test "nursery evacuation keeps Map object keys findable through the hash index" 
         rt.gc.nursery.enabled = true;
         const key_count = 9;
         // keys[key_count] is the Map itself; it is not nursery-allocated.
-        var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** (key_count + 1);
+        var values: [key_count + 1]core.JSValue = @splat(core.JSValue.undefinedValue());
         const live: []core.JSValue = &values;
         const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
         var frame = core.runtime.ValueRootFrame{ .slices = &slices };

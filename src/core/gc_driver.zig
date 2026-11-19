@@ -220,9 +220,9 @@ fn collectMajor(self: *JSRuntime, reason: gc.RequestReason, scan: gc.RootScan) g
     // that allocates, for one) leaves the request pending rather than
     // nesting a second collection or touching its morgue and cycle.
     if (self.gc.isBusy()) return .{};
-    if (builtin.mode == .Debug) self.gc.verifyIntrusiveList() catch unreachable;
-    if (builtin.mode == .Debug) self.gc.verifyHeapAccounting(self) catch unreachable;
-    defer if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) self.gc.verifyIntrusiveList() catch unreachable;
+    if (builtin.mode == .debug) self.gc.verifyHeapAccounting(self) catch unreachable;
+    defer if (builtin.mode == .debug) {
         self.gc.verifyIntrusiveList() catch unreachable;
         self.gc.verifyHeapAccounting(self) catch unreachable;
     };

@@ -627,7 +627,7 @@ pub const State = struct {
     top_level_lexical_as_global_ref: bool = false,
     eval_global_var_bindings: bool = false,
     eval_in_parameter_initializer: bool = false,
-    features: std.EnumSet(FeatureImpl) = .initEmpty(),
+    features: std.EnumSet(FeatureImpl) = .empty,
     last_declared_atom: ?Atom = null,
     /// TypeScript `interface`/`type` names: type-only, so `export { T }` of
     /// one is elided rather than an unbound export.

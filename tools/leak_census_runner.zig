@@ -47,7 +47,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         zjs_test_runner_current_name_len = test_fn.name.len;
         zjs_test_runner_current_pass = pass;
 
-        std.testing.allocator_instance = .{};
+        // The stock test runner's settings (lib/compiler/test_runner.zig).
+        std.testing.allocator_instance = .init(std.heap.page_allocator, .{
+            .canary = 0xc3a701ba,
+            .check_write_after_free = true,
+        });
         std.testing.io_instance = .init(std.testing.allocator, .{
             .argv0 = .init(init.args),
             .environ = init.environ,
@@ -76,7 +80,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
 
         std.testing.io_instance.deinit();
-        if (std.testing.allocator_instance.deinit() == .leak) {
+        if (std.testing.allocator_instance.deinit() != 0) {
             std.debug.print("LEAK: {s}\n", .{test_fn.name});
             switch (outcome) {
                 .failed => {},

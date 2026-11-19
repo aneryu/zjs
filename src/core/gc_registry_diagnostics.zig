@@ -18,6 +18,7 @@ const JSRuntime = @import("../runtime.zig").JSRuntime;
 const gc = @import("gc.zig");
 const gc_trace_stw = @import("gc_trace_stw.zig");
 const carrier = @import("gc_carrier.zig");
+const reinterpret = @import("reinterpret.zig").reinterpret;
 const gc_space = @import("gc_space.zig");
 const object = @import("object.zig");
 const shape = @import("shape.zig");
@@ -231,7 +232,7 @@ pub fn verifyObjectPropertyStorageLayouts(self: *const Registry, rt: *JSRuntime)
                     cell_header.metaConst().alloc_info.nursery,
                     isBlockCellHeader(cell_header),
                     cell_header.metaConst().alloc_info.heap_accounted,
-                    @intFromEnum(cell_header.metaConst().flags.kind),
+                    @backingInt(cell_header.metaConst().flags.kind),
                 });
                 return error.DanglingPropertyStorageCell;
             }
@@ -495,7 +496,7 @@ pub fn verifyIntrusiveList(self: *Registry) InvariantError!void {
 fn verifyAuxiliaryIntrusiveLists(self: *Registry) InvariantError!void {
     var doomed_nodes: usize = 0;
     for (&self.morgue.by_kind, 0..) |*head, kind_index| {
-        const kind: GcKind = @enumFromInt(kind_index);
+        const kind: GcKind = @fromBackingInt(@intCast(kind_index));
         if (kind == .object and !head.isEmpty())
             return error.CorruptNonBlockObjectAuthority;
         doomed_nodes += try verifyCircularHeaderList(head, kind, false);
@@ -562,7 +563,7 @@ fn verifyPublishedHeaderRepresentation(
                 meta.size_class,
                 @as(u8, @bitCast(meta.alloc_info)),
                 @as(u8, @bitCast(meta.flags)),
-                @as(u32, @bitCast(meta.lifetime)),
+                reinterpret(u32, meta.lifetime),
                 @errorName(err),
             },
         );
@@ -610,7 +611,7 @@ pub fn verifyRepresentationInvariants(self: *const Registry) InvariantError!void
         try verifyPublishedHeaderRepresentation(self, header, null);
     }
     for (&self.morgue.by_kind, 0..) |*head, kind_index| {
-        const expected: GcKind = @enumFromInt(kind_index);
+        const expected: GcKind = @fromBackingInt(@intCast(kind_index));
         var cursor = head.sentinel.next_non_object;
         while (cursor) |header| {
             if (header == &head.sentinel) break;
@@ -725,7 +726,7 @@ pub fn verifyHeapAccounting(self: *const Registry, rt: *JSRuntime) InvariantErro
         self.block_heap.verifyLifecycleAuthority() catch return error.CarrierOldNewMismatch;
         self.block_heap.verifyAccountingCellsAllowing(
             representation.block_cell_size_class,
-            @as(u3, @intCast(@intFromEnum(GcKind.object))),
+            @as(u3, @intCast(@backingInt(GcKind.object))),
             .{
                 .context = @ptrCast(self),
                 .classify = Registry.blockCellAccountingAllowance,
