@@ -214,8 +214,9 @@ pub fn buildCallSiteArray(ctx: *core.JSContext, global: *core.Object, skip: exce
     errdefer core.Object.destroyFromHeader(ctx.runtime, array.gcHeader());
     const limit = errorStackTraceLimit(global);
     // Without a frame to skip to, only the `limit` innermost frames print.
-    const frames = try ctx.snapshotBacktraceFrames(if (skip.active()) std.math.maxInt(usize) else limit);
-    defer ctx.freeBacktraceFrameSnapshot(frames);
+    var frame_buffer: [16]core.BacktraceFrame = undefined;
+    const frames = try ctx.snapshotBacktraceFramesBuffered(&frame_buffer, if (skip.active()) std.math.maxInt(usize) else limit);
+    defer ctx.freeBufferedBacktraceFrameSnapshot(&frame_buffer, frames);
     var idx = frames.len;
     var emitted: usize = 0;
     var skipping = skip.active();
@@ -232,11 +233,14 @@ pub fn buildCallSiteArray(ctx: *core.JSContext, global: *core.Object, skip: exce
         defer ctx.runtime.atoms.unpinForHost(function_name);
         if (emitted >= limit) break;
         const site = try createCallSiteObject(ctx, global, frames[idx]);
-        try array.defineOwnProperty(ctx.runtime, core.Atom.taggedInt(@intCast(emitted)), core.Descriptor.data(site, .all));
+        if (!try array.appendDenseArrayLiteralIndex(ctx.runtime, @intCast(emitted), site)) {
+            try array.defineOwnProperty(ctx.runtime, core.Atom.taggedInt(@intCast(emitted)), core.Descriptor.data(site, .all));
+        }
         emitted += 1;
     }
-    array.setArrayLength(@intCast(emitted));
-    try array.defineOwnProperty(ctx.runtime, core.atom.ids.length, core.Descriptor.data(core.JSValue.int32(@intCast(emitted)), .{ .writable = true }));
+    // Every element was defined at the next index, so the array's length
+    // already reads `emitted`.
+    std.debug.assert(array.arrayLength() == emitted);
     return array.value();
 }
 
@@ -566,6 +570,11 @@ pub fn typedArrayConstructorPrototypeVm(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) !?*core.Object {
+    // An own data `prototype` (every class and intrinsic constructor's) is
+    // read off its slot; anything else takes the full Get.
+    if (objectFromValue(constructor)) |constructor_object| {
+        if (constructor_object.getOwnDataObjectBorrowed(core.atom.ids.prototype)) |prototype| return prototype;
+    }
     const prototype_value = try getValueProperty(ctx, output, global, constructor, core.atom.ids.prototype, caller_function, caller_frame);
     if (prototype_value.is(.object)) return objectFromValue(prototype_value);
     const constructor_name = typedArrayNameFromKind(function_object.typedArrayKind()) orelse return null;
@@ -639,6 +648,19 @@ pub fn typedArrayConstructFromIterable(
     if (iterator_method.is(.undefined_value) or iterator_method.is(.null_value)) return null;
     if (!isCallableValue(iterator_method)) return error.NotIterable;
 
+    // `new Float64Array([1, 2, 3])`: iterating the array is unobservable,
+    // and so is converting a primitive element, so the list IteratorToList
+    // would build is just the elements. An object element's conversion can
+    // run code that changes the array, which the snapshot must not see, so
+    // it keeps the general route.
+    if (iterator_ops.unobservableDenseArrayIteration(ctx, source, iterator_method)) |array| {
+        for (array.arrayElements()) |item| {
+            if (item.is(.object)) break;
+        } else {
+            return try typedArrayConstructFromPrimitiveElements(ctx, output, global, array_buffer_prototype, prototype, element, source);
+        }
+    }
+
     // GetIteratorFromMethod + IteratorToList: a failing step never closes.
     var values_value = core.JSValue.undefinedValue();
     var root_frame = core.runtime.rootValues(.{&values_value});
@@ -648,6 +670,37 @@ pub fn typedArrayConstructFromIterable(
     const record = try iterator_ops.getIteratorDirect(ctx, output, global, values_value, caller_function, caller_frame);
     values_value = try iterator_ops.iteratorToList(ctx, output, global, record);
     return try typedArrayConstructArrayLikeVm(ctx, output, global, array_buffer_prototype, prototype, element, values_value, caller_function, caller_frame);
+}
+
+/// The typed array of a fast array whose elements are all primitives. The
+/// element conversions run no code, so the array cannot change underneath;
+/// it is re-read after each conversion only because a conversion may
+/// allocate (a string's ToNumber) and so collect.
+fn typedArrayConstructFromPrimitiveElements(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    array_buffer_prototype: *core.Object,
+    prototype: ?*core.Object,
+    element: construct_mod.TypedArrayElement,
+    source: core.JSValue,
+) !core.JSValue {
+    var result_value = core.JSValue.undefinedValue();
+    var source_value = source;
+    var coerced = core.JSValue.undefinedValue();
+    var root_frame = core.runtime.rootValues(.{ &result_value, &source_value, &coerced });
+    root_frame.activate(ctx.runtime);
+    defer root_frame.deactivate(ctx.runtime);
+    const length = objectFromValue(source_value).?.arrayElements().len;
+    result_value = try typedArrayConstructLengthVm(ctx.runtime, array_buffer_prototype, prototype, element, length);
+    try ctx.runtime.interrupt.pollNativeItems(length);
+    for (0..length) |index| {
+        const item = objectFromValue(source_value).?.arrayElements()[index];
+        std.debug.assert(!item.is(.object));
+        coerced = try typedArrayByCopyCoerceValue(ctx, output, global, objectFromValue(result_value).?, item);
+        _ = try core.typed_array.typedArraySetIndex(ctx.runtime, objectFromValue(result_value).?, @intCast(index), coerced);
+    }
+    return result_value;
 }
 
 pub fn arrayBufferAccessor(receiver: core.JSValue, accessor: []const u8) !core.JSValue {
@@ -978,8 +1031,25 @@ pub noinline fn typedArraySetCall(
     const source_length = try toLengthIndex(ctx, output, global, length_value);
     if (offset > target_length or source_length > target_length - offset) return error.InvalidOffset;
 
+    const numeric_target = core.class.isNumericTypedArrayClass(target.class_id);
     for (0..source_length) |index| {
         try exception_ops.pollNativeLoop(ctx, global);
+        // A Number in a dense Array slot is the Get result and converts
+        // without user code: store it straight into a numeric target. The
+        // source is re-read every step, since a conversion below may run
+        // valueOf and change it.
+        if (numeric_target and index <= std.math.maxInt(u32)) {
+            if (objectFromValue(source_object_value)) |source_array| {
+                if (source_array.isArray()) {
+                    if (source_array.fastArrayElement(@intCast(index))) |element| {
+                        if (element.isNumber()) {
+                            _ = try core.typed_array.typedArraySetIndex(ctx.runtime, target, @intCast(offset + index), element);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         const key = try propertyAtomFromLengthIndex(ctx.runtime, index);
         defer key.deinit(ctx.runtime);
         const value = try getValueProperty(ctx, output, global, source_object_value, key.atom, caller_function, caller_frame);
@@ -1192,7 +1262,7 @@ noinline fn arrayIterationModeCall(
             else => cursor,
         };
         const item = if (is_typed_method)
-            try core.typed_array.typedArrayGetIndex(ctx.runtime, object, @intCast(index))
+            try core.typed_array.typedArrayGetIndexInLoop(ctx.runtime, object, @intCast(index))
         else blk: {
             // Dense hit first; a dense miss falls through to the one generic
             // present-element get (propertyAtom + has except find-family + get).
@@ -1236,6 +1306,11 @@ noinline fn arrayIterationModeCall(
             },
             .filter => {
                 if (valueTruthy(callback_result)) {
+                    // A kept element is the next slot of a dense result.
+                    if (out_index <= std.math.maxInt(u32) and try out.?.defineDenseArrayDataProperty(ctx.runtime, @intCast(out_index), item)) {
+                        out_index += 1;
+                        continue;
+                    }
                     const out_key = try propertyAtomFromLengthIndex(ctx.runtime, out_index);
                     defer out_key.deinit(ctx.runtime);
                     try createDataPropertyOrThrow(ctx, output, global, out.?, out_key.atom, item, caller_function, caller_frame);
@@ -1293,9 +1368,20 @@ pub noinline fn typedArrayMapFilter(
         defer out_frame.deactivate(ctx.runtime);
         const out = objectFromValue(out_window[0]) orelse return error.TypeError;
         for (0..length) |index| {
-            const item = try core.typed_array.typedArrayGetIndex(ctx.runtime, object, @intCast(index));
+            const item = try core.typed_array.typedArrayGetIndexInLoop(ctx.runtime, object, @intCast(index));
             const mapped = try callback_call.call3(item, lengthIndexValue(index), receiver_value);
-            // ? Set(A, Pk, mappedValue, true): converts through valueOf.
+            // ? Set(A, Pk, mappedValue, true). A Number into a non-BigInt
+            // typed array is TypedArraySetElement with an identity ToNumber
+            // (an out-of-bounds index is ignored), so no code runs; anything
+            // else converts through valueOf on the general set.
+            if (mapped.isNumber()) {
+                if (out.typedArrayPayloadFast()) |payload| {
+                    if (payload.kind != .bigint64 and payload.kind != .biguint64) {
+                        _ = try core.typed_array.typedArraySetIndex(ctx.runtime, out, @intCast(index), mapped);
+                        continue;
+                    }
+                }
+            }
             _ = try typedArrayNumericSet(ctx, output, global, out, out_window[0], core.Atom.taggedInt(@intCast(index)), mapped, null, null);
         }
         return out_window[0];
@@ -1316,7 +1402,7 @@ pub noinline fn typedArrayMapFilter(
     var kept_count: usize = 0;
     var index: usize = 0;
     while (index < length) : (index += 1) {
-        const item = try core.typed_array.typedArrayGetIndex(ctx.runtime, object, @intCast(index));
+        const item = try core.typed_array.typedArrayGetIndexInLoop(ctx.runtime, object, @intCast(index));
         const selected = try callback_call.call3(item, lengthIndexValue(index), receiver_value);
         if (valueTruthy(selected)) {
             kept[kept_count] = item;
@@ -1764,6 +1850,15 @@ fn scanFloatPredicate(comptime T: type, bytes: []const u8, k: usize, stop: usize
     return null;
 }
 
+/// Whether `item` equals the flat string `needle`, or null when only the
+/// generic comparison can tell (a rope element, or one of another width).
+inline fn stringElementEquals(item: core.JSValue, needle: core.JSValue, flat: *const core.string.String) ?bool {
+    if (item.same(needle)) return true;
+    if (!item.isString()) return false;
+    const other = core.string.asFlat(item) orelse return null;
+    return core.string.flatStringsEqNear(other, flat);
+}
+
 pub noinline fn arraySearchCall(
     ctx: *core.JSContext,
     output: ?*std.Io.Writer,
@@ -1798,12 +1893,22 @@ pub noinline fn arraySearchCall(
     // fast array and returns -1 if the dense scan misses. indexOf/includes
     // scan the dense PREFIX then fall through to the generic tail (qjs
     // js_array_indexOf/includes, quickjs.c).
+    // A flat string needle (SameValueZero and strict equality agree on
+    // strings) is compared in place: identity, then length and bytes, with
+    // only a rope or a width mismatch left to the generic comparison.
+    const needle_flat = if (search_value.isString()) core.string.asFlat(search_value) else null;
     if (from_right) {
         if (object.isFastArray() and @as(usize, @intCast(object.arrayLength())) == length and object.arrayElements().len == length) {
             const elements = object.arrayElements();
             if (cursor > elements.len) cursor = elements.len;
             while (cursor > 0) {
                 cursor -= 1;
+                if (needle_flat) |flat| {
+                    if (stringElementEquals(elements[cursor], search_value, flat)) |equal| {
+                        if (equal) return lengthIndexValue(cursor);
+                        continue;
+                    }
+                }
                 if (try valuesStrictEqual(ctx.runtime, elements[cursor], search_value)) return lengthIndexValue(cursor);
             }
             return core.JSValue.int32(-1);
@@ -1813,6 +1918,12 @@ pub noinline fn arraySearchCall(
         const dense_end = @min(elements.len, length);
         while (cursor < dense_end) : (cursor += 1) {
             const item = elements[cursor];
+            if (needle_flat) |flat| {
+                if (stringElementEquals(item, search_value, flat)) |equal| {
+                    if (equal) return if (mode == .includes) core.JSValue.boolean(true) else lengthIndexValue(cursor);
+                    continue;
+                }
+            }
             if (mode == .includes) {
                 if (item.sameValueZero(search_value)) return core.JSValue.boolean(true);
             } else {
@@ -1903,6 +2014,7 @@ pub fn concatAppendValue(
 ) !void {
     if (objectFromValue(value)) |object| {
         if (try isConcatSpreadable(ctx, output, global, value, object, caller_function, caller_frame)) {
+            if (try concatAppendDenseArray(ctx.runtime, out, object, next_index)) return;
             const length_value = try concatSpreadLengthValue(ctx, output, global, value, object, caller_function, caller_frame);
             const length = try toLengthIndex(ctx, output, global, length_value);
             if (next_index.* > core.array.max_safe_length or length > core.array.max_safe_length - next_index.*) return error.ArrayTooLong;
@@ -1926,10 +2038,48 @@ pub fn concatAppendValue(
         }
     }
     if (next_index.* >= core.array.max_safe_length) return error.ArrayTooLong;
+    if (concatResultIsDenseTail(out, next_index.*, 1)) {
+        try out.appendFastArrayPushValues(ctx.runtime, &.{value});
+        next_index.* += 1;
+        return;
+    }
     const key = try propertyAtomFromLengthIndex(ctx.runtime, next_index.*);
     defer key.deinit(ctx.runtime);
     try createDataPropertyOrThrow(ctx, output, global, out, key.atom, value, caller_function, caller_frame);
     next_index.* += 1;
+}
+
+/// True when `concat`'s result is still a hole-free fast array ending exactly
+/// at `next_index`, so `added` more elements are a plain push (the same gate
+/// as `Array.prototype.push`'s fast store).
+fn concatResultIsDenseTail(out: *const core.Object, next_index: usize, added: usize) bool {
+    if (out.class_id != core.class.ids.array or !out.flags.fast_array) return false;
+    if (!out.canExtendFastArray() or !out.flags.length_writable) return false;
+    const count: usize = out.fastArrayCount();
+    if (count != next_index or @as(usize, out.arrayLength()) != count) return false;
+    return added <= std.math.maxInt(i32) - count;
+}
+
+/// `concat` of a hole-free fast array onto such a result: every index is
+/// present and is an own data element, so HasProperty + Get +
+/// CreateDataProperty per index is one block copy. The caller has already
+/// taken the observable `Symbol.isConcatSpreadable` read. Returns false with
+/// nothing done for any other source or result.
+fn concatAppendDenseArray(rt: *core.JSRuntime, out: *core.Object, source: *core.Object, next_index: *usize) !bool {
+    if (source == out) return false;
+    if (source.class_id != core.class.ids.array or !source.flags.fast_array or source.proxyTarget() != null) return false;
+    const count: usize = source.fastArrayCount();
+    if (@as(usize, source.arrayLength()) != count) return false;
+    if (!concatResultIsDenseTail(out, next_index.*, count)) return false;
+    if (count == 0) return true;
+    // One poll per element, as the per-index copy would have made.
+    try rt.interrupt.pollNativeItems(count);
+    // Grow first: the reservation is the only allocation, and the source
+    // elements are read after it.
+    try out.reserveDenseArrayElements(rt, @intCast(next_index.* + count));
+    try out.appendFastArrayPushValues(rt, source.fastArrayValues()[0..count]);
+    next_index.* += count;
+    return true;
 }
 
 pub fn concatSpreadLengthValue(
@@ -2009,7 +2159,7 @@ pub noinline fn arraySliceCall(
         (start + count) <= @as(usize, @intCast(object.fastArrayCount())))
     {
         if (try arrayHasDefaultSpecies(ctx.runtime, global, object)) |array_proto| {
-            const out = try core.Object.createArray(ctx.runtime, array_proto);
+            const out = try core.Object.createArrayForElements(ctx.runtime, array_proto, count);
             var out_value = out.value();
 
             // memory.alloc can GC; root the fresh array across the allocation
@@ -2019,9 +2169,9 @@ pub noinline fn arraySliceCall(
             defer root_frame.deactivate(ctx.runtime);
 
             if (count > 0) {
-                // TGC S4-b spec 2.2: an adopted dense buffer is an
-                // `.array_storage` GC cell, minted by the caller.
-                const elements = try core.Object.createArrayStorageSlice(ctx.runtime, count);
+                // The array's own inline slots for a short slice, else an
+                // `.array_storage` GC cell (TGC S4-b spec 2.2).
+                const elements = try out.elementStorageForAdoption(ctx.runtime, count);
                 const src = object.arrayElements()[start .. start + count];
                 for (src, 0..) |v, i| elements[i] = v;
                 out.adoptDenseArrayElementsAssumingEmpty(ctx.runtime, elements);
@@ -2094,11 +2244,35 @@ pub noinline fn typedArraySliceSubarrayCall(
         // arguments itself; an out-of-bounds source only means length 0.
         const src_byte_offset = object.typedArrayByteOffset();
         const begin_byte_offset = src_byte_offset + start * object.typedArrayElementSize();
-        if (object.typedArrayFixedLength() == null and (args.len < 2 or args[1].is(.undefined_value))) {
-            break :blk try constructValueOrBytecode(ctx, output, global, constructor_value, &.{ buffer_value, lengthIndexValue(begin_byte_offset) }, null, null);
+        const tracking = object.typedArrayFixedLength() == null and (args.len < 2 or args[1].is(.undefined_value));
+        const construct_args: []const core.JSValue = if (tracking)
+            &.{ buffer_value, lengthIndexValue(begin_byte_offset) }
+        else
+            &.{ buffer_value, lengthIndexValue(begin_byte_offset), lengthIndexValue(count) };
+        // The view fits the live buffer, so the constructor cannot throw.
+        const fits = !buffer.arrayBufferDetached() and
+            begin_byte_offset + count * object.typedArrayElementSize() <= buffer.byteStorage().len;
+        if (fits) {
+            if (intrinsicTypedArrayConstructor(ctx.runtime, global, object, constructor_value)) |function_object| {
+                // A fixed-length view: what the (buffer, offset, length)
+                // constructor builds, minus re-validating the arguments.
+                if (!tracking) if (function_object.getOwnDataObjectBorrowed(core.atom.ids.prototype)) |prototype| {
+                    break :blk try core.typed_array.typedArrayCreateView(ctx.runtime, object.typedArrayKind(), object.typedArrayElementSize(), buffer_value, begin_byte_offset, @intCast(count), prototype);
+                };
+                break :blk try typedArrayConstructVm(ctx, output, global, constructor_value, function_object, construct_args, null, null);
+            }
         }
-        break :blk try constructValueOrBytecode(ctx, output, global, constructor_value, &.{ buffer_value, lengthIndexValue(begin_byte_offset), lengthIndexValue(count) }, null, null);
-    } else try typedArrayCreateWithLength(ctx, output, global, constructor_value, count, null, null);
+        break :blk try constructValueOrBytecode(ctx, output, global, constructor_value, construct_args, null, null);
+    } else slice: {
+        // A buffer within the ArrayBuffer length limit cannot throw either.
+        const fits = count * object.typedArrayElementSize() <= std.math.maxInt(i32);
+        if (fits) {
+            if (intrinsicTypedArrayConstructor(ctx.runtime, global, object, constructor_value)) |function_object| {
+                break :slice try typedArrayConstructVm(ctx, output, global, constructor_value, function_object, &.{lengthIndexValue(count)}, null, null);
+            }
+        }
+        break :slice try typedArrayCreateWithLength(ctx, output, global, constructor_value, count, null, null);
+    };
     const result_object = objectFromValue(result) orelse return error.TypeError;
     if (!core.typed_array.isTypedArrayObject(result_object)) return error.NotATypedArray;
     try requireSpeciesContentType(object, result);
@@ -2137,6 +2311,10 @@ pub noinline fn typedArraySliceSubarrayCall(
             {
                 @memcpy(dst_bytes, src_bytes);
             } else {
+                // Not memmove: the overlapping case must copy forward one
+                // byte at a time, so a destination ahead of its source
+                // re-reads bytes it already wrote (TypedArray slice step 14,
+                // test262 slice/speciesctor-return-same-buffer-with-offset).
                 std.mem.copyForwards(u8, dst_bytes, src_bytes);
             }
             return result;
@@ -2147,6 +2325,17 @@ pub noinline fn typedArraySliceSubarrayCall(
         }
     }
     return result;
+}
+
+/// `constructor_value` as the object of `global`'s intrinsic constructor for
+/// `object`'s element type, or null when it is anything else. Constructing
+/// it with itself as new.target runs `typedArrayConstructVm` -- the body
+/// `constructValueOrBytecode` would reach -- with no observable step before.
+fn intrinsicTypedArrayConstructor(rt: *core.JSRuntime, global: *core.Object, object: *core.Object, constructor_value: core.JSValue) ?*core.Object {
+    const function_object = objectFromValue(constructor_value) orelse return null;
+    const intrinsic = typedArrayConstructorForObject(rt, global, object) catch return null;
+    if (!sameObjectIdentity(intrinsic, constructor_value)) return null;
+    return function_object;
 }
 
 /// The realm's intrinsic constructor for `object`'s element type (the
@@ -2170,6 +2359,7 @@ pub fn typedArraySpeciesConstructorForObject(
     caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const default_constructor = try typedArrayConstructorForObject(ctx.runtime, global, object);
+    if (object_ops.speciesIsDefault(object, default_constructor)) return default_constructor;
     return object_ops.speciesConstructor(ctx, output, global, receiver, default_constructor, caller_function, caller_frame);
 }
 
@@ -2251,8 +2441,7 @@ fn fastDenseArraySplice(
     if (insert_items.len < actual_delete_count) {
         const values = object.fastArrayValuesMut();
         if (tail_len > 0) {
-            std.mem.copyForwards(
-                core.JSValue,
+            @memmove(
                 values[tail_dst .. tail_dst + tail_len],
                 values[tail_src .. tail_src + tail_len],
             );
@@ -2272,8 +2461,7 @@ fn fastDenseArraySplice(
         object.setArrayLength(new_count_u32);
         const values = object.fastArrayValuesMut();
         if (tail_len > 0) {
-            std.mem.copyBackwards(
-                core.JSValue,
+            @memmove(
                 values[tail_dst .. tail_dst + tail_len],
                 values[tail_src .. tail_src + tail_len],
             );
@@ -2455,11 +2643,7 @@ pub noinline fn arrayCopyWithinCall(
         const byte_count = count * element_size;
         const source = buffer.byteStorage()[from_byte .. from_byte + byte_count];
         const dest = buffer.byteStorage()[to_byte .. to_byte + byte_count];
-        if (from_byte < to_byte and to_byte < from_byte + byte_count) {
-            std.mem.copyBackwards(u8, dest, source);
-        } else {
-            std.mem.copyForwards(u8, dest, source);
-        }
+        @memmove(dest, source);
         return receiver;
     }
 
@@ -2471,6 +2655,25 @@ pub noinline fn arrayCopyWithinCall(
     const from_start = try arrayRelativeIndex(ctx, output, global, args, 1, length, 0);
     const final = try relativeSliceIndex(ctx, output, global, if (args.len >= 3) args[2] else core.JSValue.undefinedValue(), length, true);
     var count = @min(final -| from_start, length -| to_start);
+    // A fully dense ordinary array: both ranges lie inside the element
+    // buffer and every element is a plain writable slot, so the per-index
+    // Has/Get/Set/Delete sequence is one overlapping block move. The index
+    // coercions above have already run, so nothing can change the array
+    // between this check and the move.
+    if (count != 0 and object.isArray() and !object.hasExoticMethods() and object.proxyTarget() == null and
+        object.arrayElementStorageMode() == .dense and object.canDefineDenseArrayDataPropertiesUnchecked() and
+        arrayPrototypeChainHasNoIndexedProperties(object))
+    {
+        const elements = object.arrayElements();
+        if (elements.len == length) {
+            try ctx.runtime.interrupt.pollNativeItems(count);
+            const source = elements[from_start..][0..count];
+            const dest = elements[to_start..][0..count];
+            @memmove(dest, source);
+            ctx.runtime.gc.rememberOwnerForBulkWrite(object.gcHeader());
+            return receiver_object_value;
+        }
+    }
     var from = from_start;
     var to = to_start;
     var direction: isize = 1;
@@ -2498,6 +2701,7 @@ pub noinline fn arrayCopyWithinCall(
 
 /// Elements a TypedArray fill writes between interrupt polls.
 const typed_array_fill_slice = 1 << 20;
+const array_fill_slice = 1 << 16;
 
 pub noinline fn arrayFillCall(
     ctx: *core.JSContext,
@@ -2557,9 +2761,12 @@ pub noinline fn arrayFillCall(
         if (final <= @as(usize, @intCast(std.math.maxInt(u32))) + 1) {
             var dense_index = start;
             if (object.canDefineDenseArrayDataPropertiesUnchecked()) {
-                while (dense_index < final) : (dense_index += 1) {
-                    try exception_ops.pollNativeLoop(ctx, global);
-                    try object.defineDenseArrayDataPropertyUnchecked(ctx.runtime, @intCast(dense_index), value);
+                // In slices; each polls as often as its per-index loop would.
+                while (dense_index < final) {
+                    const slice_end = @min(final, dense_index + array_fill_slice);
+                    try exception_ops.pollNativeLoopItems(ctx, global, slice_end - dense_index);
+                    try object.fillDenseArrayRangeUnchecked(ctx.runtime, @intCast(dense_index), @intCast(slice_end), value);
+                    dense_index = slice_end;
                 }
                 return receiver_object_value;
             }
@@ -2765,7 +2972,7 @@ fn fastDenseArrayShift(object: *core.Object) ?core.JSValue {
 
     const first = values[0];
     if (values.len > 1) {
-        std.mem.copyForwards(core.JSValue, values[0 .. values.len - 1], values[1..values.len]);
+        @memmove(values[0 .. values.len - 1], values[1..values.len]);
     }
     values[values.len - 1] = core.JSValue.undefinedValue();
     object.setFastArrayCountAssumeCapacity(@intCast(values.len - 1));
@@ -2818,7 +3025,7 @@ fn fastDenseArrayUnshift(
     // bit move (no dup/free); ownership of each original reference travels with
     // it to its new slot, exactly like fastDenseArrayShift's downward move.
     if (length != 0) {
-        std.mem.copyBackwards(core.JSValue, values[insert_count..new_length], values[0..length]);
+        @memmove(values[insert_count..new_length], values[0..length]);
     }
     // Overwrite the now-stale [0, insert_count) head with fresh duplicates of
     // the arguments. The previous bits there are aliases of values that now
@@ -3018,6 +3225,19 @@ pub noinline fn arrayCopyPresentIndex(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) !void {
+    // A present dense element of an ordinary Array is its own data
+    // property: HasProperty is true and Get returns it, whatever the
+    // receiver or prototype. A fresh dense destination appends it.
+    if (source.isArray() and !source.hasExoticMethods() and source.proxyTarget() == null and from_index <= std.math.maxInt(u32)) {
+        if (source.fastArrayElement(@intCast(from_index))) |item| {
+            if (to_index <= core.atom.max_int_atom and dest.isArray() and !dest.hasExoticMethods()) {
+                if (try dest.appendDenseArrayDefineIndex(ctx.runtime, @intCast(to_index), core.Atom.taggedInt(@intCast(to_index)), item)) return;
+            }
+            const to_key = try propertyAtomFromLengthIndex(ctx.runtime, to_index);
+            defer to_key.deinit(ctx.runtime);
+            return createDataPropertyOrThrow(ctx, output, global, dest, to_key.atom, item, caller_function, caller_frame);
+        }
+    }
     const from_key = try propertyAtomFromLengthIndex(ctx.runtime, from_index);
     defer from_key.deinit(ctx.runtime);
     if (!try hasValueProperty(ctx, output, global, source, from_key.atom, null, null)) {
@@ -3052,6 +3272,7 @@ pub fn arrayRelativeIndexFromNumber(length: usize, n: f64) usize {
 /// ToIntegerOrInfinity (ECMA-262). NaN, +0, and -0 become +0. BigInt throws
 /// TypeError via `error.BigIntToNumber` after one ToPrimitive(number).
 pub fn toIntegerOrInfinity(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !f64 {
+    if (value.as(.int)) |int| return @floatFromInt(int);
     const primitive = try toPrimitiveForNumber(ctx, output, global, value);
     if (primitive.isBigInt()) return error.BigIntToNumber;
     const number_value = try value_ops.toNumberValue(ctx.runtime, primitive);
@@ -3113,6 +3334,9 @@ pub noinline fn arraySpeciesCreate(
 // realm's Array.prototype so callers can build that array.
 pub fn arrayHasDefaultSpecies(rt: *core.JSRuntime, global: *core.Object, original: *core.Object) !?*core.Object {
     if (!original.isArray() or original.proxyTarget() != null) return null;
+    // Shape-slot answer for the common materialized case; descriptors only
+    // when a slot is still a lazy builtin (or anything else is undecided).
+    if (defaultSpeciesFromSlots(rt, global, original)) |answer| return answer;
     if (try original.getOwnProperty(rt, core.atom.ids.constructor) != null) return null;
 
     const array_proto = arrayPrototypeFromGlobal(rt, global) orelse return null;
@@ -3142,12 +3366,40 @@ pub fn arrayHasDefaultSpecies(rt: *core.JSRuntime, global: *core.Object, origina
     return array_proto;
 }
 
+/// `arrayHasDefaultSpecies` read straight off the shape slots: the outer
+/// null means undecided (a lazily installed `constructor` / `@@species` slot,
+/// or a layout this probe does not model), and the caller runs the
+/// descriptor path, which also materializes the lazy slot.
+fn defaultSpeciesFromSlots(rt: *core.JSRuntime, global: *core.Object, original: *core.Object) ??*core.Object {
+    if (original.shape_ref.prop_count != 0 and original.findOwnPropertySlotTrusted(core.atom.ids.constructor) != null) return @as(?*core.Object, null);
+    const array_proto = arrayPrototypeFromGlobal(rt, global) orelse return null;
+    if (original.getPrototype() != array_proto) return @as(?*core.Object, null);
+    // `constructor` as the prototype holds it: this realm's %Array% is
+    // recognized by its brand and realm, not by reading the global binding
+    // named `Array` (which a program may rebind without changing what
+    // ArraySpeciesCreate does). Anything else is the general path's.
+    const ctor_slot = array_proto.findOwnPropertySlotTrusted(core.atom.ids.constructor) orelse return null;
+    if (ctor_slot.flags.deleted or ctor_slot.flags.kind != .data) return null;
+    const array_ctor = objectFromValue(ctor_slot.entry.slot.data) orelse return @as(?*core.Object, null);
+    if (array_ctor.nativeConstructorKind() != .array or object_ops.objectRealmGlobal(array_ctor) != global) return null;
+    const species_atom = comptime core.atom.predefinedId("Symbol.species", .symbol).?;
+    const species_slot = array_ctor.findOwnPropertySlotTrusted(species_atom) orelse return null;
+    if (species_slot.flags.deleted or species_slot.flags.kind != .accessor) return null;
+    const accessor = species_slot.entry.slot.accessor;
+    if (!accessor.setterIsUndefined()) return @as(?*core.Object, null);
+    const getter = accessor.getter orelse return @as(?*core.Object, null);
+    if (getter.arrayBuiltinMarker() != .species_getter) return @as(?*core.Object, null);
+    return array_proto;
+}
+
 pub fn defaultArraySpeciesCreate(rt: *core.JSRuntime, global: *core.Object, original: *core.Object, length: usize) !?core.JSValue {
     const array_proto = (try arrayHasDefaultSpecies(rt, global, original)) orelse return null;
 
     if (length > core.array.max_array_length) return error.InvalidArrayLength;
 
-    const out = try core.Object.createArray(rt, array_proto);
+    // A result of known short length (`map` over a short array) holds its
+    // elements in its own cell.
+    const out = try core.Object.createArrayForElements(rt, array_proto, length);
     out.setArrayLength(@intCast(length));
     return out.value();
 }
@@ -3201,9 +3453,106 @@ pub noinline fn arrayFromCall(
     const iterator_method = try getIteratorMethod(ctx, output, global, source);
     if (!iterator_method.is(.undefined_value) and !iterator_method.is(.null_value)) {
         if (!isCallableValue(iterator_method)) return try exception_ops.throwTypeErrorMessage(ctx, global, "not a function");
+        if (map_fn == null) {
+            if (try arrayFromPristineArrayCopy(ctx, global, constructor_value, source, iterator_method)) |copy| return copy;
+            if (try arrayFromPristineTypedArrayCopy(ctx, global, constructor_value, source, iterator_method)) |copy| return copy;
+        }
         return try arrayFromIterable(ctx, output, global, constructor_value, source, iterator_method, map_fn, this_arg, caller_function, caller_frame);
     }
     return try arrayFromArrayLike(ctx, output, global, constructor_value, source, map_fn, this_arg, caller_function, caller_frame);
+}
+
+/// `Array.from(array)` on this realm's %Array% with no mapper, over a fast
+/// Array without holes iterated by the intrinsic values iterator: every
+/// step of the iteration and of CreateDataPropertyOrThrow on the fresh
+/// Array is unobservable, so the result is a dense copy (the `slice`
+/// bulk-copy shape). Null, with nothing done, otherwise.
+fn arrayFromPristineArrayCopy(
+    ctx: *core.JSContext,
+    global: *core.Object,
+    constructor_value: core.JSValue,
+    source: core.JSValue,
+    iterator_method: core.JSValue,
+) !?core.JSValue {
+    const constructor = objectFromValue(constructor_value) orelse return null;
+    // %Array% itself (not whatever `globalThis.Array` now names), of this realm.
+    if (constructor.nativeConstructorKind() != .array) return null;
+    if (object_ops.objectRealmGlobal(constructor) != global) return null;
+    const values_function = objectFromValue(iterator_method) orelse return null;
+    if (!isArrayStaticRecord(values_function, @intFromEnum(method_ids.array.PrototypeMethod.values))) return null;
+    if (object_ops.objectRealmGlobal(values_function) != global) return null;
+    const array = objectFromValue(source) orelse return null;
+    if (!array.isArray() or array.hasExoticMethods() or !array.flags.fast_array) return null;
+    const count = array.arrayElements().len;
+    if (count != array.arrayLength()) return null;
+    if (!iterator_ops.arrayIteratorNextPristine(ctx)) return null;
+    const array_proto = arrayPrototypeFromGlobal(ctx.runtime, global) orelse return null;
+    const out = try core.Object.createArray(ctx.runtime, array_proto);
+    var out_value = out.value();
+    var source_value = source;
+    var root_frame = core.runtime.rootValues(.{ &out_value, &source_value });
+    root_frame.activate(ctx.runtime);
+    defer root_frame.deactivate(ctx.runtime);
+    if (count > 0) {
+        const elements = try core.Object.createArrayStorageSlice(ctx.runtime, count);
+        // Re-read the source after the allocation, which may collect.
+        const src = objectFromValue(source_value).?.arrayElements()[0..count];
+        @memcpy(elements, src);
+        const fresh = objectFromValue(out_value).?;
+        fresh.adoptDenseArrayElementsAssumingEmpty(ctx.runtime, elements);
+        fresh.flags.may_have_indexed_properties = true;
+    }
+    return out_value;
+}
+
+/// `Array.from(ta)` on this realm's %Array% for a typed array iterated by
+/// the intrinsic %TypedArray%.prototype.values with a pristine
+/// %ArrayIteratorPrototype%.next and no mapper: the iteration runs no code
+/// and yields elements 0..length-1, so the result is those elements read
+/// in one pass. A detached or out-of-bounds view keeps the protocol (its
+/// first `next` throws). BigInt kinds keep it too: reading them allocates,
+/// which must not happen while the new storage is being filled; reading a
+/// Number kind produces immediate values only.
+fn arrayFromPristineTypedArrayCopy(
+    ctx: *core.JSContext,
+    global: *core.Object,
+    constructor_value: core.JSValue,
+    source: core.JSValue,
+    iterator_method: core.JSValue,
+) !?core.JSValue {
+    const constructor = objectFromValue(constructor_value) orelse return null;
+    if (constructor.nativeConstructorKind() != .array) return null;
+    if (object_ops.objectRealmGlobal(constructor) != global) return null;
+    const values_function = objectFromValue(iterator_method) orelse return null;
+    if (!isArrayStaticRecord(values_function, @intFromEnum(TypedArrayMethod.values))) return null;
+    if (object_ops.objectRealmGlobal(values_function) != global) return null;
+    const view = objectFromValue(source) orelse return null;
+    const payload = view.typedArrayPayloadFast() orelse return null;
+    if (payload.kind == .bigint64 or payload.kind == .biguint64) return null;
+    if (try core.typed_array.typedArrayDetached(view)) return null;
+    if (try core.typed_array.typedArrayOutOfBounds(view)) return null;
+    if (!iterator_ops.arrayIteratorNextPristine(ctx)) return null;
+    const count: usize = try core.typed_array.typedArrayLength(ctx.runtime, view);
+    const array_proto = arrayPrototypeFromGlobal(ctx.runtime, global) orelse return null;
+    const out = try core.Object.createArray(ctx.runtime, array_proto);
+    var out_value = out.value();
+    var source_value = source;
+    var root_frame = core.runtime.rootValues(.{ &out_value, &source_value });
+    root_frame.activate(ctx.runtime);
+    defer root_frame.deactivate(ctx.runtime);
+    if (count > 0) {
+        const elements = try core.Object.createArrayStorageSlice(ctx.runtime, count);
+        // Re-read the view after the allocation, which may collect; nothing
+        // below allocates or runs code.
+        const live_view = objectFromValue(source_value).?;
+        for (elements, 0..) |*slot, index| {
+            slot.* = try core.typed_array.typedArrayGetIndex(ctx.runtime, live_view, @intCast(index));
+        }
+        const fresh = objectFromValue(out_value).?;
+        fresh.adoptDenseArrayElementsAssumingEmpty(ctx.runtime, elements);
+        fresh.flags.may_have_indexed_properties = true;
+    }
+    return out_value;
 }
 
 /// `Array.from` steps 7-15 over an array-like `source`. Outlined like
@@ -3236,20 +3585,30 @@ noinline fn arrayFromArrayLike(
         break :blk out.value();
     };
     const out = objectFromValue(out_value) orelse return error.NotAnObject;
-    var mapper_call: ?CallSite = if (map_fn) |mapper|
-        CallSite.initInternal(ctx, output, global, this_arg, mapper, caller_function, caller_frame)
+    var mapper_storage: CallSite = undefined;
+    const mapper_call: ?*CallSite = if (map_fn) |mapper|
+        CallSite.startInternalAt(&mapper_storage, ctx, output, global, this_arg, mapper, caller_function, caller_frame)
     else
         null;
-    if (mapper_call) |*site| site.activateRoots();
-    defer if (mapper_call) |*site| site.deinit();
+    defer if (mapper_call) |site| site.deinit();
 
     for (0..length) |index| {
         try exception_ops.pollNativeLoop(ctx, global);
         const key = try propertyAtomFromLengthIndex(ctx.runtime, index);
         defer key.deinit(ctx.runtime);
-        var item = try getValueProperty(ctx, output, global, source, key.atom, caller_function, caller_frame);
-        if (mapper_call) |*call_site| {
+        // `{length: n}` and friends: re-asked every step, since the mapper
+        // may have given the source or a prototype an index.
+        const absent = if (objectFromValue(source)) |source_object| source_object.plainChainLacksIndexedProperties() else false;
+        var item = if (absent) core.JSValue.undefinedValue() else try getValueProperty(ctx, output, global, source, key.atom, caller_function, caller_frame);
+        if (mapper_call) |call_site| {
             item = try call_site.call2(item, core.JSValue.number(@floatFromInt(index)));
+        }
+        // CreateDataPropertyOrThrow at the dense end of an Array is the append.
+        if (index <= core.atom.max_int_atom) {
+            var item_roots = core.runtime.rootValues(.{&item});
+            item_roots.activate(ctx.runtime);
+            defer item_roots.deactivate(ctx.runtime);
+            if (try out.appendDenseArrayDefineIndex(ctx.runtime, @intCast(index), key.atom, item)) continue;
         }
         try createDataPropertyOrThrow(ctx, output, global, out, key.atom, item, caller_function, caller_frame);
     }
@@ -3804,7 +4163,7 @@ pub noinline fn typedArrayFromStaticCall(
     const iterator_method = try getIteratorMethod(ctx, output, global, source);
     if (!iterator_method.is(.undefined_value) and !iterator_method.is(.null_value)) {
         if (!isCallableValue(iterator_method)) return error.NotAFunction;
-        const iterator = try callValueOrBytecodeRoot(ctx, output, global, source, iterator_method, &.{}, caller_function, caller_frame);
+        const iterator = try iterator_ops.callIteratorMethod(ctx, output, global, source, iterator_method, caller_function, caller_frame);
         return try typedArrayFromIteratorValue(ctx, output, global, constructor_value, iterator, map_fn, this_arg, caller_function, caller_frame);
     }
 
@@ -3860,18 +4219,18 @@ pub noinline fn typedArrayFromArrayLikeSource(
 
     const out_value = try typedArrayCreateWithLength(ctx, output, global, constructor_value, length, caller_function, caller_frame);
     const out = objectFromValue(out_value) orelse return error.NotAnObject;
-    var mapper_call: ?CallSite = if (map_fn) |mapper|
-        CallSite.initInternal(ctx, output, global, this_arg, mapper, caller_function, caller_frame)
+    var mapper_storage: CallSite = undefined;
+    const mapper_call: ?*CallSite = if (map_fn) |mapper|
+        CallSite.startInternalAt(&mapper_storage, ctx, output, global, this_arg, mapper, caller_function, caller_frame)
     else
         null;
-    if (mapper_call) |*site| site.activateRoots();
-    defer if (mapper_call) |*site| site.deinit();
+    defer if (mapper_call) |site| site.deinit();
 
     for (0..length) |index| {
         const key = try propertyAtomFromLengthIndex(ctx.runtime, index);
         defer key.deinit(ctx.runtime);
         var item = try getValueProperty(ctx, output, global, source, key.atom, caller_function, caller_frame);
-        if (mapper_call) |*call_site| item = try call_site.call2(item, lengthIndexValue(index));
+        if (mapper_call) |call_site| item = try call_site.call2(item, lengthIndexValue(index));
         try typedArraySetElementValue(ctx, output, global, out, index, item);
     }
     return out_value;
@@ -3880,6 +4239,37 @@ pub noinline fn typedArrayFromArrayLikeSource(
 /// Array.from steps 5.a-e: construct the result, then open the iterator
 /// (GetIteratorFromMethod). Failures inside IteratorStepValue propagate as is;
 /// mapping and element-definition failures close the iterator first.
+/// Size a fresh result Array once for a built-in Array / Map / Set iterator
+/// (its remaining count bounds the appends; a shorter run just leaves spare
+/// capacity). Capacity is not observable.
+noinline fn arrayFromReserveForIterator(rt: *core.JSRuntime, result: core.JSValue, iterator: core.JSValue) !void {
+    const out = objectFromValue(result) orelse return;
+    if (!out.isArray() or out.arrayLength() != 0) return;
+    const it = objectFromValue(iterator) orelse return;
+    switch (it.class_id) {
+        core.class.ids.map_iterator, core.class.ids.set_iterator, core.class.ids.array_iterator => {},
+        else => return,
+    }
+    const target = objectFromValue(it.iteratorTargetSlot().* orelse return) orelse return;
+    const remaining: usize = switch (it.class_id) {
+        core.class.ids.map_iterator, core.class.ids.set_iterator => if (target.class_id == core.class.ids.map or target.class_id == core.class.ids.set) target.collectionActiveCount() else return,
+        core.class.ids.array_iterator => if (target.isArray()) @as(usize, @intCast(target.arrayLength())) -| it.iteratorIndexSlot().* else return,
+        else => return,
+    };
+    // Exact for these sources: no mapper runs (the caller reserves only
+    // without one) and a pristine Map/Set/Array iterator step runs no code,
+    // so the result reaches this length. The old 64K cap sent a 100K-entry
+    // Set through one storage regrowth per doubling.
+    if (remaining < 2 or remaining > 1 << 24) return;
+    try out.reserveDenseArrayElements(rt, @intCast(remaining));
+}
+
+noinline fn arrayFromPristineStep(ctx: *core.JSContext, global: *core.Object, iterator: core.JSValue, next_method: core.JSValue) !?iterator_ops.IteratorStep {
+    const it = objectFromValue(iterator) orelse return null;
+    try exception_ops.pollNativeLoop(ctx, global);
+    return iterator_ops.nativeForOfStepNoAlloc(ctx, it, next_method);
+}
+
 noinline fn arrayFromIterable(
     ctx: *core.JSContext,
     output: ?*std.Io.Writer,
@@ -3904,41 +4294,88 @@ noinline fn arrayFromIterable(
         try constructValueOrBytecode(ctx, output, global, constructor_value, &.{}, caller_function, caller_frame)
     else
         (try core.Object.createArray(ctx.runtime, arrayPrototypeFromGlobal(ctx.runtime, global))).value();
-    const out = objectFromValue(values[0]) orelse return error.TypeError;
-    const iterator = try callValueOrBytecodeRoot(ctx, output, global, values[4], values[3], &.{}, caller_function, caller_frame);
+    _ = objectFromValue(values[0]) orelse return error.TypeError;
+    const iterator = try iterator_ops.callIteratorMethod(ctx, output, global, values[4], values[3], caller_function, caller_frame);
     const record = try iterator_ops.getIteratorDirect(ctx, output, global, iterator, caller_function, caller_frame);
     values[1] = record.iterator;
     values[2] = record.next;
 
-    var mapper_call: ?CallSite = if (map_fn) |mapper|
-        CallSite.initInternal(ctx, output, global, this_arg, mapper, caller_function, caller_frame)
+    var mapper_storage: CallSite = undefined;
+    const mapper_call: ?*CallSite = if (map_fn) |mapper|
+        CallSite.startInternalAt(&mapper_storage, ctx, output, global, this_arg, mapper, caller_function, caller_frame)
     else
         null;
-    if (mapper_call) |*site| site.activateRoots();
-    defer if (mapper_call) |*site| site.deinit();
+    defer if (mapper_call) |site| site.deinit();
 
     var index: usize = 0;
+    if (map_fn == null) drain: {
+        // A pristine Map/Set iterator into a plain result Array: one pass.
+        const next_function = objectFromValue(values[2]) orelse break :drain;
+        if (!iterator_ops.isCollectionIteratorNextFunction(next_function)) break :drain;
+        var drain = [2]core.JSValue{ values[1], values[0] };
+        var drain_slots: []core.JSValue = &drain;
+        const drain_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &drain_slots }};
+        var drain_roots = core.runtime.ValueRootFrame{ .slices = &drain_slices };
+        drain_roots.activate(ctx.runtime);
+        defer drain_roots.deactivate(ctx.runtime);
+        if (try iterator_ops.drainCollectionIteratorInto(ctx, global, &drain, 0)) |count| {
+            try setValuePropertyOrThrow(ctx, output, global, drain[1], core.atom.ids.length, value_ops.numberToValue(@floatFromInt(count)), caller_function, caller_frame);
+            return drain[1];
+        }
+    }
+    if (map_fn == null) try arrayFromReserveForIterator(ctx.runtime, values[0], values[1]);
+    var stepper: iterator_ops.SyncStepper = undefined;
+    stepper.init(ctx, output, global, values[1], values[2]);
+    defer stepper.deinit();
+    // Only the builtin Array / String / Map / Set iterators have a pristine
+    // step; anything else (a generator) would poll and miss on every step.
+    const pristine_capable = if (objectFromValue(values[1])) |it| switch (it.class_id) {
+        core.class.ids.array_iterator, core.class.ids.string_iterator, core.class.ids.map_iterator, core.class.ids.set_iterator => true,
+        else => false,
+    } else false;
     while (true) : (index += 1) {
-        const step = try iterator_ops.iteratorStepValue(ctx, output, global, .{ .iterator = values[1], .next = values[2] });
+        // A pristine Array / Map / Set iterator steps without a result object
+        // or a root frame (the for-of resident arm's step); others call
+        // `next` through one call site.
+        const pristine = if (pristine_capable) try arrayFromPristineStep(ctx, global, values[1], values[2]) else null;
+        const step = pristine orelse try stepper.step();
         if (step.done) break;
         var item = step.value;
-        if (mapper_call) |*call_site| {
+        if (mapper_call) |call_site| {
             item = call_site.call2(item, value_ops.numberToValue(@floatFromInt(index))) catch |err| {
                 try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
                 return err;
             };
+        }
+        // CreateDataPropertyOrThrow(A, k, item) on a dense, extensible array
+        // whose next free index is k is exactly a dense append (what the
+        // define path itself ends in); anything else takes the full define.
+        if (index <= core.atom.max_int_atom) {
+            var rooted_item = item;
+            var item_roots = core.runtime.rootValues(.{&rooted_item});
+            item_roots.activate(ctx.runtime);
+            defer item_roots.deactivate(ctx.runtime);
+            // Re-derive the result from its root: the iterator and mapper
+            // calls above may have moved it.
+            const result_array = objectFromValue(values[0]) orelse return error.TypeError;
+            const appended = result_array.appendDenseArrayDefineIndex(ctx.runtime, @intCast(index), core.Atom.taggedInt(@intCast(index)), rooted_item) catch |err| {
+                try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+                return err;
+            };
+            if (appended) continue;
+            item = rooted_item;
         }
         const key = propertyAtomFromLengthIndex(ctx.runtime, index) catch |err| {
             try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
             return err;
         };
         defer key.deinit(ctx.runtime);
-        createDataPropertyOrThrow(ctx, output, global, out, key.atom, item, caller_function, caller_frame) catch |err| {
+        createDataPropertyOrThrow(ctx, output, global, objectFromValue(values[0]).?, key.atom, item, caller_function, caller_frame) catch |err| {
             try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
             return err;
         };
     }
-    try setValuePropertyOrThrow(ctx, output, global, out.value(), core.atom.ids.length, value_ops.numberToValue(@floatFromInt(index)), caller_function, caller_frame);
+    try setValuePropertyOrThrow(ctx, output, global, values[0], core.atom.ids.length, value_ops.numberToValue(@floatFromInt(index)), caller_function, caller_frame);
     return values[0];
 }
 
@@ -3957,6 +4394,12 @@ pub noinline fn arrayOfCall(
     if (args.len > @as(usize, @intCast(std.math.maxInt(i32)))) return error.RangeError;
 
     const length_value = core.JSValue.int32(@intCast(args.len));
+    // `this` is this realm's %Array%: `new Array(len)`, the CreateDataProperty
+    // of each argument and the final `length` write are a dense array of the
+    // arguments in order, with nothing observable in between.
+    if (arraySpeciesConstructorIsRealmIntrinsicArray(ctx, constructor_value) and args.len <= core.atom.max_int_atom) {
+        return try createArrayFromArgs(ctx.runtime, global, args);
+    }
     const out_value = if (call_runtime.isConstructorLike(constructor_value))
         try constructValueOrBytecode(ctx, output, global, constructor_value, &.{length_value}, caller_function, caller_frame)
     else blk: {
@@ -4160,6 +4603,9 @@ const SortGatherRoots = struct {
     }
 };
 
+/// Elements a comparator-less typed array sort handles without polling.
+const typed_array_direct_sort_max = 1 << 16;
+
 pub noinline fn arraySortCall(
     ctx: *core.JSContext,
     output: ?*std.Io.Writer,
@@ -4185,6 +4631,14 @@ pub noinline fn arraySortCall(
     const length = try arrayMethodLength(ctx, output, global, receiver_object_value, object, is_typed_method, caller_function, caller_frame);
 
     const rt = ctx.runtime;
+    // No comparator on a typed array: nothing observable happens between
+    // reading and writing the elements, so sort the storage itself instead
+    // of boxing every element through [[Get]] and [[Set]]. Longer arrays
+    // keep the gathered sort, whose loops poll for interrupts.
+    if (is_typed_method and comparator.is(.undefined_value) and length <= typed_array_direct_sort_max) {
+        try rt.interrupt.pollNativeItems(length);
+        if (core.typed_array.typedArraySortDefault(object, length)) return receiver_object_value;
+    }
     const scratch_mark = rt.vm_stack.mark();
     defer rt.vm_stack.restore(scratch_mark);
 
@@ -4360,6 +4814,33 @@ pub fn arraySortCompare(
     return stableSortTieBreak(lhs, rhs);
 }
 
+/// Sort `entries` when they are one run: already ascending, or strictly
+/// descending (then reversed, which is stable because no two neighbours of
+/// such a run compare equal). The first pair picks the direction and the
+/// scan stops at the first pair that disagrees, so unordered input costs a
+/// few calls. False with nothing moved otherwise -- a comparator exception
+/// included, since the reversal is the last step.
+noinline fn sortEntriesSingleRun(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    typed_numeric_default: bool,
+    comparator: core.JSValue,
+    comparator_call: ?*CallSite,
+    entries: []ArraySortEntry,
+    caller_function: ?*const bytecode.FunctionBytecode,
+    caller_frame: ?*frame_mod.Frame,
+) !bool {
+    var descending = false;
+    for (entries[0 .. entries.len - 1], entries[1..], 0..) |*earlier, *later, pair| {
+        try exception_ops.pollNativeLoop(ctx, global);
+        const descends = try @call(.always_inline, arrayByCopySortCompare, .{ ctx, output, global, typed_numeric_default, comparator, comparator_call, earlier, later, caller_function, caller_frame }) > 0;
+        if (pair == 0) descending = descends else if (descends != descending) return false;
+    }
+    if (descending) std.mem.reverse(ArraySortEntry, entries);
+    return true;
+}
+
 pub fn stableArraySortEntries(
     ctx: *core.JSContext,
     output: ?*std.Io.Writer,
@@ -4378,8 +4859,10 @@ pub fn stableArraySortEntries(
     const temp_scratch = try SortScratch(ArraySortEntry).acquire(ctx.runtime, entries.len);
     defer temp_scratch.release(ctx.runtime);
     const temp = temp_scratch.items;
-    var comparator_call: ?CallSite = if (!comparator.is(.undefined_value))
-        CallSite.initInternal(
+    var comparator_storage: CallSite = undefined;
+    const comparator_call: ?*CallSite = if (!comparator.is(.undefined_value))
+        CallSite.startInternalAt(
+            &comparator_storage,
             ctx,
             output,
             global,
@@ -4390,14 +4873,24 @@ pub fn stableArraySortEntries(
         )
     else
         null;
-    if (comparator_call) |*site| site.activateRoots();
-    defer if (comparator_call) |*site| site.deinit();
+    defer if (comparator_call) |site| site.deinit();
 
     // Bottom-up merge, ping-ponging between the two buffers: each pass reads
     // `src` and writes `dst` whole, then the roles swap, so a run is copied
     // once per pass instead of once into `temp` and once back. The sequence of
     // comparator calls is exactly the copy-back form's (it depends only on the
     // run structure), so nothing observable changes.
+    // Already ascending or exactly reversed (the comparator's call count is
+    // implementation-defined): one scan that stops at the first pair out of
+    // line costs a few calls on unordered input and finishes a sorted or
+    // reversed one in n - 1, where the merge passes below would make about
+    // n log n / 2. Nothing moves before the scan completes, so a comparator
+    // exception here leaves `entries` as it was.
+    // Out of line so the merge loop's code is unchanged. Short arrays skip it:
+    // their merge is a handful of calls, and the scan's wasted calls on an
+    // unordered hand (ARES-6 UniPoker sorts 5-7 cards) cost ~3%.
+    if (entries.len >= 16 and try sortEntriesSingleRun(ctx, output, global, typed_numeric_default, comparator, comparator_call, entries, caller_function, caller_frame)) return;
+
     var src: []ArraySortEntry = entries;
     var dst: []ArraySortEntry = temp;
     // A comparator (or default ToString) exception leaves a pass half written
@@ -4421,7 +4914,10 @@ pub fn stableArraySortEntries(
                 // lower original run. Take the right run only on a strictly
                 // positive result so equal elements keep the left-first
                 // (stable) order, matching qjs's a_idx<b_idx tie-break.
-                if (try arrayByCopySortCompare(ctx, output, global, typed_numeric_default, comparator, if (comparator_call) |*call_site| call_site else null, &src[left], &src[right], caller_function, caller_frame) > 0) {
+                // Inlined as when this was its only caller: the ascending
+                // pre-scan is a second call site, and an outlined compare here
+                // cost ~7% on unordered sorts.
+                if (try @call(.always_inline, arrayByCopySortCompare, .{ ctx, output, global, typed_numeric_default, comparator, comparator_call, &src[left], &src[right], caller_function, caller_frame }) > 0) {
                     dst[out_index] = src[right];
                     right += 1;
                 } else {
@@ -4477,6 +4973,12 @@ pub noinline fn arrayByCopyCall(
     if (mode != .to_spliced and mode != .with_ and length > core.array.max_array_length) return error.InvalidArrayLength;
 
     if (mode == .to_reversed) {
+        if (byCopyDenseSource(object, length)) |_| {
+            const copy = try ByCopyDenseOutput.create(ctx.runtime, global, length);
+            const src = object.arrayElements();
+            for (copy.elements, 0..) |*slot, index| slot.* = src[length - index - 1];
+            return copy.finish(ctx.runtime);
+        }
         const out = try createArrayByCopyOutput(ctx.runtime, global, length);
         for (0..length) |index| {
             try exception_ops.pollNativeLoop(ctx, global);
@@ -4506,10 +5008,14 @@ pub noinline fn arrayByCopyCall(
         var undefined_count: usize = 0;
         for (0..length) |index| {
             try exception_ops.pollNativeLoop(ctx, global);
-            const key = try propertyAtomFromLengthIndex(ctx.runtime, index);
-            defer key.deinit(ctx.runtime);
             try gather.reserve(ctx.runtime);
-            const item = try getValueProperty(ctx, output, global, receiver_object_value, key.atom, caller_function, caller_frame);
+            // Re-proved per element (the reservations allocate): a dense
+            // source element is a slot read, not a keyed Get.
+            const item = if (byCopyDenseSource(object, length)) |elements| elements[index] else keyed: {
+                const key = try propertyAtomFromLengthIndex(ctx.runtime, index);
+                defer key.deinit(ctx.runtime);
+                break :keyed try getValueProperty(ctx, output, global, receiver_object_value, key.atom, caller_function, caller_frame);
+            };
             if (item.is(.undefined_value)) {
                 undefined_count += 1;
             } else {
@@ -4523,11 +5029,17 @@ pub noinline fn arrayByCopyCall(
         try stableArraySortEntries(ctx, output, global, false, comparator, entries.items, caller_function, caller_frame);
         // Re-read the output from its root at every step: the comparator and
         // element definition can collect.
-        for (entries.items, 0..) |entry, sorted_index| {
-            try defineArrayByCopyElement(ctx.runtime, objectFromValue(gather.values.items[0]).?, sorted_index, entry.value);
-        }
-        for (entries.items.len..entries.items.len + undefined_count) |index| {
-            try defineArrayByCopyElement(ctx.runtime, objectFromValue(gather.values.items[0]).?, index, core.JSValue.undefinedValue());
+        //
+        // The result is a fresh array nothing else has seen: its elements go
+        // in as one dense buffer (sorted values, then the undefineds), minted
+        // while the entries are still rooted by the window above.
+        if (length != 0) {
+            const elements = try core.Object.createArrayStorageSlice(ctx.runtime, length);
+            for (entries.items, 0..) |entry, sorted_index| elements[sorted_index] = entry.value;
+            @memset(elements[entries.items.len..], core.JSValue.undefinedValue());
+            const out = objectFromValue(gather.values.items[0]).?;
+            out.adoptDenseArrayElementsAssumingEmpty(ctx.runtime, elements);
+            out.flags.may_have_indexed_properties = true;
         }
         return gather.values.items[0];
     }
@@ -4536,6 +5048,12 @@ pub noinline fn arrayByCopyCall(
         const relative_index = try toIntegerOrInfinity(ctx, output, global, if (args.len >= 1) args[0] else core.JSValue.undefinedValue());
         const replace_index = relativeIndexInBounds(length, length, relative_index) orelse return error.InvalidArrayIndex;
         const replacement = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
+        if (byCopyDenseSource(object, length)) |_| {
+            const copy = try ByCopyDenseOutput.create(ctx.runtime, global, length);
+            @memcpy(copy.elements, object.arrayElements());
+            copy.elements[replace_index] = replacement;
+            return copy.finish(ctx.runtime);
+        }
         const out = try createArrayByCopyOutput(ctx.runtime, global, length);
         for (0..length) |index| {
             try exception_ops.pollNativeLoop(ctx, global);
@@ -4565,6 +5083,16 @@ pub noinline fn arrayByCopyCall(
     if (insert_count > core.array.max_safe_length - kept_length) return error.ArrayTooLong;
     const new_length = kept_length + insert_count;
     if (new_length > core.array.max_array_length) return error.InvalidArrayLength;
+    if (new_length != 0) {
+        if (byCopyDenseSource(object, length)) |_| {
+            const copy = try ByCopyDenseOutput.create(ctx.runtime, global, new_length);
+            const src = object.arrayElements();
+            @memcpy(copy.elements[0..actual_start], src[0..actual_start]);
+            if (args.len > 2) @memcpy(copy.elements[actual_start..][0..insert_count], args[2..]);
+            @memcpy(copy.elements[actual_start + insert_count ..], src[actual_start + actual_delete_count ..]);
+            return copy.finish(ctx.runtime);
+        }
+    }
     const out = try createArrayByCopyOutput(ctx.runtime, global, new_length);
     var write_index: usize = 0;
     while (write_index < actual_start) : (write_index += 1) {
@@ -4631,7 +5159,7 @@ pub fn typedArrayByCopyCall(
         for (0..length) |index| {
             try exception_ops.pollNativeLoop(ctx, global);
             try gather.reserve(ctx.runtime);
-            const item = try core.typed_array.typedArrayGetIndex(ctx.runtime, object, @intCast(index));
+            const item = try core.typed_array.typedArrayGetIndexInLoop(ctx.runtime, object, @intCast(index));
             gather.keep(item);
             try array_list_erased.append(&entries, ctx.runtime.nativeAllocator(), .{ .value = item, .order = @intCast(index) });
         }
@@ -4660,7 +5188,7 @@ pub fn typedArrayByCopyCall(
             const item = if (index == replace_index)
                 replacement
             else
-                try core.typed_array.typedArrayGetIndex(ctx.runtime, object, @intCast(index));
+                try core.typed_array.typedArrayGetIndexInLoop(ctx.runtime, object, @intCast(index));
             _ = try core.typed_array.typedArraySetIndex(ctx.runtime, out, @intCast(index), item);
         }
         return out_value;
@@ -4701,15 +5229,15 @@ pub noinline fn arrayFlatCall(
 
     const out_value = try arraySpeciesCreate(ctx, output, global, receiver_object_value, 0, caller_function, caller_frame);
     const out = objectFromValue(out_value) orelse return error.TypeError;
-    var mapper_call: ?CallSite = if (is_flat_map)
-        CallSite.initInternal(ctx, output, global, this_arg, mapper, caller_function, caller_frame)
+    var mapper_storage: CallSite = undefined;
+    const mapper_call: ?*CallSite = if (is_flat_map)
+        CallSite.startInternalAt(&mapper_storage, ctx, output, global, this_arg, mapper, caller_function, caller_frame)
     else
         null;
-    if (mapper_call) |*site| site.activateRoots();
-    defer if (mapper_call) |*site| site.deinit();
+    defer if (mapper_call) |site| site.deinit();
     // The spec never Sets `length`: CreateDataPropertyOrThrow grows an
     // array result, and a species result keeps whatever length it has.
-    _ = try flattenIntoArray(ctx, output, global, out_value, out, receiver_object_value, source, source_length, 0, depth, if (mapper_call) |*call_site| call_site else null, caller_function, caller_frame);
+    _ = try flattenIntoArray(ctx, output, global, out_value, out, receiver_object_value, source, source_length, 0, depth, mapper_call, caller_function, caller_frame);
     return out_value;
 }
 
@@ -4733,11 +5261,20 @@ pub fn flattenIntoArray(
     var source_index: usize = 0;
     while (source_index < source_length) : (source_index += 1) {
         try exception_ops.pollNativeLoop(ctx, global);
-        const source_key = try propertyAtomFromLengthIndex(ctx.runtime, source_index);
-        defer source_key.deinit(ctx.runtime);
-        if (!try hasValueProperty(ctx, output, global, source, source_key.atom, null, null)) continue;
-
-        var element = try getValueProperty(ctx, output, global, source_value, source_key.atom, caller_function, caller_frame);
+        // A present element of a fast array: HasProperty is true and Get is
+        // that slot (no getter, hole or prototype step). Re-checked per index
+        // because a mapper may have reshaped the source.
+        const dense_element: ?core.JSValue = if (source.class_id == core.class.ids.array and source_index <= core.atom.max_int_atom and
+            (source.shape_ref.prop_count == 0 or source.findProperty(core.Atom.taggedInt(@intCast(source_index))) == null))
+            source.fastArrayElement(@intCast(source_index))
+        else
+            null;
+        var element = dense_element orelse blk: {
+            const source_key = try propertyAtomFromLengthIndex(ctx.runtime, source_index);
+            defer source_key.deinit(ctx.runtime);
+            if (!try hasValueProperty(ctx, output, global, source, source_key.atom, null, null)) continue;
+            break :blk try getValueProperty(ctx, output, global, source_value, source_key.atom, caller_function, caller_frame);
+        };
         if (mapper_call) |call_site| {
             const index_value = lengthIndexValue(source_index);
             const mapped = try call_site.call3(element, index_value, source_value);
@@ -4758,6 +5295,20 @@ pub fn flattenIntoArray(
             _ = try throwTypeErrorMessage(ctx, global, "flattened array exceeds the maximum length");
             unreachable;
         }
+        // CreateDataPropertyOrThrow at the next free index of a dense,
+        // extensible array is a dense append (see arrayFromIterable).
+        if (target_index <= core.atom.max_int_atom) {
+            var rooted_element = element;
+            var element_roots = core.runtime.rootValues(.{&rooted_element});
+            element_roots.activate(ctx.runtime);
+            defer element_roots.deactivate(ctx.runtime);
+            const live_target = objectFromValue(target_value) orelse target;
+            if (try live_target.appendDenseArrayDefineIndex(ctx.runtime, @intCast(target_index), core.Atom.taggedInt(@intCast(target_index)), rooted_element)) {
+                target_index += 1;
+                continue;
+            }
+            element = rooted_element;
+        }
         const target_key = try propertyAtomFromLengthIndex(ctx.runtime, target_index);
         defer target_key.deinit(ctx.runtime);
         try createDataPropertyOrThrow(ctx, output, global, target, target_key.atom, element, caller_function, caller_frame);
@@ -4765,6 +5316,49 @@ pub fn flattenIntoArray(
     }
     return target_index;
 }
+
+/// The element buffer of a fully dense ordinary array of `length` elements,
+/// or null. For such a source a by-copy method's per-index Get is a plain
+/// slot read with no observable step: indices `[0, length)` are all own
+/// elements, so no getter, no hole and no prototype lookup is involved.
+/// The slice is only a witness -- re-read `arrayElements()` after anything
+/// that allocates.
+fn byCopyDenseSource(object: *core.Object, length: usize) ?[]core.JSValue {
+    if (length == 0) return null;
+    if (!object.isArray() or object.isProxy() or object.hasExoticMethods()) return null;
+    if (object.arrayElementStorageMode() != .dense) return null;
+    const elements = object.arrayElements();
+    if (elements.len != length) return null;
+    return elements;
+}
+
+/// A by-copy result built as one dense buffer instead of one property
+/// definition per index: `create` mints the array and an uninitialized
+/// buffer (the only allocations), the caller fills every slot without
+/// allocating, and `finish` installs it.
+const ByCopyDenseOutput = struct {
+    out: *core.Object,
+    elements: []core.JSValue,
+
+    fn create(rt: *core.JSRuntime, global: *core.Object, length: usize) !ByCopyDenseOutput {
+        std.debug.assert(length != 0);
+        if (length > core.array.max_array_length) return error.InvalidArrayLength;
+        try rt.interrupt.pollNativeItems(length);
+        const out = try core.Object.createArray(rt, arrayPrototypeFromGlobal(rt, global));
+        var out_value = out.value();
+        var root_frame = core.runtime.rootValues(.{&out_value});
+        root_frame.activate(rt);
+        defer root_frame.deactivate(rt);
+        const elements = try core.Object.createArrayStorageSlice(rt, length);
+        return .{ .out = objectFromValue(out_value).?, .elements = elements };
+    }
+
+    fn finish(self: ByCopyDenseOutput, rt: *core.JSRuntime) core.JSValue {
+        self.out.adoptDenseArrayElementsAssumingEmpty(rt, self.elements);
+        self.out.flags.may_have_indexed_properties = true;
+        return self.out.value();
+    }
+};
 
 pub fn createArrayByCopyOutput(rt: *core.JSRuntime, global: *core.Object, length: usize) !*core.Object {
     if (length > core.array.max_array_length) return error.InvalidArrayLength;
@@ -4848,6 +5442,18 @@ pub fn arrayByCopySortCompare(
         return arraySortCompare(ctx, output, global, typed_numeric_default, comparator_call.?, lhs.*, rhs.*);
     }
     if (typed_numeric_default) return typedArrayDefaultSortCompare(ctx.runtime, lhs.*, rhs.*);
+    // Two string elements need no ToString: compare their code units in
+    // place (the order the cached keys below encode).
+    if (core.string.compareStringValues(lhs.value, rhs.value)) |cmp| {
+        if (cmp != 0) return if (cmp < 0) -1 else 1;
+        return stableSortTieBreak(lhs.*, rhs.*);
+    }
+    // Two int32 elements: their decimal strings order without being made.
+    if (lhs.value.as(.int)) |a| if (rhs.value.as(.int)) |b| {
+        const cmp = compareInt32DecimalStrings(a, b);
+        if (cmp != 0) return cmp;
+        return stableSortTieBreak(lhs.*, rhs.*);
+    };
     // Faithful to quickjs js_array_cmp_generic: convert
     // each operand to its byte key exactly once, caching it on the slot, then
     // compare the cached keys. Zero per-compare heap churn after the first
@@ -4858,6 +5464,55 @@ pub fn arrayByCopySortCompare(
     if (order == .lt) return -1;
     if (order == .gt) return 1;
     return stableSortTieBreak(lhs.*, rhs.*);
+}
+
+/// The order of `String(a)` and `String(b)` by code units. A leading '-'
+/// sorts before every digit; between same-sign values the digit strings
+/// compare as the magnitudes scaled to equal digit counts, a tie meaning one
+/// is a prefix of the other (the shorter first).
+fn compareInt32DecimalStrings(a: i32, b: i32) i32 {
+    if ((a < 0) != (b < 0)) return if (a < 0) -1 else 1;
+    const ma: u64 = @abs(@as(i64, a));
+    const mb: u64 = @abs(@as(i64, b));
+    const da = decimalDigitCount(ma);
+    const db = decimalDigitCount(mb);
+    const sa = ma * pow10_table[@max(da, db) - da];
+    const sb = mb * pow10_table[@max(da, db) - db];
+    if (sa != sb) return if (sa < sb) -1 else 1;
+    if (da == db) return 0;
+    return if (da < db) -1 else 1;
+}
+
+const pow10_table = blk: {
+    var table: [11]u64 = undefined;
+    var value: u64 = 1;
+    for (&table) |*slot| {
+        slot.* = value;
+        value *= 10;
+    }
+    break :blk table;
+};
+
+fn decimalDigitCount(value: u64) usize {
+    var count: usize = 1;
+    while (count < 10 and value >= pow10_table[count]) count += 1;
+    return count;
+}
+
+test "compareInt32DecimalStrings matches string order" {
+    const samples = [_]i32{ 0, 1, 2, 9, 10, 11, 19, 20, 99, 100, 101, 2147483647, -1, -2, -10, -100, -9, -2147483648, 1000000000, 999999999, 5, 50, 500, 55 };
+    for (samples) |a| for (samples) |b| {
+        var ba: [16]u8 = undefined;
+        var bb: [16]u8 = undefined;
+        const sa = std.fmt.bufPrint(&ba, "{d}", .{a}) catch unreachable;
+        const sb = std.fmt.bufPrint(&bb, "{d}", .{b}) catch unreachable;
+        const expected: i32 = switch (std.mem.order(u8, sa, sb)) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
+        };
+        try std.testing.expectEqual(expected, compareInt32DecimalStrings(a, b));
+    };
 }
 
 /// Orders two WTF-8 strings by UTF-16 code units, the order IsLessThan
@@ -5107,6 +5762,12 @@ pub fn argsFromArray(rt: *core.JSRuntime, array_value: core.JSValue) ![]core.JSV
     if (array.arrayLength() == 0) return &.{};
     const args = try rt.nativeAllocator().alloc(core.JSValue, array.arrayLength());
     errdefer rt.nativeAllocator().free(args);
+    // A dense array is its own argument list: nothing below allocates or
+    // runs code, so the elements are copied straight out of the backing.
+    if (array.isFastArray() and array.fastArrayCount() == array.arrayLength()) {
+        @memcpy(args, array.fastArrayValues()[0..args.len]);
+        return args;
+    }
     var rooted_args: []core.JSValue = args[0..0];
     var args_root = ValueSliceRoot{};
     args_root.init(rt, &rooted_args);
@@ -5436,6 +6097,49 @@ pub noinline fn arrayIteratorMethodRecord(ctx: *core.JSContext, global: *core.Ob
     return iterator.value();
 }
 
+/// GetIterator's `Call(method, iterable)` when `iterable` is an Array and
+/// `method` is this realm's own `Array.prototype.values`: that builtin runs no
+/// user code and only allocates the Array Iterator, so for-of, spread and
+/// array destructuring build the iterator here instead of going through the
+/// generic native call. Returns null (nothing done) for every other pairing.
+pub fn builtinArrayValuesIterator(ctx: *core.JSContext, global: *core.Object, iterable: core.JSValue, method: core.JSValue) !?core.JSValue {
+    const object = core.value_semantics.objectFromValue(iterable) orelse return null;
+    const intrinsic = ctx.cached_values[@intFromEnum(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
+    if (method.same(intrinsic)) {
+        // Array.prototype.values is CreateArrayIterator(ToObject(this)): any
+        // object (an Array, an arguments object, an array-like) as is.
+    } else {
+        // %TypedArray%.prototype.values of this realm on a valid view:
+        // ValidateTypedArray passes, then the same Array Iterator.
+        if (!core.object.isTypedArrayObject(object)) return null;
+        const values_function = objectFromValue(method) orelse return null;
+        if (!isArrayStaticRecord(values_function, @intFromEnum(TypedArrayMethod.values))) return null;
+        if (object_ops.objectRealmGlobal(values_function) != global) return null;
+        if (try core.typed_array.typedArrayDetached(object)) return null;
+        if (try core.typed_array.typedArrayOutOfBounds(object)) return null;
+    }
+    return try createArrayValuesIteratorAt(ctx, global, iterable, 0);
+}
+
+/// A `values` Array Iterator over `target` whose next step reads `index`.
+pub fn createArrayValuesIteratorAt(ctx: *core.JSContext, global: *core.Object, target: core.JSValue, index: usize) !core.JSValue {
+    // A real frame, not `rootValues`: the shell allocation may move the
+    // target (nursery) and the stored one must be the moved one.
+    var rooted = [_]core.JSValue{target};
+    const live: []core.JSValue = &rooted;
+    const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
+    var roots = core.runtime.ValueRootFrame{ .slices = &slices };
+    roots.activate(ctx.runtime);
+    defer roots.deactivate(ctx.runtime);
+    const prototype = try arrayIteratorPrototypeFromContext(ctx, global);
+    const iterator = try core.Object.createIteratorShell(ctx.runtime, core.class.ids.array_iterator, prototype);
+    errdefer core.Object.destroyFromHeader(ctx.runtime, iterator.gcHeader());
+    try iterator.setOptionalValueSlot(ctx.runtime, iterator.iteratorTargetSlot(), rooted[0]);
+    iterator.iteratorIndexSlot().* = index;
+    iterator.iteratorKindSlot().* = 2;
+    return iterator.value();
+}
+
 pub fn arrayPrototypeValuesFromGlobal(rt: *core.JSRuntime, global: *core.Object) !?core.JSValue {
     if (global.cachedRealmValue(rt, .array_prototype_values)) |stored| return stored;
     const prototype = arrayPrototypeFromGlobal(rt, global) orelse return null;
@@ -5448,7 +6152,7 @@ pub fn createArrayFromArgs(rt: *core.JSRuntime, global: *core.Object, args: []co
     defer rooted_args_buffer.deinit();
     const rooted_args = rooted_args_buffer.values();
 
-    const array = try core.Object.createArray(rt, arrayPrototypeFromGlobal(rt, global));
+    const array = try core.Object.createArrayForElements(rt, arrayPrototypeFromGlobal(rt, global), rooted_args.len);
     errdefer core.Object.destroyFromHeader(rt, array.gcHeader());
     try array.reserveDenseArrayElements(rt, @intCast(rooted_args.len));
     for (rooted_args, 0..) |arg, index| {
@@ -5657,18 +6361,42 @@ pub noinline fn arrayJoinCall(
         try exception_ops.pollNativeLoop(ctx, global);
         if (index != 0) try bytes.appendSlice(ctx.runtime.nativeAllocator(), separator.items);
         const item = if (is_typed_method)
-            try core.typed_array.typedArrayGetIndex(ctx.runtime, object, @intCast(index))
+            try core.typed_array.typedArrayGetIndexInLoop(ctx.runtime, object, @intCast(index))
         else blk: {
             const key = try propertyAtomFromLengthIndex(ctx.runtime, index);
             defer key.deinit(ctx.runtime);
             break :blk try getValueProperty(ctx, output, global, object_value, key.atom, caller_function, caller_frame);
         };
         if (!item.is(.undefined_value) and !item.is(.null_value)) {
-            const string_item = try toStringForAnnexB(ctx, output, global, item, caller_function, caller_frame);
+            // A nested array whose ToString is the intrinsic toString -> join:
+            // join it directly, without the ToPrimitive and two method calls.
+            const string_item = if (!is_typed_method and arrayToStringIsIntrinsicJoin(ctx.runtime, item))
+                (try arrayJoinCall(ctx, output, global, item, .array, &.{}, caller_function, caller_frame)).?
+            else
+                try toStringForAnnexB(ctx, output, global, item, caller_function, caller_frame);
             try value_ops.appendValueString(ctx.runtime, &bytes, string_item);
         }
     }
     return try value_ops.createStringValue(ctx.runtime, bytes.items);
+}
+
+/// ToString(`value`) of an Array would run only intrinsics: no
+/// @@toPrimitive on its chain, `toString` is %Array.prototype.toString% and
+/// `join` is %Array.prototype.join% (both plain data, no accessor reached),
+/// so it equals `value.join()`. Every lookup here is side-effect free.
+pub fn arrayToStringIsIntrinsicJoin(rt: *core.JSRuntime, value: core.JSValue) bool {
+    const array = objectFromValue(value) orelse return false;
+    if (!array.isArray() or array.proxyTarget() != null or array.hasExoticMethods()) return false;
+    const to_primitive = property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(rt, value, comptime core.atom.predefinedId("Symbol.toPrimitive", .symbol).?) orelse return false;
+    if (!to_primitive.is(.undefined_value)) return false;
+    const Method = method_ids.array.PrototypeMethod;
+    inline for (.{ .{ core.atom.ids.toString, Method.to_string }, .{ comptime core.atom.predefinedId("join", .string).?, Method.join } }) |pair| {
+        const method = property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(rt, value, pair[0]) orelse return false;
+        const method_object = objectFromValue(method) orelse return false;
+        const native_ref = core.function.decodeNativeBuiltinId(method_object.nativeFunctionId()) orelse return false;
+        if (native_ref.domain != .array or native_ref.id != @intFromEnum(pair[1])) return false;
+    }
+    return true;
 }
 
 pub fn fastDensePrimitiveArrayJoin(
@@ -5683,26 +6411,129 @@ pub fn fastDensePrimitiveArrayJoin(
     const elements = object.arrayElements();
     if (length > elements.len) return null;
 
-    var separator = std.ArrayList(u8).empty;
-    defer separator.deinit(rt.nativeAllocator());
-    if (args.len == 0 or args[0].is(.undefined_value)) {
-        try separator.append(rt.nativeAllocator(), ',');
-    } else if (args[0].isString()) {
-        try value_ops.appendRawString(rt, &separator, args[0]);
-    } else {
-        return null;
-    }
+    // The default "," needs no buffer of its own.
+    var separator_owned = std.ArrayList(u8).empty;
+    defer separator_owned.deinit(rt.nativeAllocator());
+    const separator_bytes: []const u8 = if (args.len == 0 or args[0].is(.undefined_value))
+        ","
+    else if (args[0].isString()) blk: {
+        try value_ops.appendRawString(rt, &separator_owned, args[0]);
+        break :blk separator_owned.items;
+    } else return null;
+
+    if (try joinFlatLatin1Strings(rt, object, length, separator_bytes)) |joined| return joined;
 
     var bytes = std.ArrayList(u8).empty;
     defer bytes.deinit(rt.nativeAllocator());
+    // One allocation for the common short-element join.
+    try bytes.ensureTotalCapacity(rt.nativeAllocator(), @min(length *| (separator_bytes.len +| 4), 4096));
     for (0..length) |index| {
         try rt.interrupt.pollNativeWork();
         const item = elements[index];
         if (!canFastJoinPrimitive(item)) return null;
-        if (index != 0) try bytes.appendSlice(rt.nativeAllocator(), separator.items);
+        if (index != 0) try bytes.appendSlice(rt.nativeAllocator(), separator_bytes);
         if (!item.is(.undefined_value) and !item.is(.null_value)) try value_ops.appendValueString(rt, &bytes, item);
     }
     return try value_ops.createStringValue(rt, bytes.items);
+}
+
+/// Every element a flat string and an ASCII separator: size the result in
+/// one pass, allocate it once, and copy the units (a UTF-16 result when any
+/// element is wide). The general join above transcodes each piece to UTF-8
+/// and re-encodes the whole buffer at the end. Null when any element or the
+/// separator is not of that form, or the result would be empty.
+fn joinFlatLatin1Strings(
+    rt: *core.JSRuntime,
+    object: *core.Object,
+    length: usize,
+    separator: []const u8,
+) !?core.JSValue {
+    if (length == 0) return null;
+    for (separator) |byte| if (byte >= 0x80) return null; // the UTF-8 view of a non-ASCII separator is not its Latin-1 bytes
+    var total: usize = separator.len * (length - 1);
+    var wide = false;
+    for (object.arrayElements()[0..length]) |item| {
+        const flat = core.string.asFlat(item) orelse return null;
+        total += flat.len();
+        wide = wide or flat.isWide();
+    }
+    if (total == 0 or total > core.string.max_length) return null;
+    if (wide) return try joinFlatStringsWide(rt, object, length, separator, total);
+    // As often as the per-element loop would have polled.
+    try rt.interrupt.pollNativeItems(length);
+    var array_value = object.value();
+    var roots = core.runtime.rootValues(.{&array_value});
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    const Fill = struct {
+        array_value: *const core.JSValue,
+        length: usize,
+        separator: []const u8,
+        // The allocation can collect and move the array (and its storage);
+        // the element strings' bytes stay put.
+        fn fill(self: @This(), out: []u8) void {
+            const array = core.value_semantics.objectFromValue(self.array_value.*).?;
+            var at: usize = 0;
+            for (array.arrayElements()[0..self.length], 0..) |item, index| {
+                if (index != 0) {
+                    @memcpy(out[at..][0..self.separator.len], self.separator);
+                    at += self.separator.len;
+                }
+                const bytes = core.string.asFlat(item).?.resolveData().latin1;
+                @memcpy(out[at..][0..bytes.len], bytes);
+                at += bytes.len;
+            }
+            std.debug.assert(at == out.len);
+        }
+    };
+    const result = try core.string.String.createFlatLatin1Filled(rt, total, Fill{
+        .array_value = &array_value,
+        .length = length,
+        .separator = separator,
+    }, Fill.fill);
+    return result.value();
+}
+
+/// `joinFlatLatin1Strings` when some element is wide: one UTF-16 result,
+/// Latin-1 pieces (and the ASCII separator) widened unit by unit.
+fn joinFlatStringsWide(rt: *core.JSRuntime, object: *core.Object, length: usize, separator: []const u8, total: usize) !core.JSValue {
+    try rt.interrupt.pollNativeItems(length);
+    var array_value = object.value();
+    var roots = core.runtime.rootValues(.{&array_value});
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    const Fill = struct {
+        array_value: *const core.JSValue,
+        length: usize,
+        separator: []const u8,
+        fn fill(self: @This(), out: []u16) void {
+            const array = core.value_semantics.objectFromValue(self.array_value.*).?;
+            var at: usize = 0;
+            for (array.arrayElements()[0..self.length], 0..) |item, index| {
+                if (index != 0) {
+                    for (self.separator, out[at..][0..self.separator.len]) |byte, *unit| unit.* = byte;
+                    at += self.separator.len;
+                }
+                switch (core.string.asFlat(item).?.resolveData()) {
+                    .latin1 => |bytes| {
+                        for (bytes, out[at..][0..bytes.len]) |byte, *unit| unit.* = byte;
+                        at += bytes.len;
+                    },
+                    .utf16 => |units| {
+                        @memcpy(out[at..][0..units.len], units);
+                        at += units.len;
+                    },
+                }
+            }
+            std.debug.assert(at == out.len);
+        }
+    };
+    const result = try core.string.String.createFlatUtf16Filled(rt, total, Fill{
+        .array_value = &array_value,
+        .length = length,
+        .separator = separator,
+    }, Fill.fill);
+    return result.value();
 }
 
 pub fn canFastJoinPrimitive(value: core.JSValue) bool {
@@ -5740,7 +6571,7 @@ pub fn objectEntryArrayValue(
 
     value = try getValueProperty(ctx, output, global, object_value, key, caller_function, caller_frame);
 
-    const entry = try core.Object.createArray(ctx.runtime, arrayPrototypeFromGlobal(ctx.runtime, global));
+    const entry = try core.Object.createArrayForElements(ctx.runtime, arrayPrototypeFromGlobal(ctx.runtime, global), 2);
     entry_value = entry.value();
 
     key_value = try ctx.runtime.atoms.toStringValue(ctx.runtime, key);
@@ -5748,8 +6579,8 @@ pub fn objectEntryArrayValue(
     // qjs js_create_array: a pre-sized dense fast array, not two
     // per-element createDataPropertyOrThrow (atomFromUInt32 + Descriptor + define).
     // The slice alloc precedes the dups; key_value/value stay rooted via root_frame.
-    // TGC S4-b: `.array_storage` GC cell.
-    const elements = try core.Object.createArrayStorageSlice(ctx.runtime, 2);
+    // The pair's own inline slots (TGC S4-b: an `.array_storage` cell otherwise).
+    const elements = try entry.elementStorageForAdoption(ctx.runtime, 2);
     elements[0] = key_value;
     elements[1] = value;
     entry.adoptDenseArrayElementsAssumingEmpty(ctx.runtime, elements);
@@ -6078,49 +6909,49 @@ pub const internal_entries = arrayEntries: {
         // through `builtin_dispatch.callConstructRecord` with an explicit ref.
         arrayConstructorEntry("Array", 1, @intFromEnum(ConstructorMethod.construct)),
         // Array static methods.
-        arrayEntry("from", 1, @intFromEnum(StaticMethod.from)),
-        arrayEntry("fromAsync", 1, @intFromEnum(StaticMethod.from_async)),
-        arrayEntry("isArray", 1, @intFromEnum(StaticMethod.is_array)),
-        arrayEntry("of", 0, @intFromEnum(StaticMethod.of)),
+        arrayRecordEntry("from", 1, @intFromEnum(StaticMethod.from)),
+        arrayRecordEntry("fromAsync", 1, @intFromEnum(StaticMethod.from_async)),
+        arrayIsArrayEntry(),
+        arrayRecordEntry("of", 0, @intFromEnum(StaticMethod.of)),
         // Array.prototype methods.
-        arrayEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
-        arrayEntry("toLocaleString", 0, @intFromEnum(PrototypeMethod.to_locale_string)),
-        arrayEntry("map", 1, @intFromEnum(PrototypeMethod.map)),
-        arrayEntry("filter", 1, @intFromEnum(PrototypeMethod.filter)),
-        arrayEntry("reduce", 1, @intFromEnum(PrototypeMethod.reduce)),
-        arrayEntry("reduceRight", 1, @intFromEnum(PrototypeMethod.reduce_right)),
-        arrayEntry("forEach", 1, @intFromEnum(PrototypeMethod.for_each)),
+        arrayRecordEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
+        arrayRecordEntry("toLocaleString", 0, @intFromEnum(PrototypeMethod.to_locale_string)),
+        arrayRecordEntry("map", 1, @intFromEnum(PrototypeMethod.map)),
+        arrayRecordEntry("filter", 1, @intFromEnum(PrototypeMethod.filter)),
+        arrayRecordEntry("reduce", 1, @intFromEnum(PrototypeMethod.reduce)),
+        arrayRecordEntry("reduceRight", 1, @intFromEnum(PrototypeMethod.reduce_right)),
+        arrayRecordEntry("forEach", 1, @intFromEnum(PrototypeMethod.for_each)),
         arrayPushEntry("push", 1, @intFromEnum(PrototypeMethod.push)),
         arrayPopEntry("pop", 0, @intFromEnum(PrototypeMethod.pop)),
-        arrayEntry("shift", 0, @intFromEnum(PrototypeMethod.shift)),
-        arrayEntry("unshift", 1, @intFromEnum(PrototypeMethod.unshift)),
-        arrayEntry("some", 1, @intFromEnum(PrototypeMethod.some)),
-        arrayEntry("every", 1, @intFromEnum(PrototypeMethod.every)),
-        arrayEntry("find", 1, @intFromEnum(PrototypeMethod.find)),
-        arrayEntry("findIndex", 1, @intFromEnum(PrototypeMethod.find_index)),
-        arrayEntry("findLast", 1, @intFromEnum(PrototypeMethod.find_last)),
-        arrayEntry("findLastIndex", 1, @intFromEnum(PrototypeMethod.find_last_index)),
-        arrayEntry("includes", 1, @intFromEnum(PrototypeMethod.includes)),
-        arrayEntry("indexOf", 1, @intFromEnum(PrototypeMethod.index_of)),
-        arrayEntry("lastIndexOf", 1, @intFromEnum(PrototypeMethod.last_index_of)),
-        arrayEntry("at", 1, @intFromEnum(PrototypeMethod.at)),
-        arrayEntry("copyWithin", 2, @intFromEnum(PrototypeMethod.copy_within)),
-        arrayEntry("fill", 1, @intFromEnum(PrototypeMethod.fill)),
-        arrayEntry("slice", 2, @intFromEnum(PrototypeMethod.slice)),
+        arrayRecordEntry("shift", 0, @intFromEnum(PrototypeMethod.shift)),
+        arrayRecordEntry("unshift", 1, @intFromEnum(PrototypeMethod.unshift)),
+        arrayRecordEntry("some", 1, @intFromEnum(PrototypeMethod.some)),
+        arrayRecordEntry("every", 1, @intFromEnum(PrototypeMethod.every)),
+        arrayRecordEntry("find", 1, @intFromEnum(PrototypeMethod.find)),
+        arrayRecordEntry("findIndex", 1, @intFromEnum(PrototypeMethod.find_index)),
+        arrayRecordEntry("findLast", 1, @intFromEnum(PrototypeMethod.find_last)),
+        arrayRecordEntry("findLastIndex", 1, @intFromEnum(PrototypeMethod.find_last_index)),
+        arrayRecordEntry("includes", 1, @intFromEnum(PrototypeMethod.includes)),
+        arrayRecordEntry("indexOf", 1, @intFromEnum(PrototypeMethod.index_of)),
+        arrayRecordEntry("lastIndexOf", 1, @intFromEnum(PrototypeMethod.last_index_of)),
+        arrayRecordEntry("at", 1, @intFromEnum(PrototypeMethod.at)),
+        arrayRecordEntry("copyWithin", 2, @intFromEnum(PrototypeMethod.copy_within)),
+        arrayRecordEntry("fill", 1, @intFromEnum(PrototypeMethod.fill)),
+        arrayRecordEntry("slice", 2, @intFromEnum(PrototypeMethod.slice)),
         arraySpliceEntry("splice", 2, @intFromEnum(PrototypeMethod.splice)),
-        arrayEntry("join", 1, @intFromEnum(PrototypeMethod.join)),
-        arrayEntry("concat", 1, @intFromEnum(PrototypeMethod.concat)),
-        arrayEntry("reverse", 0, @intFromEnum(PrototypeMethod.reverse)),
-        arrayEntry("sort", 1, @intFromEnum(PrototypeMethod.sort)),
-        arrayEntry("flat", 0, @intFromEnum(PrototypeMethod.flat)),
-        arrayEntry("flatMap", 1, @intFromEnum(PrototypeMethod.flat_map)),
-        arrayEntry("toReversed", 0, @intFromEnum(PrototypeMethod.to_reversed)),
-        arrayEntry("toSorted", 1, @intFromEnum(PrototypeMethod.to_sorted)),
-        arrayEntry("toSpliced", 2, @intFromEnum(PrototypeMethod.to_spliced)),
-        arrayEntry("with", 2, @intFromEnum(PrototypeMethod.with_)),
-        arrayEntry("keys", 0, @intFromEnum(PrototypeMethod.keys)),
-        arrayEntry("values", 0, @intFromEnum(PrototypeMethod.values)),
-        arrayEntry("entries", 0, @intFromEnum(PrototypeMethod.entries)),
+        arrayRecordEntry("join", 1, @intFromEnum(PrototypeMethod.join)),
+        arrayRecordEntry("concat", 1, @intFromEnum(PrototypeMethod.concat)),
+        arrayRecordEntry("reverse", 0, @intFromEnum(PrototypeMethod.reverse)),
+        arrayRecordEntry("sort", 1, @intFromEnum(PrototypeMethod.sort)),
+        arrayRecordEntry("flat", 0, @intFromEnum(PrototypeMethod.flat)),
+        arrayRecordEntry("flatMap", 1, @intFromEnum(PrototypeMethod.flat_map)),
+        arrayRecordEntry("toReversed", 0, @intFromEnum(PrototypeMethod.to_reversed)),
+        arrayRecordEntry("toSorted", 1, @intFromEnum(PrototypeMethod.to_sorted)),
+        arrayRecordEntry("toSpliced", 2, @intFromEnum(PrototypeMethod.to_spliced)),
+        arrayRecordEntry("with", 2, @intFromEnum(PrototypeMethod.with_)),
+        arrayRecordEntry("keys", 0, @intFromEnum(PrototypeMethod.keys)),
+        arrayRecordEntry("values", 0, @intFromEnum(PrototypeMethod.values)),
+        arrayRecordEntry("entries", 0, @intFromEnum(PrototypeMethod.entries)),
     } ++ typed_array_entries;
 };
 
@@ -6160,7 +6991,7 @@ const typed_array_entries = [_]core.host_function.InternalEntry{
 };
 
 fn typedArrayEntry(comptime name: []const u8, comptime length: u8, comptime method: TypedArrayMethod) core.host_function.InternalEntry {
-    return arrayEntry(name, length, @intFromEnum(method));
+    return arrayRecordEntry(name, length, @intFromEnum(method));
 }
 
 /// Record id of the %TypedArray% static (`is_static`) or prototype method
@@ -6175,6 +7006,57 @@ pub fn typedArrayMethodId(name: []const u8, is_static: bool) ?u32 {
 }
 fn arrayEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
     return arrayEntryWithHandler(name, length, id, &arrayCall);
+}
+
+/// An Array record method that also carries an environment-free body: the
+/// same `arrayNativeRecord` dispatch `arrayCall` ends in, with the caller
+/// read from the VM instead of an environment built for every call.
+fn arrayRecordEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = arrayEntry(name, length, id);
+    entry.managed = &arrayRecordDirect;
+    return entry;
+}
+
+noinline fn arrayRecordDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    // No function object: the synthetic body reuse of the construct and
+    // algorithm paths, which publishes the environment `arrayCall` reads.
+    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, arrayCall(ctx, this_value, args, entry.magic));
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    const view = builtin_dispatch.vmCallerView(ctx);
+    const result = builtin_glue.arrayNativeRecord(ctx, view.output, global, this_value, func_obj, entry.magic, args, view.caller_function, view.caller_frame) catch |err|
+        return builtin_dispatch.hostErrorToValue(ctx, global, err);
+    return result orelse builtin_dispatch.hostErrorToValue(ctx, global, error.TypeError);
+}
+
+/// `Array.isArray`: a class test, so it also gets an environment-free body
+/// (only a revoked Proxy can make it throw).
+fn arrayIsArrayEntry() core.host_function.InternalEntry {
+    var entry = arrayEntry("isArray", 1, @intFromEnum(StaticMethod.is_array));
+    entry.managed = &arrayIsArrayDirect;
+    return entry;
+}
+
+noinline fn arrayIsArrayDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    _: ?*core.Object,
+) callconv(.c) core.JSValue {
+    _ = this_value;
+    _ = entry;
+    if (argc == 0) return core.JSValue.boolean(false);
+    const is_array = core.array.isArrayValue(argv[0]) catch |err| return builtin_dispatch.hostErrorToValue(ctx, ctx.global, err);
+    return core.JSValue.boolean(is_array);
 }
 
 fn arrayPushEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
@@ -6487,7 +7369,7 @@ pub fn constructWithPrototype(rt: *core.JSRuntime, values: []const core.JSValue,
     root_frame.activate(rt);
     defer root_frame.deactivate(rt);
 
-    const object = try core.Object.createArray(rt, prototype);
+    const object = try core.Object.createArrayForElements(rt, prototype, rooted.values.len);
     errdefer core.Object.destroyFromHeader(rt, object.gcHeader());
 
     try object.reserveDenseArrayElements(rt, @intCast(rooted.values.len));
@@ -6578,6 +7460,9 @@ pub fn isConcatSpreadable(
     caller_frame: ?*frame_mod.Frame,
 ) !bool {
     const spreadable_atom = comptime core.atom.predefinedId("Symbol.isConcatSpreadable", .symbol).?;
+    // No @@isConcatSpreadable anywhere on an ordinary chain: the Get is
+    // undefined without running code.
+    if (value_ops.ordinaryChainLacksProperty(value, spreadable_atom)) return core.array.isArrayValue(object.value());
     const spreadable = try getValueProperty(ctx, output, global, value, spreadable_atom, caller_function, caller_frame);
     if (!spreadable.is(.undefined_value)) return valueTruthy(spreadable);
     return core.array.isArrayValue(object.value());
@@ -6621,7 +7506,7 @@ pub noinline fn arrayToLocaleStringCall(
     for (0..length) |index| {
         if (index != 0) try bytes.append(ctx.runtime.nativeAllocator(), ',');
         const item = if (is_typed_method)
-            try core.typed_array.typedArrayGetIndex(ctx.runtime, object, @intCast(index))
+            try core.typed_array.typedArrayGetIndexInLoop(ctx.runtime, object, @intCast(index))
         else blk: {
             const key = try propertyAtomFromLengthIndex(ctx.runtime, index);
             defer key.deinit(ctx.runtime);

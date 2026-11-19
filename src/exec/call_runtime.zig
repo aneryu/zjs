@@ -89,10 +89,12 @@ pub fn execCall(
         }
     }
 
+    if (inlineBoundCallRegion(stack, global, region_base, argc, func, .plain, req_out)) return .inline_call;
+
     // OP_call is never a constructor call. Legal super() is emitted as
     // call_constructor (or apply(1)); superclass identity alone cannot grant a
     // normal call permission to invoke a class constructor.
-    const result = callValueOrBytecodeDispatch(ctx, output, global, core.JSValue.undefinedValue(), func, args, function, frame, .borrow) catch |err| {
+    const result = callValueOrGeneratorDispatch(ctx, output, global, core.JSValue.undefinedValue(), func, args, function, frame) catch |err| {
         popOwnedStackRegion(stack, region_base);
         // This close runs return() after the call window is popped. tryCatchInFrame scans again, sees the iterator slot already undefined, and does not call return() a second time.
         try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, output, global, stack);
@@ -104,6 +106,79 @@ pub fn execCall(
     popOwnedStackRegion(stack, region_base);
     stack.pushOwnedAssumeCapacity(result);
     return .done;
+}
+
+/// A call of a bound function whose target is an inline bytecode function,
+/// rewritten in place as the method call [[Call]] performs: the plain window
+/// `[bound, args...]` or the method window `[receiver, bound, args...]` becomes
+/// `[boundThis, target, boundArgs..., args...]` (a method call's own receiver
+/// is ignored, as [[Call]] of a bound function ignores thisArgument), and the
+/// target runs as an Entry of the current Machine instead of through a native
+/// boundary. Only when the operand stack already has the room (no growth
+/// here) and the target resolves directly; anything else -- a bound chain, a
+/// native or class target, a cross-realm target -- keeps the general
+/// dispatch. The rewritten slots stay on the published operand stack, so they
+/// are rooted for the call.
+/// A plain call of a bound function whose target is a plain native: lay the
+/// window out as the method call `[boundThis, target, ...boundArgs, ...args]`
+/// for `dispatchNativeCall(.bound)`. Returns the combined argument count, or
+/// null with nothing touched (bytecode/forwarding/unresolved targets, or no
+/// room for the extra slots).
+pub fn layoutBoundNativeCallRegion(stack: *stack_mod.Stack, region_base: usize, argc: u16, func: core.JSValue) ?u16 {
+    const object = core.value_semantics.objectFromValue(func) orelse return null;
+    if (object.class_id != core.class.ids.bound_function) return null;
+    const target_function = object.boundTarget() orelse return null;
+    const target = core.value_semantics.objectFromValue(target_function) orelse return null;
+    if (target.class_id != core.class.ids.c_function) return null;
+    const resolved = vm_opcodes.resolvedNativeCallTargetAssumeCFunction(target) orelse return null;
+    if (resolved.entry.flags.forwards_call) return null;
+    const bound_this = object.boundThis() orelse return null;
+    const bound_args = object.boundArgs();
+    const extra = bound_args.len + 1;
+    const combined = @as(usize, argc) + bound_args.len;
+    if (combined > std.math.maxInt(u16) or combined > array_ops.max_apply_arguments) return null;
+    if (stack.capacity - stack.len() < extra) return null;
+    const old_len = stack.len();
+    const call_args = stack.values[region_base + 1 ..][0..argc];
+    std.mem.copyBackwards(core.JSValue, stack.values[region_base + 2 + bound_args.len ..][0..argc], call_args);
+    stack.values[region_base] = bound_this;
+    stack.values[region_base + 1] = target_function;
+    @memcpy(stack.values[region_base + 2 ..][0..bound_args.len], bound_args);
+    stack.setLen(old_len + extra);
+    return @intCast(combined);
+}
+
+pub fn inlineBoundCallRegion(
+    stack: *stack_mod.Stack,
+    global: *core.Object,
+    region_base: usize,
+    argc: u16,
+    func: core.JSValue,
+    layout: inline_calls.RegionLayout,
+    req_out: *InlineCallRequest,
+) bool {
+    const object = core.value_semantics.objectFromValue(func) orelse return false;
+    if (object.class_id != core.class.ids.bound_function) return false;
+    const target_function = object.boundTarget() orelse return false;
+    const bound_this = object.boundThis() orelse return false;
+    const bound_args = object.boundArgs();
+    // A plain window gains the receiver slot as well as the bound arguments.
+    const extra = bound_args.len + @intFromBool(layout == .plain);
+    const combined = @as(usize, argc) + bound_args.len;
+    if (combined > std.math.maxInt(u16) or combined > array_ops.max_apply_arguments) return false;
+    if (stack.capacity - stack.len() < extra) return false;
+    var target: inline_calls.InlineTarget = undefined;
+    if (!inline_calls.resolveInlineTargetInto(&target, global, bound_this, target_function)) return false;
+    const old_len = stack.len();
+    const args_start = region_base + if (layout == .plain) @as(usize, 1) else 2;
+    const call_args = stack.values[args_start..][0..argc];
+    std.mem.copyBackwards(core.JSValue, stack.values[region_base + 2 + bound_args.len ..][0..argc], call_args);
+    stack.values[region_base] = bound_this;
+    stack.values[region_base + 1] = target_function;
+    @memcpy(stack.values[region_base + 2 ..][0..bound_args.len], bound_args);
+    stack.setLen(old_len + extra);
+    req_out.* = .{ .target = target, .region_base = region_base, .argc = @intCast(combined), .layout = .method };
+    return true;
 }
 
 /// Drop the operand window above `region_base`; the collector scans only the
@@ -458,11 +533,8 @@ noinline fn runSyncInlineRouteMoved(
     moved_values: []core.JSValue,
     out: *core.JSValue,
 ) HostError!void {
-    var boundary = if (idle_machine)
-        inline_calls.IdleBoundaryScope.init(invocation)
-    else
-        inline_calls.NativeBoundaryScope.init(invocation);
-    boundary.push();
+    var boundary: if (idle_machine) inline_calls.IdleBoundaryScope else inline_calls.NativeBoundaryScope = undefined;
+    boundary.begin(invocation);
     errdefer boundary.deinit();
 
     _ = try invocation.machine.pushMovedCall(
@@ -493,11 +565,8 @@ pub inline fn runSyncInlineRouteCopiedArgs(
     out: *core.JSValue,
 ) HostError!void {
     std.debug.assert(inline_calls.Machine.nativeBoundarySimpleEligible(target));
-    var boundary = if (idle_machine)
-        inline_calls.IdleBoundaryScope.init(invocation)
-    else
-        inline_calls.NativeBoundaryScope.init(invocation);
-    boundary.push();
+    var boundary: if (idle_machine) inline_calls.IdleBoundaryScope else inline_calls.NativeBoundaryScope = undefined;
+    boundary.begin(invocation);
     errdefer boundary.deinit();
 
     const machine = invocation.machine;
@@ -524,6 +593,79 @@ pub inline fn runSyncInlineRouteCopiedArgs(
     machine.vm.takeNativeReturnInto(out);
 }
 
+/// A native algorithm's fence held open across its callbacks: the outer
+/// level's register bundle is saved and the backtrace segment pushed by the
+/// first call, restored and popped by `close`, and every call in between
+/// only pushes its frame and runs it. Nothing outside the dispatch loop reads
+/// the bundle, and a nested fence saves and restores whatever it finds, so
+/// leaving the callback's registers published between two calls is not
+/// observable. The owner must `close` before returning to its caller.
+pub const BoundarySession = struct {
+    scope: inline_calls.NativeBoundaryScope = undefined,
+    open: bool = false,
+
+    pub inline fn close(self: *BoundarySession) void {
+        if (!self.open) return;
+        self.closeOpen();
+    }
+
+    noinline fn closeOpen(self: *BoundarySession) void {
+        std.debug.assert(self.scope.isInnermost());
+        self.scope.finish();
+        self.open = false;
+    }
+};
+
+/// `runSyncInlineRouteCopiedArgs` under `session`. The session opens on the
+/// first call that finds no other idle fence beneath it and is reused while
+/// its segment is still the innermost one; any other call (a second site of
+/// the same algorithm, interleaved with the session's owner) nests an
+/// ordinary per-call fence on top.
+pub inline fn runSyncInlineRouteInSession(
+    session: *BoundarySession,
+    invocation: *inline_calls.ActiveInvocation,
+    target: *const inline_calls.InlineTarget,
+    global: *core.Object,
+    this_value: *const core.JSValue,
+    args: []const core.JSValue,
+    lean: ?*inline_calls.LeanFrame,
+    out: *core.JSValue,
+) HostError!void {
+    std.debug.assert(inline_calls.Machine.nativeBoundarySimpleEligible(target));
+    const scope = &session.scope;
+    if (!session.open or !scope.isInnermostOf(invocation)) {
+        if (session.open or !inline_calls.NativeBoundaryScope.sessionAdmissible(invocation))
+            return runSyncInlineRouteCopiedArgs(null, false, invocation, target, global, this_value, args, lean, out);
+        scope.begin(invocation);
+        session.open = true;
+    }
+    errdefer {
+        scope.deinit();
+        session.open = false;
+    }
+
+    const machine = invocation.machine;
+    const rt = machine.vm.rt;
+    var lean_live: ?*inline_calls.LeanFrame = null;
+    defer if (lean_live) |frame| {
+        frame.in_use = false;
+    };
+    const entry = blk: {
+        if (lean) |frame| {
+            if (machine.pushLeanEntry(null, rt, frame, this_value, args)) |entry| {
+                lean_live = frame;
+                break :blk entry;
+            }
+        }
+        break :blk machine.tryPushNativeBoundaryCopiedArgsFast(rt, target, args) orelse
+            try machine.pushNativeBoundaryCopiedArgs(global, target, args);
+    };
+    inline_calls.recordSameMachineSyncCall();
+    try zjs_vm.runPushedEntryUntilNativeBoundary(invocation, scope, entry, target);
+    scope.settle();
+    machine.vm.takeNativeReturnInto(out);
+}
+
 noinline fn runSyncInlineRouteMovedArgs(
     invocation: *inline_calls.ActiveInvocation,
     target: *const inline_calls.InlineTarget,
@@ -532,8 +674,8 @@ noinline fn runSyncInlineRouteMovedArgs(
     out: *core.JSValue,
 ) HostError!void {
     std.debug.assert(inline_calls.Machine.nativeBoundarySimpleEligible(target));
-    var boundary = inline_calls.NativeBoundaryScope.init(invocation);
-    boundary.push();
+    var boundary: inline_calls.NativeBoundaryScope = undefined;
+    boundary.begin(invocation);
     errdefer boundary.deinit();
 
     const machine = invocation.machine;
@@ -800,7 +942,6 @@ pub fn callInternalCallableByTag(
         .promise_combinator_element => try promise_ops.promiseCombinatorElementCall(ctx, output, global, function_object, args, caller_function, caller_frame),
         .promise_finally_callback => try promise_ops.promiseFinallyCallbackCall(ctx, output, global, function_object, args, caller_function, caller_frame),
         .async_function_resume => try promise_ops.asyncFunctionResumeCallbackCall(ctx, output, global, function_object, args),
-        .async_generator_resolve => try promise_ops.asyncGeneratorResolveFunctionCall(ctx, output, global, function_object, args),
         .async_from_sync_iterator_close_wrap => try promise_ops.asyncFromSyncIteratorCloseWrapCall(ctx, output, global, function_object, args),
         .async_from_sync_iterator_unwrap => try promise_ops.asyncFromSyncIteratorUnwrapCall(ctx, global, function_object, args),
         .async_disposable_stack_continuation => try disposable_ops.asyncDisposableStackContinuationCall(ctx, output, global, function_object, args, caller_function, caller_frame),
@@ -866,6 +1007,83 @@ noinline fn callFunctionObjectBytecode(
         global,
         .{ .copy_argv = argv == .copy },
     );
+}
+
+/// The general dispatch of a VM call site, with sync generator functions
+/// taken first (`callSyncGeneratorFunctionDirectAfterInterruptPoll`).
+pub fn callValueOrGeneratorDispatch(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    this_value: core.JSValue,
+    func: core.JSValue,
+    args: []const core.JSValue,
+    caller_function: ?*const bytecode.FunctionBytecode,
+    caller_frame: ?*frame_mod.Frame,
+) HostError!core.JSValue {
+    try exception_ops.pollInterrupt(ctx, global);
+    if (try callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, output, global, this_value, func, args)) |created| return created;
+    return callValueOrBytecodeDispatchAfterInterruptPoll(ctx, output, global, this_value, func, args, caller_function, caller_frame, .borrow);
+}
+
+/// [[Call]] of a sync generator function object from a VM call site, once
+/// the caller has polled for interrupts. The generic dispatch reaches the
+/// same `createGeneratorObject` through the bytecode call mode, which for a
+/// generator does nothing else: the body is deferred and its heap-resident
+/// frame takes no native depth charge (see
+/// `callFunctionBytecodeModeStateAfterInterruptPoll`). Null, having done
+/// nothing, when `func` is not such a function.
+pub fn callSyncGeneratorFunctionDirectAfterInterruptPoll(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    this_value: core.JSValue,
+    func: core.JSValue,
+    args: []const core.JSValue,
+) HostError!?core.JSValue {
+    const object = syncGeneratorFunctionObject(func) orelse return null;
+    ctx.runtime.assertExecutionAllowed();
+    const function_value = object.functionBytecode().?;
+    const fb = functionBytecodeFromValue(function_value).?;
+    const function_ctx = fb.realmContext() orelse return error.InvalidBuiltinRegistry;
+    const function_global = function_ctx.global orelse return error.InvalidBuiltinRegistry;
+    return try object_ops.createGeneratorObject(
+        function_ctx,
+        function_value,
+        func,
+        this_value,
+        args,
+        object.functionCaptures(),
+        output,
+        function_global,
+        false,
+        false,
+        ctx,
+        global,
+    );
+}
+
+/// `callSyncGeneratorFunctionDirectAfterInterruptPoll` for a native call
+/// site that has not polled: polls only once `func` is known to qualify.
+pub fn callSyncGeneratorFunctionDirect(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    this_value: core.JSValue,
+    func: core.JSValue,
+    args: []const core.JSValue,
+) HostError!?core.JSValue {
+    if (syncGeneratorFunctionObject(func) == null) return null;
+    try exception_ops.pollInterrupt(ctx, global);
+    return callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, output, global, this_value, func, args);
+}
+
+fn syncGeneratorFunctionObject(func: core.JSValue) ?*core.Object {
+    const object = object_ops.objectFromValue(func) orelse return null;
+    if (object.class_id != core.class.ids.generator_function) return null;
+    const fb = functionBytecodeFromValue(object.functionBytecode() orelse return null) orelse return null;
+    if (fb.functionKind() != .generator) return null;
+    return object;
 }
 
 noinline fn callNativeCallableObject(
@@ -1336,7 +1554,7 @@ pub fn constructArrayNativeRecordVm(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
-    return (builtin_dispatch.callConstructRecord(ctx, output, global, function_object, array_construct_ref, prototype, args, caller_function, caller_frame) catch |err| switch (err) {
+    return (builtin_dispatch.callConstructRecordComptime(ctx, output, global, function_object, array_construct_ref, prototype, args, caller_function, caller_frame) catch |err| switch (err) {
         error.RangeError => {
             if (exception_ops.pendingExceptionMatchesError(ctx, err)) return err;
             return exception_ops.throwRangeErrorMessage(ctx, global, "invalid array length");
@@ -1448,7 +1666,10 @@ pub fn constructDateBuiltinNativeInScope(
     coerced_roots.activate(ctx.runtime);
     defer coerced_roots.deactivate(ctx.runtime);
     const prototype = try object_ops.reflectConstructPrototypeVm(ctx, output, global, "Date", new_target, caller_function, caller_frame);
-    return builtin_dispatch.callConstructRecordInNativeScope(ctx, output, global, function_object, native_ref, prototype, date_args, caller_function, caller_frame);
+    // With the arguments already converted, the Date construct record's body
+    // is exactly this creation (it runs no code), so it is called directly.
+    _ = native_ref;
+    return try date_ops.constructWithPrototype(ctx.runtime, date_args, prototype);
 }
 
 pub fn constructValueOrBytecodeWithNewTarget(
@@ -1679,7 +1900,9 @@ fn constructOrdinaryBytecodeFunctionObject(
 ) HostError!core.JSValue {
     const function_global = object_ops.objectRealmGlobal(function_object) orelse global;
     if (fb.isDerivedClassConstructor()) {
-        return try callFunctionBytecodeConstruct(ctx, function_value, func, core.JSValue.uninitialized(), args, function_object.functionCaptures(), output, function_global, new_target, argv);
+        const result = try callFunctionBytecodeConstruct(ctx, function_value, func, core.JSValue.uninitialized(), args, function_object.functionCaptures(), output, function_global, new_target, argv);
+        noteConstructorAllocation(fb, result);
+        return result;
     }
     const instance = try createBytecodeConstructorInstance(ctx, output, global, func, function_object, new_target, caller_function, caller_frame);
     defer noteConstructorAllocation(fb, instance);
@@ -1948,8 +2171,38 @@ fn createBytecodeConstructorInstance(
                 function_object.bytecodeArm().*.function_bytecode,
             );
         }
+    } else if (object_ops.objectFromValue(new_target)) |new_target_object| {
+        // `super(...)` and Reflect.construct: the instance takes its prototype
+        // from `new_target`, but it is still this constructor's body that
+        // writes the first fields, so its allocation profile still sizes the
+        // object. Only an own data `prototype` that is an object qualifies --
+        // exactly the case in which the generic Get below is unobservable and
+        // returns the same object.
+        //
+        // A derived class whose own constructor has completed before knows
+        // the final field count -- its fields plus every ancestor's -- so
+        // its profile sizes the object once instead of the base's size
+        // growing again at each level of the hierarchy.
+        if (try new_target_object.getOwnConstructorPrototypeObject(ctx.runtime)) |prototype| {
+            return createProfiledConstructorInstance(
+                ctx.runtime,
+                prototype,
+                derivedConstructorSizingBytecode(new_target_object) orelse
+                    function_object.bytecodeArm().*.function_bytecode,
+            );
+        }
     }
     return createConstructorInstance(ctx, output, global, new_target, caller_function, caller_frame);
+}
+
+/// The bytecode of `new_target` when it is a derived class constructor whose
+/// allocation profile has seen a completed instance.
+fn derivedConstructorSizingBytecode(new_target_object: *core.Object) ?*const bytecode.FunctionBytecode {
+    if (new_target_object.class_id != core.class.ids.bytecode_function) return null;
+    const fb = new_target_object.bytecodeArm().*.function_bytecode orelse return null;
+    if (!fb.isDerivedClassConstructor()) return null;
+    const profile = fb.ctorAllocProfile() orelse return null;
+    return if (profile.state == .live) fb else null;
 }
 
 const max_ctor_alloc_capacity = bytecode.function_bytecode.max_ctor_alloc_capacity;
@@ -1963,12 +2216,23 @@ fn createProfiledConstructorInstance(
         const profile = function.ctorAllocProfile() orelse break :blk 0;
         break :blk if (profile.state == .live) profile.capacity else 0;
     } else 0;
-    const instance = try core.Object.create(rt, core.class.ids.object, prototype);
-    errdefer core.Object.destroyFromHeader(rt, instance.gcHeader());
-    // Reserving 1–3 slots costs more than the later put_field grows on this
-    // host (N3 1.21 → 1.28). Four or more named writes pay for the extra
-    // buffer. Threshold is a slot count, not a bytecode pattern.
-    if (capacity >= 4) try instance.reserveOwnPropertyCapacity(rt, capacity);
+    // Up to four observed writes take the inline layouts object literals
+    // use: the values live in the object's own cell, so the dominant small
+    // constructor allocates no separate value buffer and never grows one.
+    // More than that reserves an exact external buffer.
+    //
+    // Every reserved form starts from the SHARED capacity-keyed root shape,
+    // so each later put_field add is a remembered transition. Growing the
+    // buffer after a zero-capacity create would instead relocate the root
+    // into a per-object shape and append to it in place on every write.
+    const instance = if (capacity > core.Object.inline_capacity_wide)
+        try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.object, prototype, capacity)
+    else if (capacity > core.Object.inline_capacity_narrow)
+        try core.Object.createPlainObjectInline(rt, prototype, core.Object.inline_capacity_wide)
+    else if (capacity != 0)
+        try core.Object.createPlainObjectInline(rt, prototype, core.Object.inline_capacity_narrow)
+    else
+        try core.Object.create(rt, core.class.ids.object, prototype);
     return instance.value();
 }
 
@@ -2040,6 +2304,9 @@ pub fn getIteratorMethod(
     source_value: core.JSValue,
 ) !core.JSValue {
     const symbol_key = comptime core.atom.predefinedId("Symbol.iterator", .symbol).?;
+    // A data @@iterator on an ordinary chain (generators, builtin iterators,
+    // plain iterables) is read without the full [[Get]].
+    if (property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, source_value, symbol_key)) |found| return found;
     return object_ops.getValueProperty(ctx, output, global, source_value, symbol_key, null, null);
 }
 
@@ -2058,6 +2325,17 @@ pub fn getIteratorMethod(
 /// established faithful pattern of `fastArrayForOfNext` and stays correct even
 /// when `@@iterator` was repointed to another array's (possibly partially
 /// consumed) iterator — qjs reaches the same result via its `general_case`.
+/// GetMethod(source, @@iterator) for a spread, or the TypeError for a value
+/// that is not iterable.
+fn spreadIteratorMethod(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, source: core.JSValue) !core.JSValue {
+    const method = try getIteratorMethod(ctx, output, global, source);
+    if (!isCallableValue(method)) {
+        _ = try exception_ops.throwTypeErrorMessage(ctx, global, "value is not iterable");
+        unreachable;
+    }
+    return method;
+}
+
 pub fn appendSpreadValuesEnumerate(
     ctx: *core.JSContext,
     output: ?*std.Io.Writer,
@@ -2076,17 +2354,51 @@ pub fn appendSpreadValuesEnumerate(
     roots.activate(rt);
     defer roots.deactivate(rt);
 
+    // A hole-free fast Array whose GetIterator is two plain data reads with
+    // a known answer needs no lookup at all (`pristineArrayIterationSource`);
+    // the method is then only fetched if the block append below declines.
+    const pristine_source: ?*core.Object = pristine: {
+        const array = iterator_ops.pristineArrayIterationSource(ctx, values[0]) orelse break :pristine null;
+        break :pristine if (array.flags.fast_array and @as(usize, array.arrayLength()) == array.arrayElements().len) array else null;
+    };
     // iterator method = GetProperty(src, @@iterator) (qjs quickjs.c)
     // Even a generator can override @@iterator; class identity is not a
     // substitute for the observable GetIterator operation.
-    values[2] = try getIteratorMethod(ctx, output, global, values[0]);
-    if (!isCallableValue(values[2])) {
-        _ = try exception_ops.throwTypeErrorMessage(ctx, global, "value is not iterable");
-        unreachable;
+    if (pristine_source == null) values[2] = try spreadIteratorMethod(ctx, output, global, values[0]);
+
+    // qjs js_append_enumerate: when the method is the intrinsic
+    // `Array.prototype.values`, %ArrayIteratorPrototype%.next is still the
+    // intrinsic, and the source is a hole-free fast array, the whole
+    // iteration is unobservable -- no Array Iterator is created at all and
+    // the elements are appended as one block.
+    no_iterator: {
+        const source = pristine_source orelse iterator_ops.unobservableDenseArrayIteration(ctx, values[0], values[2]) orelse break :no_iterator;
+        const element_count = source.arrayElements().len;
+        const dest = object_ops.objectFromValue(values[1]).?;
+        if (start_index < 0 or dest == source) break :no_iterator;
+        if (dest.class_id != core.class.ids.array or !dest.flags.fast_array or dest.hasExoticMethods()) break :no_iterator;
+        if (!dest.flags.extensible or !dest.flags.length_writable or dest.shape_ref.prop_count != 0) break :no_iterator;
+        const tail: usize = @intCast(start_index);
+        if (dest.arrayElements().len != tail or @as(usize, dest.arrayLength()) != tail) break :no_iterator;
+        const needed = tail + element_count;
+        if (needed > std.math.maxInt(i32)) break :no_iterator;
+        if (element_count == 0) return start_index;
+        // One poll per element, as the stepping loop would have made.
+        rt.interrupt.pollNativeItems(element_count) catch |err| {
+            exception_ops.raiseBareInterrupt(ctx, global, err);
+            return err;
+        };
+        try dest.reserveDenseArrayElements(rt, @intCast(needed));
+        // The reservation was the only allocation; rebind before copying.
+        const live_dest = object_ops.objectFromValue(values[1]).?;
+        const live_source = object_ops.objectFromValue(values[0]).?;
+        try live_dest.appendFastArrayPushValues(rt, live_source.arrayElements()[0..element_count]);
+        return @intCast(needed);
     }
 
+    if (pristine_source != null) values[2] = try spreadIteratorMethod(ctx, output, global, values[0]);
     // enumobj = src[@@iterator] (qjs GetIterator, quickjs.c)
-    values[3] = try callValueOrBytecodeRoot(ctx, output, global, values[0], values[2], &.{}, null, null);
+    values[3] = try iterator_ops.callIteratorMethod(ctx, output, global, values[0], values[2], null, null);
     _ = try property_ops.expectObject(values[3]);
 
     // next = GetProperty(enumobj, "next") (qjs quickjs.c)
@@ -2133,6 +2445,25 @@ pub fn appendSpreadValuesEnumerate(
                 // A failed first definition has already consumed one item.
                 iter.iteratorIndexSlot().* = cursor + 1;
                 try dest.reserveDenseArrayElements(rt, @intCast(needed));
+                // The destination is a hole-free dense array ending at
+                // `index` with room for the whole range, and the source
+                // range is plain elements: CreateDataProperty per index is
+                // one block copy. Nothing below allocates, so the source
+                // slice read after the reservation stays valid.
+                const live_dest = object_ops.objectFromValue(values[1]).?;
+                if (live_dest.flags.fast_array and live_dest.fastArrayCount() == live_dest.arrayLength()) {
+                    // One poll per element, as the loop below makes.
+                    rt.interrupt.pollNativeItems(element_count - cursor) catch |err| {
+                        exception_ops.raiseBareInterrupt(ctx, global, err);
+                        return err;
+                    };
+                    const live_source = object_ops.objectFromValue(values[6]).?;
+                    try live_dest.appendFastArrayPushValues(rt, live_source.arrayElements()[cursor..element_count]);
+                    const done_iter = object_ops.objectFromValue(values[3]).?;
+                    done_iter.iteratorIndexSlot().* = element_count;
+                    done_iter.clearOptionalValueSlot(rt, done_iter.iteratorTargetSlot());
+                    return index + @as(i32, @intCast(element_count - cursor));
+                }
             }
         }
         var i: usize = cursor;
@@ -2157,10 +2488,64 @@ pub fn appendSpreadValuesEnumerate(
         return index;
     }
 
+    // A pristine Map/Set iterator drains straight into the destination.
+    if (index >= 0) {
+        var drain = [2]core.JSValue{ values[3], values[1] };
+        var drain_slots: []core.JSValue = &drain;
+        const drain_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &drain_slots }};
+        var drain_roots = core.runtime.ValueRootFrame{ .slices = &drain_slices };
+        drain_roots.activate(rt);
+        defer drain_roots.deactivate(rt);
+        const next_obj = object_ops.objectFromValue(values[4]);
+        if (next_obj != null and iterator_ops.isCollectionIteratorNextFunction(next_obj.?)) {
+            if (try iterator_ops.drainCollectionIteratorInto(ctx, global, &drain, @intCast(index))) |end| return @intCast(end);
+        }
+    }
+
+    // A pristine String Iterator steps straight into the destination: the
+    // same polls, steps and definitions as the general loop, without its
+    // call site or the per-step builtin dispatch.
+    string_drain: {
+        if (index < 0) break :string_drain;
+        const iter = object_ops.objectFromValue(values[3]) orelse break :string_drain;
+        if (iter.class_id != core.class.ids.string_iterator) break :string_drain;
+        const next_obj = object_ops.objectFromValue(values[4]) orelse break :string_drain;
+        if (next_obj.class_id != core.class.ids.c_function or !string_ops.isStringIteratorNextFunction(next_obj)) break :string_drain;
+        // A plain dense destination ending at `index` takes each element as
+        // a push (what CreateDataProperty does to it), sized up front for
+        // at most one element per remaining code unit.
+        const plain_dest = plainDenseAppendTarget(object_ops.objectFromValue(values[1]).?, index);
+        if (plain_dest) {
+            if (iter.iteratorTargetSlot().*) |source_string| {
+                if (source_string.isString()) {
+                    const remaining = core.string.stringValueLenUnchecked(source_string) -| @as(usize, @intCast(iter.iteratorIndexSlot().*));
+                    const needed = @as(usize, @intCast(index)) + remaining;
+                    if (needed <= std.math.maxInt(i32)) try object_ops.objectFromValue(values[1]).?.reserveDenseArrayElements(rt, @intCast(needed));
+                }
+            }
+        }
+        while (true) {
+            try exception_ops.pollNativeLoop(ctx, global);
+            const step = try string_ops.stringIteratorStep(rt, object_ops.objectFromValue(values[3]).?);
+            if (step.done) return index;
+            values[5] = step.value;
+            const dest = object_ops.objectFromValue(values[1]).?;
+            if (plain_dest and plainDenseAppendTarget(dest, index)) {
+                try dest.appendFastArrayPushValues(rt, values[5..6]);
+            } else {
+                try array_ops.createArrayDataOrTypedArrayElement(rt, dest, core.Atom.taggedInt(@intCast(index)), values[5]);
+            }
+            index += 1;
+        }
+    }
+
     // General case (qjs quickjs.c): step the constructed iterator.
+    var stepper: iterator_ops.SyncStepper = undefined;
+    stepper.init(ctx, output, global, values[3], values[4]);
+    defer stepper.deinit();
     while (true) {
-        try exception_ops.pollNativeLoop(ctx, global);
-        const step = try iterator_ops.iteratorStepWithNext(ctx, output, global, values[3], values[4], null, null);
+        // `step` polls once per step.
+        const step = try stepper.step();
         if (step.done) {
             break;
         }
@@ -2169,6 +2554,18 @@ pub fn appendSpreadValuesEnumerate(
         index += 1;
     }
     return index;
+}
+
+/// A hole-free fast Array of exactly `index` elements with no named
+/// properties or descriptor/length restrictions: appending element `index`
+/// there is CreateDataProperty's plain dense push.
+fn plainDenseAppendTarget(dest: *core.Object, index: i32) bool {
+    if (index < 0) return false;
+    if (!dest.isArray() or dest.hasExoticMethods() or !dest.flags.fast_array) return false;
+    if (dest.arrayElementStorageMode() != .dense) return false;
+    if (!dest.flags.extensible or !dest.flags.length_writable or dest.shape_ref.prop_count != 0) return false;
+    const tail: usize = @intCast(index);
+    return dest.arrayElements().len == tail and @as(usize, dest.arrayLength()) == tail and dest.fastArrayCount() == dest.arrayLength();
 }
 
 pub fn isCallableValue(value: core.JSValue) bool {
@@ -2904,6 +3301,15 @@ pub fn runGeneratorParameterInit(
     if (fb.functionKind() == .async) {
         return runWithCallEnvAfterInterruptPoll(env);
     }
+    // No parameter prologue before OP_initial_yield: park without running.
+    // No code runs and nothing recurses, so there is no entry to preflight;
+    // the call that created the generator has already polled.
+    if (fb.functionKind() == .generator and stop_before_pc == null and
+        (fb.byteCode()[0] == bytecode.opcode.op.initial_yield or zjs_vm.generatorPrologueBindsThisOnly(fb)))
+    {
+        try zjs_vm.parkFreshSyncGeneratorAtInitialYield(env);
+        return core.JSValue.undefinedValue();
+    }
     const call_depth_guard = try zjs_vm.preflightResidentEntry(
         call_entry_ctx,
         call_entry_global,
@@ -2940,6 +3346,28 @@ fn resumeSyncGeneratorFrame(
     payload.resume_completion = completion;
     payload.executing = true;
     defer payload.executing = false;
+    // The common resume -- a sync generator parked on its resident frame --
+    // takes the entry written for exactly that; anything else (a frame not
+    // built yet, an internal continuation) keeps the general one.
+    if (execution.suspended.has_frame) {
+        if (functionBytecodeFromValue(function_value)) |fb| {
+            if (fb.functionKind() == .generator) {
+                return zjs_vm.resumeParkedGeneratorBody(
+                    ctx,
+                    ctx.global orelse generator_global,
+                    output,
+                    object,
+                    fb,
+                    current_function_value,
+                    execution.this_value,
+                    resume_value,
+                ) catch |err| {
+                    object.completeGeneratorExecution(ctx.runtime);
+                    return err;
+                };
+            }
+        }
+    }
     return callFunctionBytecodeModeState(
         ctx,
         function_value,
@@ -2954,6 +3382,42 @@ fn resumeSyncGeneratorFrame(
             .generator_state = object,
             .resume_value = resume_value,
         },
+    ) catch |err| {
+        object.completeGeneratorExecution(ctx.runtime);
+        return err;
+    };
+}
+
+/// `resumeSyncGeneratorFrame(.next)` for the common step: a generator parked
+/// on its resident frame, resumed from a context that has a realm. The
+/// function is read off the continuation once, and the generator's own realm
+/// global -- which only the general entry needs -- is not derived at all.
+/// Null means "not that case"; nothing has been touched.
+fn resumeParkedSyncGeneratorNext(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    receiver: core.JSValue,
+    object: *core.Object,
+    payload: *core.generator_state.GeneratorPayload,
+) !?core.JSValue {
+    const caller_global = ctx.global orelse return null;
+    const execution = payload.execution orelse return null;
+    if (!execution.suspended.has_frame) return null;
+    const fb = parkedGeneratorFunctionBytecode(object, execution) orelse return null;
+    if (fb.functionKind() != .generator) return null;
+    const current_function_value = if (execution.current_function.is(.undefined_value)) receiver else execution.current_function;
+    payload.resume_completion = .next;
+    payload.executing = true;
+    defer payload.executing = false;
+    return zjs_vm.resumeParkedGeneratorBody(
+        ctx,
+        caller_global,
+        output,
+        object,
+        fb,
+        current_function_value,
+        execution.this_value,
+        core.JSValue.undefinedValue(),
     ) catch |err| {
         object.completeGeneratorExecution(ctx.runtime);
         return err;
@@ -2998,7 +3462,186 @@ pub fn generatorNext(
         return try iterator_ops.createIteratorResult(ctx.runtime, generator_global, core.JSValue.undefinedValue(), true);
     }
     const resume_value = if (object.generatorPc() != 0 and args.len > 0) args[0] else core.JSValue.undefinedValue();
+    if (payload.yield_star_suspended) {
+        if (try yieldStarDelegateStep(ctx, output, object, payload, resume_value, false)) |step| switch (step) {
+            .yielded => |result| return result,
+            .yielded_value => |value| return try iterator_ops.createIteratorResult(ctx.runtime, generator_global, value, false),
+            .redirected => |redirect| {
+                var rooted = [_]core.JSValue{redirect.value};
+                const live: []core.JSValue = &rooted;
+                const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
+                var roots = core.runtime.ValueRootFrame{ .slices = &slices };
+                roots.activate(ctx.runtime);
+                defer roots.deactivate(ctx.runtime);
+                return try resumeSyncGenerator(ctx, output, generator_global, receiver, object, rooted[0], redirect.completion);
+            },
+        };
+    }
     return try resumeSyncGenerator(ctx, output, generator_global, receiver, object, resume_value, .next);
+}
+
+/// What `next()` on a generator parked in `yield*` would do first, done
+/// without resuming it. Parked at its `yield_star`, the delegating generator
+/// would only push the received value, loop back to `iterator_next`, call
+/// the delegate's `next` with it, check the result is an object, read its
+/// `done` and -- if false -- suspend again at the same `yield_star` with the
+/// result. When the delegate is an intrinsic generator that whole round trip
+/// is a call to `generatorNext` on it: run that call directly, and keep the
+/// delegating generator parked when the result is a plain `{ value, done }`
+/// with a false `done` (reading it runs no code). A chain of delegations then
+/// steps once per level instead of resuming and parking every generator in
+/// it.
+///
+/// Any other outcome is handed back to the delegating generator's own code as
+/// if its `iterator_next` had produced it: the continuation is moved to the
+/// instruction after that `iterator_next` with the result (or the error, as a
+/// throw) as the resume input, so `iterator_check_object`, the `done` read and
+/// the catch handlers run exactly as they would have.
+///
+/// While the delegate runs, the delegating generator is `executing` (a
+/// re-entrant `next()` on it throws, as it would from inside its `yield*`)
+/// and its frame is on the backtrace. Null, with nothing touched, unless the
+/// generator is parked with resident shells at a `yield*` over an intrinsic
+/// generator of its own realm.
+const DelegateStep = union(enum) {
+    yielded: core.JSValue,
+    /// A builtin delegate's step value, not yet in a result object: the
+    /// object the delegate's `next` would have made is fresh and unseen, so
+    /// a consumer that only wants the value never builds it.
+    yielded_value: core.JSValue,
+    redirected: struct { value: core.JSValue, completion: core.generator_state.ResumeCompletion },
+};
+
+fn yieldStarDelegateStep(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    object: *core.Object,
+    payload: *core.generator_state.GeneratorPayload,
+    resume_value: core.JSValue,
+    /// The caller wants only a yielded value (a for-of step resuming with
+    /// undefined), so a generator delegate need not build its result object.
+    comptime value_only: bool,
+) HostError!?DelegateStep {
+    std.debug.assert(payload.yield_star_suspended and !payload.executing);
+    const execution = payload.execution orelse return null;
+    const state = &execution.suspended;
+    if (!state.has_frame or state.running_aliases) return null;
+    const backtrace_frame = zjs_vm.residentRunBacktraceFrame(execution) orelse return null;
+    const fb = parkedGeneratorFunctionBytecode(object, execution) orelse return null;
+    if (fb.functionKind() != .generator) return null;
+    const realm = fb.realmContext() orelse return null;
+    if (realm != ctx) return null;
+    const global = ctx.global orelse return null;
+    const loop_pc = yieldStarLoopPc(fb.byteCode(), state.pc) orelse return null;
+    const parked = state.storage.stack.values;
+    if (parked.len < 3) return null;
+    const delegate = parked[parked.len - 3];
+    const next_method = parked[parked.len - 2];
+    const intrinsic_generator = iterator_ops.isIntrinsicGeneratorStep(delegate, next_method);
+    if (!intrinsic_generator and !iterator_ops.builtinStepInRealm(next_method, global)) return null;
+
+    const rt = ctx.runtime;
+    // The delegating generator's own resume would make these checks first.
+    const guard = zjs_vm.preflightResidentEntry(ctx, global, false) catch |err| {
+        object.completeGeneratorExecution(rt);
+        return err;
+    };
+    defer if (guard) |held| held.deinit();
+    payload.resume_completion = .next;
+    payload.executing = true;
+    defer payload.executing = false;
+    rt.execution.pushBacktrace(backtrace_frame);
+    defer rt.execution.popBacktrace(backtrace_frame);
+    const result = delegate_result: {
+        if (intrinsic_generator) {
+            if (comptime !value_only) break :delegate_result generatorNext(ctx, output, global, delegate, &.{resume_value});
+            std.debug.assert(resume_value.is(.undefined_value));
+            const delegate_object = core.value_semantics.objectFromValue(delegate).?;
+            const step = syncGeneratorObjectStepImpl(ctx, output, global, delegate, delegate_object, true) catch |err| break :delegate_result err;
+            if (!step.done) return .{ .yielded_value = step.value };
+            break :delegate_result iterator_ops.createIteratorResult(rt, global, step.value, true);
+        }
+        // This realm's builtin iterator (array, collection, string, typed
+        // array, helper): its `next` ignores the argument.
+        // Null when this step needs the call protocol after all; nothing
+        // has been touched, so the generator resumes normally.
+        const step = (iterator_ops.builtinIteratorStep(ctx, output, global, delegate, next_method) catch |err| break :delegate_result err) orelse
+            return null;
+        if (!step.done) return .{ .yielded_value = step.value };
+        break :delegate_result iterator_ops.createIteratorResult(rt, global, step.value, true);
+    } catch |err| {
+        if (!exception_ops.isCatchableError(ctx, err)) {
+            object.completeGeneratorExecution(rt);
+            return err;
+        }
+        const thrown = exception_ops.promiseErrorValue(ctx, global, err) catch |convert_err| {
+            object.completeGeneratorExecution(rt);
+            return convert_err;
+        };
+        redirectYieldStarAfterNext(payload, state, loop_pc);
+        return .{ .redirected = .{ .value = thrown, .completion = .throw } };
+    };
+    if (core.value_semantics.objectFromValue(result)) |result_object| {
+        if (result_object.class_id == core.class.ids.object and ctx.iterator_result_shape == result_object.shape_ref) {
+            if (!value_ops.isTruthy(result_object.propertyEntry(1).slot.data)) return .{ .yielded = result };
+        }
+    }
+    redirectYieldStarAfterNext(payload, state, loop_pc);
+    return .{ .redirected = .{ .value = result, .completion = .next } };
+}
+
+/// Move a generator parked at `yield_star` to just after its loop's
+/// `iterator_next`, as an ordinary suspension: the next resume pushes its
+/// input where `iterator_next` would have pushed the step result.
+fn redirectYieldStarAfterNext(
+    payload: *core.generator_state.GeneratorPayload,
+    state: *core.object.SuspendedExecutionState,
+    loop_pc: usize,
+) void {
+    state.pc = loop_pc + 1;
+    payload.yield_star_suspended = false;
+    payload.suspend_kind = @intFromEnum(core.object.GeneratorSuspendKind.yield);
+}
+
+/// The `iterator_next` a sync `yield*` loops back to, read off the fixed
+/// sequence after its `yield_star` (`emitYieldStarDelegation`):
+/// `dup; if_true label_return; drop; goto loop`. Null if `dup_pc` does not
+/// start exactly that sequence.
+fn yieldStarLoopPc(code: []const u8, dup_pc: usize) ?usize {
+    var pc = dup_pc;
+    if (pc >= code.len or code[pc] != op.dup) return null;
+    pc += 1;
+    if (pc >= code.len) return null;
+    const branch_size: usize = switch (code[pc]) {
+        op.if_true8 => 2,
+        op.if_true => 5,
+        else => return null,
+    };
+    pc += branch_size;
+    if (pc >= code.len or code[pc] != op.drop) return null;
+    pc += 1;
+    if (pc >= code.len) return null;
+    const goto_pc = pc;
+    const operand_pc: i64 = @intCast(goto_pc + 1);
+    const target: i64 = switch (code[goto_pc]) {
+        op.goto8 => blk: {
+            if (goto_pc + 2 > code.len) return null;
+            break :blk operand_pc + @as(i8, @bitCast(code[goto_pc + 1]));
+        },
+        op.goto16 => blk: {
+            if (goto_pc + 3 > code.len) return null;
+            break :blk operand_pc + std.mem.readInt(i16, code[goto_pc + 1 ..][0..2], .little);
+        },
+        op.goto => blk: {
+            if (goto_pc + 5 > code.len) return null;
+            break :blk operand_pc + std.mem.readInt(i32, code[goto_pc + 1 ..][0..4], .little);
+        },
+        else => return null,
+    };
+    if (target < 0 or target >= code.len) return null;
+    const loop_pc: usize = @intCast(target);
+    if (code[loop_pc] != op.iterator_next) return null;
+    return loop_pc;
 }
 
 /// A raw generator step result: the yielded/returned value + done flag, with no
@@ -3016,6 +3659,16 @@ inline fn generatorFunctionBytecodeFromExecution(object: *core.Object, execution
     return current_object.functionBytecode();
 }
 
+/// `generatorFunctionBytecodeFromExecution` without boxing the bytecode into
+/// a value and decoding it again: the resume entry wants the pointer.
+pub inline fn parkedGeneratorFunctionBytecode(object: *core.Object, execution: *const core.object.GeneratorExecutionState) ?*const bytecode.FunctionBytecode {
+    const current = execution.current_function;
+    if (current.is(.function_bytecode)) return functionBytecodeFromValue(current);
+    const current_object = object_ops.objectFromValue(current) orelse return null;
+    if (current_object == object or !core.class.isBytecodeFunctionClass(current_object.class_id)) return null;
+    return current_object.bytecodeArm().*.function_bytecode;
+}
+
 /// Resume a SYNC generator one step and return (value, done) WITHOUT allocating the
 /// iterator-result object, so a for-of consumer can skip it (qjs JS_IteratorNext2
 /// built-in fast path, quickjs.c). Returns null if `receiver` is not a sync
@@ -3029,27 +3682,85 @@ pub fn syncGeneratorStep(
     receiver: core.JSValue,
 ) !?GeneratorValueDone {
     const object = syncGeneratorObject(receiver) orelse return null;
+    return try syncGeneratorObjectStep(ctx, output, global, receiver, object);
+}
+
+/// `syncGeneratorStep` for a receiver already decoded to its generator
+/// object (`object` is `receiver`'s object, of the generator class).
+pub inline fn syncGeneratorObjectStep(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    receiver: core.JSValue,
+    object: *core.Object,
+) !GeneratorValueDone {
+    return syncGeneratorObjectStepImpl(ctx, output, global, receiver, object, false);
+}
+
+/// `keep_return`: a finished step carries the generator's return value
+/// (what a delegating `yield*` evaluates to) instead of undefined.
+fn syncGeneratorObjectStepImpl(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    receiver: core.JSValue,
+    object: *core.Object,
+    keep_return: bool,
+) !GeneratorValueDone {
+    std.debug.assert(object.class_id == core.class.ids.generator and object.value().bits == receiver.bits);
     const payload = object.generatorPayloadPtr();
     if (payload.executing) return error.GeneratorRunning;
     if (payload.done) return .{ .value = core.JSValue.undefinedValue(), .done = true };
-    const generator_global = object.generatorFunctionRealmGlobalPtr() orelse global;
-    const result = try resumeSyncGeneratorFrame(ctx, output, generator_global, receiver, object, core.JSValue.undefinedValue(), .next);
-    if (payload.just_yielded and payload.yield_star_suspended) {
-        // yield* passthrough: `result` is already an iterator-result object — unwrap it
-        // exactly as the generic for-of step would (read .done, then .value only if !done).
-        const done_key = comptime core.atom.predefinedId("done", .string).?;
-        const done_value = try object_ops.getValueProperty(ctx, output, global, result, done_key, null, null);
-        const done = value_ops.isTruthy(done_value);
-        if (done) return .{ .value = core.JSValue.undefinedValue(), .done = true };
-        const value_key = comptime core.atom.predefinedId("value", .string).?;
-        const value = try object_ops.getValueProperty(ctx, output, global, result, value_key, null, null);
-        return .{ .value = value, .done = false };
-    }
+    const result = delegated: {
+        if (!payload.yield_star_suspended) break :delegated null;
+        const step = (try yieldStarDelegateStep(ctx, output, object, payload, core.JSValue.undefinedValue(), true)) orelse break :delegated null;
+        switch (step) {
+            // A plain `{ value, done }` whose `done` was just read as false.
+            .yielded => |step_result| return .{ .value = core.value_semantics.objectFromValue(step_result).?.propertyEntry(0).slot.data, .done = false },
+            .yielded_value => |value| return .{ .value = value, .done = false },
+            .redirected => |redirect| {
+                var rooted = [_]core.JSValue{redirect.value};
+                const live: []core.JSValue = &rooted;
+                const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
+                var roots = core.runtime.ValueRootFrame{ .slices = &slices };
+                roots.activate(ctx.runtime);
+                defer roots.deactivate(ctx.runtime);
+                const generator_global = object.generatorFunctionRealmGlobalPtr() orelse global;
+                break :delegated try resumeSyncGeneratorFrame(ctx, output, generator_global, receiver, object, rooted[0], redirect.completion);
+            },
+        }
+    } orelse (try zjs_vm.resumeResidentSyncGeneratorNext(ctx, output, receiver, object)) orelse
+        (try resumeParkedSyncGeneratorNext(ctx, output, receiver, object, payload)) orelse blk: {
+        const generator_global = object.generatorFunctionRealmGlobalPtr() orelse global;
+        break :blk try resumeSyncGeneratorFrame(ctx, output, generator_global, receiver, object, core.JSValue.undefinedValue(), .next);
+    };
+    if (payload.just_yielded and payload.yield_star_suspended) return yieldStarStepFromResult(ctx, output, global, result);
     // A finished generator's `result` is its return value, which an
     // iterator step reports as done with value undefined (destructuring
     // reads it; for-of never does).
-    if (!payload.just_yielded) return .{ .value = core.JSValue.undefinedValue(), .done = true };
+    if (!payload.just_yielded) return .{ .value = if (keep_return) result else core.JSValue.undefinedValue(), .done = true };
     return .{ .value = result, .done = false };
+}
+
+/// yield* passthrough: `result` is already an iterator-result object — unwrap it
+/// exactly as the generic for-of step would (read .done, then .value only if !done).
+/// A result still on this realm's `{ value, done }` shape (what
+/// `createIteratorResult` builds) holds both as own data slots
+/// 0 and 1, so the reads have no observable side effects.
+pub fn yieldStarStepFromResult(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, result: core.JSValue) !GeneratorValueDone {
+    if (core.value_semantics.objectFromValue(result)) |result_object| {
+        if (result_object.class_id == core.class.ids.object and ctx.iterator_result_shape == result_object.shape_ref) {
+            if (value_ops.isTruthy(result_object.propertyEntry(1).slot.data)) return .{ .value = core.JSValue.undefinedValue(), .done = true };
+            return .{ .value = result_object.propertyEntry(0).slot.data, .done = false };
+        }
+    }
+    const done_key = comptime core.atom.predefinedId("done", .string).?;
+    const done_value = try object_ops.getValueProperty(ctx, output, global, result, done_key, null, null);
+    const done = value_ops.isTruthy(done_value);
+    if (done) return .{ .value = core.JSValue.undefinedValue(), .done = true };
+    const value_key = comptime core.atom.predefinedId("value", .string).?;
+    const value = try object_ops.getValueProperty(ctx, output, global, result, value_key, null, null);
+    return .{ .value = value, .done = false };
 }
 
 pub fn setGeneratorYieldStarSuspended(object: *core.Object, value: bool) void {
@@ -3076,6 +3787,10 @@ fn generatorAbruptCompletion(
     const generator_global = object.generatorFunctionRealmGlobalPtr() orelse global;
     const value = value_ops.argOrUndefined(args, 0);
     if (payload.yield_star_suspended or (object.generatorPc() != 0 and payload.started)) {
+        if (completion == .return_ and returnCompletesWithoutRunning(object, payload)) {
+            object.completeGeneratorExecution(ctx.runtime);
+            return try iterator_ops.createIteratorResult(ctx.runtime, generator_global, value, true);
+        }
         return try resumeSyncGenerator(ctx, output, generator_global, receiver, object, value, completion);
     }
     object.completeGeneratorExecution(ctx.runtime);
@@ -3084,6 +3799,58 @@ fn generatorAbruptCompletion(
         return error.JSException;
     }
     return try iterator_ops.createIteratorResult(ctx.runtime, generator_global, value, true);
+}
+
+/// A return completion delivered to a generator parked at a plain `yield`
+/// whose frame has no catch/finally target and no open iterator record (no
+/// catch marker anywhere on its operand stack) runs nothing but the
+/// generator's own `return`: no finally block, no IteratorClose, no
+/// disposal. Completing the generator directly is that same outcome --
+/// done, frame released, open closures closed over their current values.
+fn returnCompletesWithoutRunning(object: *core.Object, payload: *core.generator_state.GeneratorPayload) bool {
+    if (payload.yield_star_suspended or payload.executing) return false;
+    const execution = payload.execution orelse return false;
+    const state = &execution.suspended;
+    if (!state.has_frame or state.running_aliases) return false;
+    if (state.catch_target_pc != core.generator_state.no_suspended_catch_target) return false;
+    const fb = parkedGeneratorFunctionBytecode(object, execution) orelse return false;
+    if (fb.functionKind() != .generator) return false;
+    const code = fb.byteCode();
+    if (state.pc == 0 or state.pc > code.len or code[state.pc - 1] != op.yield) return false;
+    for (state.storage.stack.values) |slot| {
+        if (slot.is(.catch_offset)) return false;
+    }
+    return true;
+}
+
+/// `generator.return()` as IteratorClose calls it: the same resumption
+/// with a return completion, but IteratorClose only checks that the result
+/// is an object, which the intrinsic always produces -- so it is not built.
+pub fn generatorReturnForClose(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    receiver: core.JSValue,
+) !void {
+    const object = syncGeneratorObject(receiver) orelse return error.NotAGenerator;
+    const payload = object.generatorPayloadPtr();
+    if (payload.executing) return error.GeneratorRunning;
+    if (payload.yield_star_suspended or (object.generatorPc() != 0 and payload.started)) {
+        if (returnCompletesWithoutRunning(object, payload)) {
+            object.completeGeneratorExecution(ctx.runtime);
+            return;
+        }
+        const generator_global = object.generatorFunctionRealmGlobalPtr() orelse global;
+        const result = try resumeSyncGeneratorFrame(ctx, output, generator_global, receiver, object, core.JSValue.undefinedValue(), .return_);
+        if (!payload.just_yielded) {
+            object.completeGeneratorExecution(ctx.runtime);
+        } else if (payload.yield_star_suspended and !result.is(.object)) {
+            // A delegate's result is handed through unchanged.
+            return error.InvalidIteratorResult;
+        }
+        return;
+    }
+    object.completeGeneratorExecution(ctx.runtime);
 }
 
 pub fn generatorReturn(
@@ -3224,7 +3991,7 @@ pub fn throwTypeErrorIntrinsicForGlobal(rt: *core.JSRuntime, global: *core.Objec
     const thrower = try core.function.nativeFunctionForGlobal(rt, global, "", 0);
     const thrower_object = try property_ops.expectObject(thrower);
     try thrower_object.setFunctionRealmGlobalPtr(rt, global);
-    if (object_ops.functionPrototypeFromGlobal(global)) |function_prototype| {
+    if (object_ops.functionPrototypeForRealm(rt, global)) |function_prototype| {
         try thrower_object.setPrototype(rt, function_prototype);
     }
 
@@ -3365,9 +4132,31 @@ pub fn callBoundFunction(
     if (ctx.runtime.stack.checkNativeOverflow(0)) return error.StackOverflow;
     const target = object.boundTarget() orelse return error.TypeError;
     const bound_this = object.boundThis() orelse return error.TypeError;
-    const combined = try boundFunctionArgs(ctx.runtime, object, args);
-    defer freeArgs(ctx.runtime, combined);
-    return callValueOrBytecodeRoot(ctx, output, global, bound_this, target, combined, caller_function, caller_frame);
+    const bound_args = object.boundArgs();
+    const total = bound_args.len + args.len;
+    // The combined list obeys the same cap as every other argument list.
+    if (total > array_ops.max_apply_arguments) return error.TooManyArguments;
+    // [[BoundArguments]] followed by the call's own: a short list is staged
+    // on this native frame, and a bytecode target then runs as an Entry on
+    // the resident Machine instead of under a fresh interpreter activation.
+    var inline_args: [8]core.JSValue = undefined;
+    var heap_args: []core.JSValue = &.{};
+    defer if (heap_args.len != 0) ctx.runtime.nativeAllocator().free(heap_args);
+    const combined: []core.JSValue = if (total <= inline_args.len) inline_args[0..total] else blk: {
+        heap_args = try ctx.runtime.allocNative(core.JSValue, total);
+        break :blk heap_args;
+    };
+    @memcpy(combined[0..bound_args.len], bound_args);
+    @memcpy(combined[bound_args.len..], args);
+    const call_values = [_]core.JSValue{ global.value(), bound_this, target };
+    const root_slices = [_]core.runtime.ValueRootSlice{
+        .{ .borrowed = &call_values },
+        .{ .borrowed = combined },
+    };
+    var root_frame = core.runtime.ValueRootFrame{ .slices = &root_slices };
+    root_frame.activate(ctx.runtime);
+    defer root_frame.deactivate(ctx.runtime);
+    return callValueOrBytecodeSyncInternal(ctx, output, global, bound_this, target, combined, caller_function, caller_frame);
 }
 
 pub fn boundFunctionArgs(rt: *core.JSRuntime, object: *core.Object, args: []const core.JSValue) ![]core.JSValue {
@@ -3465,6 +4254,16 @@ pub fn ordinarySetWithReceiver(
             return object_ops.proxySetValueProperty(ctx, output, global, receiver_value, current, atom_id, value, caller_function, caller_frame);
         }
         if (try array_ops.typedArrayPrototypeSet(ctx, output, global, receiver_value, current.getPrototype(), atom_id, value, caller_function, caller_frame)) |ok| return ok;
+        // An ordinary object's own data slot: all OrdinarySetWithOwnDescriptor
+        // reads of it is that it is data and whether it is writable.
+        if (current.class_id == core.class.ids.object and !current.hasExoticMethods()) {
+            if (current.findOwnPropertySlotTrusted(atom_id)) |slot| {
+                if (!slot.flags.deleted and slot.flags.kind == .data) {
+                    const own_desc: core.Descriptor = .{ .kind = .data, .value_present = true, .writable = slot.flags.writable };
+                    return object_ops.setWithOwnDescriptor(ctx, output, global, receiver_value, atom_id, value, own_desc, caller_function, caller_frame);
+                }
+            }
+        }
         // `__proto__` needs no special case: %Object.prototype%'s accessor is
         // an ordinary own descriptor, found only if the chain reaches it.
         if (try current.getOwnProperty(ctx.runtime, atom_id)) |own_desc| {
@@ -3596,6 +4395,33 @@ pub fn callAccessorSetter(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) !bool {
+    // Along a chain of plain objects the first holder's shape entry answers
+    // everything a descriptor would: a data slot means no setter runs, an
+    // accessor yields its setter directly. Anything exotic keeps the
+    // descriptor walk below.
+    plain_chain: {
+        var current: ?*core.Object = object;
+        while (current) |candidate| : (current = candidate.getPrototype()) {
+            if (candidate.class_id != core.class.ids.object or candidate.proxyTarget() != null or candidate.hasExoticMethods()) break :plain_chain;
+            const index = candidate.findProperty(atom_id) orelse continue;
+            switch (candidate.propKindAt(index)) {
+                .data => return false,
+                .accessor => {
+                    const accessor = candidate.propertyEntry(index).*.slot.accessor;
+                    if (accessor.setterIsUndefined()) return error.AccessorWithoutSetter;
+                    const setter = accessor.setterValue();
+                    if (builtin_dispatch.tryNativeAccessorCall(ctx, output, global, receiver, setter, &.{value}, caller_function, caller_frame, .setter)) |native_result| {
+                        _ = try native_result;
+                        return true;
+                    }
+                    _ = try callValueOrBytecodeSyncInternalOutlined(ctx, output, global, receiver, setter, &.{value}, caller_function, caller_frame);
+                    return true;
+                },
+                .var_ref, .auto_init => break :plain_chain,
+            }
+        }
+        return false;
+    }
     if (try object_ops.findPropertyDescriptor(ctx.runtime, object, atom_id)) |desc| {
         if (desc.kind != .accessor) return false;
         if (desc.setter.is(.undefined_value)) return error.AccessorWithoutSetter;

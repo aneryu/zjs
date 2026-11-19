@@ -95,27 +95,27 @@ pub const internal_entries = collectionEntries: {
         collectionConstructorEntry("Set", 0, @intFromEnum(ConstructorMethod.construct_set)),
         collectionConstructorEntry("WeakMap", 0, @intFromEnum(ConstructorMethod.construct_weak_map)),
         collectionConstructorEntry("WeakSet", 0, @intFromEnum(ConstructorMethod.construct_weak_set)),
-        collectionEntry("set", 2, @intFromEnum(PrototypeMethod.set)),
-        collectionEntry("get", 1, @intFromEnum(PrototypeMethod.get)),
-        collectionEntry("has", 1, @intFromEnum(PrototypeMethod.has)),
-        collectionEntry("delete", 1, @intFromEnum(PrototypeMethod.delete)),
-        collectionEntry("clear", 0, @intFromEnum(PrototypeMethod.clear)),
-        collectionEntry("add", 1, @intFromEnum(PrototypeMethod.add)),
-        collectionEntry("keys", 0, @intFromEnum(PrototypeMethod.keys)),
-        collectionEntry("values", 0, @intFromEnum(PrototypeMethod.values)),
-        collectionEntry("entries", 0, @intFromEnum(PrototypeMethod.entries)),
-        collectionEntry("forEach", 1, @intFromEnum(PrototypeMethod.for_each)),
-        collectionEntry("getOrInsert", 2, @intFromEnum(PrototypeMethod.get_or_insert)),
-        collectionEntry("getOrInsertComputed", 2, @intFromEnum(PrototypeMethod.get_or_insert_computed)),
+        collectionProtoEntry("set", 2, @intFromEnum(PrototypeMethod.set)),
+        collectionProtoEntry("get", 1, @intFromEnum(PrototypeMethod.get)),
+        collectionProtoEntry("has", 1, @intFromEnum(PrototypeMethod.has)),
+        collectionProtoEntry("delete", 1, @intFromEnum(PrototypeMethod.delete)),
+        collectionProtoEntry("clear", 0, @intFromEnum(PrototypeMethod.clear)),
+        collectionProtoEntry("add", 1, @intFromEnum(PrototypeMethod.add)),
+        collectionProtoEntry("keys", 0, @intFromEnum(PrototypeMethod.keys)),
+        collectionProtoEntry("values", 0, @intFromEnum(PrototypeMethod.values)),
+        collectionProtoEntry("entries", 0, @intFromEnum(PrototypeMethod.entries)),
+        collectionProtoEntry("forEach", 1, @intFromEnum(PrototypeMethod.for_each)),
+        collectionProtoEntry("getOrInsert", 2, @intFromEnum(PrototypeMethod.get_or_insert)),
+        collectionProtoEntry("getOrInsertComputed", 2, @intFromEnum(PrototypeMethod.get_or_insert_computed)),
         collectionEntry("next", 0, @intFromEnum(PrototypeMethod.iterator_next)),
-        collectionEntry("get size", 0, @intFromEnum(PrototypeMethod.size_getter)),
-        collectionEntry("difference", 1, @intFromEnum(PrototypeMethod.difference)),
-        collectionEntry("intersection", 1, @intFromEnum(PrototypeMethod.intersection)),
-        collectionEntry("isDisjointFrom", 1, @intFromEnum(PrototypeMethod.is_disjoint_from)),
-        collectionEntry("isSubsetOf", 1, @intFromEnum(PrototypeMethod.is_subset_of)),
-        collectionEntry("isSupersetOf", 1, @intFromEnum(PrototypeMethod.is_superset_of)),
-        collectionEntry("symmetricDifference", 1, @intFromEnum(PrototypeMethod.symmetric_difference)),
-        collectionEntry("union", 1, @intFromEnum(PrototypeMethod.union_)),
+        collectionSizeGetterEntry(),
+        collectionProtoEntry("difference", 1, @intFromEnum(PrototypeMethod.difference)),
+        collectionProtoEntry("intersection", 1, @intFromEnum(PrototypeMethod.intersection)),
+        collectionProtoEntry("isDisjointFrom", 1, @intFromEnum(PrototypeMethod.is_disjoint_from)),
+        collectionProtoEntry("isSubsetOf", 1, @intFromEnum(PrototypeMethod.is_subset_of)),
+        collectionProtoEntry("isSupersetOf", 1, @intFromEnum(PrototypeMethod.is_superset_of)),
+        collectionProtoEntry("symmetricDifference", 1, @intFromEnum(PrototypeMethod.symmetric_difference)),
+        collectionProtoEntry("union", 1, @intFromEnum(PrototypeMethod.union_)),
         collectionEntry("groupBy", 2, @intFromEnum(StaticMethod.group_by)),
     };
 };
@@ -129,6 +129,37 @@ fn collectionEntry(comptime name: []const u8, comptime length: u8, comptime id: 
         .cproto = .generic_magic,
         .native_function = builtin_dispatch.genericMagicFunction(&collectionCall),
     };
+}
+
+/// `get size` with a managed body: the getter needs no native environment,
+/// so property sites call it in place.
+fn collectionSizeGetterEntry() core.host_function.InternalEntry {
+    var entry = collectionEntry("get size", 0, @intFromEnum(PrototypeMethod.size_getter));
+    entry.managed = &collectionSizeDirect;
+    return entry;
+}
+
+/// The `get size` record body (`collectionNativeRecord` ->
+/// `collectionSize`), with the same receiver checks and messages.
+fn collectionSizeDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    _: [*]const core.JSValue,
+    _: u32,
+    _: *const core.NativeEntry,
+    function_object: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    const owner_class = if (function_object) |f| collectionMethodOwnerClass(f) else null;
+    const receiver = object_ops.objectFromValue(this_value) orelse {
+        if (owner_class) |owner| return throwCollectionReceiverTypeError(ctx, global, owner) catch |err| builtin_dispatch.hostErrorToValue(ctx, global, err);
+        return builtin_dispatch.hostErrorToValue(ctx, global, error.TypeError);
+    };
+    if (owner_class) |owner| {
+        if (receiver.class_id != owner) return throwCollectionReceiverTypeError(ctx, global, owner) catch |err| builtin_dispatch.hostErrorToValue(ctx, global, err);
+    }
+    return collectionSize(receiver) catch
+        throwCollectionMethodTypeError(ctx, global, receiver, .size_getter, &.{}) catch |err| builtin_dispatch.hostErrorToValue(ctx, global, err);
 }
 
 /// A collection constructor record (one per `ConstructorKind`): construct-capable
@@ -150,6 +181,72 @@ fn collectionConstructorEntry(comptime name: []const u8, comptime length: u8, co
 /// or to the primitive-only collection entry points (bare-runtime
 /// fallback, no global). The weak-collection mutators reached from these methods
 /// keep their weak_id registry / GC interaction in core.
+/// A Map/Set prototype method that also carries an environment-free body:
+/// the same `collectionNativeRecord` dispatch `collectionCall` reaches for a
+/// call with a function object, the caller read from the VM.
+fn collectionProtoEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = collectionEntry(name, length, id);
+    entry.managed = &collectionRecordDirect;
+    return entry;
+}
+
+noinline fn collectionRecordDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    // No function object: the engine's body reuse, which `collectionCall`
+    // distinguishes through the environment it publishes.
+    const function_object = func_obj orelse return builtin_dispatch.hostResultToValue(ctx, collectionCall(ctx, this_value, args, entry.magic));
+    // `get`/`has` on a receiver of the method's own class: lookups that never
+    // allocate (so nothing can collect and nothing needs rooting) and whose
+    // result is the same whether or not the caller drops it. Anything else,
+    // including a lookup that reports an error, takes the full record below,
+    // which recomputes it with the diagnostics attached.
+    if (entry.magic == @intFromEnum(PrototypeMethod.get) or entry.magic == @intFromEnum(PrototypeMethod.has)) {
+        if (object_ops.objectFromValue(this_value)) |receiver| {
+            if (collectionMethodOwnerClass(function_object)) |owner_class| {
+                if (receiver.class_id == owner_class) {
+                    const key = if (argc >= 1) argv[0] else core.JSValue.undefinedValue();
+                    const found = if (entry.magic == @intFromEnum(PrototypeMethod.get))
+                        mapGet(ctx.runtime, receiver, key)
+                    else
+                        collectionHas(ctx.runtime, receiver, key);
+                    if (found) |value| return value else |_| {}
+                }
+            }
+        }
+    }
+    // `set` / `add` on a receiver of the method's own class: the store
+    // itself, whose result is the receiver whether or not the caller drops
+    // it. The key and value stay rooted in the caller's argument window. An
+    // error takes the full record below for its diagnostics; a failed store
+    // has changed nothing.
+    if (entry.magic == @intFromEnum(PrototypeMethod.set) or entry.magic == @intFromEnum(PrototypeMethod.add)) {
+        if (object_ops.objectFromValue(this_value)) |receiver| {
+            if (collectionMethodOwnerClass(function_object)) |owner_class| {
+                if (receiver.class_id == owner_class) {
+                    const first = if (argc >= 1) argv[0] else core.JSValue.undefinedValue();
+                    const stored = if (entry.magic == @intFromEnum(PrototypeMethod.set))
+                        mapSetNoResult(ctx.runtime, receiver, first, if (argc >= 2) argv[1] else core.JSValue.undefinedValue())
+                    else
+                        setAddNoResult(ctx.runtime, receiver, first);
+                    if (stored) |_| return this_value else |_| {}
+                }
+            }
+        }
+    }
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    const view = builtin_dispatch.vmCallerView(ctx);
+    const result = collectionNativeRecord(ctx, view.output, global, this_value, function_object, entry.magic, args, view.caller_function, view.caller_frame) catch |err|
+        return builtin_dispatch.hostErrorToValue(ctx, global, err);
+    return result orelse builtin_dispatch.hostErrorToValue(ctx, global, error.TypeError);
+}
+
 fn collectionCall(
     native_ctx: *core.JSContext,
     native_this: core.JSValue,
@@ -430,7 +527,7 @@ fn mapSet(rt: *core.JSRuntime, object: *core.Object, key: core.JSValue, value: c
     return object.value();
 }
 
-fn mapSetNoResult(rt: *core.JSRuntime, object: *core.Object, key: core.JSValue, value: core.JSValue) !void {
+pub fn mapSetNoResult(rt: *core.JSRuntime, object: *core.Object, key: core.JSValue, value: core.JSValue) !void {
     if (object.class_id == core.class.ids.weakmap) {
         const key_identity = (try weakKeyIdentityRegister(rt, key)) orelse return error.TypeError;
         try setWeakMapEntryByIdentityChecked(rt, object, key_identity, value);
@@ -491,6 +588,27 @@ fn iteratorRealm(
     return .{ .context = context, .global = global };
 }
 
+/// for-of's GetIterator on a Map/Set whose @@iterator is this realm's own
+/// intrinsic `values` / `entries` / `keys` for that class: the iterator that
+/// call returns, without the native call. Null when anything differs.
+pub fn builtinCollectionIterator(ctx: *core.JSContext, global: *core.Object, iterable: core.JSValue, method: core.JSValue) !?core.JSValue {
+    const object = object_ops.objectFromValue(iterable) orelse return null;
+    if (object.class_id != core.class.ids.map and object.class_id != core.class.ids.set) return null;
+    const function_object = object_ops.objectFromValue(method) orelse return null;
+    if (function_object.class_id != core.class.ids.c_function) return null;
+    const ref = core.function.decodeNativeBuiltinId(function_object.nativeFunctionId()) orelse return null;
+    if (ref.domain != .collection) return null;
+    const kind: CollectionIteratorKind = switch (ref.id) {
+        @intFromEnum(PrototypeMethod.values) => .value,
+        @intFromEnum(PrototypeMethod.entries) => .key_value,
+        @intFromEnum(PrototypeMethod.keys) => .key,
+        else => return null,
+    };
+    if ((collectionMethodOwnerClass(function_object) orelse return null) != object.class_id) return null;
+    if ((function_object.nativeFunctionRealm() orelse return null) != ctx) return null;
+    return try collectionIterator(ctx.runtime, ctx, global, object, kind);
+}
+
 fn collectionIterator(
     rt: *core.JSRuntime,
     ctx: ?*core.JSContext,
@@ -517,7 +635,10 @@ fn collectionIterator(
         iterator_class,
         if (object.class_id == core.class.ids.map) "Map Iterator" else "Set Iterator",
     );
-    const iterator = try core.Object.create(rt, iterator_class, prototype);
+    const iterator = if (iterator_class == core.class.ids.map_iterator)
+        try core.Object.createIteratorShell(rt, core.class.ids.map_iterator, prototype)
+    else
+        try core.Object.createIteratorShell(rt, core.class.ids.set_iterator, prototype);
     errdefer core.Object.destroyFromHeader(rt, iterator.gcHeader());
     try iterator.setOptionalValueSlot(rt, iterator.iteratorTargetSlot(), target_value);
     // No entry-array cursor yet: qjs's fresh iterator has `cur_record == NULL`
@@ -588,7 +709,7 @@ fn collectionIteratorNext(rt: *core.JSRuntime, global: ?*core.Object, iterator: 
     const target = try expectObject(target_value);
     // Park the cursor before reading a position out of the entry array
     // (quickjs.c `mr->ref_count++`); the done arm below detaches it.
-    iterator.retainCollectionIteratorCursor();
+    iterator.retainCollectionIteratorCursor(rt);
     while (core.collection.nextIteratorEntry(target, iterator.iteratorIndexSlot())) |entry| {
         if (!entry.active) continue;
         const kind = iterator_ops.collectionIteratorKind(iterator) orelse return error.TypeError;
@@ -851,7 +972,7 @@ fn setAdd(rt: *core.JSRuntime, object: *core.Object, value: core.JSValue) !core.
     return object.value();
 }
 
-fn setAddNoResult(rt: *core.JSRuntime, object: *core.Object, value: core.JSValue) !void {
+pub fn setAddNoResult(rt: *core.JSRuntime, object: *core.Object, value: core.JSValue) !void {
     if (object.class_id == core.class.ids.weakset) {
         const key_identity = (try weakKeyIdentityRegister(rt, value)) orelse return error.TypeError;
         if (findWeakEntry(object, key_identity) == null) {
@@ -1267,17 +1388,38 @@ fn constructPlainSet(ctx: *core.JSContext) !core.JSValue {
     return constructWithPrototype(ctx.runtime, 2, set_proto);
 }
 
+// The receiver and the result of a Set method are native Sets, and these
+// operate on their [[SetData]] directly, as the spec's SetDataAdd /
+// SetDataHas / SetDataRemove do: nothing is looked up or called.
 fn setAddValue(rt: *core.JSRuntime, set_value: core.JSValue, key: core.JSValue) !void {
-    _ = try methodCall(rt, set_value, @intFromEnum(PrototypeMethod.add), &.{key});
+    const set = object_ops.objectFromValue(set_value) orelse return error.TypeError;
+    if (set.class_id != core.class.ids.set) return error.TypeError;
+    try setAddNoResult(rt, set, key);
 }
 
 fn setDeleteValue(rt: *core.JSRuntime, set_value: core.JSValue, key: core.JSValue) !void {
-    _ = try methodCall(rt, set_value, @intFromEnum(PrototypeMethod.delete), &.{key});
+    const set = object_ops.objectFromValue(set_value) orelse return error.TypeError;
+    if (set.class_id != core.class.ids.set) return error.TypeError;
+    try collectionDeleteNoResult(rt, set, key);
 }
 
-fn setHasValue(rt: *core.JSRuntime, set_value: core.JSValue, key: core.JSValue) !bool {
-    const out = try methodCall(rt, set_value, @intFromEnum(PrototypeMethod.has), &.{key});
-    return value_ops.valueTruthy(out);
+fn setHasValue(set_value: core.JSValue, key: core.JSValue) !bool {
+    const set = object_ops.objectFromValue(set_value) orelse return error.TypeError;
+    if (set.class_id != core.class.ids.set) return error.TypeError;
+    return findStrongEntry(set, key) != null;
+}
+
+/// The collection a set-like record's `has` would answer from, when `has`
+/// is a native collection `has` and the record's object is of its class:
+/// calling it then runs no user code and returns exactly the lookup.
+fn nativeSetLikeHasTarget(record: SetLikeRecordVm) ?*core.Object {
+    const has_function = object_ops.objectFromValue(record.has) orelse return null;
+    const entry = has_function.nativeEntry() orelse return null;
+    if (entry.magic != @intFromEnum(PrototypeMethod.has)) return null;
+    const owner_class = collectionMethodOwnerClass(has_function) orelse return null;
+    const collection = object_ops.objectFromValue(record.object_value) orelse return null;
+    if (collection.class_id != owner_class or !isStrongCollection(collection)) return null;
+    return collection;
 }
 
 fn setLikeHasCall(
@@ -1290,8 +1432,9 @@ fn setLikeHasCall(
     caller_frame: ?*builtin_dispatch.Frame,
 ) !bool {
     // Mirrors js_set_isSubsetOf and friends: the record's
-    // retrieved `has` is JS_Call'ed for every argument kind, native Sets
-    // included.
+    // retrieved `has` is JS_Call'ed for every argument kind -- except that a
+    // native `has` on its own class is the lookup itself.
+    if (nativeSetLikeHasTarget(record)) |collection| return findStrongEntry(collection, key) != null;
     const out = try call_runtime.callValueOrBytecodeSyncInternalOutlined(
         ctx,
         output,
@@ -1438,7 +1581,7 @@ fn setIntersection(
         while (true) {
             const step = try iterator_ops.iteratorStepValue(ctx, output, global, keys_iter);
             if (step.done) break;
-            if (try setHasValue(ctx.runtime, receiver.value(), step.value)) {
+            if (try setHasValue(receiver.value(), step.value)) {
                 try setAddValue(ctx.runtime, result_value, step.value);
             }
         }
@@ -1479,9 +1622,9 @@ fn setSymmetricDifference(
     while (true) {
         const step = try iterator_ops.iteratorStepValue(ctx, output, global, keys_iter);
         if (step.done) break;
-        if (try setHasValue(ctx.runtime, receiver.value(), step.value)) {
+        if (try setHasValue(receiver.value(), step.value)) {
             try setDeleteValue(ctx.runtime, result_value, step.value);
-        } else if (!try setHasValue(ctx.runtime, result_value, step.value)) {
+        } else if (!try setHasValue(result_value, step.value)) {
             try setAddValue(ctx.runtime, result_value, step.value);
         }
     }
@@ -1515,7 +1658,7 @@ fn setIsDisjointFrom(
         if (step.done) {
             return core.JSValue.boolean(true);
         }
-        if (try setHasValue(ctx.runtime, receiver.value(), step.value)) {
+        if (try setHasValue(receiver.value(), step.value)) {
             try iterator_ops.iteratorClose(ctx, output, global, keys_iter.iterator, null, null);
             return core.JSValue.boolean(false);
         }
@@ -1559,7 +1702,7 @@ fn setIsSupersetOf(
         if (step.done) {
             return core.JSValue.boolean(true);
         }
-        if (!try setHasValue(ctx.runtime, receiver.value(), step.value)) {
+        if (!try setHasValue(receiver.value(), step.value)) {
             try iterator_ops.iteratorClose(ctx, output, global, keys_iter.iterator, null, null);
             return core.JSValue.boolean(false);
         }
@@ -1581,9 +1724,19 @@ fn mapGroupByCall(
     if (args.len < 2 or !call_runtime.isCallableValue(args[1])) return error.NotAFunction;
     const map_proto = ctx.classPrototypeObject(core.class.ids.map) orelse return error.InvalidBuiltinRegistry;
 
-    const map_value = try constructWithPrototype(ctx.runtime, 1, map_proto);
+    // [0] result Map, [1] iterator, [2] next, [3] item, [4] key: the
+    // callback may collect, so every value lives in this frame.
+    var values = [_]core.JSValue{core.JSValue.undefinedValue()} ** 5;
+    const live: []core.JSValue = &values;
+    const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
+    var roots = core.runtime.ValueRootFrame{ .slices = &slices };
+    roots.activate(ctx.runtime);
+    defer roots.deactivate(ctx.runtime);
+    values[0] = try constructWithPrototype(ctx.runtime, 1, map_proto);
 
-    const iterator = try iterator_ops.getIterator(ctx, output, global, args[0], caller_function, caller_frame);
+    const record = try iterator_ops.getIterator(ctx, output, global, args[0], caller_function, caller_frame);
+    values[1] = record.iterator;
+    values[2] = record.next;
     var callback_call = CallSite.initInternal(
         ctx,
         output,
@@ -1596,25 +1749,29 @@ fn mapGroupByCall(
     callback_call.activateRoots();
     defer callback_call.deinit();
 
+    var stepper: iterator_ops.SyncStepper = undefined;
+    stepper.init(ctx, output, global, values[1], values[2]);
+    defer stepper.deinit();
     var index: usize = 0;
     while (true) {
         const max_safe_integer: usize = 9007199254740991;
         if (index >= max_safe_integer) {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, iterator.iterator);
+            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
             return error.TypeError;
         }
 
-        const step = try iterator_ops.iteratorStepValue(ctx, output, global, iterator);
-        if (step.done) return map_value;
+        const step = try stepper.step();
+        if (step.done) return values[0];
+        values[3] = step.value;
 
         const index_value = value_ops.numberToValue(@floatFromInt(index));
-        const key = callback_call.call(&.{ step.value, index_value }) catch |err| {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, iterator.iterator);
+        values[4] = callback_call.call(&.{ values[3], index_value }) catch |err| {
+            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
             return err;
         };
 
-        mapAppendGroupByValue(ctx, global, map_value, key, step.value) catch |err| {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, iterator.iterator);
+        mapAppendGroupByValue(ctx, global, &values) catch |err| {
+            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
             return err;
         };
         index += 1;
@@ -1716,31 +1873,31 @@ fn collectionReceiverMessage(owner_class: core.ClassId) []const u8 {
 fn mapAppendGroupByValue(
     ctx: *core.JSContext,
     global: *core.Object,
-    map_value: core.JSValue,
-    key: core.JSValue,
-    value: core.JSValue,
+    values: *[5]core.JSValue,
 ) !void {
-    const existing = try methodCall(ctx.runtime, map_value, @intFromEnum(PrototypeMethod.get), &.{key});
-
+    // values: [0] Map, [3] item, [4] key (rooted by the caller). Map.groupBy
+    // owns the fresh Map and its group Arrays, so get/set and the appends are
+    // the plain internal operations.
+    const rt = ctx.runtime;
+    const existing = try mapGet(rt, object_ops.objectFromValue(values[0]).?, values[4]);
     if (!existing.is(.undefined_value)) {
         const group = try expectObject(existing);
         if (!group.isArray()) return error.TypeError;
-        try group.defineOwnProperty(
-            ctx.runtime,
-            core.Atom.taggedInt(group.arrayLength()),
-            core.Descriptor.data(value, .all),
-        );
+        const length = group.arrayLength();
+        if (try group.appendDenseArrayDefineIndex(rt, length, core.Atom.taggedInt(length), values[3])) return;
+        try group.defineOwnProperty(rt, core.Atom.taggedInt(length), core.Descriptor.data(values[3], .all));
         return;
     }
-
-    const group = try core.Object.createArray(ctx.runtime, array_ops.arrayPrototypeFromGlobal(ctx.runtime, global));
-    errdefer core.Object.destroyFromHeader(ctx.runtime, group.gcHeader());
-    try group.defineOwnProperty(
-        ctx.runtime,
-        core.Atom.taggedInt(group.arrayLength()),
-        core.Descriptor.data(value, .all),
-    );
-    _ = try methodCall(ctx.runtime, map_value, @intFromEnum(PrototypeMethod.set), &.{ key, group.value() });
+    const group = try core.Object.createArray(rt, array_ops.arrayPrototypeFromGlobal(rt, global));
+    var group_values = [_]core.JSValue{group.value()};
+    const group_live: []core.JSValue = &group_values;
+    const group_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &group_live }};
+    var group_roots = core.runtime.ValueRootFrame{ .slices = &group_slices };
+    group_roots.activate(rt);
+    defer group_roots.deactivate(rt);
+    if (!try object_ops.objectFromValue(group_values[0]).?.appendDenseArrayDefineIndex(rt, 0, core.Atom.taggedInt(0), values[3]))
+        try object_ops.objectFromValue(group_values[0]).?.defineOwnProperty(rt, core.Atom.taggedInt(0), core.Descriptor.data(values[3], .all));
+    try mapSetNoResult(rt, object_ops.objectFromValue(values[0]).?, values[4], group_values[0]);
 }
 
 // ----- Realm-aware collection callback adapter -----

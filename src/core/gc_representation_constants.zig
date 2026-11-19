@@ -16,6 +16,10 @@ pub const metadata_young_mask: u8 = 1 << 4;
 /// encoding still agrees.
 pub const object_kind_tag: u8 = 0;
 pub const string_kind_tag: u8 = 6;
+/// Inline BigInts whose limbs fit a block cell live in one; external and
+/// oversized BigInts stay list-linked slab/standalone carriers (a dual
+/// carrier, like Object).
+pub const big_int_kind_tag: u8 = 7;
 /// TGC S4-a (D-S4-1): rope nodes are their own kind instead of a flat body
 /// carrying a borrowed `mark` bit.
 pub const rope_kind_tag: u8 = 11;

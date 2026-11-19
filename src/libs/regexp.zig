@@ -179,6 +179,15 @@ const REOPCodeEnum = enum(u8) {
     scan_until_char8,
     loop_class8_g,
     loop_not_class8_g,
+    /// Search-prelude scan to the next position whose code unit can start a
+    /// match: `high:u8, offset:i32, bitmap[class8_bitmap_len]` (ASCII set; a
+    /// unit >= 128 is a candidate iff `high`). See `patchSearchFirstCharSet`.
+    scan_until_class8,
+    /// `range` / `range32` with an ASCII bitmap in front of the ranges:
+    /// `count:u16, bitmap[class8_bitmap_len], ranges`. A unit below 128 is
+    /// answered by the bitmap; only the rest binary-searches the ranges.
+    range_ascii,
+    range32_ascii,
 };
 
 //=== Bytecode layout & shared tables ======================================
@@ -374,6 +383,39 @@ pub fn getFlags(bytecode: []const u8) Flags {
     return Flags.fromBits(std.mem.readInt(u16, bytecode[0..2], .little));
 }
 
+/// The capture names in capture order (from capture 1), read once front to
+/// back: `next` yields "" for an unnamed capture and null past the last.
+pub const GroupNameIterator = struct {
+    bytecode: []const u8,
+    pos: usize,
+    remaining: usize,
+
+    pub fn init(bytecode: []const u8) GroupNameIterator {
+        if (!getFlags(bytecode).named_groups) return .{ .bytecode = bytecode, .pos = 0, .remaining = 0 };
+        const header = parseHeader(bytecode) catch return .{ .bytecode = bytecode, .pos = 0, .remaining = 0 };
+        return .{ .bytecode = bytecode, .pos = header_len + header.bytecode_len, .remaining = header.capture_count -| 1 };
+    }
+
+    pub fn next(self: *GroupNameIterator) ?[]const u8 {
+        if (self.remaining == 0 or self.pos > self.bytecode.len) return null;
+        const end = std.mem.indexOfScalarPos(u8, self.bytecode, self.pos, 0) orelse return null;
+        const name = self.bytecode[self.pos..end];
+        self.pos = end + 1;
+        self.remaining -= 1;
+        return name;
+    }
+};
+
+test "GroupNameIterator walks names in capture order" {
+    var compiled = try compilePatternAndFlags(std.testing.allocator, "(?<a>x)(y)(?<bc>z)", "");
+    defer compiled.deinit(std.testing.allocator);
+    var it = GroupNameIterator.init(compiled.bytecode);
+    try std.testing.expectEqualStrings("a", it.next().?);
+    try std.testing.expectEqualStrings("", it.next().?);
+    try std.testing.expectEqualStrings("bc", it.next().?);
+    try std.testing.expect(it.next() == null);
+}
+
 pub fn groupNameFromBytecode(bytecode: []const u8, one_based_capture_index: usize) ?[]const u8 {
     if (one_based_capture_index == 0 or !getFlags(bytecode).named_groups) return null;
     const header = parseHeader(bytecode) catch return null;
@@ -479,21 +521,19 @@ fn execCaptureSlotsParsed(
         .utf16 => |units| @ptrCast(units.ptr),
     };
 
-    var ctx = REExecContext{
-        .allocator = allocator,
-        .cbuf = cbuf,
-        .cbuf_end = input.len(),
-        .capture_count = header.capture_count,
-        .register_count = header.register_count,
-        .alloc_count = alloc_count,
-        .is_unicode = header.flags.fullUnicode(),
-        .interrupt_counter = if (options.host.interrupt_counter) |counter| counter.* else interrupt_counter_init,
-        .host = options.host,
-        .bt_frames = &.{},
-        .undo_stack = &.{},
-        .static_bt_frames = undefined,
-        .static_undo_stack = undefined,
-    };
+    // Field by field on purpose: a struct literal with the two inline stacks
+    // `undefined` is built in a temporary and copied whole, ~770 bytes of
+    // dead stores per execution.
+    var ctx: REExecContext = undefined;
+    ctx.allocator = allocator;
+    ctx.cbuf = cbuf;
+    ctx.cbuf_end = input.len();
+    ctx.capture_count = header.capture_count;
+    ctx.register_count = header.register_count;
+    ctx.alloc_count = alloc_count;
+    ctx.is_unicode = header.flags.fullUnicode();
+    ctx.interrupt_counter = if (options.host.interrupt_counter) |counter| counter.* else interrupt_counter_init;
+    ctx.host = options.host;
     ctx.bt_frames = ctx.static_bt_frames[0..];
     ctx.undo_stack = ctx.static_undo_stack[0..];
     defer ctx.deinit();
@@ -501,7 +541,7 @@ fn execCaptureSlotsParsed(
         counter.* = ctx.interrupt_counter;
     };
 
-    @memset(capture[0..alloc_count], no_slot_value);
+    fillSlots(capture[0..alloc_count], no_slot_value);
     const bytecode_end = header_len + header.bytecode_len;
     const matched = switch (cbuf_type) {
         .latin1 => try lreExecBacktrack(.latin1, &ctx, capture.ptr, bytecode, bytecode_end, header_len, initial_cptr),
@@ -509,6 +549,29 @@ fn execCaptureSlotsParsed(
         .utf16_unicode => try lreExecBacktrack(.utf16_unicode, &ctx, capture.ptr, bytecode, bytecode_end, header_len, initial_cptr),
     };
     return if (matched) .match else .no_match;
+}
+
+/// `@memset` of a runtime-length slot slice becomes a call to compiler_rt's
+/// byte-at-a-time `memset` (~90 instructions for eight slots, every exec).
+/// Capture sets are small, so two overlapping fixed-width fills cover every
+/// length up to 16 slots with a handful of stores.
+inline fn fillSlots(slots: []usize, value: usize) void {
+    const n = slots.len;
+    if (n >= 8 and n <= 16) {
+        @memset(slots[0..8], value);
+        @memset(slots[n - 8 ..][0..8], value);
+    } else if (n >= 4 and n < 8) {
+        @memset(slots[0..4], value);
+        @memset(slots[n - 4 ..][0..4], value);
+    } else if (n != 0 and n < 4) {
+        // Straight-line stores: a loop here is idiom-recognized right back
+        // into the memset call.
+        slots[0] = value;
+        slots[n - 1] = value;
+        if (n == 3) slots[1] = value;
+    } else if (n != 0) {
+        @memset(slots, value);
+    }
 }
 
 //=== Execution state & backtrack interpreter ==============================
@@ -877,6 +940,32 @@ const ExecState = struct {
         return false;
     }
 
+    /// `scanUntilChar8` for a first-character set: stop on the next unit
+    /// that is in `bitmap` (below 128) or, when `high`, any unit >= 128.
+    inline fn scanUntilClass8(self: *ExecState, comptime cbuf_type: CbufType, bitmap: [*]const u8, high: bool) bool {
+        if (self.cptr >= self.cbuf_end) return false;
+        var pos = self.cptr + 1;
+        if (comptime cbuf_type == .latin1) {
+            while (pos < self.cbuf_end) : (pos += 1) {
+                const unit = self.cbuf[pos];
+                if (if (unit < class8_char_count) class8BitmapContains(bitmap, unit) else high) {
+                    self.cptr = pos;
+                    return true;
+                }
+            }
+            return false;
+        }
+        const units = self.cbufUtf16();
+        while (pos < self.cbuf_end) : (pos += 1) {
+            const unit = units[pos];
+            if (if (unit < class8_char_count) class8BitmapContains(bitmap, @intCast(unit)) else high) {
+                self.cptr = pos;
+                return true;
+            }
+        }
+        return false;
+    }
+
     inline fn scanGreedyClass8(
         self: *ExecState,
         comptime cbuf_type: CbufType,
@@ -1076,6 +1165,17 @@ fn lreExecBacktrack(
                     const offset = st.getI32();
                     if (!st.scanUntilChar8(cbuf_type, needle)) break :dispatch_once;
                     st.pc = st.pcWithOffset(offset);
+                    continue :main;
+                },
+                .scan_until_class8 => {
+                    const high = st.getU8() != 0;
+                    const offset = st.getI32();
+                    // Same displacement convention as scan_until_char8: from
+                    // the end of the i32, before the bitmap.
+                    const target = st.pcWithOffset(offset);
+                    const bitmap = st.pc;
+                    if (!st.scanUntilClass8(cbuf_type, bitmap, high)) break :dispatch_once;
+                    st.pc = target;
                     continue :main;
                 },
                 .loop_class8_g, .loop_not_class8_g => {
@@ -1303,6 +1403,42 @@ fn lreExecBacktrack(
                     }
                     st.pc += @as(usize, n) * 8;
                     continue :main;
+                },
+                .range_ascii, .range32_ascii => {
+                    const n = st.getU16();
+                    if (n == 0) return error.BytecodeCorrupt;
+                    const entry_size: usize = if (opcode == .range32_ascii) 8 else 4;
+                    if (st.cptr >= st.cbuf_end) break :dispatch_once;
+                    const c = st.getCharUnchecked(cbuf_type);
+                    const bitmap_pc = st.pc;
+                    st.pc += class8_bitmap_len;
+                    if (c < class8_char_count) {
+                        if (!class8CodePointMatches(bitmap_pc, c)) break :dispatch_once;
+                        st.pc += @as(usize, n) * entry_size;
+                        continue :main;
+                    }
+                    var idx_min: usize = 0;
+                    var idx_max: usize = n - 1;
+                    while (idx_min <= idx_max) {
+                        const idx = (idx_min + idx_max) / 2;
+                        const low: u32, const high: u32 = if (opcode == .range32_ascii)
+                            .{ ExecState.readU32UncheckedAt(st.pc + idx * 8), ExecState.readU32UncheckedAt(st.pc + idx * 8 + 4) }
+                        else blk: {
+                            const hi16 = ExecState.readU16UncheckedAt(st.pc + idx * 4 + 2);
+                            // A 16-bit table's 0xffff upper bound covers the astral range.
+                            break :blk .{ ExecState.readU16UncheckedAt(st.pc + idx * 4), if (hi16 == 0xffff) std.math.maxInt(u32) else hi16 };
+                        };
+                        if (c < low) {
+                            if (idx == 0) break :dispatch_once;
+                            idx_max = idx - 1;
+                        } else if (c > high) {
+                            idx_min = idx + 1;
+                        } else {
+                            st.pc += @as(usize, n) * entry_size;
+                            continue :main;
+                        }
+                    }
+                    break :dispatch_once;
                 },
                 .prev => {
                     if (st.cptr == 0) break :dispatch_once;
@@ -1623,6 +1759,8 @@ pub fn compileWithFlagsAndOptions(
     try s.reEmitOpU8(.save_end, 0);
     try s.reEmitOp(.match);
     s.patchSearchLiteralPrefix();
+    s.patchAnchoredStart();
+    try s.patchSearchFirstCharSet();
     try s.patchHeader();
 
     return try s.byte_code.toOwnedSlice(allocator);
@@ -1934,6 +2072,68 @@ const REParseState = struct {
             stack_size,
             @intCast(bytecode_len),
         );
+    }
+
+    /// A pattern whose every match must begin with a non-multiline `^`
+    /// (the first atom of a single top-level alternative) can only match at
+    /// input start, so the search prelude's retries at later positions all
+    /// fail. Turn its `split_goto_first` into a `goto_` with the same
+    /// displacement: the match runs once, at the start index. A non-zero
+    /// start index fails there exactly as it would have failed everywhere.
+    /// A top-level `|` puts a split before the first atom, so `/^a|b/` keeps
+    /// the scan.
+    fn patchAnchoredStart(self: *REParseState) void {
+        if (self.re_flags.sticky or self.multi_line) return;
+        const prelude = header_len;
+        const pattern_start = prelude + search_span;
+        const first_atom = pattern_start + 2;
+        const code = self.byte_code.items;
+        if (code.len <= first_atom) return;
+        if (code[prelude] != opByte(.split_goto_first)) return;
+        if (std.mem.readInt(u32, code[prelude + 1 ..][0..4], .little) != @as(u32, @intCast(search_forward_jump))) return;
+        if (code[pattern_start] != opByte(.save_start) or code[pattern_start + 1] != 0) return;
+        if (code[first_atom] != opByte(.line_start)) return;
+        code[prelude] = opByte(.goto_);
+    }
+
+    /// A non-sticky pattern whose every match starts with a character from
+    /// a small set (`[0-9]+`, `foo|bar`, `\bif\b`) scans the search
+    /// prelude straight to the next such character instead of trying the
+    /// whole pattern at every position. Applies only where the literal-prefix
+    /// and anchored patches did not, and only when the set covers every
+    /// character the matcher could accept there: a case-folded atom adds both
+    /// ASCII cases and marks every non-ASCII unit as a candidate (some fold
+    /// onto ASCII letters), and a `u`/`v` pattern with a non-ASCII start keeps
+    /// the plain scan (a unit scan could stop inside a surrogate pair, where
+    /// the spec never starts a match).
+    fn patchSearchFirstCharSet(self: *REParseState) CompileError!void {
+        if (self.re_flags.sticky) return;
+        const prelude = header_len;
+        const any_at = prelude + opFixedSize(.split_goto_first).?;
+        const goto_at = any_at + opFixedSize(.any).?;
+        const pattern_start = prelude + search_span;
+        const code = self.byte_code.items;
+        if (code.len < pattern_start + 2) return;
+        if (code[prelude] != opByte(.split_goto_first)) return;
+        if (std.mem.readInt(u32, code[prelude + 1 ..][0..4], .little) != @as(u32, @intCast(search_forward_jump))) return;
+        if (code[any_at] != opByte(.any) or code[goto_at] != opByte(.goto_)) return;
+        if (code[pattern_start] != opByte(.save_start) or code[pattern_start + 1] != 0) return;
+        var set = FirstCharSet{};
+        if (!set.collect(code, pattern_start + 2, 0)) return;
+        if (set.high and (self.is_unicode or self.unicode_sets)) return;
+        if (set.high and set.full()) return;
+
+        const extra = class8_bitmap_len;
+        const zeros = [_]u8{0} ** extra;
+        try self.byte_code.insertSlice(self.allocator, goto_at + opFixedSize(.goto_).?, &zeros);
+        const patched = self.byte_code.items;
+        std.mem.writeInt(u32, patched[prelude + 1 ..][0..4], @as(u32, @intCast(search_forward_jump + @as(i32, extra))), .little);
+        patched[any_at] = opByte(.scan_until_class8);
+        patched[any_at + 1] = @intFromBool(set.high);
+        // The back displacement is measured from the end of the i32, as for
+        // scan_until_char8, so -11 still lands on the prelude split.
+        std.mem.writeInt(u32, patched[any_at + 2 ..][0..4], @bitCast(search_back_jump), .little);
+        @memcpy(patched[any_at + 6 ..][0..extra], &set.bitmap);
     }
 
     fn patchSearchLiteralPrefix(self: *REParseState) void {
@@ -3364,8 +3564,17 @@ const REParseState = struct {
         const range_count = ranges.rangeCount();
         // The range count is a u16 operand (QuickJS: "too many ranges").
         if (range_count > std.math.maxInt(u16)) return error.InvalidPattern;
+        // A long class (a Unicode property, say) puts an ASCII bitmap first:
+        // most subject text is ASCII, and the bitmap answers it in one test
+        // instead of a binary search over every range.
+        const ascii_prefix = !self.ignore_case and range_count >= min_ascii_prefixed_ranges;
+        if (ascii_prefix) {
+            try self.reEmitOpU16(if (use_32) .range32_ascii else .range_ascii, @intCast(range_count));
+            const bitmap = asciiBitmapOfRanges(ranges);
+            try self.byte_code.appendSlice(self.allocator, bitmap[0..]);
+        }
         if (use_32) {
-            try self.reEmitOpU16(if (self.ignore_case) .range32_i else .range32, @intCast(range_count));
+            if (!ascii_prefix) try self.reEmitOpU16(if (self.ignore_case) .range32_i else .range32, @intCast(range_count));
             var i: usize = 0;
             while (i < range_count) : (i += 1) {
                 const range = ranges.rangeAt(i);
@@ -3373,7 +3582,7 @@ const REParseState = struct {
                 try self.appendU32(@as(u32, range.hi) - 1);
             }
         } else {
-            try self.reEmitOpU16(if (self.ignore_case) .range_i else .range, @intCast(range_count));
+            if (!ascii_prefix) try self.reEmitOpU16(if (self.ignore_case) .range_i else .range, @intCast(range_count));
             for (0..range_count) |i| {
                 const range = ranges.rangeAt(i);
                 var inclusive_hi = range.hi - 1;
@@ -3521,6 +3730,123 @@ inline fn class8BitmapContains(bitmap: [*]const u8, byte: u8) bool {
     return (bitmap[byte >> 3] & class8Mask(byte)) != 0;
 }
 
+/// The characters a match can start with, gathered from the compiled
+/// pattern start. `collect` accepts only atoms whose possible first
+/// characters it can name (case-folded ones conservatively) and fails closed
+/// on everything else (nullable patterns, lookarounds, back references, `.`,
+/// loops).
+const FirstCharSet = struct {
+    bitmap: [class8_bitmap_len]u8 = @splat(0),
+    high: bool = false,
+
+    fn add(self: *FirstCharSet, c: u32) void {
+        if (c < class8_char_count) setClass8BitmapBit(&self.bitmap, @intCast(c)) else self.high = true;
+    }
+
+    /// A case-folded atom whose canonical character is `c`: both ASCII cases,
+    /// and any non-ASCII unit (U+017F, U+212A and others fold onto ASCII).
+    fn addFolded(self: *FirstCharSet, c: u32) void {
+        self.high = true;
+        if (c >= class8_char_count) return;
+        setClass8BitmapBit(&self.bitmap, @intCast(c));
+        if (c >= 'a' and c <= 'z') setClass8BitmapBit(&self.bitmap, @intCast(c - 'a' + 'A'));
+        if (c >= 'A' and c <= 'Z') setClass8BitmapBit(&self.bitmap, @intCast(c - 'A' + 'a'));
+    }
+
+    fn orBitmap(self: *FirstCharSet, bitmap: []const u8, inverted: bool) void {
+        for (&self.bitmap, bitmap[0..class8_bitmap_len]) |*dst, src| dst.* |= if (inverted) ~src else src;
+        if (inverted) self.high = true;
+    }
+
+    fn full(self: *const FirstCharSet) bool {
+        for (self.bitmap) |byte| if (byte != 0xff) return false;
+        return true;
+    }
+
+    fn collect(self: *FirstCharSet, code: []const u8, start: usize, depth: usize) bool {
+        if (depth > 32) return false;
+        var pc = start;
+        while (pc < code.len) {
+            const op = std.enums.fromInt(REOPCodeEnum, code[pc]) orelse return false;
+            const size = opFixedSize(op) orelse return false;
+            if (pc + size > code.len) return false;
+            switch (op) {
+                .save_start, .save_end, .save_reset, .word_boundary, .not_word_boundary, .word_boundary_i, .not_word_boundary_i => pc += size,
+                .char_i => {
+                    self.addFolded(std.mem.readInt(u16, code[pc + 1 ..][0..2], .little));
+                    return true;
+                },
+                .range_i => {
+                    const n = std.mem.readInt(u16, code[pc + 1 ..][0..2], .little);
+                    if (n == 0 or pc + 3 + @as(usize, n) * 4 > code.len) return false;
+                    for (0..n) |i| {
+                        const lo = std.mem.readInt(u16, code[pc + 3 + i * 4 ..][0..2], .little);
+                        const hi = std.mem.readInt(u16, code[pc + 5 + i * 4 ..][0..2], .little);
+                        var c: u32 = lo;
+                        while (c <= hi and c < class8_char_count) : (c += 1) self.addFolded(c);
+                    }
+                    self.high = true;
+                    return true;
+                },
+                .char => {
+                    self.add(std.mem.readInt(u16, code[pc + 1 ..][0..2], .little));
+                    return true;
+                },
+                .char32 => {
+                    self.add(std.mem.readInt(u32, code[pc + 1 ..][0..4], .little));
+                    return true;
+                },
+                .class8 => {
+                    self.orBitmap(code[pc + 1 ..], false);
+                    return true;
+                },
+                .range_ascii, .range32_ascii => {
+                    if (pc + 3 + class8_bitmap_len > code.len) return false;
+                    self.orBitmap(code[pc + 3 ..], false);
+                    // Members past ASCII live in the ranges.
+                    self.high = true;
+                    return true;
+                },
+                .not_class8 => {
+                    self.orBitmap(code[pc + 1 ..], true);
+                    return true;
+                },
+                .loop_class8_g, .loop_not_class8_g => {
+                    if (code[pc + 1] == 0) return false;
+                    self.orBitmap(code[pc + 2 ..], op == .loop_not_class8_g);
+                    return true;
+                },
+                .range => {
+                    const n = std.mem.readInt(u16, code[pc + 1 ..][0..2], .little);
+                    if (n == 0 or pc + 3 + @as(usize, n) * 4 > code.len) return false;
+                    for (0..n) |i| {
+                        const lo = std.mem.readInt(u16, code[pc + 3 + i * 4 ..][0..2], .little);
+                        const hi = std.mem.readInt(u16, code[pc + 5 + i * 4 ..][0..2], .little);
+                        var c: u32 = lo;
+                        while (c <= hi and c < class8_char_count) : (c += 1) setClass8BitmapBit(&self.bitmap, @intCast(c));
+                        if (hi >= class8_char_count) self.high = true;
+                    }
+                    return true;
+                },
+                .split_goto_first, .split_next_first => {
+                    const offset: i32 = @bitCast(std.mem.readInt(u32, code[pc + 1 ..][0..4], .little));
+                    if (offset < 0) return false;
+                    const target = pc + size + @as(usize, @intCast(offset));
+                    if (!self.collect(code, pc + size, depth + 1)) return false;
+                    return self.collect(code, target, depth + 1);
+                },
+                .goto_ => {
+                    const offset: i32 = @bitCast(std.mem.readInt(u32, code[pc + 1 ..][0..4], .little));
+                    if (offset < 0) return false;
+                    pc = pc + size + @as(usize, @intCast(offset));
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+};
+
 inline fn class8CodePointMatches(bitmap: [*]const u8, code_point: u21) bool {
     if (code_point >= class8_char_count) return false;
     return class8BitmapContains(bitmap, @intCast(code_point));
@@ -3528,6 +3854,23 @@ inline fn class8CodePointMatches(bitmap: [*]const u8, code_point: u21) bool {
 
 inline fn setClass8BitmapBit(bitmap: *[class8_bitmap_len]u8, byte: u8) void {
     bitmap[byte >> 3] |= class8Mask(byte);
+}
+
+/// Ranges at or above this count get the ASCII-bitmap opcode forms.
+const min_ascii_prefixed_ranges = 4;
+
+/// The ASCII members of `ranges` as a class8 bitmap.
+fn asciiBitmapOfRanges(ranges: *const CharRange) [class8_bitmap_len]u8 {
+    var bitmap: [class8_bitmap_len]u8 = @splat(0);
+    var range_index: usize = 0;
+    while (range_index < ranges.rangeCount()) : (range_index += 1) {
+        const range = ranges.rangeAt(range_index);
+        var c: u32 = range.lo;
+        while (c < range.hi and c < class8_char_count) : (c += 1) {
+            bitmap[c >> 3] |= @as(u8, 1) << @intCast(c & 7);
+        }
+    }
+    return bitmap;
 }
 
 fn buildClass8IncludedBitmap(ranges: *const CharRange) ?[class8_bitmap_len]u8 {
@@ -3667,6 +4010,12 @@ fn reNeedCheckAdvAndCaptureInit(code: []const u8) CompileError!AtomAnalysis {
                 len += @as(usize, count) * 8;
                 need_check_advance = false;
             },
+            .range_ascii, .range32_ascii => {
+                if (pos + 3 > code.len) return error.InvalidPattern;
+                const count = std.mem.readInt(u16, code[pos + 1 ..][0..2], .little);
+                len += @as(usize, count) * @as(usize, if (op == .range32_ascii) 8 else 4);
+                need_check_advance = false;
+            },
             .char, .char_i, .char32, .char32_i, .dot, .any, .space, .not_space, .class8, .not_class8 => {
                 need_check_advance = false;
             },
@@ -3729,6 +4078,11 @@ fn reComputeRegisterCount(code: []u8) CompileError!u8 {
                 const count = std.mem.readInt(u16, code[pos + 1 ..][0..2], .little);
                 len += @as(usize, count) * 8;
             },
+            .range_ascii, .range32_ascii => {
+                if (pos + 3 > code.len) return error.InvalidPattern;
+                const count = std.mem.readInt(u16, code[pos + 1 ..][0..2], .little);
+                len += @as(usize, count) * @as(usize, if (op == .range32_ascii) 8 else 4);
+            },
             .back_reference, .back_reference_i, .backward_back_reference, .backward_back_reference_i => {
                 if (pos + 2 > code.len) return error.InvalidPattern;
                 len += @as(usize, code[pos + 1]);
@@ -3749,12 +4103,14 @@ fn opFixedSize(op: REOPCodeEnum) ?usize {
         .dot, .any, .space, .not_space, .line_start, .line_start_m, .line_end, .line_end_m, .match, .lookahead_match, .negative_lookahead_match, .word_boundary, .word_boundary_i, .not_word_boundary, .not_word_boundary_i, .prev => 1,
         .class8, .not_class8 => 1 + class8_bitmap_len,
         .scan_until_char8 => 6,
+        .scan_until_class8 => 6 + class8_bitmap_len,
         .loop_class8_g, .loop_not_class8_g => 2 + class8_bitmap_len,
         .goto_, .split_goto_first, .split_next_first, .lookahead, .negative_lookahead => 5,
         .loop, .set_i32 => 6,
         .set_char_pos, .check_advance => 2,
         .save_start, .save_end, .back_reference, .back_reference_i, .backward_back_reference, .backward_back_reference_i => 2,
         .save_reset, .range, .range_i, .range32, .range32_i => 3,
+        .range_ascii, .range32_ascii => 3 + class8_bitmap_len,
         .loop_split_goto_first, .loop_split_next_first, .loop_check_adv_split_goto_first, .loop_check_adv_split_next_first => 10,
     };
 }

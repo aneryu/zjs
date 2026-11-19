@@ -246,6 +246,18 @@ pub fn unary(rt: *core.JSRuntime, op: u8, value: core.JSValue) !core.JSValue {
         if (value.as(.short_big_int)) |short| {
             if (shortBigIntUnary(op, short)) |out| return out;
         }
+        // A heap operand (every caller keeps it in a published stack slot):
+        // negation is the same limbs under the other sign, and a step by one
+        // is the binary add or subtract of a short 1. The general path
+        // below clones the operand into a malloc'd block first.
+        if (heapBigInt(value)) |big| {
+            switch (op) {
+                bytecode.opcode.op.neg => return bigIntFromStackLimbs(rt, big.limbs(), !big.negative()),
+                bytecode.opcode.op.inc, bytecode.opcode.op.post_inc => return binaryBigInt(rt, bytecode.opcode.op.add, value, core.JSValue.shortBigInt(1)),
+                bytecode.opcode.op.dec, bytecode.opcode.op.post_dec => return binaryBigInt(rt, bytecode.opcode.op.sub, value, core.JSValue.shortBigInt(1)),
+                else => {},
+            }
+        }
         var out = try cloneBigIntValue(rt, value);
         defer out.deinit();
         switch (op) {
@@ -379,6 +391,28 @@ pub fn asN(rt: *core.JSRuntime, bits_value: core.JSValue, bigint_value: core.JSV
     // ToIndex(bits).
     if (!(truncated >= 0 and truncated <= 9007199254740991.0)) return error.InvalidArrayIndex;
     const bits: usize = @intFromFloat(truncated);
+    // A BigInt read in place: one that already fits is its own answer (a
+    // BigInt has no identity to copy), and a non-negative one wrapped to at
+    // most four limbs is a masked copy of its low limbs. The general path
+    // below clones the operand into a malloc'd block before it looks.
+    if (bigint_value.isBigInt() and bits != 0) {
+        var scratch: [2]bignum.Limb = undefined;
+        if (core.bigint.BigInt.partsFromValue(bigint_value, &scratch)) |x| {
+            const limbs = x.limbs;
+            const bit_length: usize = if (limbs.len == 0) 0 else (limbs.len - 1) * 64 + (64 - @as(usize, @clz(limbs[limbs.len - 1])));
+            const fits = if (unsigned) !x.negative and bit_length <= bits else bit_length < bits;
+            if (fits) return bigint_value;
+            if (unsigned and !x.negative and bits <= 4 * 64) {
+                var low: [4]bignum.Limb = undefined;
+                const words = (bits + 63) / 64;
+                std.debug.assert(limbs.len >= words);
+                for (0..words) |index| low[index] = limbs[index];
+                const top_bits = bits - (words - 1) * 64;
+                if (top_bits < 64) low[words - 1] &= (@as(bignum.Limb, 1) << @intCast(top_bits)) - 1;
+                return bigIntFromStackLimbs(rt, low[0..words], false);
+            }
+        }
+    }
     var input = try toBigIntValue(rt, bigint_value);
     defer input.deinit();
     if (bits == 0) return createBigIntI128(rt, 0);
@@ -484,9 +518,20 @@ fn createBigIntOwned(rt: *core.JSRuntime, value: bignum.BigInt) !core.JSValue {
             return core.JSValue.shortBigInt(val);
         }
     }
+    // Operator results of ordinary size become one inline cell; only very
+    // long values keep the library's allocation as external storage rather
+    // than copy it.
+    if (owned.limbs.len <= inline_bigint_result_limbs) {
+        const big = try core.bigint.BigInt.createInlineFromLimbs(rt, owned.limbs, owned.negative);
+        owned.deinit();
+        return big.valueRef();
+    }
     const big = try core.bigint.BigInt.createFromOwned(rt, owned);
     return big.valueRef();
 }
+
+/// Largest operator result copied into an inline cell (4096 bits).
+const inline_bigint_result_limbs = 64;
 
 pub fn createBigIntValue(rt: *core.JSRuntime, value: bignum.BigInt) !core.JSValue {
     if (value.toI64()) |val| {
@@ -706,55 +751,317 @@ pub fn formatFiniteNumberAssumeCapacity(buffer: []u8, value: f64) []const u8 {
     return core.value_format.formatFiniteNumberAssumeCapacity(buffer, value);
 }
 
-fn binaryBigInt(rt: *core.JSRuntime, op: u8, a: core.JSValue, b: core.JSValue) !core.JSValue {
+/// Operands up to this many limbs add and subtract in a stack buffer.
+const stack_bigint_add_limbs = 64;
+
+/// `a + b` / `a - b` for BigInts of ordinary size, computed in a stack
+/// buffer: the result is then either a short BigInt or one inline cell, with
+/// no library allocation to copy from and free. Null for larger operands.
+fn bigIntAddSubWithoutHeapScratch(rt: *core.JSRuntime, subtract: bool, a: core.JSValue, b: core.JSValue) !?core.JSValue {
+    var a_scratch: [2]bignum.Limb = undefined;
+    var b_scratch: [2]bignum.Limb = undefined;
+    const x = core.bigint.BigInt.partsFromValue(a, &a_scratch) orelse return null;
+    const y = core.bigint.BigInt.partsFromValue(b, &b_scratch) orelse return null;
+    if (x.limbs.len > stack_bigint_add_limbs or y.limbs.len > stack_bigint_add_limbs) return null;
+    const y_negative = if (subtract) !y.negative else y.negative;
+
+    var buf: [stack_bigint_add_limbs + 1]bignum.Limb = undefined;
+    var len: usize = 0;
+    var negative = x.negative;
+    if (x.negative == y_negative) {
+        // Same sign: magnitudes add.
+        const long, const short = if (x.limbs.len >= y.limbs.len) .{ x.limbs, y.limbs } else .{ y.limbs, x.limbs };
+        var carry: bignum.Limb = 0;
+        for (long, 0..) |limb, i| {
+            const addend: bignum.Limb = if (i < short.len) short[i] else 0;
+            const s1 = @addWithOverflow(limb, addend);
+            const s2 = @addWithOverflow(s1[0], carry);
+            buf[i] = s2[0];
+            carry = @as(bignum.Limb, s1[1]) + @as(bignum.Limb, s2[1]);
+        }
+        len = long.len;
+        if (carry != 0) {
+            buf[len] = carry;
+            len += 1;
+        }
+    } else {
+        // Opposite signs: the larger magnitude minus the smaller, with its sign.
+        const order = bignum.compareParts(false, x.limbs, false, y.limbs);
+        if (order == .eq) return core.JSValue.shortBigInt(0);
+        const big, const small = if (order == .gt) .{ x.limbs, y.limbs } else .{ y.limbs, x.limbs };
+        negative = if (order == .gt) x.negative else y_negative;
+        var borrow: bignum.Limb = 0;
+        for (big, 0..) |limb, i| {
+            const subtrahend: bignum.Limb = if (i < small.len) small[i] else 0;
+            const d1 = @subWithOverflow(limb, subtrahend);
+            const d2 = @subWithOverflow(d1[0], borrow);
+            buf[i] = d2[0];
+            borrow = @as(bignum.Limb, d1[1]) + @as(bignum.Limb, d2[1]);
+        }
+        std.debug.assert(borrow == 0);
+        len = big.len;
+        while (len > 0 and buf[len - 1] == 0) len -= 1;
+    }
+    if (len == 0) return core.JSValue.shortBigInt(0);
+    if (len == 1) {
+        // The same canonical form `createBigIntOwned` produces: a value in
+        // the short range is never a heap BigInt.
+        const magnitude: i128 = buf[0];
+        const signed: i128 = if (negative) -magnitude else magnitude;
+        if (core.JSValue.shortBigIntFits(signed)) return core.JSValue.shortBigInt(@intCast(signed));
+    }
+    return (try core.bigint.BigInt.createInlineFromLimbs(rt, buf[0..len], negative)).valueRef();
+}
+
+/// The canonical value of a computed magnitude: a short BigInt when it fits,
+/// else one inline cell holding `limbs`.
+fn bigIntFromStackLimbs(rt: *core.JSRuntime, limbs: []const bignum.Limb, negative: bool) !core.JSValue {
+    var len = limbs.len;
+    while (len > 0 and limbs[len - 1] == 0) len -= 1;
+    if (len == 0) return core.JSValue.shortBigInt(0);
+    if (len == 1) {
+        const magnitude: i128 = limbs[0];
+        const signed: i128 = if (negative) -magnitude else magnitude;
+        if (core.JSValue.shortBigIntFits(signed)) return core.JSValue.shortBigInt(@intCast(signed));
+    }
+    return (try core.bigint.BigInt.createInlineFromLimbs(rt, limbs[0..len], negative)).valueRef();
+}
+
+/// `a / b` or `a % b` for an `a` of ordinary size and a non-zero `b` of one
+/// limb, short or heap (values past the 48-bit short range up to 2^64 are
+/// one-limb heap BigInts): BigInt division truncates toward zero and the
+/// remainder takes the dividend's sign. One limb by one limb is a native
+/// division. Null for anything else (a zero divisor keeps the general path
+/// and its RangeError).
+fn bigIntDivRemByLimbWithoutHeapScratch(rt: *core.JSRuntime, remainder_only: bool, a: core.JSValue, b: core.JSValue) !?core.JSValue {
+    var divisor_scratch: [2]bignum.Limb = undefined;
+    const divisor_parts = core.bigint.BigInt.partsFromValue(b, &divisor_scratch) orelse return null;
+    if (divisor_parts.limbs.len != 1) return null;
+    const divisor = divisor_parts.limbs[0];
+    var dividend_scratch: [2]bignum.Limb = undefined;
+    const dividend = core.bigint.BigInt.partsFromValue(a, &dividend_scratch) orelse return null;
+    const limbs = dividend.limbs;
+    if (limbs.len == 0 or limbs.len > inline_bigint_result_limbs) return null;
+    var quotient: [inline_bigint_result_limbs]bignum.Limb = undefined;
+    const quotient_len = if (limbs[limbs.len - 1] >= divisor) limbs.len else limbs.len - 1;
+    const remainder = bignum.divRemAbsByLimb(limbs, divisor, quotient[0..quotient_len]);
+    if (remainder_only) {
+        const magnitude: i128 = remainder;
+        return try createBigIntI128(rt, if (dividend.negative) -magnitude else magnitude);
+    }
+    return try bigIntFromStackLimbs(rt, quotient[0..quotient_len], dividend.negative != divisor_parts.negative);
+}
+
+/// `a << b` / `a >> b` for a short shift count and a result of ordinary
+/// size, in a stack buffer (see `bigIntAddSubWithoutHeapScratch`). BigInt
+/// `>>` rounds toward negative infinity, so a negative value that loses set
+/// bits ends one further from zero. Null for anything else.
+fn bigIntShiftWithoutHeapScratch(rt: *core.JSRuntime, right: bool, a: core.JSValue, b: core.JSValue) !?core.JSValue {
+    const count_signed = b.as(.short_big_int) orelse return null;
+    var a_scratch: [2]bignum.Limb = undefined;
+    const x = core.bigint.BigInt.partsFromValue(a, &a_scratch) orelse return null;
+    if (x.limbs.len > stack_bigint_add_limbs) return null;
+    const effective_right = right != (count_signed < 0);
+    const count: u64 = @abs(count_signed);
+    const limb_bits = @bitSizeOf(bignum.Limb);
+    var buf: [stack_bigint_add_limbs * 2 + 1]bignum.Limb = undefined;
+    if (!effective_right) {
+        if (x.limbs.len == 0) return core.JSValue.shortBigInt(0);
+        const limb_shift = count / limb_bits;
+        const bit_shift: u6 = @intCast(count % limb_bits);
+        if (x.limbs.len + limb_shift + 1 > buf.len) return null;
+        const words: usize = @intCast(limb_shift);
+        @memset(buf[0..words], 0);
+        var carry: bignum.Limb = 0;
+        for (x.limbs, 0..) |limb, i| {
+            buf[words + i] = if (bit_shift == 0) limb else (limb << bit_shift) | carry;
+            carry = if (bit_shift == 0) 0 else limb >> @intCast(@as(u7, limb_bits) - bit_shift);
+        }
+        buf[words + x.limbs.len] = carry;
+        return try bigIntFromStackLimbs(rt, buf[0 .. words + x.limbs.len + 1], x.negative);
+    }
+    const limb_shift = count / limb_bits;
+    if (limb_shift >= x.limbs.len) return core.JSValue.shortBigInt(if (x.negative) -1 else 0);
+    const words: usize = @intCast(limb_shift);
+    const bit_shift: u6 = @intCast(count % limb_bits);
+    var lost = false;
+    for (x.limbs[0..words]) |limb| lost = lost or limb != 0;
+    if (bit_shift != 0) lost = lost or (x.limbs[words] & ((@as(bignum.Limb, 1) << bit_shift) - 1)) != 0;
+    const out_len = x.limbs.len - words;
+    for (0..out_len) |i| {
+        const low = x.limbs[words + i];
+        const high: bignum.Limb = if (words + i + 1 < x.limbs.len) x.limbs[words + i + 1] else 0;
+        buf[i] = if (bit_shift == 0) low else (low >> bit_shift) | (high << @intCast(@as(u7, limb_bits) - bit_shift));
+    }
+    var len = out_len;
+    if (x.negative and lost) {
+        // Magnitude + 1 for floor rounding of a negative value.
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            if (i == len) {
+                buf[len] = 1;
+                len += 1;
+                break;
+            }
+            buf[i] +%= 1;
+            if (buf[i] != 0) break;
+        }
+    }
+    return try bigIntFromStackLimbs(rt, buf[0..len], x.negative);
+}
+
+/// `&`, `|`, `^` of two non-negative BigInts of ordinary size: on
+/// non-negative values the two's-complement operators are the plain limb
+/// operations. Negative operands keep the general path.
+fn bigIntBitwiseNonNegativeWithoutHeapScratch(rt: *core.JSRuntime, op: u8, a: core.JSValue, b: core.JSValue) !?core.JSValue {
+    var a_scratch: [2]bignum.Limb = undefined;
+    var b_scratch: [2]bignum.Limb = undefined;
+    const x = core.bigint.BigInt.partsFromValue(a, &a_scratch) orelse return null;
+    const y = core.bigint.BigInt.partsFromValue(b, &b_scratch) orelse return null;
+    if (x.negative or y.negative) return null;
+    if (x.limbs.len > stack_bigint_add_limbs or y.limbs.len > stack_bigint_add_limbs) return null;
+    var buf: [stack_bigint_add_limbs]bignum.Limb = undefined;
+    const len = if (op == bytecode.opcode.op.@"and") @min(x.limbs.len, y.limbs.len) else @max(x.limbs.len, y.limbs.len);
+    for (0..len) |i| {
+        const l: bignum.Limb = if (i < x.limbs.len) x.limbs[i] else 0;
+        const r: bignum.Limb = if (i < y.limbs.len) y.limbs[i] else 0;
+        buf[i] = switch (op) {
+            bytecode.opcode.op.@"and" => l & r,
+            bytecode.opcode.op.@"or" => l | r,
+            else => l ^ r,
+        };
+    }
+    return try bigIntFromStackLimbs(rt, buf[0..len], false);
+}
+
+pub fn binaryBigInt(rt: *core.JSRuntime, op: u8, a: core.JSValue, b: core.JSValue) !core.JSValue {
     if (a.as(.short_big_int)) |lhs| {
         if (b.as(.short_big_int)) |rhs| {
             if (shortBigIntBinary(op, lhs, rhs)) |out| return out;
         }
     }
 
-    if (op == bytecode.opcode.op.add) {
-        if (b.as(.short_big_int)) |rhs| {
-            if (rhs > 0) {
-                if (try addPositiveShortToBigInt(rt, a, @intCast(rhs))) |out| return out;
-            }
-        }
-        if (a.as(.short_big_int)) |lhs| {
-            if (lhs > 0) {
-                if (try addPositiveShortToBigInt(rt, b, @intCast(lhs))) |out| return out;
-            }
-        }
-    }
-
-    // qjs adds into a uniquely-referenced (rc==1) heap BigInt in place. A
-    // tracer-owned BigInt has no count to prove uniqueness, so every heap
-    // add allocates its result (S1-c; revisit if bigint-heavy code shows it).
-
-    // Multiplication and division are quadratic in the limb count: charge
-    // that work to the native interrupt countdown so a loop of them over
-    // large operands polls (contract C8).
+    // One dispatch on the operator: each arm runs only its own shortcuts
+    // before the general path, instead of every operator testing them all.
+    const op_codes = bytecode.opcode.op;
     switch (op) {
-        bytecode.opcode.op.mul, bytecode.opcode.op.div, bytecode.opcode.op.mod, bytecode.opcode.op.pow => {
-            try rt.interrupt.pollNativeBulkWork(heapBigIntLimbCount(a) * heapBigIntLimbCount(b) * @sizeOf(bignum.Limb));
+        op_codes.add, op_codes.sub => {
+            // Add/subtract up to `stack_bigint_add_limbs` limbs computes on the
+            // stack and allocates the result once; a short operand reads
+            // through scratch.
+            if (try bigIntAddSubWithoutHeapScratch(rt, op == op_codes.sub, a, b)) |out| return out;
+            // Past that size, a positive short addend still avoids the
+            // general path. (qjs adds into a uniquely-referenced heap BigInt
+            // in place; a tracer-owned BigInt has no count to prove
+            // uniqueness, so every heap add allocates its result.)
+            if (op == op_codes.add) {
+                if (b.as(.short_big_int)) |rhs| {
+                    if (rhs > 0) {
+                        if (try addPositiveShortToBigInt(rt, a, @intCast(rhs))) |out| return out;
+                    }
+                }
+                if (a.as(.short_big_int)) |lhs| {
+                    if (lhs > 0) {
+                        if (try addPositiveShortToBigInt(rt, b, @intCast(lhs))) |out| return out;
+                    }
+                }
+            }
         },
-        else => {},
-    }
-
-    // Single-allocation multiplication: the wrapper and the product's limbs
-    // come from one createWithFam instead of mulAlloc's limb block plus
-    // createFromOwned's wrapper. This is qjs's topology (js_bigint_new is one
-    // js_malloc of header + limbs, quickjs.c). Only heap x heap is
-    // routed, and either operand may already be in inline storage so a chain of
-    // multiplies does not fall back after the first one.
-    if (op == bytecode.opcode.op.mul) {
-        if (heapBigInt(a)) |lhs_big| {
-            if (heapBigInt(b)) |rhs_big| {
-                if (core.bigint.BigInt.mulResultCannotCompactToShort(lhs_big, rhs_big)) {
-                    const product = try core.bigint.BigInt.createMulInline(rt, lhs_big, rhs_big);
+        op_codes.div, op_codes.mod => {
+            // A dividend already smaller in magnitude than a heap divisor is
+            // its own remainder and has a zero quotient -- modular code
+            // reduces values that are mostly in range already, and a BigInt
+            // has no identity to copy.
+            if (heapBigInt(b)) |divisor| {
+                var scratch: [2]bignum.Limb = undefined;
+                if (core.bigint.BigInt.partsFromValue(a, &scratch)) |dividend| {
+                    if (bignum.compareAbsParts(dividend.limbs, divisor.limbs()) == .lt) {
+                        return if (op == op_codes.mod) a else core.JSValue.shortBigInt(0);
+                    }
+                }
+            }
+            // Quadratic in the limb count: charge the native interrupt
+            // countdown so a loop over large operands polls (contract C8).
+            try rt.interrupt.pollNativeBulkWork(heapBigIntLimbCount(a) * heapBigIntLimbCount(b) * @sizeOf(bignum.Limb));
+            // Any dividend over a one-limb divisor: one pass of the one-limb
+            // kernel into a stack quotient. The remainder is below the
+            // divisor, so `%` allocates only past the short range; `/`
+            // allocates only a quotient that does not compact to a short BigInt.
+            if (try bigIntDivRemByLimbWithoutHeapScratch(rt, op == op_codes.mod, a, b)) |out| return out;
+        },
+        op_codes.mul => {
+            try rt.interrupt.pollNativeBulkWork(heapBigIntLimbCount(a) * heapBigIntLimbCount(b) * @sizeOf(bignum.Limb));
+            // Single-allocation multiplication: the wrapper and the product's
+            // limbs come from one createWithFam (qjs js_bigint_new's
+            // topology). Either operand may already be in inline storage, so
+            // a chain of multiplies does not fall back after the first one.
+            if (heapBigInt(a)) |lhs_big| {
+                if (heapBigInt(b)) |rhs_big| {
+                    if (core.bigint.BigInt.mulResultCannotCompactToShort(lhs_big, rhs_big)) {
+                        const product = try core.bigint.BigInt.createMulInline(rt, lhs_big, rhs_big);
+                        return product.valueRef();
+                    }
+                }
+            }
+            // A heap BigInt times a short one: one carry pass into the result
+            // cell (qjs mp_mul1). A one-limb heap operand keeps the general
+            // path, whose product may compact to a short BigInt.
+            const heap_and_short: ?struct { *core.bigint.BigInt, i64 } = if (heapBigInt(a)) |lhs_big|
+                (if (b.as(.short_big_int)) |rhs| .{ lhs_big, rhs } else null)
+            else if (heapBigInt(b)) |rhs_big|
+                (if (a.as(.short_big_int)) |lhs| .{ rhs_big, lhs } else null)
+            else
+                null;
+            if (heap_and_short) |pair| {
+                const big, const factor = pair;
+                if (factor == 0) return core.JSValue.shortBigInt(0);
+                if (big.len >= 2 and big.len < bignum.max_limbs) {
+                    const product = try core.bigint.BigInt.createMulLimbInline(rt, big, @abs(factor), factor < 0);
                     return product.valueRef();
                 }
             }
-        }
+            // One limb by one limb, either side short or heap (a value past
+            // the 48-bit short range is a one-limb heap BigInt): the product
+            // is one native 64x64 multiply, at most two limbs, and may
+            // compact to a short BigInt. The general path below would build
+            // it in a malloc'd limb block and copy it into the result cell.
+            {
+                var lhs_scratch: [2]bignum.Limb = undefined;
+                var rhs_scratch: [2]bignum.Limb = undefined;
+                if (core.bigint.BigInt.partsFromValue(a, &lhs_scratch)) |x| {
+                    if (core.bigint.BigInt.partsFromValue(b, &rhs_scratch)) |y| {
+                        if (x.limbs.len <= 1 and y.limbs.len <= 1) {
+                            if (x.limbs.len == 0 or y.limbs.len == 0) return core.JSValue.shortBigInt(0);
+                            const wide = @as(u128, x.limbs[0]) * @as(u128, y.limbs[0]);
+                            const product = [2]bignum.Limb{ @truncate(wide), @truncate(wide >> 64) };
+                            return try bigIntFromStackLimbs(rt, &product, x.negative != y.negative);
+                        }
+                    }
+                }
+            }
+        },
+        op_codes.pow => {
+            try rt.interrupt.pollNativeBulkWork(heapBigIntLimbCount(a) * heapBigIntLimbCount(b) * @sizeOf(bignum.Limb));
+            // `x ** 2n` is `x * x`: the same single-allocation product,
+            // instead of the library's square plus a copy into the result.
+            if (b.as(.short_big_int)) |exponent| {
+                if (exponent == 2) {
+                    if (heapBigInt(a)) |base_big| {
+                        if (core.bigint.BigInt.mulResultCannotCompactToShort(base_big, base_big)) {
+                            const product = try core.bigint.BigInt.createMulInline(rt, base_big, base_big);
+                            return product.valueRef();
+                        }
+                    }
+                }
+            }
+        },
+        op_codes.shl, op_codes.sar => {
+            if (try bigIntShiftWithoutHeapScratch(rt, op == op_codes.sar, a, b)) |out| return out;
+        },
+        op_codes.@"and", op_codes.@"or", op_codes.xor => {
+            if (try bigIntBitwiseNonNegativeWithoutHeapScratch(rt, op, a, b)) |out| return out;
+        },
+        else => {},
     }
 
     const lhs = try bigIntFromValueBorrowed(rt, a);
@@ -772,6 +1079,23 @@ fn binaryBigInt(rt: *core.JSRuntime, op: u8, a: core.JSValue, b: core.JSValue) !
     };
 
     const allocator = rt.nativeAllocator();
+    // Division of operands of ordinary size: the quotient and remainder are
+    // no longer than the operands, so `createBigIntOwned` copies them into
+    // an inline cell and frees the library's result -- let that result live
+    // in stack memory (with a heap fallback) instead of a malloc/free pair.
+    if ((op == bytecode.opcode.op.div or op == bytecode.opcode.op.mod) and
+        lhs.limbs.len <= inline_bigint_result_limbs and rhs.limbs.len <= inline_bigint_result_limbs)
+    {
+        var stack_memory = std.heap.stackFallback(2048, allocator);
+        const result_allocator = stack_memory.get();
+        var lhs_view = lhs;
+        lhs_view.allocator = result_allocator;
+        var rhs_view = rhs;
+        rhs_view.allocator = result_allocator;
+        const result = if (op == bytecode.opcode.op.div) try lhs_view.div(rhs_view) else try lhs_view.rem(rhs_view);
+        std.debug.assert(result.limbs.len <= inline_bigint_result_limbs);
+        return createBigIntOwned(rt, result);
+    }
     const out = switch (op) {
         bytecode.opcode.op.mul => try bignum.mulAlloc(allocator, lhs, rhs),
         // Propagate error.DivisionByZero / error.NegativeExponent unchanged so
@@ -817,11 +1141,42 @@ pub fn shortBigIntBinary(op: u8, lhs: i64, rhs: i64) ?core.JSValue {
         bytecode.opcode.op.add => shortBigIntAdd(lhs, rhs),
         bytecode.opcode.op.sub => shortBigIntSub(lhs, rhs),
         bytecode.opcode.op.mul => shortBigIntMul(lhs, rhs),
+        // BigInt division truncates toward zero and the remainder takes the
+        // dividend's sign: exactly @divTrunc / @rem. A zero divisor (the
+        // RangeError) and the one overflowing quotient stay generic.
+        bytecode.opcode.op.div => if (rhs == 0 or (rhs == -1 and lhs == std.math.minInt(i64)))
+            null
+        else
+            shortBigIntResult(@divTrunc(lhs, rhs)),
+        bytecode.opcode.op.mod => if (rhs == 0) null else core.JSValue.shortBigInt(if (rhs == -1) 0 else @rem(lhs, rhs)),
         bytecode.opcode.op.@"and" => core.JSValue.shortBigInt(lhs & rhs),
         bytecode.opcode.op.xor => core.JSValue.shortBigInt(lhs ^ rhs),
         bytecode.opcode.op.@"or" => core.JSValue.shortBigInt(lhs | rhs),
+        // BigInt `<<` multiplies by 2^n and `>>` floors a division by 2^n
+        // (BigInt::leftShift / signedRightShift); a negative count shifts the
+        // other way. Only a left shift can leave the short range.
+        bytecode.opcode.op.shl => if (rhs >= 0) shortBigIntShiftLeft(lhs, rhs) else core.JSValue.shortBigInt(shortBigIntShiftRight(lhs, rhs)),
+        bytecode.opcode.op.sar => if (rhs <= 0) shortBigIntShiftLeft(lhs, -%rhs) else core.JSValue.shortBigInt(shortBigIntShiftRight(lhs, -%rhs)),
         else => null,
     };
+}
+
+/// `lhs * 2^count` when it stays a short BigInt, else null (the general path
+/// widens). `count` is non-negative; minInt negated wraps and is rejected by
+/// the range test.
+fn shortBigIntShiftLeft(lhs: i64, count: i64) ?core.JSValue {
+    if (count < 0 or count >= 63) return if (lhs == 0) core.JSValue.shortBigInt(0) else null;
+    const shifted = @shlWithOverflow(lhs, @as(u6, @intCast(count)));
+    if (shifted[1] != 0) return null;
+    return shortBigIntResult(shifted[0]);
+}
+
+/// `floor(lhs / 2^-count)` for a non-positive `count` (an arithmetic shift
+/// floors toward negative infinity, as BigInt `>>` does).
+fn shortBigIntShiftRight(lhs: i64, count: i64) i64 {
+    std.debug.assert(count <= 0);
+    if (count <= -63) return if (lhs < 0) -1 else 0;
+    return lhs >> @as(u6, @intCast(-count));
 }
 
 pub fn shortBigIntUnary(op: u8, value: i64) ?core.JSValue {
@@ -832,6 +1187,11 @@ pub fn shortBigIntUnary(op: u8, value: i64) ?core.JSValue {
         bytecode.opcode.op.not => core.JSValue.shortBigInt(~value),
         else => null,
     };
+}
+
+fn shortBigIntResult(value: i64) ?core.JSValue {
+    if (!core.JSValue.shortBigIntFits(value)) return null;
+    return core.JSValue.shortBigInt(value);
 }
 
 fn shortBigIntAdd(lhs: i64, rhs: i64) ?core.JSValue {
@@ -861,7 +1221,7 @@ fn binaryNumber(rt: *core.JSRuntime, op: u8, a: core.JSValue, b: core.JSValue) !
     const out = switch (op) {
         bytecode.opcode.op.mul => lhs * rhs,
         bytecode.opcode.op.div => lhs / rhs,
-        bytecode.opcode.op.mod => @rem(lhs, rhs),
+        bytecode.opcode.op.mod => core.number.remainder(lhs, rhs),
         bytecode.opcode.op.add => lhs + rhs,
         bytecode.opcode.op.sub => lhs - rhs,
         bytecode.opcode.op.pow => core.number.exponentiate(lhs, rhs),
@@ -928,6 +1288,34 @@ fn stringAddStringInt(rt: *core.JSRuntime, string_value: core.JSValue, int_value
         return try toStringValue(rt, core.JSValue.int32(int_value));
     }
 
+    // Flat Latin-1: digits formatted once, one allocation, two block copies.
+    // The string is re-read from its root slot after the allocation.
+    if (!string.isWide()) {
+        const Fill = struct {
+            slot: *const core.JSValue,
+            digits: []const u8,
+            prefix: bool,
+            fn fill(self: @This(), out: []u8) void {
+                const bytes = core.string.asFlat(self.slot.*).?.latin1();
+                if (self.prefix) {
+                    @memcpy(out[0..self.digits.len], self.digits);
+                    @memcpy(out[self.digits.len..], bytes);
+                } else {
+                    @memcpy(out[0..bytes.len], bytes);
+                    @memcpy(out[bytes.len..], self.digits);
+                }
+            }
+        };
+        var digit_buffer: [12]u8 = undefined;
+        const digits = dtoa.formatInt32(&digit_buffer, int_value);
+        const result = try core.string.String.createFlatLatin1Filled(rt, string.len() + digits.len, Fill{
+            .slot = &values[0],
+            .digits = digits,
+            .prefix = position == .prefix,
+        }, Fill.fill);
+        return result.value();
+    }
+
     // Allocate first and read the strings afterward. Int32 digits are written
     // directly into the result; no borrowed bytes span a cache allocation.
     if (position == .prefix) std.mem.swap(core.JSValue, &values[0], &values[1]);
@@ -940,6 +1328,22 @@ fn stringAddStringInt(rt: *core.JSRuntime, string_value: core.JSValue, int_value
 
 /// Direct both-string addition. The legacy Owned spelling does not transfer
 /// tracing ownership: inputs are rooted for the operation, results belong to GC.
+/// `addStringsOwned` for operands the caller keeps rooted in place (the
+/// published VM operand stack): two non-empty flat Latin-1 strings that the
+/// flat arm below would concatenate (a short of the tail-buffer seed, b no
+/// longer than a short rope leaf), joined without that path's root frames.
+/// Null, nothing done, for everything else.
+pub fn addShortFlatLatin1InPlace(rt: *core.JSRuntime, parts: *const [2]core.JSValue) !?core.JSValue {
+    const a = core.string.asFlat(parts[0]) orelse return null;
+    const b = core.string.asFlat(parts[1]) orelse return null;
+    if (a.isWide() or b.isWide()) return null;
+    const a_len = a.len();
+    const b_len = b.len();
+    if (a_len == 0 or b_len == 0) return null;
+    if (a_len >= core.string.String.tail_buffer_seed_len or b_len > core.string.String.rope_short_len) return null;
+    return (try core.string.String.createConcatFlatLatin1(rt, parts)).value();
+}
+
 pub fn addStringsOwned(rt: *core.JSRuntime, lhs: core.JSValue, rhs: core.JSValue) !core.JSValue {
     return stringAddStringsOwned(rt, lhs, rhs);
 }
@@ -951,8 +1355,35 @@ pub fn appendAsciiSuffixOwned(rt: *core.JSRuntime, value: core.JSValue, suffix: 
     return (try core.string.String.createValueAsciiSuffix(rt, value, suffix)).value();
 }
 
+/// The append a loop builds a short string with: two flat Latin-1 strings,
+/// the left still below the tail-buffer seed. `stringAddStringsOwned`
+/// reaches the same `createConcatFlatLatin1` for it through three more
+/// decisions and a second root frame; this is that path alone, small enough
+/// to be called straight from `s += "..."`. Null, with nothing done, for
+/// every other pair.
+pub noinline fn concatShortFlatLatin1(rt: *core.JSRuntime, a: core.JSValue, b: core.JSValue) !?core.JSValue {
+    if (a.ropeBody() != null or b.ropeBody() != null) return null;
+    const a_string = a.asStringBodyRaw() orelse return null;
+    const b_string = b.asStringBodyRaw() orelse return null;
+    const a_len = a_string.len();
+    const b_len = b_string.len();
+    if (a_len == 0 or b_len == 0 or a_len > core.string.String.rope_short2_len or
+        a_len >= core.string.String.tail_buffer_seed_len or b_len > core.string.String.rope_short_len) return null;
+    const a_bytes = a_string.borrowLatin1() orelse return null;
+    // A leading '%' may be a cached percent-escape.
+    if (a_bytes[0] == '%' or b_string.borrowLatin1() == null) return null;
+    var parts = [_]core.JSValue{ a, b };
+    const part_slots: []core.JSValue = &parts;
+    const part_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &part_slots }};
+    var part_roots = core.runtime.ValueRootFrame{ .slices = &part_slices };
+    part_roots.activate(rt);
+    defer part_roots.deactivate(rt);
+    return (try core.string.String.createConcatFlatLatin1(rt, &parts)).value();
+}
+
 /// Root both inputs and any detached children/merged result across allocations.
-fn stringAddStringsOwned(rt: *core.JSRuntime, a: core.JSValue, b: core.JSValue) !core.JSValue {
+pub fn stringAddStringsOwned(rt: *core.JSRuntime, a: core.JSValue, b: core.JSValue) !core.JSValue {
+    if (try concatShortFlatLatin1(rt, a, b)) |joined| return joined;
     var values = [_]core.JSValue{ a, b, core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     const slots: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &slots }};
@@ -1009,9 +1440,12 @@ fn stringAddStringsOwned(rt: *core.JSRuntime, a: core.JSValue, b: core.JSValue) 
             if (a_len <= core.string.String.rope_short2_len) {
                 // TGC S2-i: past the seed length the flat arm below is the
                 // quadratic term of `s = s + x`; start a tail buffer instead
-                // and pay `a`'s copy exactly once. The buffer amortizes any
-                // `b`, so its length does not gate the seed.
-                if (a_len >= core.string.String.tail_buffer_seed_len) {
+                // and pay `a`'s copy exactly once. A long `b` takes the rope
+                // below instead (QuickJS's split): seeding would copy both
+                // sides where the rope copies neither.
+                if (a_len >= core.string.String.tail_buffer_seed_len and
+                    b_len <= core.string.String.rope_short_len)
+                {
                     const seeded = try core.string.createTailBufferRope(rt, a_string, b_string);
                     return seeded.value();
                 }
@@ -1061,6 +1495,7 @@ fn concatFlatStringBodiesOwned(
     if (a_string.borrowLatin1()) |a_bytes| {
         if (b_string.borrowLatin1()) |b_bytes| {
             if (try percentHexConcat(rt, a_bytes, b_bytes)) |result| return result;
+            if (a_bytes.len != 0 and b_bytes.len != 0) return (try core.string.String.createConcatFlatLatin1(rt, &parts)).value();
         }
     }
     const result = core.string.String.createConcatParts(rt, &parts) catch |err| switch (err) {
@@ -1138,6 +1573,7 @@ pub fn isHTMLDDA(value: core.JSValue) bool {
 // Strict equality over runtime values (moved from the VM call runtime).
 
 pub fn valuesStrictEqual(rt: *core.JSRuntime, a: core.JSValue, b: core.JSValue) !bool {
+    _ = rt;
     if (a.isNumber() and b.isNumber()) {
         const av = numberValue(a) orelse return false;
         const bv = numberValue(b) orelse return false;
@@ -1149,16 +1585,9 @@ pub fn valuesStrictEqual(rt: *core.JSRuntime, a: core.JSValue, b: core.JSValue) 
     }
     if (a.is(.null_value) or a.is(.undefined_value)) return a.same(b);
     if (a.isBigInt() and b.isBigInt()) return a.sameValue(b);
-    if (a.isString() and b.isString()) {
-        if (a.same(b)) return true;
-        var a_bytes = std.ArrayList(u8).empty;
-        defer a_bytes.deinit(rt.nativeAllocator());
-        var b_bytes = std.ArrayList(u8).empty;
-        defer b_bytes.deinit(rt.nativeAllocator());
-        try appendRawString(rt, &a_bytes, a);
-        try appendRawString(rt, &b_bytes, b);
-        return std.mem.eql(u8, a_bytes.items, b_bytes.items);
-    }
+    // Code-unit comparison, rope-aware and allocation-free: the same
+    // equality `===` uses in the interpreter.
+    if (a.isString() and b.isString()) return core.string.stringValuesEqual(a, b);
     return a.same(b);
 }
 
@@ -1178,6 +1607,7 @@ pub fn appendValueString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value:
 const frame_mod = @import("frame.zig");
 const call_runtime = @import("call_runtime.zig");
 const object_ops = @import("object_ops.zig");
+const property_ops = @import("property_ops.zig");
 const exception_ops = @import("exception_ops.zig");
 const callObjectToPrimitiveMethod = object_ops.callObjectToPrimitiveMethod;
 const callValueOrBytecodeSyncInternal = call_runtime.callValueOrBytecodeSyncInternalOutlined;
@@ -1249,12 +1679,27 @@ fn toPrimitiveWithHint(
     defer roots.deactivate(ctx.runtime);
 
     const symbol_to_primitive = comptime core.atom.predefinedId("Symbol.toPrimitive", .symbol).?;
+    // GetMethod(input, @@toPrimitive) on a chain of ordinary objects whose
+    // shapes hold no such key is undefined without running any code.
+    if (ordinaryChainLacksProperty(values[1], symbol_to_primitive)) {
+        return ordinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], comptime std.mem.eql(u8, hint, "string"), caller_function, caller_frame);
+    }
     values[2] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[1], symbol_to_primitive, caller_function, caller_frame);
     if (!values[2].is(.undefined_value) and !values[2].is(.null_value)) {
         // JS_ToPrimitiveInternal (quickjs.c JS_CallFree): a non-callable
         // Symbol.toPrimitive is still called and reports "not a function"; an
         // object return value throws a TypeError.
         if (!isCallableValue(values[2])) return throwTypeErrorMessage(ctx, objectFromValue(values[0]).?, "not a function");
+        // The intrinsic Date.prototype[@@toPrimitive] maps "number" to a
+        // number-first and "string"/"default" to a string-first
+        // OrdinaryToPrimitive on any object receiver; run that directly.
+        if (objectFromValue(values[2])) |method| {
+            if (core.function.decodeNativeBuiltinId(method.nativeFunctionId())) |ref| {
+                if (ref.domain == .date and ref.id == @intFromEnum(core.host_function.builtin_method_ids.date.PrototypeMethod.to_primitive)) {
+                    return ordinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], comptime !std.mem.eql(u8, hint, "number"), caller_function, caller_frame);
+                }
+            }
+        }
         values[3] = try createStringValue(ctx.runtime, hint);
         const primitive = try callValueOrBytecodeSyncInternal(ctx, output, objectFromValue(values[0]).?, values[1], values[2], values[3..4], caller_function, caller_frame);
         if (primitive.is(.object)) {
@@ -1264,6 +1709,27 @@ fn toPrimitiveWithHint(
     }
 
     return ordinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], comptime std.mem.eql(u8, hint, "string"), caller_function, caller_frame);
+}
+
+/// Whether `value`'s prototype chain provably has no `key` property: every
+/// object on it is ordinary (no exotic methods, not a Proxy) and its shape
+/// holds no entry for `key`. Anything undecidable -- an accessor, an
+/// auto-init slot, a long chain -- answers false and leaves the lookup to the
+/// full [[Get]]. For well-known symbol keys only: no class keeps a symbol
+/// outside its shape, so this skips the per-class checks that
+/// `property_ops.ordinaryDataPropertyLookup` needs for arbitrary keys.
+pub fn ordinaryChainLacksProperty(value: core.JSValue, key: core.Atom) bool {
+    std.debug.assert(key.isConst());
+    var cursor: ?*core.Object = objectFromValue(value) orelse return false;
+    var depth: usize = 0;
+    while (cursor) |object| : (depth += 1) {
+        if (depth == 8) return false;
+        if (object.hasExoticMethods() or object.proxyTarget() != null) return false;
+        var slow = false;
+        if (object.findOwnDataValueFast(key, &slow) != null or slow) return false;
+        cursor = object.getPrototype();
+    }
+    return true;
 }
 
 /// OrdinaryToPrimitive: `toString` first for the string hint, `valueOf`
@@ -1277,7 +1743,7 @@ pub fn ordinaryToPrimitive(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    var values = [_]core.JSValue{ global.value(), value };
+    var values = [_]core.JSValue{ global.value(), value, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -1287,8 +1753,34 @@ pub fn ordinaryToPrimitive(
         [2]core.Atom{ core.atom.ids.toString, core.atom.ids.valueOf }
     else
         [2]core.Atom{ core.atom.ids.valueOf, core.atom.ids.toString };
-    inline for (order) |method| {
-        if (try callObjectToPrimitiveMethod(ctx, output, objectFromValue(values[0]).?, values[1], method, caller_function, caller_frame)) |primitive| return primitive;
+    inline for (order, 0..) |method, step| {
+        // A method held as a plain data property: a bytecode function is
+        // called with no further lookup, and the intrinsic
+        // Object.prototype.valueOf (which returns the object itself) is
+        // skipped. Anything else takes the generic Get/Call.
+        const found = property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, values[1], method);
+        values[2] = found orelse core.JSValue.undefinedValue();
+        const kind: enum { bytecode, object_value_of, other } = if (found) |candidate| blk: {
+            const function = objectFromValue(candidate) orelse break :blk .other;
+            if (function.class_id == core.class.ids.bytecode_function) break :blk .bytecode;
+            if (method == core.atom.ids.valueOf) {
+                if (core.function.decodeNativeBuiltinId(function.nativeFunctionId())) |ref| {
+                    if (ref.domain == .object and ref.id == @intFromEnum(object_ops.PrototypeMethod.value_of)) break :blk .object_value_of;
+                }
+            }
+            break :blk .other;
+        } else .other;
+        if (step == 0 and kind != .bytecode) {
+            if (try object_ops.intrinsicOrdinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], string_first, caller_function, caller_frame)) |primitive| return primitive;
+        }
+        switch (kind) {
+            .bytecode => {
+                const result = try callValueOrBytecodeSyncInternal(ctx, output, objectFromValue(values[0]).?, values[1], values[2], &.{}, caller_function, caller_frame);
+                if (!result.is(.object)) return result;
+            },
+            .object_value_of => {},
+            .other => if (try callObjectToPrimitiveMethod(ctx, output, objectFromValue(values[0]).?, values[1], method, caller_function, caller_frame)) |primitive| return primitive,
+        }
     }
     // JS_ToPrimitiveInternal: no primitive from either method.
     return throwTypeErrorMessage(ctx, objectFromValue(values[0]).?, "cannot convert object to primitive value");
@@ -1299,10 +1791,8 @@ pub fn valueTruthy(value: core.JSValue) bool {
 }
 
 pub fn toUint16CodeUnit(number: f64) u16 {
-    if (std.math.isNan(number) or !std.math.isFinite(number) or number == 0) return 0;
-    const int = if (number < 0) -@floor(@abs(number)) else @floor(number);
-    const modulo = @mod(int, 65536.0);
-    return @intFromFloat(modulo);
+    // ToUint16 is ToUint32's low half: 2^16 divides 2^32.
+    return @truncate(toUint32Number(number));
 }
 
 pub fn toLengthIndex(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !usize {
@@ -1366,6 +1856,13 @@ pub fn fastToLengthIndex(value: core.JSValue) ?usize {
 }
 
 pub fn toUint32Number(number: f64) u32 {
+    // Below 2^63 the integral part converts to i64 exactly (truncating
+    // toward zero, as ToIntegerOrInfinity does), and its two's-complement
+    // low word is that integer modulo 2^32. NaN fails the compare.
+    if (@abs(number) < 0x1p63) {
+        const integer: i64 = @intFromFloat(number);
+        return @truncate(@as(u64, @bitCast(integer)));
+    }
     if (std.math.isNan(number) or !std.math.isFinite(number) or number == 0) return 0;
     const integer = if (number < 0) -@floor(@abs(number)) else @floor(number);
     const modulo = @mod(integer, 4294967296.0);
@@ -1484,7 +1981,11 @@ fn primitiveCall(
     );
 }
 
-const primitiveStaticEntry = builtin_dispatch.entryWithHandler;
+fn primitiveStaticEntry(comptime name: []const u8, comptime arity: u8, comptime id: u32, comptime handler: anytype) core.host_function.InternalEntry {
+    var entry = builtin_dispatch.entryWithHandler(name, arity, id, handler);
+    entry.managed = &primitiveStaticDirect;
+    return entry;
+}
 
 /// Shared record handler for the wrapper-primitive *constructor* statics
 /// (method ids 6+). These are ordinary `JS_CFUNC_*_DEF` entries in qjs, so
@@ -1497,39 +1998,44 @@ fn primitiveStaticCall(
 ) HostError!core.JSValue {
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const realm = try builtin_dispatch.callableRealm(host_call);
-    const ctx = realm.realm;
-    return switch (host_call.magic) {
+    return primitiveStaticDispatch(realm.realm, host_call.output, realm.global, host_call.magic, host_call.args, builtin_dispatch.callerBytecode(host_call), builtin_dispatch.callerFrame(host_call));
+}
+
+fn primitiveStaticDispatch(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    magic: u32,
+    args: []const core.JSValue,
+    caller_function: ?*const bytecode.FunctionBytecode,
+    caller_frame: ?*frame_mod.Frame,
+) HostError!core.JSValue {
+    return switch (magic) {
         // qjs js_bigint_asUintN with magic 1 == signed.
-        bigint_asintn_id => builtin_glue.bigIntAsN(
-            ctx,
-            host_call.output,
-            realm.global,
-            host_call.args,
-            false,
-            builtin_dispatch.callerBytecode(host_call),
-            builtin_dispatch.callerFrame(host_call),
-        ),
+        bigint_asintn_id => builtin_glue.bigIntAsN(ctx, output, global, args, false, caller_function, caller_frame),
         // qjs js_bigint_asUintN with magic 0 == unsigned.
-        bigint_asuintn_id => builtin_glue.bigIntAsN(
-            ctx,
-            host_call.output,
-            realm.global,
-            host_call.args,
-            true,
-            builtin_dispatch.callerBytecode(host_call),
-            builtin_dispatch.callerFrame(host_call),
-        ),
+        bigint_asuintn_id => builtin_glue.bigIntAsN(ctx, output, global, args, true, caller_function, caller_frame),
         // qjs js_symbol_for.
-        symbol_for_id => builtin_glue.symbolFor(
-            ctx,
-            host_call.output,
-            realm.global,
-            host_call.args,
-            builtin_dispatch.callerBytecode(host_call),
-            builtin_dispatch.callerFrame(host_call),
-        ),
+        symbol_for_id => builtin_glue.symbolFor(ctx, output, global, args, caller_function, caller_frame),
         // qjs js_symbol_keyFor.
-        symbol_key_for_id => builtin_glue.symbolKeyFor(ctx.runtime, host_call.args),
+        symbol_key_for_id => builtin_glue.symbolKeyFor(ctx.runtime, args),
         else => error.TypeError,
     };
+}
+
+/// Environment-free body of the primitive-domain statics
+/// (`BigInt.asIntN/asUintN`, `Symbol.for/keyFor`).
+noinline fn primitiveStaticDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, primitiveStaticCall(ctx, this_value, args, entry.magic));
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    const view = builtin_dispatch.vmCallerView(ctx);
+    return builtin_dispatch.hostResultToValue(ctx, primitiveStaticDispatch(ctx, view.output, global, entry.magic, args, view.caller_function, view.caller_frame));
 }

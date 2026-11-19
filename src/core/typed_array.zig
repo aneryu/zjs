@@ -117,6 +117,14 @@ pub fn typedArrayCanonicalNumericIndex(rt: *JSRuntime, atom_id: atom.Atom) !Type
     if (rt.atoms.kind(atom_id) != .string) return .none;
     const name = rt.atoms.name(atom_id) orelse return .none;
     if (name.len == 0) return .none;
+    // Every Number prints starting with a digit, '-', "Infinity" or "NaN",
+    // so no other name can survive the round trip below. This is what an
+    // ordinary named access on a typed array (`ta.length`, `ta.subarray`)
+    // pays instead of a number parse and print.
+    switch (name[0]) {
+        '0'...'9', '-', 'I', 'N' => {},
+        else => return .none,
+    }
     if (std.mem.eql(u8, name, "-0")) return .invalid;
 
     // CanonicalNumericIndexString: ToString(ToNumber(name)) must give name back.
@@ -324,6 +332,15 @@ pub fn typedArrayConstructWithOptions(rt: *JSRuntime, element_size: u32, kind: K
     return obj.value();
 }
 
+/// A fixed-length view of `length` elements at `byte_offset` into
+/// `buffer_value`; the caller has checked the range fits the live buffer.
+pub fn typedArrayCreateView(rt: *JSRuntime, kind: Kind, element_size: u32, buffer_value: JSValue, byte_offset: usize, length: u32, prototype: ?*Object) !JSValue {
+    const obj = try createTypedArrayInstance(rt, kind, prototype);
+    errdefer Object.destroyFromHeader(rt, obj.gcHeader());
+    try obj.initTypedArrayView(rt, buffer_value, byte_offset, element_size, length, kind);
+    return obj.value();
+}
+
 pub fn typedArrayConstructFullBufferOwned(rt: *JSRuntime, element_size: u32, kind: Kind, buffer_value: JSValue, buffer: *Object, prototype: ?*Object) !JSValue {
     if (element_size == 0) return error.TypeError;
     if (buffer.arrayBufferDetached()) return error.DetachedArrayBuffer;
@@ -381,6 +398,19 @@ pub fn typedArrayGetIndex(rt: *JSRuntime, obj: *Object, index: u32) !JSValue {
     return readElement(rt, payload.kind, data[offset .. offset + width]);
 }
 
+/// `typedArrayGetIndex` for a builtin's per-element loop: a numeric
+/// element decodes in place instead of through `readElement` and the
+/// out-of-line `readNumericElement`; BigInt kinds and every miss take the
+/// general read.
+pub inline fn typedArrayGetIndexInLoop(rt: *JSRuntime, obj: *Object, index: u32) !JSValue {
+    if (obj.typedArrayPayloadFast()) |payload| {
+        if (payload.kind.isNumeric() and index < payload.live_length) {
+            if (payload.data) |data| return decodeNumericElement(payload.kind, data + @as(usize, index) * payload.element_size);
+        }
+    }
+    return typedArrayGetIndex(rt, obj, index);
+}
+
 pub fn typedArrayCoerceElementValue(rt: *JSRuntime, obj: *Object, value: JSValue) !void {
     var scratch: [8]u8 = undefined;
     try writeElement(rt, obj.typedArrayKind(), scratch[0..obj.typedArrayElementSize()], value);
@@ -435,6 +465,60 @@ pub fn typedArrayFillRange(rt: *JSRuntime, obj: *Object, start: u32, final: u32,
             }
         },
     }
+}
+
+/// `%TypedArray%.prototype.sort` with no comparator: sort the first `length`
+/// elements in place, in the storage's own element type. The default order
+/// is numeric, with -0 before +0 and NaN last (ECMA-262 23.2.4.7); elements
+/// that compare equal are indistinguishable, so stability is moot.
+///
+/// The caller has validated the array (attached, in bounds, `length` its
+/// current length). Returns false, with nothing changed, for a kind this
+/// does not handle.
+pub fn typedArraySortDefault(obj: *Object, length: usize) bool {
+    comptime std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
+    const payload = obj.typedArrayPayloadFast() orelse return false;
+    const data = payload.data orelse return length == 0;
+    switch (payload.kind) {
+        .int8 => sortElementsInPlace(i8, data, length),
+        .uint8, .uint8_clamped => sortElementsInPlace(u8, data, length),
+        .int16 => sortElementsInPlace(i16, data, length),
+        .uint16 => sortElementsInPlace(u16, data, length),
+        .int32 => sortElementsInPlace(i32, data, length),
+        .uint32 => sortElementsInPlace(u32, data, length),
+        .float16 => sortElementsInPlace(f16, data, length),
+        .float32 => sortElementsInPlace(f32, data, length),
+        .float64 => sortElementsInPlace(f64, data, length),
+        .bigint64 => sortElementsInPlace(i64, data, length),
+        .biguint64 => sortElementsInPlace(u64, data, length),
+        else => return false,
+    }
+    return true;
+}
+
+/// A view may start at any byte offset of its buffer, so elements are read
+/// and written unaligned.
+fn sortElementsInPlace(comptime T: type, data: [*]u8, length: usize) void {
+    const Context = struct {
+        items: [*]align(1) T,
+
+        pub fn lessThan(self: @This(), a: usize, b: usize) bool {
+            const lhs = self.items[a];
+            const rhs = self.items[b];
+            if (comptime @typeInfo(T) != .float) return lhs < rhs;
+            if (std.math.isNan(lhs)) return false;
+            if (std.math.isNan(rhs)) return true;
+            if (lhs < rhs) return true;
+            return lhs == rhs and std.math.signbit(lhs) and !std.math.signbit(rhs);
+        }
+
+        pub fn swap(self: @This(), a: usize, b: usize) void {
+            const saved = self.items[a];
+            self.items[a] = self.items[b];
+            self.items[b] = saved;
+        }
+    };
+    std.sort.pdqContext(0, length, Context{ .items = @ptrCast(data) });
 }
 
 pub fn typedArrayBufferObject(obj: *Object) !*Object {
@@ -567,6 +651,11 @@ fn dataViewBuffer(view: *Object) !*Object {
     return expectArrayBufferObject(view.typedArrayBuffer() orelse return error.TypeError);
 }
 
+/// The BigInt64 / BigUint64 accessors, whose value conversion is ToBigInt.
+pub fn dataViewKindIsBigInt(kind: u32) bool {
+    return kind == 9 or kind == 10;
+}
+
 fn dataViewKindWidth(kind: u32) usize {
     return switch (kind) {
         1, 2 => 1,
@@ -680,6 +769,26 @@ pub inline fn writeInt32NumericElementByClass(
     }
 }
 
+/// Float-kind twin of `writeInt32NumericElementByClass` for an `[i] = double`
+/// store: a Float16/32/64 element takes the double with no observable
+/// conversion. Integer kinds answer false and keep their ToInt/clamp
+/// converters.
+pub inline fn writeFloat64FloatElementByClass(
+    class_id: class.ClassId,
+    data: [*]u8,
+    index: u32,
+    number: f64,
+) bool {
+    const i: usize = index;
+    switch (class_id) {
+        class.ids.float64_array => std.mem.writeInt(u64, data[i * 8 ..][0..8], @bitCast(number), .little),
+        class.ids.float32_array => std.mem.writeInt(u32, data[i * 4 ..][0..4], @bitCast(@as(f32, @floatCast(number))), .little),
+        class.ids.float16_array => std.mem.writeInt(u16, data[i * 2 ..][0..2], f64ToFloat16(number), .little),
+        else => return false,
+    }
+    return true;
+}
+
 fn bigIntResult(rt: *JSRuntime, value: i128) !JSValue {
     const big = try bigint.BigInt.create(rt, value);
     return big.valueRef();
@@ -692,6 +801,12 @@ fn numberValue(value: JSValue) ?f64 {
 }
 
 fn numberToUint32(number: f64) u32 {
+    // Below 2^63: exact i64 truncation, low word = modulo 2^32 (NaN fails
+    // the compare).
+    if (@abs(number) < 0x1p63) {
+        const integer: i64 = @intFromFloat(number);
+        return @truncate(@as(u64, @bitCast(integer)));
+    }
     // `isFinite` is already false for NaN, so no separate NaN test is needed.
     if (!std.math.isFinite(number)) return 0;
     const two32 = 4294967296.0;
@@ -917,6 +1032,11 @@ pub fn primitiveToNumber(rt: *JSRuntime, value: JSValue) !f64 {
 }
 
 pub fn toIndexUsize(rt: *JSRuntime, value: JSValue) !usize {
+    // An int32 is already an integer: only its sign needs checking.
+    if (value.as(.int)) |small| {
+        if (small < 0) return error.InvalidArrayIndex;
+        return @intCast(small);
+    }
     const number = try primitiveToNumber(rt, value);
     if (std.math.isNan(number)) return 0;
     const integer = @trunc(number);

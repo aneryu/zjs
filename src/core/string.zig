@@ -355,8 +355,27 @@ pub fn accountedStorageSizeFromHeader(header: *const gc.Header) usize {
     return total - gc.string_prefix_size;
 }
 
+/// Length of the ASCII run that starts `bytes`, sixteen bytes at a time.
+fn asciiRunLen(bytes: []const u8) usize {
+    const V = @Vector(16, u8);
+    var index: usize = 0;
+    while (index + 16 <= bytes.len) : (index += 16) {
+        const chunk: V = bytes[index..][0..16].*;
+        if (@reduce(.Or, chunk) >= 0x80) break;
+    }
+    while (index < bytes.len and bytes[index] < 0x80) index += 1;
+    return index;
+}
+
 pub fn isAsciiBytes(bytes: []const u8) bool {
-    for (bytes) |byte| {
+    // Sixteen bytes at a time: OR them together and test the high bits.
+    const V = @Vector(16, u8);
+    var index: usize = 0;
+    while (index + 16 <= bytes.len) : (index += 16) {
+        const chunk: V = bytes[index..][0..16].*;
+        if (@reduce(.Or, chunk) >= 0x80) return false;
+    }
+    for (bytes[index..]) |byte| {
         if (byte >= 0x80) return false;
     }
     return true;
@@ -435,6 +454,9 @@ pub const String = struct {
     /// Returns an owned runtime string decoded from UTF-8 into QuickJS-style
     /// 8-bit or 16-bit code-unit storage.
     pub fn createUtf8(rt: *JSRuntime, bytes: []const u8) !*String {
+        // ASCII is its own Latin-1 encoding: one check and a copy, instead of
+        // a validating scan followed by a per-sequence decode.
+        if (isAsciiBytes(bytes)) return createLatin1(rt, bytes);
         const plan = try scanUtf8(bytes);
         if (!plan.wide) {
             const self = try createUninitialized(rt, .latin1, plan.units);
@@ -529,7 +551,7 @@ pub const String = struct {
         defer utf8.deinit(rt.nativeAllocator());
         const atom_id = switch (self.resolveData()) {
             .latin1 => |bytes| blk: {
-                if (isAsciiBytes(bytes)) break :blk try rt.atoms.internString(bytes);
+                if (isAsciiBytes(bytes)) break :blk try rt.atoms.internAsciiString(bytes);
                 for (bytes) |byte| try unicode.appendUtf8CodePoint(rt.nativeAllocator(), &utf8, byte);
                 break :blk try rt.atoms.internString(utf8.items);
             },
@@ -594,6 +616,196 @@ pub const String = struct {
         return self;
     }
 
+    /// A flat Latin-1 string of exactly `total` units written by
+    /// `fill(context, out)`. The allocation may collect or move Objects, so
+    /// the caller roots its sources and `fill` re-reads them; `fill` runs with
+    /// collection forbidden and must write every byte of `out`.
+    pub fn createFlatLatin1Filled(
+        rt: *JSRuntime,
+        total: usize,
+        context: anytype,
+        comptime fill: fn (@TypeOf(context), []u8) void,
+    ) !*String {
+        const runtime_mod = @import("../runtime.zig");
+        if (total > max_length) return error.StringTooLong;
+        const self = try createUninitialized(rt, .latin1, total);
+        var borrow = runtime_mod.NoGcScope{};
+        borrow.activate(rt);
+        defer borrow.deactivate();
+        fill(context, self.latin1Mut());
+        writeLatin1Terminator(self.latin1Mut());
+        return self;
+    }
+
+    /// UTF-16 twin of `createFlatLatin1Filled`: `fill` writes every unit of
+    /// `out` with collection forbidden; the caller guarantees some unit is
+    /// above 0xFF (a wide body never holds only Latin-1 text).
+    pub fn createFlatUtf16Filled(
+        rt: *JSRuntime,
+        total: usize,
+        context: anytype,
+        comptime fill: fn (@TypeOf(context), []u16) void,
+    ) !*String {
+        const runtime_mod = @import("../runtime.zig");
+        if (total > max_length) return error.StringTooLong;
+        const self = try createUninitialized(rt, .utf16, total);
+        var borrow = runtime_mod.NoGcScope{};
+        borrow.activate(rt);
+        defer borrow.deactivate();
+        fill(context, self.utf16Mut());
+        return self;
+    }
+
+    /// `parts[0] ++ parts[1]` for two flat Latin-1 strings: two block copies.
+    /// The caller roots both slots; they are re-read after the allocation.
+    pub fn createConcatFlatLatin1(rt: *JSRuntime, parts: *const [2]JSValue) !*String {
+        const a_len = asFlat(parts[0]).?.len();
+        const total = a_len + asFlat(parts[1]).?.len();
+        if (total > max_length) return error.StringTooLong;
+        const self = try createUninitialized(rt, .latin1, total);
+        const out = self.latin1Mut();
+        @memcpy(out[0..a_len], asFlat(parts[0]).?.latin1());
+        @memcpy(out[a_len..], asFlat(parts[1]).?.latin1());
+        writeLatin1Terminator(out);
+        return self;
+    }
+
+    /// `String.prototype.padStart/padEnd` of a flat Latin-1 source with a
+    /// flat Latin-1 filler (`parts` = source, filler; both rooted by the
+    /// caller): one allocation of the exact result, the filler written
+    /// cyclically into the padding. `target` exceeds the source length and
+    /// the filler is non-empty.
+    pub fn createPaddedFlatLatin1(rt: *JSRuntime, parts: *const [2]JSValue, target: usize, pad_end: bool) !*String {
+        if (target > max_length) return error.StringTooLong;
+        const self = try createUninitialized(rt, .latin1, target);
+        const out = self.latin1Mut();
+        const source = asFlat(parts[0]).?.latin1();
+        const filler = asFlat(parts[1]).?.latin1();
+        std.debug.assert(source.len < target and filler.len != 0);
+        const pad_len = target - source.len;
+        const pad = if (pad_end) out[source.len..] else out[0..pad_len];
+        var written: usize = 0;
+        while (written < pad_len) {
+            const chunk = @min(filler.len, pad_len - written);
+            @memcpy(pad[written..][0..chunk], filler[0..chunk]);
+            written += chunk;
+        }
+        @memcpy(if (pad_end) out[0..source.len] else out[pad_len..], source);
+        writeLatin1Terminator(out);
+        return self;
+    }
+
+    /// `source[0..start] ++ insert ++ source[start + remove..]` over flat
+    /// Latin-1 strings (`parts` = source, insert; both rooted by the caller):
+    /// a first-match string replacement in one allocation.
+    pub fn createSplicedFlatLatin1(rt: *JSRuntime, parts: *const [2]JSValue, start: usize, remove: usize) !*String {
+        const source_len = asFlat(parts[0]).?.len();
+        std.debug.assert(start + remove <= source_len);
+        const total = source_len - remove + asFlat(parts[1]).?.len();
+        if (total > max_length) return error.StringTooLong;
+        const self = try createUninitialized(rt, .latin1, total);
+        const out = self.latin1Mut();
+        const source = asFlat(parts[0]).?.latin1();
+        const insert = asFlat(parts[1]).?.latin1();
+        @memcpy(out[0..start], source[0..start]);
+        @memcpy(out[start..][0..insert.len], insert);
+        @memcpy(out[start + insert.len ..], source[start + remove ..]);
+        writeLatin1Terminator(out);
+        return self;
+    }
+
+    /// First index of `needle` in the Latin-1 bytes `haystack` at or after
+    /// `from`. A short needle is found by a vector scan for its first byte and
+    /// a tail compare: `std.mem.indexOfPos` tests every position of a needle
+    /// of four bytes or fewer one `eql` call at a time, which is what a
+    /// `split(" ")` or `replaceAll("the", ...)` over a paragraph spends its
+    /// time in. Longer needles keep the standard library's Boyer-Moore-
+    /// Horspool, whose skip table bounds a repetitive haystack.
+    pub fn indexOfLatin1(haystack: []const u8, needle: []const u8, from: usize) ?usize {
+        if (needle.len == 0) return if (from <= haystack.len) from else null;
+        if (needle.len > 16) return std.mem.indexOfPos(u8, haystack, from, needle);
+        if (haystack.len < needle.len) return null;
+        // Only positions a whole needle fits at can start a match.
+        const starts = haystack[0 .. haystack.len - needle.len + 1];
+        const first = needle[0];
+        var position = from;
+        while (position < starts.len) {
+            // `split` and `replaceAll` search again from just past the last
+            // hit, so the next one is usually a few bytes away: probe a short
+            // prefix before paying the vector scan's setup.
+            const probe_end = @min(starts.len, position + 16);
+            const candidate = while (position < probe_end) : (position += 1) {
+                if (starts[position] == first) break position;
+            } else std.mem.indexOfScalarPos(u8, starts, position, first) orelse return null;
+            if (std.mem.eql(u8, haystack[candidate + 1 ..][0 .. needle.len - 1], needle[1..])) return candidate;
+            position = candidate + 1;
+        }
+        return null;
+    }
+
+    /// Non-overlapping occurrences of the non-empty `needle` in `haystack`,
+    /// as `std.mem.count` counts them.
+    pub fn countLatin1(haystack: []const u8, needle: []const u8) usize {
+        std.debug.assert(needle.len != 0);
+        var count: usize = 0;
+        var position: usize = 0;
+        while (indexOfLatin1(haystack, needle, position)) |at| {
+            count += 1;
+            position = at + needle.len;
+        }
+        return count;
+    }
+
+    /// `replaceAll` of a non-empty `pattern` over flat Latin-1 strings
+    /// (`parts` = source, pattern, insert; all rooted by the caller), with
+    /// `count` known non-overlapping left-to-right matches: one allocation.
+    pub fn createReplacedAllFlatLatin1(rt: *JSRuntime, parts: *const [3]JSValue, count: usize) !*String {
+        const source_len = asFlat(parts[0]).?.len();
+        const pattern_len = asFlat(parts[1]).?.len();
+        const insert_len = asFlat(parts[2]).?.len();
+        std.debug.assert(pattern_len != 0 and count * pattern_len <= source_len);
+        const total = std.math.add(usize, source_len - count * pattern_len, std.math.mul(usize, count, insert_len) catch return error.StringTooLong) catch return error.StringTooLong;
+        if (total > max_length) return error.StringTooLong;
+        const self = try createUninitialized(rt, .latin1, total);
+        const out = self.latin1Mut();
+        const source = asFlat(parts[0]).?.latin1();
+        const pattern = asFlat(parts[1]).?.latin1();
+        const insert = asFlat(parts[2]).?.latin1();
+        var read: usize = 0;
+        var write: usize = 0;
+        for (0..count) |_| {
+            const at = indexOfLatin1(source, pattern, read).?;
+            @memcpy(out[write..][0 .. at - read], source[read..at]);
+            write += at - read;
+            @memcpy(out[write..][0..insert.len], insert);
+            write += insert.len;
+            read = at + pattern.len;
+        }
+        @memcpy(out[write..], source[read..]);
+        writeLatin1Terminator(out);
+        return self;
+    }
+
+    /// `String.prototype.repeat` of a flat Latin-1 string (rooted by the
+    /// caller) into `total = len * count` units: one allocation, the copied
+    /// prefix doubled until full.
+    pub fn createRepeatedFlatLatin1(rt: *JSRuntime, unit: *const JSValue, total: usize) !*String {
+        if (total > max_length) return error.StringTooLong;
+        const self = try createUninitialized(rt, .latin1, total);
+        const out = self.latin1Mut();
+        const source = asFlat(unit.*).?.latin1();
+        std.debug.assert(source.len != 0 and total % source.len == 0);
+        @memcpy(out[0..source.len], source);
+        var filled = source.len;
+        while (filled < total) {
+            const chunk = @min(filled, total - filled);
+            @memcpy(out[filled..][0..chunk], out[0..chunk]);
+            filled += chunk;
+        }
+        writeLatin1Terminator(out);
+        return self;
+    }
+
     /// Append caller-owned native ASCII storage without borrowing heap data
     /// across allocation. The source may be flat, cached, or a rope tree.
     pub fn createValueAsciiSuffix(rt: *JSRuntime, input: JSValue, suffix: []const u8) !*String {
@@ -640,6 +852,21 @@ pub const String = struct {
     /// Code units `createValueAsciiCaseMapped` maps between interrupt polls.
     const ascii_case_slice = 1 << 16;
 
+    /// `out` = `source` with the ASCII letters in the 26 code points from
+    /// `range_start` switched to the other case, which differs in bit 5
+    /// alone. Every byte of `source` is ASCII. (Explicit vectors: inlined
+    /// into its caller the plain loop was only unrolled.)
+    inline fn flipAsciiCase(source: []const u8, out: []u8, range_start: u8) void {
+        const Block = @Vector(16, u8);
+        var index: usize = 0;
+        while (index + 16 <= source.len) : (index += 16) {
+            const block: Block = source[index..][0..16].*;
+            const letters = (block -% @as(Block, @splat(range_start))) < @as(Block, @splat(26));
+            out[index..][0..16].* = block ^ @select(u8, letters, @as(Block, @splat(0x20)), @as(Block, @splat(0)));
+        }
+        for (source[index..], out[index..]) |byte, *dest| dest.* = byte ^ (@as(u8, @intFromBool(byte -% range_start < 26)) << 5);
+    }
+
     pub fn createValueAsciiCaseMapped(rt: *JSRuntime, input: JSValue, mode: enum { lower, upper }) !?*String {
         if (!input.isString()) return error.TypeError;
         const runtime_mod = @import("../runtime.zig");
@@ -649,6 +876,23 @@ pub const String = struct {
         var roots = runtime_mod.ValueRootFrame{ .slices = &slices };
         roots.activate(rt);
         defer roots.deactivate(rt);
+        // A flat Latin-1 body within one polling slice: map its bytes
+        // directly. The rooted body does not move, so the borrow survives
+        // the allocation.
+        if (asFlat(values[0])) |flat| {
+            if (flat.borrowLatin1()) |bytes| {
+                if (bytes.len <= ascii_case_slice) {
+                    if (!isAsciiBytes(bytes)) return null;
+                    const self = try createUninitialized(rt, .latin1, bytes.len);
+                    const out = self.latin1Mut();
+                    const source = flat.borrowLatin1().?;
+                    flipAsciiCase(source, out, if (mode == .lower) 'A' else 'a');
+                    writeLatin1Terminator(out);
+                    try rt.interrupt.pollNativeBulkWork(bytes.len);
+                    return self;
+                }
+            }
+        }
         const length = stringValueLenUnchecked(input);
         {
             var borrow = runtime_mod.NoGcScope{};
@@ -879,6 +1123,18 @@ pub const String = struct {
         frame.activate(rt);
         defer frame.deactivate(rt);
 
+        // The common substring: a flat Latin-1 parent. One block copy, with
+        // the parent re-read through its root after the allocation.
+        if (asFlat(source[0])) |flat| {
+            if (!flat.isWide()) {
+                const self = try createUninitialized(rt, .latin1, slice_len);
+                const out = self.latin1Mut();
+                @memcpy(out, asFlat(source[0]).?.latin1()[start..][0..slice_len]);
+                writeLatin1Terminator(out);
+                return self;
+            }
+        }
+
         var wide = false;
         {
             var borrow = runtime_mod.NoGcScope{};
@@ -951,14 +1207,15 @@ pub const String = struct {
         // is 8-aligned (Metadata), so the struct at `base + 8` keeps `String`'s
         // 4-byte alignment and the inline char FAM stays u16-aligned. The
         // prefix carries collector metadata.
-        if (try rt.gc.createStringCell(gc.representation.string_kind_tag, inline_layout.total_size)) |base| {
+        var accounted: usize = undefined;
+        if (try rt.gc.createStringCellAccounted(gc.representation.string_kind_tag, inline_layout.total_size, &accounted)) |base| {
             const self: *String = @ptrCast(@alignCast(base + gc.string_prefix_size));
             self.* = .{
                 .len_meta = .{ .len = @intCast(unit_count), .is_wide = (tag == .utf16) },
                 .hash_meta = .{},
                 .atom_id = no_atom_id,
             };
-            rt.gc.addInitializedWithSizeNoFail(@ptrCast(@alignCast(self)), gc_block_heap.accountedBodyBytesForRequest(inline_layout.total_size, gc.string_prefix_size).?);
+            rt.gc.addInitializedWithSizeNoFail(@ptrCast(@alignCast(self)), accounted);
             return self;
         }
         // Extent route (spec §5.7): over the cell ceiling the body lives in a
@@ -1236,6 +1493,13 @@ pub inline fn flatStringsEqNear(a: *const String, b: *const String) ?bool {
         }
         return true;
     }
+    // Sixteen bytes per step, still without a call.
+    const V = @Vector(16, u8);
+    while (i + 16 <= n) : (i += 16) {
+        const left: V = pa[i..][0..16].*;
+        const right: V = pb[i..][0..16].*;
+        if (@reduce(.Or, left != right)) return false;
+    }
     while (i < n) : (i += 1) {
         if (pa[i] != pb[i]) return false;
     }
@@ -1256,15 +1520,72 @@ fn flatStringsEqMixedWidth(a: *const String, b: *const String) bool {
 pub fn stringValuesEqual(a: JSValue, b: JSValue) bool {
     if (!a.isString() or !b.isString()) return false;
     if (a.same(b)) return true;
+    // Two flat bodies need no leaf iterator: one length test and one scan.
+    if (asFlat(a)) |flat_a| {
+        if (asFlat(b)) |flat_b| return flatStringsEq(flat_a, flat_b);
+    }
     if (stringValueLen(a) != stringValueLen(b)) return false;
     return (compareStringValues(a, b) orelse 1) == 0;
 }
 
 /// QJS `js_string_rope_compare`: compare flat and rope strings a leaf chunk at
 /// a time. Returns null when either value is not a string.
+/// Byte order of two Latin-1 bodies, sixteen bytes at a time up to the
+/// first difference (`std.mem.order` compares one element per step).
+fn orderLatin1(a: []const u8, b: []const u8) i32 {
+    const common = @min(a.len, b.len);
+    const V = @Vector(16, u8);
+    var index: usize = 0;
+    while (index + 16 <= common) : (index += 16) {
+        const left: V = a[index..][0..16].*;
+        const right: V = b[index..][0..16].*;
+        if (@reduce(.Or, left != right)) break;
+    }
+    // Big-endian words order like their bytes; once eight bytes remain, the
+    // last word overlaps already-equal bytes and decides the tail.
+    if (common >= 8) {
+        while (true) {
+            if (index + 8 > common) index = common - 8;
+            const left = std.mem.readInt(u64, a[index..][0..8], .big);
+            const right = std.mem.readInt(u64, b[index..][0..8], .big);
+            if (left != right) return if (left < right) -1 else 1;
+            if (index + 8 == common) break;
+            index += 8;
+        }
+    } else while (index < common) : (index += 1) {
+        if (a[index] != b[index]) return if (a[index] < b[index]) -1 else 1;
+    }
+    return if (a.len < b.len) -1 else if (a.len > b.len) 1 else 0;
+}
+
+test "orderLatin1 matches byte order at every length and mismatch position" {
+    var a: [40]u8 = undefined;
+    var b: [40]u8 = undefined;
+    for (0..40) |i| a[i] = @intCast(0x20 + i * 5);
+    for (0..41) |la| for (0..41) |lb| {
+        b = a;
+        const common = @min(la, lb);
+        for (0..common + 1) |pos| {
+            b = a;
+            if (pos < common) b[pos] +%= if (pos % 2 == 0) 1 else 0xff;
+            const expected: i32 = switch (std.mem.order(u8, a[0..la], b[0..lb])) {
+                .lt => -1,
+                .eq => 0,
+                .gt => 1,
+            };
+            try std.testing.expectEqual(expected, orderLatin1(a[0..la], b[0..lb]));
+        }
+    };
+}
+
 pub fn compareStringValues(a: JSValue, b: JSValue) ?i32 {
     if (!a.isString() or !b.isString()) return null;
     if (a.same(b)) return 0;
+    // Two flat Latin-1 bodies order by their bytes (code units below 0x100
+    // compare as their byte values): no rope iterators.
+    if (asFlat(a)) |a_flat| if (asFlat(b)) |b_flat| {
+        if (!a_flat.isWide() and !b_flat.isWide()) return orderLatin1(a_flat.latin1(), b_flat.latin1());
+    };
 
     const a_len = stringValueLen(a);
     const b_len = stringValueLen(b);
@@ -1360,7 +1681,15 @@ fn appendResolvedUtf8(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), 
     switch (data) {
         .latin1 => |bytes| {
             if (isAsciiBytes(bytes)) return buffer.appendSlice(allocator, bytes);
-            for (bytes) |byte| try unicode.appendUtf8CodePoint(allocator, buffer, byte);
+            // A Latin-1 byte encodes to one or two UTF-8 bytes.
+            try buffer.ensureUnusedCapacity(allocator, bytes.len * 2);
+            for (bytes) |byte| {
+                if (byte < 0x80) {
+                    buffer.appendAssumeCapacity(byte);
+                } else {
+                    buffer.appendSliceAssumeCapacity(&.{ 0xc0 | (byte >> 6), 0x80 | (byte & 0x3f) });
+                }
+            }
         },
         .utf16 => |units| try unicode.appendUtf16UnitsAsUtf8(allocator, buffer, units),
     }
@@ -1964,6 +2293,12 @@ pub fn destroyCellFromHeader(rt: *JSRuntime, header: *gc.Header) void {
         destroyStringBufferCell(rt, header);
         return;
     }
+    // Inline BigInts share the block heap but are not prefix carriers; only
+    // the teardown walk below brings one here.
+    if (meta.flags.kind == .big_int) {
+        @import("bigint.zig").BigInt.destroyFromHeader(rt, header);
+        return;
+    }
     // TGC S4-b/S4-c: teardown walks this funnel over every PREFIX CARRIER,
     // which now includes the property/array storage cells and the a-class
     // payload cells. They are pure memory. A missing arm here does not merely
@@ -2001,8 +2336,8 @@ pub fn destroyCellFromHeader(rt: *JSRuntime, header: *gc.Header) void {
     rt.gc.destroyStringCell(body, layout.total_size);
 }
 
-/// Runtime teardown twin of the sweep: every remaining string cell and
-/// extent is dead by definition. Cells are collected first so freeing does
+/// Runtime teardown twin of the sweep: every remaining string cell (and
+/// block-cell BigInt) and extent is dead by definition. Cells are collected first so freeing does
 /// not disturb the bitmap walk.
 pub fn destroyAllStringCarriersForDeinit(rt: *JSRuntime) void {
     var cells = std.ArrayList(*gc.Header).empty;
@@ -2017,13 +2352,15 @@ pub fn destroyAllStringCarriersForDeinit(rt: *JSRuntime) void {
     cells.ensureTotalCapacity(std.heap.page_allocator, rt.gc.liveCountKind(.string) +
         rt.gc.liveCountKind(.rope) + rt.gc.liveCountKind(.string_buffer) +
         rt.gc.liveCountKind(.property_storage) + rt.gc.liveCountKind(.array_storage) +
-        rt.gc.liveCountKind(.payload) + rt.gc.liveCountKind(.symbol)) catch {};
+        rt.gc.liveCountKind(.payload) + rt.gc.liveCountKind(.symbol) +
+        rt.gc.liveCountKind(.big_int)) catch {};
     while (true) {
         cells.clearRetainingCapacity();
         var overflow: ?*gc.Header = null;
         var it = rt.gc.objectIterator(.all);
         while (it.next()) |header| {
-            if (!gc.kindIsPrefixCarrier(header.metaConst().flags.kind)) continue;
+            const kind = header.metaConst().flags.kind;
+            if (!gc.kindIsPrefixCarrier(kind) and kind != .big_int) continue;
             if (!gc.Registry.isBlockCellHeader(header)) continue;
             cells.append(std.heap.page_allocator, header) catch {
                 // The iterator is abandoned here, so destroying out of the
@@ -2212,6 +2549,11 @@ fn scanUtf8(bytes: []const u8) StringError!Utf8Plan {
     var units: usize = 0;
     var wide = false;
     while (i < bytes.len) {
+        // Mostly-ASCII text: count the run without decoding it.
+        const run = asciiRunLen(bytes[i..]);
+        i += run;
+        units += run;
+        if (i == bytes.len) break;
         const decoded = try decodeOne(bytes, i);
         i = decoded.next;
         if (decoded.codepoint <= 0xff) {
@@ -2231,6 +2573,19 @@ fn decodeUtf8(bytes: []const u8, latin1: ?[]u8, utf16: ?[]u16) StringError!usize
     var in_i: usize = 0;
     var out_i: usize = 0;
     while (in_i < bytes.len) {
+        // An ASCII run is its own Latin-1 / UTF-16 encoding.
+        const run = asciiRunLen(bytes[in_i..]);
+        if (run != 0) {
+            const ascii = bytes[in_i..][0..run];
+            if (latin1) |out| {
+                @memcpy(out[out_i..][0..run], ascii);
+            } else if (utf16) |out| {
+                for (ascii, out[out_i..][0..run]) |byte, *unit| unit.* = byte;
+            }
+            in_i += run;
+            out_i += run;
+            if (in_i == bytes.len) break;
+        }
         const decoded = try decodeOne(bytes, in_i);
         in_i = decoded.next;
 
@@ -2890,4 +3245,25 @@ test "nested ropes preserve immutable child content" {
     try std.testing.expect(outer_flat.eqlBytes("abcdefXY"));
     const inner_flat = try inner.flatten();
     try std.testing.expect(inner_flat.eqlBytes("abcdef"));
+}
+
+test "indexOfLatin1 and countLatin1 agree with the standard library on every needle and start" {
+    const haystacks = [_][]const u8{
+        "",
+        "a",
+        "the quick brown fox jumps over the lazy dog the",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+        "abababababababababababababababababababababab",
+        "x" ** 70 ++ "needle of more than sixteen bytes" ++ "y" ** 5,
+    };
+    const needles = [_][]const u8{ "", "a", "b", "the", "ab", "aab", "ba", " ", "dog the", "zz", "needle of more than sixteen bytes", "aaaaaaaaaaaaaaaab" };
+    for (haystacks) |haystack| {
+        for (needles) |needle| {
+            for (0..haystack.len + 2) |from| {
+                const expected: ?usize = if (from > haystack.len) null else std.mem.indexOfPos(u8, haystack, from, needle);
+                try std.testing.expectEqual(expected, String.indexOfLatin1(haystack, needle, from));
+            }
+            if (needle.len != 0) try std.testing.expectEqual(std.mem.count(u8, haystack, needle), String.countLatin1(haystack, needle));
+        }
+    }
 }

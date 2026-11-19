@@ -1,5 +1,6 @@
 //! Owns parser diagnostics, token-to-bytecode lowering, and module syntax.
 const runtime_owner = @import("runtime.zig");
+const BumpArena = @import("core/bump_arena.zig").BumpArena;
 pub const subsystem_name = "parser";
 pub const diagnostics = struct {
     const std = @import("std");
@@ -355,11 +356,29 @@ pub const compile_entry = struct {
         if (restored_any) state.class.in_body = true;
     }
 
+    /// What a finished compilation's arena may keep for the next one.
+    const spare_compile_arena_bytes = 64 * 1024;
+
+    fn takeCompileArena(rt: *JSRuntime) BumpArena {
+        const spare = rt.execution.spare_compile_arena orelse return BumpArena.init(rt.nativeAllocator());
+        rt.execution.spare_compile_arena = null;
+        return spare;
+    }
+
+    fn releaseCompileArena(rt: *JSRuntime, arena: *BumpArena) void {
+        if (rt.execution.spare_compile_arena == null) {
+            arena.reset(spare_compile_arena_bytes);
+            rt.execution.spare_compile_arena = arena.*;
+            return;
+        }
+        arena.deinit();
+    }
+
     pub fn compile(compile_context: bytecode.CompileContext, source: []const u8, options: OptionsImpl) !ResultImpl {
         const rt = compile_context.realm.runtime;
-        var arena = std.heap.ArenaAllocator.init(rt.nativeAllocator());
+        var arena = takeCompileArena(rt);
         var arena_owned = true;
-        errdefer if (arena_owned) arena.deinit();
+        errdefer if (arena_owned) releaseCompileArena(rt, &arena);
 
         // TGC S3-b §2.2: interval root for every atom the front end obtains.
         // The whole chain -- filename atom, lexer tokens, FunctionDef tables,
@@ -391,7 +410,7 @@ pub const compile_entry = struct {
                 "JSX is not supported",
             );
             result.parse_path = .syntax_error_guard;
-            arena.deinit();
+            releaseCompileArena(rt, &arena);
             arena_owned = false;
             return result;
         }
@@ -414,7 +433,7 @@ pub const compile_entry = struct {
                 } else {
                     try setFallbackSyntaxError(&result, rt, arena.allocator(), filename_atom, source, error.StackOverflow, "stack overflow");
                 }
-                arena.deinit();
+                releaseCompileArena(rt, &arena);
                 arena_owned = false;
                 return result;
             },
@@ -431,7 +450,7 @@ pub const compile_entry = struct {
                 } else {
                     try setFallbackSyntaxError(&result, rt, arena.allocator(), filename_atom, source, err, parser_impl.State.failureMessage(err));
                 }
-                arena.deinit();
+                releaseCompileArena(rt, &arena);
                 arena_owned = false;
                 return result;
             },
@@ -454,7 +473,7 @@ pub const compile_entry = struct {
         } else {
             result.artifact = .{ .function_bytecode = canonical_root };
         }
-        arena.deinit();
+        releaseCompileArena(rt, &arena);
         arena_owned = false;
         result.parse_path = .normal;
         return result;
@@ -477,7 +496,9 @@ pub const compile_entry = struct {
         defer lex.deinit();
         lex.is_strict_mode = options.mode == .module or effective_strict;
         lex.is_module = options.mode == .module;
-        var state = try parser_core.ParseState.initWithRuntime(rt, &lex, filename_atom);
+        // FunctionDefs live and die inside this compile: draw them from the
+        // compile arena instead of one malloc/free per buffer.
+        var state = try parser_core.ParseState.initWithRuntimeAndCompileArena(rt, &lex, filename_atom, scratch);
         state.realm = compile_context.realm;
         state.typescript = isTypeScriptFilename(options.filename);
         state.scratch = scratch;

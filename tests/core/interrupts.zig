@@ -218,7 +218,9 @@ test "production embedding interrupt reaches the compiler and bulk native work" 
         .{ .setup = "var s = '9'.repeat(100000);", .run = "BigInt(s)" },
         .{ .setup = "var s = ' '.repeat(100000);", .run = "s.trim()" },
         .{ .setup = "var s = 'a'.repeat(4000000);", .run = "s.toUpperCase()" },
-        .{ .setup = "var s = 'a'.repeat(100000);", .run = "s.localeCompare(s)" },
+        // Non-Latin-1 operands take the normalizing comparison, which is the
+        // bulk work here; two Latin-1 strings are compared in place.
+        .{ .setup = "var s = '\\u0101'.repeat(100000);", .run = "s.localeCompare(s)" },
         .{ .setup = "var s = 'a'.repeat(1000000);", .run = "for (var i = 0; i < 100; i++) s.startsWith('b')" },
         .{ .setup = "var f = Function('x'.repeat(1000000));", .run = "for (var i = 0; i < 100; i++) f.toString()" },
         .{ .setup = "", .run = "'ab'.repeat(5000000)" },
@@ -227,8 +229,11 @@ test "production embedding interrupt reaches the compiler and bulk native work" 
         .{ .setup = "var t = new Float64Array(20000);", .run = "t.with(0, 1)" },
         .{ .setup = "var o = {}; for (var i = 0; i < 20000; i++) o['k' + i] = i;", .run = "Object.keys(o)" },
         .{ .setup = "var o = {}; for (var i = 0; i < 20000; i++) o['k' + i] = i;", .run = "Object.assign({}, o)" },
+        .{ .setup = "var o = {}; for (var i = 0; i < 20000; i++) o['k' + i] = i;", .run = "({ ...o })" },
         .{ .setup = "var a = new Set(), b = new Set(); for (var i = 0; i < 20000; i++) { a.add(i); b.add(-i); }", .run = "a.union(b)" },
         .{ .setup = "var a = new Array(20000).fill(1);", .run = "[...a]" },
+        .{ .setup = "var a = new Array(20000).fill(1);", .run = "(function () {})(...a)" },
+        .{ .setup = "var a = new Array(20000).fill(1);", .run = "[0].concat(a)" },
         // A trap-less Proxy makes these prototype chains endless.
         .{ .setup = "var a = { q: 1 }; Object.setPrototypeOf(a, Object.create(new Proxy(a, {})));", .run = "a instanceof function F() {}" },
         .{ .setup = "var a = { q: 1 }; Object.setPrototypeOf(a, Object.create(new Proxy(a, {})));", .run = "({}).isPrototypeOf(a)" },

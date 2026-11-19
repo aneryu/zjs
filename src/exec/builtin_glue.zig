@@ -4,6 +4,7 @@
 //! uri_ops / json_ops.
 
 const iterator_ops = @import("iterator_ops.zig");
+const collection_ops = @import("collection_ops.zig");
 const builtin_dispatch = @import("builtin_dispatch.zig");
 const bytecode = @import("../bytecode.zig");
 const array_ops = @import("array_ops.zig");
@@ -214,6 +215,16 @@ pub fn bufferNativeRecord(
     id: u32,
     args: []const core.JSValue,
 ) !?core.JSValue {
+    // DataView reads and writes are the calls of this domain that sit in
+    // inner loops; identify them before walking the accessor tables.
+    if (buffer_id_lookup.dataViewGetKindFromRecordId(id)) |method_id| {
+        const global = ctx.global orelse return error.InvalidBuiltinRegistry;
+        return try dataViewGetCall(ctx, output, global, receiver, method_id, args);
+    }
+    if (buffer_id_lookup.dataViewSetKindFromRecordId(id)) |method_id| {
+        const global = ctx.global orelse return error.InvalidBuiltinRegistry;
+        return try dataViewSetCall(ctx, output, global, receiver, method_id, args);
+    }
     if (id == @intFromEnum(method_ids.buffer.StaticMethod.is_view)) return arrayBufferIsView(args);
     if (buffer_id_lookup.arrayBufferAccessorNameFromRecordId(id)) |accessor_name| {
         return @as(?core.JSValue, try arrayBufferAccessor(receiver, accessor_name));
@@ -228,14 +239,6 @@ pub fn bufferNativeRecord(
         return @as(?core.JSValue, try typedArrayAccessor(ctx, receiver, accessor_name));
     }
     if (try arrayBufferPrototypeNativeRecord(ctx, output, receiver, id, args)) |value| return value;
-    if (buffer_id_lookup.dataViewGetKindFromRecordId(id)) |method_id| {
-        const global = ctx.global orelse return error.InvalidBuiltinRegistry;
-        return try dataViewGetCall(ctx, output, global, receiver, method_id, args);
-    }
-    if (buffer_id_lookup.dataViewSetKindFromRecordId(id)) |method_id| {
-        const global = ctx.global orelse return error.InvalidBuiltinRegistry;
-        return try dataViewSetCall(ctx, output, global, receiver, method_id, args);
-    }
     return null;
 }
 
@@ -301,6 +304,13 @@ pub fn dataViewGetCall(
     method_id: u32,
     args: []const core.JSValue,
 ) !core.JSValue {
+    // An int32 offset needs no conversion: the core getter validates the
+    // receiver and reads the arguments as they are.
+    if (args.len >= 1) {
+        if (args[0].as(.int)) |offset| {
+            if (offset >= 0) return core.typed_array.dataViewGet(ctx.runtime, receiver, method_id, args);
+        }
+    }
     try core.typed_array.dataViewRequire(receiver);
     const index_arg = value_ops.argOrUndefined(args, 0);
     const index = try typedArrayConstructToIndex(ctx, output, global, index_arg);
@@ -317,6 +327,13 @@ pub fn dataViewSetCall(
     method_id: u32,
     args: []const core.JSValue,
 ) !core.JSValue {
+    // An int32 offset and a Number value convert without running any code;
+    // the core setter does both conversions itself, in the same order.
+    if (args.len >= 2 and args[1].isNumber() and !core.typed_array.dataViewKindIsBigInt(method_id)) {
+        if (args[0].as(.int)) |offset| {
+            if (offset >= 0) return core.typed_array.dataViewSet(ctx.runtime, receiver, method_id, args);
+        }
+    }
     try core.typed_array.dataViewRequire(receiver);
     const index_arg = value_ops.argOrUndefined(args, 0);
     const index = try typedArrayConstructToIndex(ctx, output, global, index_arg);
@@ -436,6 +453,13 @@ pub fn symbolFor(
     caller_function: ?*const bytecode.FunctionBytecode,
     caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
+    // A flat ASCII string key is already its UTF-8 bytes; the caller's
+    // argument keeps it live across the registry lookup.
+    if (args.len >= 1) {
+        if (core.string.asFlat(args[0])) |flat| {
+            if (!flat.isWide() and core.string.isAsciiBytes(flat.latin1())) return ctx.runtime.globalSymbolValue(flat.latin1());
+        }
+    }
     const key = if (args.len >= 1)
         try toStringBytesForSymbol(ctx, output, global, args[0], caller_function, caller_frame)
     else
@@ -455,7 +479,8 @@ pub fn symbolKeyFor(rt: *core.JSRuntime, args: []const core.JSValue) !core.JSVal
 /// C_FUNCTION_DATA analogue for internal callbacks whose semantics explicitly
 /// use the caller realm rather than the realm in which the carrier was made.
 pub fn createDataFunction(rt: *core.JSRuntime, global: *core.Object, name: []const u8, length: i32) !core.JSValue {
-    const function_proto = functionPrototypeFromGlobal(global) orelse return error.InvalidBuiltinRegistry;
+    const function_proto = object_ops.functionPrototypeForRealm(rt, global) orelse return error.InvalidBuiltinRegistry;
+    if (name.len == 0) return core.function.nativeClosureWithPrototype(rt, function_proto, length);
     return core.function.nativeDataFunctionWithPrototype(rt, function_proto, name, length);
 }
 
@@ -485,7 +510,21 @@ pub fn addCollectionEntriesFromIterator(
     iterable_value: core.JSValue,
     adder: core.JSValue,
 ) !void {
-    const record = try iterator_ops.getIterator(ctx, output, global, iterable_value, null, null);
+    // GetIterator, split so the method is read once and can be inspected.
+    var values = [_]core.JSValue{ iterable_value, core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
+    const value_slots: []core.JSValue = &values;
+    const value_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &value_slots }};
+    var value_roots = core.runtime.ValueRootFrame{ .slices = &value_slices };
+    value_roots.activate(ctx.runtime);
+    defer value_roots.deactivate(ctx.runtime);
+    values[1] = try call_runtime.getIteratorMethod(ctx, output, global, values[0]);
+    if (!call_runtime.isCallableValue(values[1])) {
+        _ = try exception_ops.throwTypeErrorMessage(ctx, global, "value is not iterable");
+        unreachable;
+    }
+    if (try addCollectionEntriesWithoutIterator(ctx.runtime, ctx, collection_value, kind, values[0], values[1], adder)) return;
+    values[2] = try iterator_ops.callIteratorMethod(ctx, output, global, values[0], values[1], null, null);
+    const record = try iterator_ops.getIteratorDirect(ctx, output, global, values[2], null, null);
     const iterator_value = record.iterator;
     const iterator = try property_ops.expectObject(iterator_value);
 
@@ -512,9 +551,7 @@ pub fn addCollectionEntriesFromIterator(
         const adder_obj = objectFromValue(adder) orelse break :fast;
         const adder_ref = core.function.decodeNativeBuiltinId(adder_obj.nativeFunctionId()) orelse break :fast;
         if (adder_ref.domain != .collection) break :fast;
-        const adder_name: []const u8 = if (kind == 1 or kind == 3) "set" else "add";
-        const builtin_adder_id = collection_id_lookup.prototypeMethodId(adder_name) orelse break :fast;
-        if (adder_ref.id != builtin_adder_id) break :fast;
+        if (adder_ref.id != builtinAdderId(kind)) break :fast;
         const target_value = (iterator.iteratorTargetSlot().*) orelse break :fast;
         const target_obj = objectFromValue(target_value) orelse break :fast;
         if (!target_obj.isArray() or target_obj.hasExoticMethods() or target_obj.proxyTarget() != null) break :fast;
@@ -528,10 +565,46 @@ pub fn addCollectionEntriesFromIterator(
         return;
     }
 
+    // A builtin Map/Set adder runs no user code and cannot throw, so it is
+    // called directly; native iterators step without a `{value, done}`.
+    const Kind = core.host_function.builtin_method_id_lookup.collection.ConstructorKind;
+    const strong_kind = kind == @intFromEnum(Kind.map) or kind == @intFromEnum(Kind.set);
+    const direct_add = strong_kind and isBuiltinAdder(adder, kind);
+    var step_values = [_]core.JSValue{ core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), collection_value };
+    const step_slots: []core.JSValue = &step_values;
+    const step_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &step_slots }};
+    var step_roots = core.runtime.ValueRootFrame{ .slices = &step_slices };
+    step_roots.activate(ctx.runtime);
+    defer step_roots.deactivate(ctx.runtime);
+    var stepper: iterator_ops.SyncStepper = undefined;
+    stepper.init(ctx, output, global, iterator_value, record.next);
+    defer stepper.deinit();
     while (true) {
         // Failures inside IteratorStepValue propagate without closing.
-        const step = try iteratorStepValue(ctx, output, global, record);
+        const builtin_step = if (direct_add) try iterator_ops.builtinIteratorStep(ctx, output, global, iterator_value, record.next) else null;
+        const step = builtin_step orelse try stepper.step();
         if (step.done) return;
+
+        if (direct_add) {
+            step_values[0] = step.value;
+            if (kind == @intFromEnum(Kind.set)) {
+                try collection_ops.setAddNoResult(ctx.runtime, objectFromValue(step_values[3]).?, step_values[0]);
+                continue;
+            }
+            const entry = core.value_semantics.objectFromValue(step_values[0]) orelse {
+                _ = exception_ops.throwTypeErrorMessage(ctx, global, "iterator value is not an entry object") catch |err|
+                    return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+                unreachable;
+            };
+            step_values[1] = getValueProperty(ctx, output, global, entry.value(), core.Atom.taggedInt(0), null, null) catch |err| {
+                return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+            };
+            step_values[2] = getValueProperty(ctx, output, global, step_values[0], core.Atom.taggedInt(1), null, null) catch |err| {
+                return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+            };
+            try collection_ops.mapSetNoResult(ctx.runtime, objectFromValue(step_values[3]).?, step_values[1], step_values[2]);
+            continue;
+        }
 
         if (kind == 1 or kind == 3) {
             const entry = core.value_semantics.objectFromValue(step.value) orelse {
@@ -554,6 +627,69 @@ pub fn addCollectionEntriesFromIterator(
             };
         }
     }
+}
+
+fn builtinAdderId(kind: u32) u32 {
+    const Method = method_ids.collection.PrototypeMethod;
+    return @intFromEnum(if (kind == 1 or kind == 3) Method.set else Method.add);
+}
+
+fn isBuiltinAdder(adder: core.JSValue, kind: u32) bool {
+    const adder_obj = objectFromValue(adder) orelse return false;
+    const adder_ref = core.function.decodeNativeBuiltinId(adder_obj.nativeFunctionId()) orelse return false;
+    return adder_ref.domain == .collection and adder_ref.id == builtinAdderId(kind);
+}
+
+/// Fill a new Map or Set from a pristine dense array without creating its
+/// iterator: true when done, false (nothing touched) to take the protocol.
+///
+/// Only when nothing in the whole fill can run code or throw -- otherwise
+/// an IteratorClose would be owed to an iterator that does not exist: the
+/// iteration is unobservable (`unobservableDenseArrayIteration`), the adder
+/// is the builtin, and for a Map every element is itself a dense array with
+/// both entry slots own, so reading the key and value is two slot loads.
+/// The source is scanned before the first insertion and re-read at each
+/// step, since an insertion allocates.
+fn addCollectionEntriesWithoutIterator(
+    rt: *core.JSRuntime,
+    ctx: *core.JSContext,
+    collection_value: core.JSValue,
+    kind: u32,
+    iterable_value: core.JSValue,
+    method: core.JSValue,
+    adder: core.JSValue,
+) !bool {
+    const Kind = core.host_function.builtin_method_id_lookup.collection.ConstructorKind;
+    const is_map = kind == @intFromEnum(Kind.map);
+    if (!is_map and kind != @intFromEnum(Kind.set)) return false;
+    const source = iterator_ops.unobservableDenseArrayIteration(ctx, iterable_value, method) orelse return false;
+    if (!isBuiltinAdder(adder, kind)) return false;
+    if (is_map) {
+        for (source.arrayElements()) |element| {
+            const entry = objectFromValue(element) orelse return false;
+            if (!entry.isArray() or !entry.flags.fast_array or entry.hasExoticMethods() or entry.proxyTarget() != null) return false;
+            if (entry.arrayElements().len < 2) return false;
+        }
+    }
+    var values = [_]core.JSValue{ collection_value, iterable_value };
+    const slots: []core.JSValue = &values;
+    const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &slots }};
+    var roots = core.runtime.ValueRootFrame{ .slices = &slices };
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    const count = objectFromValue(values[1]).?.arrayElements().len;
+    try rt.interrupt.pollNativeItems(count);
+    for (0..count) |index| {
+        const element = objectFromValue(values[1]).?.arrayElements()[index];
+        const collection = objectFromValue(values[0]).?;
+        if (is_map) {
+            const pair = objectFromValue(element).?.arrayElements();
+            try collection_ops.mapSetNoResult(rt, collection, pair[0], pair[1]);
+        } else {
+            try collection_ops.setAddNoResult(rt, collection, element);
+        }
+    }
+    return true;
 }
 
 pub fn callCollectionAdderFromVm(

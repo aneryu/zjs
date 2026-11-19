@@ -54,5 +54,7 @@ pub const expectPrints = shared.expectPrints;
 pub const expectPrintsFresh = shared.expectPrintsFresh;
 pub const expectPrintsTs = shared.expectPrintsTs;
 pub const sharedTestEngine = shared.sharedTestEngine;
+pub const gcStressed = shared.gcStressed;
+pub const expectPrintsStressScaled = shared.expectPrintsStressScaled;
 pub const deinitSharedTestEngine = shared.deinitSharedTestEngine;
 pub const endSharedTest = shared.endSharedTest;

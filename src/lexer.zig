@@ -54,6 +54,9 @@ pub const Lexer = struct {
     /// before the most recently emitted token. Mirrors
     /// `JSParseState.got_lf`.
     got_lf: bool = false,
+    /// Set by a token-level pre-scan that never uses identifier atoms (see
+    /// `emitIdentifierOrKeyword`). The real parse always runs with it clear.
+    skim_identifiers: bool = false,
 
     /// Snapshot taken at the start of the most recent token (so that
     /// the parser can build a `Token` with `ptr`, `line_num`, and
@@ -61,6 +64,26 @@ pub const Lexer = struct {
     mark_pos: usize = 0,
     mark_line: u32 = 1,
     mark_col: u32 = 1,
+
+    /// Recently interned ASCII identifiers of this source, by spelling hash.
+    /// A source names the same few identifiers over and over; a hit skips the
+    /// atom table's bucket walk, whose entries are cold in a large table. Only
+    /// spellings that are slices of `source` are kept (the compare reads them
+    /// again), and the atoms stay live: interning noted each one in the
+    /// compilation's atom scope, which outlives this lexer.
+    /// Cleared on first use, and only for a source long enough to repeat
+    /// itself: a `new Function` body would pay more to clear it than it saves.
+    ident_cache: [ident_cache_slots]IdentCacheSlot = undefined,
+    ident_cache_state: enum { unused, ready, off } = .unused,
+
+    const ident_cache_slots = 256;
+    const ident_cache_min_source = 4096;
+    const IdentCacheSlot = struct {
+        hash: u32 = 0,
+        len: u32 = 0,
+        ptr: [*]const u8 = undefined,
+        atom: atom_module.Atom = atom_module.null_atom,
+    };
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -517,10 +540,13 @@ pub const Lexer = struct {
         const start = self.pos;
         const start_line = self.line;
         const start_col = self.col;
+        // The atom table's spelling hash, folded into this walk.
+        var hash = AtomTable.asciiIdentifierHashStep(0, self.peek());
         self.bump();
         while (self.pos < self.source.len) {
             const c = self.peek();
             if (isAsciiIdentContinue(c)) {
+                hash = AtomTable.asciiIdentifierHashStep(hash, c);
                 self.bump();
                 continue;
             }
@@ -534,11 +560,17 @@ pub const Lexer = struct {
         }
 
         const lexeme = self.source[start..self.pos];
-        try self.emitIdentifierOrKeyword(out, lexeme, false);
+        try self.emitIdentifierOrKeywordHashed(out, lexeme, false, hash);
         return true;
     }
 
     fn emitIdentifierOrKeyword(self: *Lexer, out: *t.Token, lexeme: []const u8, has_escape: bool) Error!void {
+        return self.emitIdentifierOrKeywordHashed(out, lexeme, has_escape, null);
+    }
+
+    /// `ascii_hash`: the atom spelling hash of an unescaped ASCII lexeme,
+    /// computed while it was scanned.
+    inline fn emitIdentifierOrKeywordHashed(self: *Lexer, out: *t.Token, lexeme: []const u8, has_escape: bool, ascii_hash: ?u32) Error!void {
         // Keywords resolve by spelling before the general atom table: their
         // atoms are predefined, so no hash lookup is needed.
         if (!has_escape) {
@@ -548,8 +580,54 @@ pub const Lexer = struct {
             }
         }
 
-        const a = try self.atoms.internString(lexeme);
+        // A skimming pre-scan only tells identifiers apart from other token
+        // kinds, apart from the few contextual words it tests by name. Every
+        // other identifier keeps its token kind and gets no atom: hashing and
+        // probing the atom table for each name of a class body, only to drop
+        // the result, was most of what such a scan cost.
+        if (self.skim_identifiers and !skimNeedsAtom(lexeme)) {
+            self.emitInto(out, .ident, .{ .ident = .{ .atom = atom_module.null_atom, .has_escape = has_escape } });
+            return;
+        }
+        const a = if (ascii_hash) |hash|
+            try self.internAsciiIdentifierCached(lexeme, hash)
+        else
+            try self.atoms.internString(lexeme);
         self.emitInto(out, .ident, .{ .ident = .{ .atom = a, .has_escape = has_escape } });
+    }
+
+    fn internAsciiIdentifierCached(self: *Lexer, lexeme: []const u8, hash: u32) Error!atom_module.Atom {
+        switch (self.ident_cache_state) {
+            .ready => {},
+            .off => return self.atoms.internAsciiIdentifier(lexeme, hash),
+            .unused => {
+                if (self.source.len < ident_cache_min_source) {
+                    self.ident_cache_state = .off;
+                    return self.atoms.internAsciiIdentifier(lexeme, hash);
+                }
+                @memset(&self.ident_cache, .{});
+                self.ident_cache_state = .ready;
+            },
+        }
+        const slot = &self.ident_cache[(hash ^ (hash >> 11)) & (ident_cache_slots - 1)];
+        if (slot.hash == hash and slot.len == lexeme.len and std.mem.eql(u8, slot.ptr[0..slot.len], lexeme)) return slot.atom;
+        const a = try self.atoms.internAsciiIdentifier(lexeme, hash);
+        const source_start = @intFromPtr(self.source.ptr);
+        const lexeme_start = @intFromPtr(lexeme.ptr);
+        if (lexeme_start >= source_start and lexeme_start + lexeme.len <= source_start + self.source.len and lexeme.len <= std.math.maxInt(u32)) {
+            slot.* = .{ .hash = hash, .len = @intCast(lexeme.len), .ptr = lexeme.ptr, .atom = a };
+        }
+        return a;
+    }
+
+    /// Contextual words a skimming scan compares by name.
+    fn skimNeedsAtom(lexeme: []const u8) bool {
+        return switch (lexeme.len) {
+            2 => std.mem.eql(u8, lexeme, "of"),
+            8 => std.mem.eql(u8, lexeme, "readonly") or std.mem.eql(u8, lexeme, "override"),
+            11 => std.mem.eql(u8, lexeme, "constructor"),
+            else => false,
+        };
     }
 
     fn consumeIdentCodePoint(self: *Lexer, out: *std.ArrayList(u8), is_start: bool) Error!void {

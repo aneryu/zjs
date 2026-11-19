@@ -14,6 +14,7 @@ pub const builder = @import("builder.zig");
 pub const temp_stream = @import("temp_stream.zig");
 pub const resolve_variables = @import("resolve_variables.zig");
 pub const resolve_labels = @import("resolve_labels.zig");
+pub const tdz_elision = @import("tdz_elision.zig");
 
 pub const LabelId = labels.LabelId;
 pub const LabelSlot = labels.LabelSlot;
@@ -41,6 +42,7 @@ pub noinline fn compileFunction(
     var product = try resolve_variables.run(function, fd);
     defer product.deinitUncommitted();
     releaseConsumedBuilder(fd);
+    tdz_elision.run(&product);
     try resolve_labels.run(resolve_labels.default_layout, function, fd, &product);
 }
 
@@ -56,11 +58,12 @@ fn releaseConsumedBuilder(fd: *bytecode.function_def.FunctionDef) void {
     std.debug.assert(consumed.code_capacity == 0 and consumed.atom_capacity == 0 and
         consumed.label_capacity == 0 and consumed.reloc_capacity == 0 and
         consumed.source_capacity == 0);
-    fd.allocator.destroy(consumed);
+    consumed.destroy(fd.pipelineAllocator());
 }
 
 test {
     _ = labels;
+    _ = tdz_elision;
     _ = builder;
     _ = temp_stream;
     _ = resolve_variables;

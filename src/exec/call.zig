@@ -234,7 +234,7 @@ pub fn primitiveWrapper(ctx: *core.JSContext, class_id: core.class.ClassId, prim
         // through the String construct record (Phase 6b-3 STEP 6) instead of
         // naming `string_ops.constructWithPrototype`: the record's
         // construct branch forwards `args`/`new_target` straight to that body.
-        return (try builtin_dispatch.callConstructRecord(ctx, null, null, null, string_construct_ref, thisObject(values[1]), values[0..1], null, null)) orelse error.TypeError;
+        return (try builtin_dispatch.callConstructRecordComptime(ctx, null, null, null, string_construct_ref, thisObject(values[1]), values[0..1], null, null)) orelse error.TypeError;
     }
     values[2] = (try core.Object.create(rt, class_id, thisObject(values[1]))).value();
     const object = thisObject(values[2]).?;
@@ -321,9 +321,24 @@ fn createBoundFunction(
         break :blk boundFunctionLengthValue(target_length, rooted_bound_args.len);
     } else core.JSValue.int32(0);
     const target_name = try object_ops.getValueProperty(ctx, output, realm_global, rooted_target, core.atom.ids.name, null, null);
-    const name_value = try boundFunctionNameValue(rt, target_name);
+    var name_value = try boundFunctionNameValue(rt, target_name);
+    var name_roots = core.runtime.rootValues(.{&name_value});
+    name_roots.activate(rt);
+    defer name_roots.deactivate(rt);
 
-    const object = try core.Object.create(rt, core.class.ids.bound_function, object_ops.objectFromValue(rooted_prototype));
+    // SetFunctionLength, then SetFunctionName: own keys are length, name.
+    // Every bound function of a prototype shares that two-property layout,
+    // so it is born in the shared shape with both values in place.
+    const configurable = comptime core.property.Flags.data(.{ .configurable = true }).bits();
+    const bound_shape = try rt.shapes.sharedShapeWithProperties(rt, object_ops.objectFromValue(rooted_prototype), &.{
+        .{ .atom_id = core.atom.ids.length, .flags = configurable },
+        .{ .atom_id = core.atom.ids.name, .flags = configurable },
+    }, 0);
+    const entries = [_]core.property.Entry{
+        .{ .slot = .{ .data = length_value } },
+        .{ .slot = .{ .data = name_value } },
+    };
+    const object = try core.Object.createFromShape(rt, core.class.ids.bound_function, bound_shape, &entries);
     errdefer core.Object.destroyFromHeader(rt, object.gcHeader());
     try object.setOptionalValueSlot(rt, object.boundTargetSlot(), rooted_target);
     try object.setOptionalValueSlot(rt, object.boundThisSlot(), rooted_bound_this);
@@ -354,9 +369,6 @@ fn createBoundFunction(
         rooted_owned_bound_args = &.{};
         rt.gc.rememberOwnerForBulkWrite(object.gcHeader());
     }
-    // SetFunctionLength, then SetFunctionName: own keys are length, name.
-    try object.defineOwnProperty(rt, core.atom.ids.length, core.Descriptor.data(length_value, .{ .configurable = true }));
-    try object.defineOwnProperty(rt, core.atom.ids.name, core.Descriptor.data(name_value, .{ .configurable = true }));
     return object.value();
 }
 
@@ -410,13 +422,16 @@ test "callValueOrBytecodeRoot roots inline args before bound argument merge" {
     const target_object = thisObject(target) orelse return error.TypeError;
     target_object.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.engine_helper, @intFromEnum(core.function.EngineHelperMethod.species_getter)));
 
+    // More bound arguments than the merge stages inline, so the combined
+    // list is a native allocation and the probe below fires inside it.
+    const bound_args = [_]core.JSValue{core.JSValue.int32(0)} ** 8;
     const bound_value = try createBoundFunction(
         ctx,
         null,
         null,
         target,
         core.JSValue.undefinedValue(),
-        &.{},
+        &bound_args,
     );
 
     const arg_atom = try rt.atoms.newValueSymbol("gc-call-legacy-inline-arg-root");

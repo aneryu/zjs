@@ -131,6 +131,8 @@ pub const AtomicsWaiter = struct {
 };
 
 var atomics_waiter_mutex: std.Io.Mutex = .init;
+/// Head writes are atomic stores (still under the mutex) so the scheduler's
+/// lock-free emptiness probe in `processExpiredAtomicsWaiters` is well-defined.
 var atomics_waiters: ?*AtomicsWaiter = null;
 
 fn atomicsCallForNativeRecord(
@@ -394,6 +396,12 @@ pub fn atomicsWakeWaiters(key: AtomicsWaiterKey, count: usize) usize {
 pub fn processExpiredAtomicsWaiters(ctx: *core.JSContext) !void {
     ctx.runtime.assertOwnerThread();
     ctx.runtime.roots.assertMutable();
+    // Schedulers call this once per job. Only this runtime's owner thread
+    // links its asynchronous waiters, so an empty process-wide list read here
+    // proves there is nothing of ours to publish -- without the clock read and
+    // the lock round trip. Another thread linking concurrently is linking a
+    // waiter this runtime does not own.
+    if (@atomicLoad(?*AtomicsWaiter, &atomics_waiters, .acquire) == null) return;
     const io = atomicsWaiterIo();
     while (true) {
         const now = std.Io.Timestamp.now(io, .awake);
@@ -429,7 +437,7 @@ pub fn processExpiredAtomicsWaiters(ctx: *core.JSContext) !void {
             if (previous) |prev| {
                 prev.next = next;
             } else {
-                atomics_waiters = next;
+                @atomicStore(?*AtomicsWaiter, &atomics_waiters, next, .release);
             }
             waiter.linked = false;
             waiter.next = null;
@@ -560,7 +568,7 @@ fn removeAsyncWaiters(rt: *core.JSRuntime, owner: AsyncWaiterOwner) void {
             if (previous) |prev| {
                 prev.next = next;
             } else {
-                atomics_waiters = next;
+                @atomicStore(?*AtomicsWaiter, &atomics_waiters, next, .release);
             }
             waiter.linked = false;
             waiter.next = null;
@@ -622,7 +630,7 @@ fn atomicsLinkWaiter(waiter: *AtomicsWaiter) void {
     waiter.linked = true;
     waiter.next = null;
     if (atomics_waiters == null) {
-        atomics_waiters = waiter;
+        @atomicStore(?*AtomicsWaiter, &atomics_waiters, waiter, .release);
         return;
     }
     var tail = atomics_waiters.?;
@@ -646,7 +654,7 @@ fn atomicsUnlinkWaiter(waiter: *AtomicsWaiter) void {
         if (previous) |prev| {
             prev.next = current.next;
         } else {
-            atomics_waiters = current.next;
+            @atomicStore(?*AtomicsWaiter, &atomics_waiters, current.next, .release);
         }
         current.next = null;
         current.linked = false;

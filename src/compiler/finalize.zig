@@ -384,6 +384,22 @@ fn validateOpenBindingIndices(fd: *const function_def_mod.FunctionDef, count: u1
     if (captured_count != count or fd.var_ref_count != count) return error.InvalidBytecode;
 }
 
+/// `ZJS_DISASM` is read once per process: scanning the environment on every
+/// compilation (each `new Function`, each `eval`) is measurable.
+fn disasmEnabled() bool {
+    const unknown: u8 = 0;
+    const off: u8 = 1;
+    const on: u8 = 2;
+    const State = struct {
+        var value = std.atomic.Value(u8).init(unknown);
+    };
+    const cached = State.value.load(.monotonic);
+    if (cached != unknown) return cached == on;
+    const enabled = std.c.getenv("ZJS_DISASM") != null;
+    State.value.store(if (enabled) on else off, .monotonic);
+    return enabled;
+}
+
 /// Create a FunctionBytecode from a FunctionDef.
 ///
 /// This mirrors `js_create_function` at `quickjs.c`. It:
@@ -393,7 +409,7 @@ fn validateOpenBindingIndices(fd: *const function_def_mod.FunctionDef, count: u1
 /// 4. Returns the FunctionBytecode
 ///
 pub fn createFunctionBytecode(fd: *function_def_mod.FunctionDef, compile_context: CompileContext) FinalizeError![]fb_mod.FunctionBytecode {
-    const disasm_enabled = std.c.getenv("ZJS_DISASM") != null;
+    const disasm_enabled = disasmEnabled();
     try validateRuntimeIdentity(fd, compile_context.realm.runtime);
     try installChildFunctionBytecodes(fd, null, compile_context, disasm_enabled);
     return createFunctionBytecodeAfterChildren(fd, compile_context, disasm_enabled);
@@ -408,10 +424,10 @@ pub fn createModuleFunctionBytecode(
     record: *module.Record,
     compile_context: CompileContext,
 ) FinalizeError![]fb_mod.FunctionBytecode {
-    const disasm_enabled = std.c.getenv("ZJS_DISASM") != null;
+    const disasm_enabled = disasmEnabled();
     if (!fd.is_module) return error.InvalidBytecode;
     try validateRuntimeIdentity(fd, compile_context.realm.runtime);
-    if (record.memory.ptr != fd.allocator.ptr or record.atoms != fd.atoms) return error.InvalidBytecode;
+    if (record.memory.ptr != fd.artifacts.ptr or record.atoms != fd.atoms) return error.InvalidBytecode;
     try installChildFunctionBytecodes(fd, record, compile_context, disasm_enabled);
     return createFunctionBytecodeAfterChildren(fd, compile_context, disasm_enabled);
 }
@@ -422,9 +438,11 @@ fn validateRuntimeIdentity(fd: *const function_def_mod.FunctionDef, rt: *runtime
     // Reject a mismatched public caller before any owner is moved.
     // Allocator context is not an owner identity: production uses the host
     // allocator directly, and multiple Runtimes may share that allocator.
+    // `artifacts` is the account; `allocator` may be a compile arena
+    // drawing from it.
     const allocator = rt.nativeAllocator();
-    if (fd.atoms != rt.atoms or fd.allocator.ptr != allocator.ptr or
-        fd.allocator.vtable != allocator.vtable) return error.InvalidBytecode;
+    if (fd.atoms != rt.atoms or fd.artifacts.ptr != allocator.ptr or
+        fd.artifacts.vtable != allocator.vtable) return error.InvalidBytecode;
 }
 
 fn validatePreLoweringArtifactShape(fd: *const function_def_mod.FunctionDef) FinalizeError!void {
@@ -473,7 +491,10 @@ fn createFunctionBytecodeAfterChildren(
     try validatePreLoweringArtifactShape(fd);
     // The canonical lowering carrier has no diagnostic/name owners of its
     // own. FunctionDef remains the source of those owners until commit.
-    var lowered = bytecode_function.Bytecode.init(fd.allocator, fd.artifacts, fd.atoms, atom.null_atom);
+    var lowered = bytecode_function.Bytecode.init(fd.pipelineAllocator(), fd.artifacts, fd.atoms, atom.null_atom);
+    // The line table outlives the compile: FunctionBytecode frees it
+    // natively.
+    lowered.pc2line_allocator = fd.artifacts;
     defer lowered.deinit();
     lowered.line_num = fd.line_num;
     lowered.col_num = fd.col_num;
@@ -746,7 +767,7 @@ noinline fn computeStackSizeForCurrentBytecode(
 }
 
 fn encodePc2Line(function: *bytecode_function.Bytecode) !void {
-    var encoded = try pc2line.encode(function.allocator, function.source_loc_slots, function.line_num, function.col_num);
+    var encoded = try pc2line.encode(function.pc2line_allocator, function.source_loc_slots, function.line_num, function.col_num);
     defer encoded.deinit();
     // `encode` already produced the exact-sized final owner. Transfer it
     // into the lowered carrier; FunctionBytecode takes the same allocation

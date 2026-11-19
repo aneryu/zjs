@@ -7,6 +7,7 @@
 //! import parser/exec/runtime/binding.
 
 const atom = @import("atom.zig");
+const property = @import("property.zig");
 const JSValue = @import("value.zig").JSValue;
 const Object = @import("object.zig").Object;
 const Descriptor = @import("descriptor.zig").Descriptor;
@@ -241,6 +242,26 @@ pub fn nativeDataFunctionWithPrototype(
     length: i32,
 ) !JSValue {
     return nativeFunctionWithClass(rt, class.ids.c_function_data, prototype, name, length);
+}
+
+/// A nameless C_FUNCTION_DATA callable (`name` is the empty string) born in
+/// the shared `{length, name}` layout: one object allocation with both
+/// metadata values in place, instead of an empty function plus two property
+/// definitions. The layout is the one those two definitions produce.
+pub fn nativeClosureWithPrototype(rt: *JSRuntime, prototype: *Object, length: i32) !JSValue {
+    const empty_name = try rt.emptyString();
+    const configurable_data = comptime property.Flags.data(.{ .configurable = true }).bits();
+    const closure_shape = try rt.shapes.sharedShapeFor(rt, .native_closure, prototype, &.{
+        .{ .atom_id = comptime atom.predefinedId("length", .string).?, .flags = configurable_data },
+        .{ .atom_id = comptime atom.predefinedId("name", .string).?, .flags = configurable_data },
+    });
+    const entries = [_]property.Entry{
+        .{ .slot = .{ .data = JSValue.int32(length) } },
+        .{ .slot = .{ .data = empty_name.value() } },
+    };
+    const function_object = try Object.createNativeDataClosureFromShape(rt, closure_shape, &entries);
+    function_object.nativeDispatchNameSlot().* = comptime atom.predefinedId("", .string).?;
+    return function_object.value();
 }
 
 pub fn nativeFunctionForGlobal(rt: *JSRuntime, global: *Object, name: []const u8, length: i32) !JSValue {

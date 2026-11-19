@@ -60,6 +60,13 @@ pub const RealmValueSlot = enum(u8) {
     array_buffer_constructor,
     shared_array_buffer_constructor,
     callsite_prototype,
+    /// %GeneratorPrototype%.next: lets the for-of generator step recognize
+    /// the intrinsic `next` by value instead of reading the function object.
+    generator_prototype_next,
+    /// %ArrayIteratorPrototype%.next: what a virtual for-of array record
+    /// (`iterator_ops.pristineArrayForOfStart`) captured as its `next`, and
+    /// what the record gets back when it is materialized.
+    array_iterator_prototype_next,
     count,
 };
 
@@ -298,13 +305,13 @@ pub const RealmContext = struct {
 
     comptime {
         std.debug.assert(@offsetOf(@This(), "header") == 0);
-        std.debug.assert(@sizeOf(@This()) == 1376);
+        std.debug.assert(@sizeOf(@This()) == 1424);
         std.debug.assert(@alignOf(@This()) == 16);
-        std.debug.assert(@offsetOf(@This(), "runtime") == 752);
-        std.debug.assert(@offsetOf(@This(), "modules") == 640);
-        std.debug.assert(@offsetOf(@This(), "publication_state") == 1360);
-        std.debug.assert(@offsetOf(@This(), "global") == 728);
-        std.debug.assert(trace_list_previous_offset == 1368);
+        std.debug.assert(@offsetOf(@This(), "runtime") == 16);
+        std.debug.assert(@offsetOf(@This(), "modules") == 96);
+        std.debug.assert(@offsetOf(@This(), "publication_state") == 1415);
+        std.debug.assert(@offsetOf(@This(), "global") == 168);
+        std.debug.assert(trace_list_previous_offset == 1416);
         std.debug.assert(trace_list_previous_offset + @sizeOf(?*gc.Header) == @sizeOf(@This()));
         // The tail hole must not overlap a declared field.
         for (@typeInfo(@This()).@"struct".fields) |field| {
@@ -323,7 +330,16 @@ pub const RealmContext = struct {
     construction_prev: ?*RealmContext = null, // gc-slot: weak
     construction_next: ?*RealmContext = null, // gc-slot: weak
     publication_state: RealmPublicationState = .constructing,
-    construction_complete: bool = false,
+    /// Two realm-lifetime booleans in one byte: the compact layout's tail
+    /// hole (`trace_list_previous_offset`) needs the declared fields to end
+    /// before it.
+    lifecycle: packed struct(u8) {
+        construction_complete: bool = false,
+        /// Keep a pending exception that is not a JS throw across the
+        /// interpreter exit instead of clearing it.
+        preserve_uncaught_exception: bool = false,
+        _: u6 = 0,
+    } = .{},
     /// Consumed by `destroy` / `tryDestroy` and by `RealmRef.takeOwned`.
     /// The host API may release this create-ref exactly once; leftover
     /// `visitRealm` edges are ordinary RC, not a second `destroy`.
@@ -343,7 +359,6 @@ pub const RealmContext = struct {
     /// Entries whose promise was handled after it was recorded. They stay in
     /// the list (so handling is O(1)) until `compactUnhandledRejections`.
     unhandled_rejections_dead: u32 = 0,
-    preserve_uncaught_exception: bool = false,
     /// Host-controlled QuickJS-style unhandled rejection tracking. Normal CLI
     /// contexts enable it; validation and embedding-style contexts keep it off.
     track_unhandled_rejections: bool = false,
@@ -360,6 +375,15 @@ pub const RealmContext = struct {
     mapped_arguments_shape: ?*shape.Shape = null,
     regexp_shape: ?*shape.Shape = null,
     regexp_result_shape: ?*shape.Shape = null,
+    /// The hashed `{ value, done }` shape under this realm's
+    /// `%Object.prototype%`, adopted on first use by `createIteratorResult`.
+    /// Marked shared when cached, so no holder ever mutates it in place.
+    iterator_result_shape: ?*shape.Shape = null,
+    /// The `{ length, name }` shapes a bytecode function of this realm is
+    /// born in, without and with the slot its lazy `prototype` reserves
+    /// (index = that reserve). Adopted on first use, marked shared like
+    /// `iterator_result_shape`; a hit still checks the shape's prototype.
+    function_shapes: [2]?*shape.Shape = .{ null, null },
     regexp_legacy_statics: ?*object_mod.RegExpLegacyStatics = null,
     random_state: u64 = 0x1234_5678_9abc_def0,
     /// QuickJS `JSContext.interrupt_counter`. The raw RealmContext allocation is
@@ -384,7 +408,7 @@ pub const RealmContext = struct {
     host_scheduler: ?HostScheduler = null,
     module_source_loader: ?*const ModuleSourceLoader = null,
 
-    pub const trace_list_previous_offset: usize = 1368;
+    pub const trace_list_previous_offset: usize = 1416;
 
     /// O(1) list predecessor stored in the compact layout's tail hole.
     pub inline fn traceListPreviousPtr(self: *RealmContext) *?*gc.Header {
@@ -479,7 +503,7 @@ pub const RealmContext = struct {
             .constructing => {},
             .finalizing => return error.InvalidBuiltinRegistry,
         }
-        if (!self.construction_complete) return error.InvalidBuiltinRegistry;
+        if (!self.lifecycle.construction_complete) return error.InvalidBuiltinRegistry;
         // This is the sole fallible step. If it triggers collection, the realm
         // remains absent from every live traversal. A realm whose host
         // create-ref was already consumed (a `createRealm` child) has no host
@@ -497,7 +521,7 @@ pub const RealmContext = struct {
         self.runtime.assertOwnerThread();
         if (self.publication_state == .live) return;
         if (self.publication_state != .constructing) return error.InvalidBuiltinRegistry;
-        self.construction_complete = true;
+        self.lifecycle.construction_complete = true;
         try self.publishLive();
     }
 
@@ -564,11 +588,11 @@ pub const RealmContext = struct {
     }
 
     pub fn setPreserveUncaughtException(self: *RealmContext, enabled: bool) void {
-        self.preserve_uncaught_exception = enabled;
+        self.lifecycle.preserve_uncaught_exception = enabled;
     }
 
     pub fn preservesUncaughtException(self: RealmContext) bool {
-        return self.preserve_uncaught_exception;
+        return self.lifecycle.preserve_uncaught_exception;
     }
 
     pub fn setHostScheduler(self: *RealmContext, host_scheduler: HostScheduler) void {
@@ -751,6 +775,9 @@ pub const RealmContext = struct {
         self.releaseInitialShape(&self.mapped_arguments_shape);
         self.releaseInitialShape(&self.regexp_shape);
         self.releaseInitialShape(&self.regexp_result_shape);
+        // Shared from the moment it was cached; the sweep owns it.
+        self.iterator_result_shape = null;
+        self.function_shapes = .{ null, null };
         self.preallocated_oom_error = null;
     }
 
@@ -769,7 +796,7 @@ pub const RealmContext = struct {
         for (self.class_prototypes[0..builtin_count]) |*slot| {
             slot.* = JSValue.nullValue();
         }
-        if (self.publication_state == .constructing) self.construction_complete = false;
+        if (self.publication_state == .constructing) self.lifecycle.construction_complete = false;
     }
 
     fn deinitResources(self: *RealmContext) void {
@@ -866,6 +893,8 @@ pub const RealmContext = struct {
         if (self.mapped_arguments_shape) |owned| try visitor.shapeRoot(owned);
         if (self.regexp_shape) |owned| try visitor.shapeRoot(owned);
         if (self.regexp_result_shape) |owned| try visitor.shapeRoot(owned);
+        if (self.iterator_result_shape) |owned| try visitor.shapeRoot(owned);
+        for (self.function_shapes) |cached| if (cached) |owned| try visitor.shapeRoot(owned);
         for (&self.cached_values) |*slot| if (slot.*) |*value| try visitor.value(value);
         if (self.regexp_legacy_statics) |legacy| {
             if (legacy.input) |*value| try visitor.value(value);
@@ -909,6 +938,8 @@ pub const RealmContext = struct {
         if (self.mapped_arguments_shape) |owned| visitor.visitShape(owned);
         if (self.regexp_shape) |owned| visitor.visitShape(owned);
         if (self.regexp_result_shape) |owned| visitor.visitShape(owned);
+        if (self.iterator_result_shape) |owned| visitor.visitShape(owned);
+        for (self.function_shapes) |cached| if (cached) |owned| visitor.visitShape(owned);
         for (&self.cached_values) |*slot| if (slot.*) |*value| visitor.visitValue(value);
         if (self.regexp_legacy_statics) |legacy| {
             if (legacy.input) |*value| visitor.visitValue(value);
@@ -1175,6 +1206,32 @@ pub const RealmContext = struct {
 
     pub fn freeBacktraceFrameSnapshot(self: *RealmContext, frames: []BacktraceFrame) void {
         if (frames.len != 0) self.runtime.freeNative(BacktraceFrame, frames);
+    }
+
+    /// `snapshotBacktraceFrames` into `buffer` when the walk fits, in one
+    /// resolver pass and without an allocation; a deeper stack falls back to
+    /// the counted, allocated snapshot. Same order (innermost last). Release
+    /// with `freeBufferedBacktraceFrameSnapshot`.
+    pub fn snapshotBacktraceFramesBuffered(self: *RealmContext, buffer: []BacktraceFrame, max_frames: usize) ![]BacktraceFrame {
+        var count: usize = 0;
+        var active = self.runtime.execution.current_backtrace_frame;
+        walk: while (active) |frame| : (active = frame.previous) {
+            var index: usize = 0;
+            while (count < max_frames) : (index += 1) {
+                const snapshot = frame.resolver(frame.data, index) orelse break;
+                if (snapshot.backtrace_barrier) break :walk;
+                if (count == buffer.len) return self.snapshotBacktraceFrames(max_frames);
+                buffer[count] = self.dupActiveBacktraceFrameFromSnapshot(snapshot);
+                count += 1;
+            }
+            if (count == max_frames) break;
+        }
+        std.mem.reverse(BacktraceFrame, buffer[0..count]);
+        return buffer[0..count];
+    }
+
+    pub fn freeBufferedBacktraceFrameSnapshot(self: *RealmContext, buffer: []const BacktraceFrame, frames: []BacktraceFrame) void {
+        if (frames.len != 0 and frames.ptr != buffer.ptr) self.freeBacktraceFrameSnapshot(frames);
     }
 
     fn dupActiveBacktraceFrameFromSnapshot(self: *RealmContext, snapshot: ActiveBacktraceSnapshot) BacktraceFrame {

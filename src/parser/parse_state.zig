@@ -12,6 +12,7 @@ const statements = @import("statements.zig");
 const typescript = @import("typescript.zig");
 const Emitter = emitter.Emitter;
 const declarations = @import("declarations.zig");
+const classes = @import("classes.zig");
 
 pub const std = @import("std");
 
@@ -503,9 +504,21 @@ pub const OpenScope = struct {
 /// restores the enclosing value on both exits. The private-element and
 /// private-name lists stay on `State` because nested classes stack on
 /// top of them and truncate back.
+/// Where a class body's deferred private-name scan starts: the lexer cursor
+/// right after the body's `{`, and the bound-names prefix that belongs to
+/// enclosing classes.
+pub const PendingPrivateScan = struct {
+    cursor: lookahead.LexerCursorSnapshot,
+    bound_start: usize,
+};
+
 pub const ClassContext = struct {
     /// Inside a class body: private names are legal.
     in_body: bool = false,
+    /// The body's private-name declaration scan, deferred until the first
+    /// private name token (`classes.resolvePendingPrivateScan`). Null once
+    /// it ran, or when it never had to (TypeScript scans eagerly).
+    pending_private_scan: ?PendingPrivateScan = null,
     has_extends: bool = false,
     /// Parsing a `static` element.
     is_static: bool = false,
@@ -529,6 +542,9 @@ pub const State = struct {
     /// context is the account, recovered only when a reserved BigInt cell
     /// must be created before a runtime exists.
     allocator: std.mem.Allocator,
+    /// Owns every FunctionDef record of this parse (see
+    /// `initWithFunctionDefAllocator`).
+    function_def_allocator: std.mem.Allocator,
     /// Facade for FunctionDef var-index maps.
     artifacts: std.mem.Allocator,
     /// Limb allocator captured from `Runtime native allocator` at init.
@@ -736,17 +752,37 @@ pub const State = struct {
         atoms: *atom_module.AtomTable,
         name: Atom,
     ) Error!State {
+        return initWithFunctionDefAllocator(lex, allocation_runtime, native, native, artifacts, persistent, scratch, atoms, name);
+    }
+
+    /// `init` whose FunctionDefs (their records, Builders and growable
+    /// buffers) come from `function_defs` instead of `native`. Production
+    /// compilation hands in its compile arena: a FunctionDef never outlives
+    /// the compile, and what it gives the runtime (source text, the
+    /// line table) is allocated from `artifacts` instead.
+    pub fn initWithFunctionDefAllocator(
+        lex: *lexer_mod.Lexer,
+        allocation_runtime: *core.JSRuntime,
+        native: std.mem.Allocator,
+        function_defs: std.mem.Allocator,
+        artifacts: std.mem.Allocator,
+        persistent: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+        atoms: *atom_module.AtomTable,
+        name: Atom,
+    ) Error!State {
         var state = State{
             .lex = lex,
             .allocation_runtime = allocation_runtime,
             .allocator = native,
+            .function_def_allocator = function_defs,
             .artifacts = artifacts,
             .persistent = persistent,
             .scratch = scratch,
             .atoms = atoms,
             .root_name = name,
             .token = undefined,
-            .function_def = function_def_mod.FunctionDef.init(native, artifacts, atoms, name),
+            .function_def = function_def_mod.FunctionDef.init(function_defs, artifacts, atoms, name),
             .atom_scope = atom_module.CompileAtomScope.init(atoms, if (atoms.gc_registry != null) allocation_runtime else null),
         };
         errdefer state.function_def.deinitInitFailure();
@@ -793,6 +829,15 @@ pub const State = struct {
         return state;
     }
 
+    /// `initWithRuntime` with the FunctionDefs in `compile_arena`, which
+    /// must outlive this State.
+    pub fn initWithRuntimeAndCompileArena(rt: *core.JSRuntime, lex: *lexer_mod.Lexer, name: Atom, compile_arena: std.mem.Allocator) Error!State {
+        const facade = rt.nativeAllocator();
+        var state = try initWithFunctionDefAllocator(lex, rt, facade, compile_arena, facade, facade, facade, rt.atoms, name);
+        state.runtime = rt;
+        return state;
+    }
+
     /// The module record of a module root, created on first use.
     pub fn ensureModule(self: *State) *bytecode.module.Record {
         if (self.module_record == null) self.module_record = bytecode.module.Record.init(self.allocator, self.atoms);
@@ -831,7 +876,7 @@ pub const State = struct {
         self.cur_func_stack_capacity = 0;
         for (cur_func_stack) |fd| {
             fd.deinit(rt);
-            self.allocator.destroy(fd);
+            self.function_def_allocator.destroy(fd);
         }
         if (cur_func_stack_capacity != 0) {
             self.allocator.free(cur_func_stack.ptr[0..cur_func_stack_capacity]);
@@ -842,7 +887,7 @@ pub const State = struct {
             const next = fd.discard_next;
             fd.discard_next = null;
             fd.deinit(rt);
-            self.allocator.destroy(fd);
+            self.function_def_allocator.destroy(fd);
             discarded_func = next;
         }
         self.break_fixups.deinit(self.scratch);
@@ -1016,7 +1061,7 @@ pub const State = struct {
         declarations.discardDeclarationConflictIndex(self, fd);
         if (self.runtime) |rt| {
             fd.deinit(rt);
-            self.allocator.destroy(fd);
+            self.function_def_allocator.destroy(fd);
             return;
         }
         fd.discard_next = self.discarded_func_head;
@@ -1246,6 +1291,11 @@ pub const State = struct {
             }
             return err;
         };
+        // Every private name reaches the grammar through here, so the class
+        // body's declarations are known before any of them is resolved.
+        if (self.token.kind == .private_name and self.class.pending_private_scan != null) {
+            try classes.resolvePendingPrivateScan(self);
+        }
     }
 
     pub noinline fn setPendingDiagnostic(self: *State, err: Error, position: diagnostics.Position, message: []const u8) void {
@@ -1486,7 +1536,15 @@ pub const State = struct {
         source_start: usize,
         source_end: usize,
     ) Error!void {
-        for (self.curFunc().child_list) |child| {
+        // The one caller names the class it has just finished parsing, whose
+        // constructor sits behind only that class's own members. Scanning from
+        // the newest child keeps a function that declares thousands of classes
+        // linear instead of quadratic in its child count.
+        const children = self.curFunc().child_list;
+        var index = children.len;
+        while (index != 0) {
+            index -= 1;
+            const child = children[index];
             if (child.parent_cpool_idx != cpool_idx) continue;
             try self.setFunctionSourceRange(child, source_start, source_end);
             return;
@@ -2239,6 +2297,19 @@ pub const State = struct {
         errdefer parsed.deinit();
         if (negate and !parsed.isZero()) parsed.negative = !parsed.negative;
 
+        // Past i32 but within the immediate range (e.g. `0xffffffffn`): a
+        // short BigInt constant, the representation arithmetic produces for
+        // the same value. A heap literal sent every operation using it off the
+        // short x short arm.
+        if (parsed.toI64()) |small| {
+            if (core.JSValue.shortBigIntFits(small)) {
+                parsed.deinit();
+                parsed = .{ .allocator = self.persistent };
+                try Emitter.pushConst(self, core.JSValue.shortBigInt(small));
+                return;
+            }
+        }
+
         // Reserved (unregistered) heap BigInt: no GC list membership until
         // the owning FunctionBytecode is published
         // (`BigInt.registerReservedValue`), so a collection during the rest
@@ -2269,9 +2340,7 @@ pub const State = struct {
     pub fn ensureBuilderForFd(self: *State, fd: *function_def_mod.FunctionDef) compiler.builder.Error!void {
         _ = self;
         if (fd.builder == null) {
-            const v2b = try fd.allocator.create(compiler.Builder);
-            v2b.* = compiler.Builder.init(fd.allocator, fd.atoms);
-            fd.builder = v2b;
+            fd.builder = try compiler.Builder.createWithBlockMemory(fd.pipelineAllocator(), fd.allocator, fd.atoms);
         }
     }
 

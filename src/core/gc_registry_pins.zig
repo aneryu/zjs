@@ -1,11 +1,14 @@
 //! The pin ledger: the authority on which headers a collection may not reclaim.
 //!
-//! Two populations share one array. Host pins are positive reference counts
-//! taken by the C/native binding layer (`JS_DupValue`-shaped ownership that
-//! lives outside the JS heap). Construction roots are the single reserved
-//! count `construction_pin_count`: a fully initialized but deliberately
-//! unpublished generator shell, which has no Shape installed and therefore
-//! cannot be traced through, so nothing but this ledger can keep it alive.
+//! Two populations. Host pins are positive reference counts taken by the
+//! C/native binding layer (`JS_DupValue`-shaped ownership that lives outside
+//! the JS heap), in `counts`. Construction roots are fully initialized but
+//! deliberately unpublished generator shells, which have no Shape installed
+//! and therefore cannot be traced through, so nothing but this ledger can
+//! keep them alive. They live in their own short stack: every generator
+//! creation adds and removes one, nested at most as deep as parameter
+//! initializers create generators, and a hash insert plus an ordered remove
+//! per creation cost more than the rest of the shell.
 //!
 //! Pinning used to be spelled twice -- a ledger entry AND a header bit -- and
 //! the bit existed only so the sweep's read points could ask "is this
@@ -30,6 +33,8 @@ const Header = gc.Header;
 pub const Ledger = struct {
     /// header -> pin count; `gc.construction_pin_count` marks a construction root.
     counts: std.AutoArrayHashMapUnmanaged(*Header, usize) = .empty,
+    /// Construction roots in creation order (see the file comment).
+    construction_roots: std.ArrayListUnmanaged(*Header) = .empty,
 
     /// Idempotent: a Registry rolled back halfway through construction can
     /// reach this twice, and a second call has to be a no-op rather than a
@@ -37,19 +42,35 @@ pub const Ledger = struct {
     pub fn deinit(self: *Ledger, account: *@import("../runtime.zig").JSRuntime) void {
         self.counts.deinit(account.nativeAllocator());
         self.counts = .empty;
+        self.construction_roots.deinit(account.nativeAllocator());
+        self.construction_roots = .empty;
     }
 
     /// Is `header` pinned? A single index lookup, not a header read.
     pub inline fn contains(self: *const Ledger, header: *const Header) bool {
+        if (self.construction_roots.items.len != 0 and self.holdsConstructionRoot(header)) return true;
         if (self.counts.count() == 0) return false;
         return self.counts.contains(@constCast(header));
     }
 
-    pub fn count(self: *const Ledger) usize {
-        return self.counts.count();
+    fn holdsConstructionRoot(self: *const Ledger, header: *const Header) bool {
+        for (self.construction_roots.items) |root| {
+            if (root == header) return true;
+        }
+        return false;
     }
 
-    /// Pinned headers in insertion order; parallel to `pinCounts()`.
+    /// Host pins plus construction roots.
+    pub fn count(self: *const Ledger) usize {
+        return self.counts.count() + self.construction_roots.items.len;
+    }
+
+    /// Construction roots in creation order.
+    pub fn constructionRoots(self: *const Ledger) []const *Header {
+        return self.construction_roots.items;
+    }
+
+    /// Host-pinned headers in insertion order; parallel to `pinCounts()`.
     pub fn headers(self: *const Ledger) []const *Header {
         return self.counts.keys();
     }
@@ -80,7 +101,7 @@ pub const Ledger = struct {
     /// Reserve the existing pin ledger before taking a block cell, so adding
     /// the construction pin after initialization is a no-fail scalar publish.
     pub fn prepareConstructionRoot(self: *Ledger, account: *@import("../runtime.zig").JSRuntime) !void {
-        try self.counts.ensureUnusedCapacity(account.nativeAllocator(), 1);
+        try self.construction_roots.ensureUnusedCapacity(account.nativeAllocator(), 1);
     }
 
     /// Protect a fully initialized Object whose shape is intentionally not
@@ -89,26 +110,34 @@ pub const Ledger = struct {
     pub fn addConstructionRoot(self: *Ledger, header: *Header) void {
         std.debug.assert(header.metaConst().flags.kind == .object);
         std.debug.assert(!header.metaConst().alloc_info.heap_accounted);
-        self.counts.putAssumeCapacityNoClobber(header, gc.construction_pin_count);
+        // The hash probe would run in every build (an assert's argument is
+        // evaluated); only safety builds pay for the duplicate check.
+        if (comptime std.debug.runtime_safety) std.debug.assert(!self.holdsConstructionRoot(header) and !self.counts.contains(header));
+        self.construction_roots.appendAssumeCapacity(header);
     }
 
     pub fn removeConstructionRoot(self: *Ledger, header: *Header) void {
-        const existing = self.counts.get(header).?;
-        std.debug.assert(existing == gc.construction_pin_count);
-        _ = self.counts.orderedRemove(header);
+        // Shells finish in reverse creation order, so the scan from the top
+        // ends on its first probe.
+        const roots = self.construction_roots.items;
+        var index = roots.len;
+        while (index > 0) {
+            index -= 1;
+            if (roots[index] == header) {
+                _ = self.construction_roots.orderedRemove(index);
+                return;
+            }
+        }
+        unreachable; // Every caller holds a root it added.
     }
 
     /// The first construction root still in the ledger, for teardown.
     pub fn firstConstructionRoot(self: *const Ledger) ?*Header {
-        for (self.counts.keys(), self.counts.values()) |header, pin_count| {
-            if (pin_count == gc.construction_pin_count) return header;
-        }
-        return null;
+        return if (self.construction_roots.items.len == 0) null else self.construction_roots.items[0];
     }
 
     pub fn isConstructionRoot(self: *const Ledger, header: *const Header) bool {
-        const pin_count = self.counts.get(@constCast(header)) orelse return false;
-        if (pin_count != gc.construction_pin_count) return false;
+        if (!self.holdsConstructionRoot(header)) return false;
         const meta = header.metaConst();
         // Byte 6 is SHARED: the low seven bits are Object's Shape projection
         // (which must still be pristine on a shell) and bit7 is the

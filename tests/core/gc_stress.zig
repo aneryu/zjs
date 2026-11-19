@@ -344,3 +344,89 @@ test "gc stress function bytecode constant pool object cycles are reclaimed" {
     _ = try rt.forceGC(null);
     try std.testing.expectEqual(@as(usize, 0), rt.gc.liveCount());
 }
+
+test "a crossing minor that leaves less than a quarter of the small-heap headroom defers to the major" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const budget = &rt.gc.heap_budget;
+    const saved_bytes = budget.bytes;
+    const saved_threshold = budget.gc_threshold;
+    defer {
+        budget.bytes = saved_bytes;
+        budget.gc_threshold = saved_threshold;
+    }
+    const reserve = core.gc.small_heap_major_headroom_bytes / 4;
+    budget.gc_threshold = 8 * core.gc.small_heap_major_headroom_bytes;
+
+    // Over the threshold: the major runs, as before.
+    budget.bytes = budget.gc_threshold + 1;
+    try std.testing.expect(core.gc_driver.crossingMinorLeftTooLittleRoom(rt));
+    // Back under it by less than the reserve: still the major's turn.
+    budget.bytes = budget.gc_threshold - (reserve - 1);
+    try std.testing.expect(core.gc_driver.crossingMinorLeftTooLittleRoom(rt));
+    budget.bytes = budget.gc_threshold;
+    try std.testing.expect(core.gc_driver.crossingMinorLeftTooLittleRoom(rt));
+    // The reserve itself, or more, answers the crossing with the minor.
+    budget.bytes = budget.gc_threshold - reserve;
+    try std.testing.expect(!core.gc_driver.crossingMinorLeftTooLittleRoom(rt));
+    budget.bytes = 0;
+    try std.testing.expect(!core.gc_driver.crossingMinorLeftTooLittleRoom(rt));
+}
+
+test "a small live set behind a stale threshold is not collected by a minor per sliver" {
+    // Rest arrays die young while a slowly promoted remainder eats the
+    // headroom the startup major left. Before the crossing rule each later
+    // crossing was answered by a minor reclaiming only that sliver.
+    // Stress mode collects at every safepoint; the count means nothing there.
+    if (core.gc.forensics.stressing()) return error.SkipZigTest;
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    const rt = js.runtime;
+    const minors_before = rt.gc.generation.stats.minor_collections;
+    var output_buffer: [64]u8 = undefined;
+    var output = std.Io.Writer.fixed(&output_buffer);
+    _ = try js.evalWithOutput(
+        \\function f(...a) { return a.length; }
+        \\let n = 0; for (let i = 0; i < 300000; i++) n += f(1, 2, 3);
+        \\print(n);
+    , &output);
+    try std.testing.expectEqualStrings("900000\n", output.buffered());
+    const minors = rt.gc.generation.stats.minor_collections - minors_before;
+    // Measured on this loop: 18 minors with the rule, 122 without it.
+    try std.testing.expect(minors < 60);
+}
+
+test "forEachCell visits exactly the objectIterator(.all) population in order" {
+    // The minor audit walks the heap through `forEachCell`; it must not see a
+    // cell less (or more) than the generic iterator it replaced.
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    _ = try js.eval(
+        \\globalThis.keep = [];
+        \\for (let i = 0; i < 3000; i++) keep.push({ i, s: "s" + i, f: () => i, a: [i, i + 1] });
+        \\keep.push("x".repeat(300000), 2n ** 4000n, new Map([[1, 2]]), new Proxy({}, {}), Symbol("q"), new Uint8Array(64));
+        \\keep.push(new Function("a", "return a + 1"), class K { #p = 1; m() { return this.#p; } });
+        \\for (let i = 0; i < 2000; i++) keep[i] = null;
+    );
+    const rt = js.runtime;
+    const Collect = struct {
+        list: *std.ArrayList(*core.gc.Header),
+        failed: bool = false,
+        fn visit(self: *@This(), h: *core.gc.Header) void {
+            self.list.append(std.testing.allocator, h) catch {
+                self.failed = true;
+            };
+        }
+    };
+    var walked: std.ArrayList(*core.gc.Header) = .empty;
+    defer walked.deinit(std.testing.allocator);
+    var collect = Collect{ .list = &walked };
+    rt.gc.forEachCell(&collect, Collect.visit);
+    try std.testing.expect(!collect.failed);
+    var iterated: std.ArrayList(*core.gc.Header) = .empty;
+    defer iterated.deinit(std.testing.allocator);
+    var it = rt.gc.objectIterator(.all);
+    while (it.next()) |h| try iterated.append(std.testing.allocator, h);
+    try std.testing.expect(iterated.items.len > 5000);
+    try std.testing.expectEqualSlices(*core.gc.Header, iterated.items, walked.items);
+}

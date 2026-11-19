@@ -373,6 +373,56 @@ pub fn realmMethod(comptime body: anytype) core.host_function.NativeGenericFn {
     return &Wrapper.generic;
 }
 
+/// Environment-free (`InternalEntry.managed`) twin of `realmMethod(body)`:
+/// a call with a function object gets the same arguments -- the callee's
+/// realm global, the caller read from the VM -- without an environment
+/// record. A call without one is synthetic record reuse that relies on the
+/// environment its caller published, so it goes through `realmMethod`.
+pub fn realmMethodManaged(comptime body: anytype) core.native_entry.ManagedFn {
+    const record = realmMethod(body);
+    return &struct {
+        fn thunk(
+            ctx: *core.JSContext,
+            this_value: core.JSValue,
+            argv: [*]const core.JSValue,
+            argc: u32,
+            entry: *const core.NativeEntry,
+            func_obj: ?*core.Object,
+        ) callconv(.c) core.JSValue {
+            _ = entry;
+            const args = argv[0..argc];
+            if (func_obj == null) return hostResultToValue(ctx, record(ctx, this_value, args));
+            const global = ctx.global orelse return hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+            const view = vmCallerView(ctx);
+            return hostResultToValue(ctx, body(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame));
+        }
+    }.thunk;
+}
+
+/// Environment-free (`InternalEntry.managed`) twin of a magic record whose
+/// ordinary-call body is `(ctx, output, global, args, caller, frame)`. A call
+/// without a function object is a synthetic record reuse and keeps `record`,
+/// which reads the environment its caller published.
+pub fn realmMagicMethodManaged(comptime body: anytype, comptime record: core.host_function.NativeGenericMagicFn) core.native_entry.ManagedFn {
+    if (@typeInfo(@TypeOf(body)).@"fn".params.len != 6) @compileError("realmMagicMethodManaged body must take 6 parameters");
+    return &struct {
+        fn thunk(
+            ctx: *core.JSContext,
+            this_value: core.JSValue,
+            argv: [*]const core.JSValue,
+            argc: u32,
+            entry: *const core.NativeEntry,
+            func_obj: ?*core.Object,
+        ) callconv(.c) core.JSValue {
+            const args = argv[0..argc];
+            if (func_obj == null) return hostResultToValue(ctx, record(ctx, this_value, args, entry.magic));
+            const global = ctx.global orelse return hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+            const view = vmCallerView(ctx);
+            return hostResultToValue(ctx, body(ctx, view.output, global, args, view.caller_function, view.caller_frame));
+        }
+    }.thunk;
+}
+
 /// `nativeCall` → `callableRealm` → realm assert → `body`.
 /// `body` is `(ctx, output, global, args, caller, frame)` and omits `this`.
 /// The wrapper is `NativeGenericMagicFn` and forwards magic.
@@ -786,8 +836,31 @@ pub inline fn callManagedFromWindow(
     return result;
 }
 
+/// `callManagedFromWindow` reached through `Function.prototype.call`
+/// (`forwarder`): its native frame stays in the backtrace under the
+/// target's, as the forwarded bytecode call keeps it.
+pub inline fn callManagedFromWindowVia(
+    rt: *core.JSRuntime,
+    realm: *core.RealmContext,
+    entry: *const core.NativeEntry,
+    func_obj: *core.Object,
+    forwarder: core.JSValue,
+    this_value: core.JSValue,
+    args: []const core.JSValue,
+) core.JSValue {
+    var via_data: NativeBacktraceData = .{ .function_value = forwarder };
+    var via_frame: core.ActiveBacktraceFrame = .{
+        .data = &via_data,
+        .resolver = resolveNativeBacktrace,
+    };
+    rt.execution.pushBacktrace(&via_frame);
+    const result = callManagedFromWindow(rt, realm, entry, func_obj, this_value, args);
+    rt.execution.popBacktrace(&via_frame);
+    return result;
+}
+
 /// K3 untyped getter twin of `callManagedFromWindow` for the W1
-/// `.native_getter` arm: the handler has guarded the accessor slot and
+/// `.proto_accessor` arm: the handler has guarded the accessor slot and
 /// resolved the entry; this is the backtrace link around one `bl` into the
 /// managed getter prototype. The sentinel comes back raw.
 pub inline fn callGetterFromWindow(
@@ -1405,6 +1478,24 @@ pub fn callConstructRecordInNativeScope(
     return callConstructRecordImpl(false, ctx, output, global, func_obj, native_ref, prototype, args, caller_function, caller_frame);
 }
 
+/// `callConstructRecord` for a ref known at compile time: the record is
+/// resolved then, instead of searching its domain's table per call.
+pub fn callConstructRecordComptime(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: ?*core.Object,
+    func_obj: ?*core.Object,
+    comptime native_ref: core.function.NativeBuiltinRef,
+    prototype: ?*core.Object,
+    args: []const core.JSValue,
+    caller_function: ?*const Bytecode,
+    caller_frame: ?*Frame,
+) HostError!?core.JSValue {
+    const record = comptime internal_builtins.lookup(native_ref.domain, native_ref.id) orelse
+        @compileError("no internal record for a comptime construct ref");
+    return callConstructRecordResolved(true, ctx, output, global, func_obj, record, prototype, args, caller_function, caller_frame);
+}
+
 fn callConstructRecordImpl(
     comptime push_native_frame: bool,
     ctx: *core.JSContext,
@@ -1418,6 +1509,21 @@ fn callConstructRecordImpl(
     caller_frame: ?*Frame,
 ) HostError!?core.JSValue {
     const record = internal_builtins.lookup(native_ref.domain, native_ref.id) orelse return null;
+    return callConstructRecordResolved(push_native_frame, ctx, output, global, func_obj, record, prototype, args, caller_function, caller_frame);
+}
+
+inline fn callConstructRecordResolved(
+    comptime push_native_frame: bool,
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: ?*core.Object,
+    func_obj: ?*core.Object,
+    record: *const core.NativeEntry,
+    prototype: ?*core.Object,
+    args: []const core.JSValue,
+    caller_function: ?*const Bytecode,
+    caller_frame: ?*Frame,
+) HostError!?core.JSValue {
     // Only construct-capable records honor the construct environment; a plain
     // record at this id (e.g. a
     // wrapper-primitive call entry) would otherwise run its call body, so

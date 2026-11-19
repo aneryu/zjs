@@ -2541,12 +2541,25 @@ test "F4: object literal capacity hint counts unique static slots only" {
         try std.testing.expectEqual(op.object_slots2, fn_bc.code[0]);
     }
 
+    const hinted_wide = [_][]const u8{
+        "{ a: 1, b: 2, c: 3 }",
+        "{ a: 1, b: 2, c: 3, d: 4 }",
+        "{ a: 1, b: 2, a: 3, c: 4, d: 5 }",
+        "{ a: 1, b: 2, c() {}, get d() {} }",
+    };
+    for (hinted_wide) |source| {
+        var fn_bc = try parseExpr(&env, source);
+        defer fn_bc.deinit(env.rt);
+        try std.testing.expectEqual(op.object_slots4, fn_bc.code[0]);
+    }
+
     const unhinted = [_][]const u8{
         "{}",
         "{ __proto__: null }",
-        "{ a: 1, b: 2, c: 3 }",
+        "{ a: 1, b: 2, c: 3, d: 4, e: 5 }",
         "{ [x]: 1 }",
         "{ a: 1, ...x }",
+        "{ a: 1, b: 2, c: 3, ...x }",
     };
     for (unhinted) |source| {
         var fn_bc = try parseExpr(&env, source);
@@ -3637,14 +3650,16 @@ test "F4: template with two substitutions accumulates argc correctly" {
 
 // ---- F4 slice 6: spread in calls and arrays --------------------------
 
-test "F4: spread call f(...x) emits array_from + apply 0" {
+test "F4: spread call f(...x) emits spread_args + apply 0" {
     var env = try ParserTestEnv.init();
     defer env.deinit();
-    var fn_bc = try parseExpr(&env, "f(...x)");
-    defer fn_bc.deinit(env.rt);
+    for ([_][]const u8{ "f(...x)", "f(...x,)" }) |source| {
+        var fn_bc = try parseExpr(&env, source);
+        defer fn_bc.deinit(env.rt);
 
-    try expectOpcodeSequence(fn_bc.code, &.{ op.get_var, op.array_from, op.push_0, op.get_var, op.append, op.drop, op.undefined, op.swap, op.apply });
-    try std.testing.expectEqual(@as(u16, 0), readU16AtOpcode(fn_bc.code, 14));
+        try expectOpcodeSequence(fn_bc.code, &.{ op.get_var, op.get_var, op.spread_args, op.undefined, op.swap, op.apply });
+        try std.testing.expectEqual(@as(u16, 0), readU16AtOpcode(fn_bc.code, 9));
+    }
 }
 
 test "F4: mixed spread call f(a, ...b) starts array_from with leading count" {
@@ -3661,11 +3676,14 @@ test "F4: mixed spread call f(a, ...b) starts array_from with leading count" {
 test "F4: trailing element after spread uses define_array_el + inc" {
     var env = try ParserTestEnv.init();
     defer env.deinit();
-    // f(...a, b):
+    // f(...a, b): the array and its index go under the iterable, which was
+    // evaluated first in case it turned out to be the whole list.
     //   get_var f          (5)
-    //   array_from 0       (3)
-    //   push_i32 0         (5)
     //   get_var a          (5)
+    //   array_from 0       (3)
+    //   swap               (1)
+    //   push_i32 0         (5)
+    //   swap               (1)
     //   append             (1)
     //   get_var b          (5)
     //   define_array_el    (1)
@@ -3677,7 +3695,7 @@ test "F4: trailing element after spread uses define_array_el + inc" {
     var fn_bc = try parseExpr(&env, "f(...a, b)");
     defer fn_bc.deinit(env.rt);
 
-    try expectOpcodeSequence(fn_bc.code, &.{ op.get_var, op.array_from, op.push_0, op.get_var, op.append, op.get_var, op.define_array_el, op.inc, op.drop, op.undefined, op.swap, op.apply });
+    try expectOpcodeSequence(fn_bc.code, &.{ op.get_var, op.get_var, op.array_from, op.swap, op.push_0, op.swap, op.append, op.get_var, op.define_array_el, op.inc, op.drop, op.undefined, op.swap, op.apply });
 }
 
 test "F4: method call with spread obj.m(...x) uses perm3 + apply 0" {
@@ -3686,17 +3704,14 @@ test "F4: method call with spread obj.m(...x) uses perm3 + apply 0" {
     // Expected:
     //   get_var obj          (5)
     //   get_field2 m         (5)
-    //   array_from 0         (3)
-    //   push_i32 0           (5)
     //   get_var x            (5)
-    //   append               (1)
-    //   drop                 (1)
+    //   spread_args          (1)
     //   perm3                (1)
     //   apply 0              (3)
     var fn_bc = try parseExpr(&env, "obj.m(...x)");
     defer fn_bc.deinit(env.rt);
 
-    try expectOpcodeSequence(fn_bc.code, &.{ op.get_var, op.get_field2, op.array_from, op.push_0, op.get_var, op.append, op.drop, op.perm3, op.apply });
+    try expectOpcodeSequence(fn_bc.code, &.{ op.get_var, op.get_field2, op.get_var, op.spread_args, op.perm3, op.apply });
 }
 
 test "F4: new with spread new X(...args) uses apply with is_new=1" {
@@ -4377,7 +4392,8 @@ test "W5: string discard follows QuickJS atom and completion boundaries" {
     var boundary_root = try compileForTest(
         env.rt,
         \\function stringTemplate(value){ 0; `${value}`; return value; }
-        \\function stringConcat(value){ 0; "a" + "b"; return value; }
+        \\function stringConcat(value){ 0; "a" + value; return value; }
+        \\function stringFolded(value){ 0; "a" + "b"; return value; }
         \\function stringSymbol(makeSymbol, value){ makeSymbol("hello"); return value; }
         \\function stringEval(){ return eval("\"hello\""); }
     ,
@@ -4391,9 +4407,14 @@ test "W5: string discard follows QuickJS atom and completion boundaries" {
     try std.testing.expectEqual(@as(usize, 1), countOpcode(template.byteCode(), op.drop));
 
     const concat = findFunctionConstantNamed(&boundary_root, env.rt, "stringConcat") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(@as(usize, 2), countSemanticOpcode(concat.byteCode(), op.push_atom_value));
+    try std.testing.expectEqual(@as(usize, 1), countSemanticOpcode(concat.byteCode(), op.push_atom_value));
     try std.testing.expectEqual(@as(usize, 1), countOpcode(concat.byteCode(), op.add));
     try std.testing.expectEqual(@as(usize, 1), countOpcode(concat.byteCode(), op.drop));
+
+    // Two literals fold into one, which then discards like any literal.
+    const folded = findFunctionConstantNamed(&boundary_root, env.rt, "stringFolded") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 0), countSemanticOpcode(folded.byteCode(), op.push_atom_value));
+    try std.testing.expectEqual(@as(usize, 0), countOpcode(folded.byteCode(), op.add));
 
     const symbol = findFunctionConstantNamed(&boundary_root, env.rt, "stringSymbol") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(usize, 1), countSemanticOpcode(symbol.byteCode(), op.push_atom_value));
@@ -7032,7 +7053,7 @@ test "M-SCOPE event producers: structural body scopes stay identity-only, namesp
     var lex = QjsLexer.init(
         std.testing.allocator,
         env.rt.atoms,
-        "function body(){;} function params(value = 1){} const concise = () => 1; class C { field = 1; }",
+        "function body(){;} function params(value = []){} const concise = () => 1; class C { field = 1; }",
     );
     var state = try ParseState.initFromRuntime(&lex, env.rt, env.rt.atoms, name);
     defer state.deinit(env.rt);

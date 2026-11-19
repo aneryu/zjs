@@ -94,8 +94,8 @@ const FunctionFrame = struct {
 /// flags are the caller's. The caller owns the allocation until it is
 /// pushed or added to the parent.
 pub fn newChildFunctionDef(s: *State, parent_fd: *function_def_mod.FunctionDef, name: Atom, source: SourcePosition) Error!*function_def_mod.FunctionDef {
-    const child_fd = try s.allocator.create(function_def_mod.FunctionDef);
-    child_fd.* = function_def_mod.FunctionDef.init(s.allocator, s.artifacts, s.atoms, name);
+    const child_fd = try s.function_def_allocator.create(function_def_mod.FunctionDef);
+    child_fd.* = function_def_mod.FunctionDef.init(s.function_def_allocator, s.artifacts, s.atoms, name);
     child_fd.filename = parent_fd.filename;
     child_fd.script_or_module = parent_fd.script_or_module;
     child_fd.line_num = @intCast(source.line_num);
@@ -2036,7 +2036,48 @@ fn leaveParameterExpressionScope(s: *State, parameter_scope: i32) Error!void {
 
 fn scanParameterList(s: *State) Error!ParameterListScan {
     const balanced = try lookahead.scanBalancedToken(s, false);
-    return .{ .has_parameter_expressions = balanced.has_assignment };
+    if (!balanced.has_assignment) return .{};
+    return .{ .has_parameter_expressions = !try parameterDefaultsAreLiterals(s) };
+}
+
+/// `(a, b = 1, c = "x")`: every parameter a plain name, every initializer a
+/// literal. Such defaults run no code that could capture or name an
+/// environment, so the separate parameter scope ContainsExpression calls for
+/// is unobservable and the list compiles like one without expressions (it
+/// stays a non-simple list: unmapped arguments, no body "use strict").
+/// Anything else -- patterns, rest, type annotations, any other expression,
+/// a repeated name -- answers false.
+fn parameterDefaultsAreLiterals(s: *State) Error!bool {
+    const snapshot = try lookahead.takeParserSnapshot(s);
+    defer lookahead.restoreParserLexerSnapshot(s, snapshot);
+    if (s.peekKind() != .lparen) return false;
+    try s.advance();
+    // A repeated name is an early error the parameter-scope binding reports;
+    // leave such lists (and long ones) to that path.
+    var names: [16]Atom = undefined;
+    var name_count: usize = 0;
+    while (true) {
+        if (!identifiers.isIdentifierLikeToken(s)) return false;
+        const name = identifiers.identifierLikeAtom(s);
+        if (name_count == names.len) return false;
+        for (names[0..name_count]) |seen| if (seen == name) return false;
+        names[name_count] = name;
+        name_count += 1;
+        try s.advance();
+        if (s.peekKind() == .assign) {
+            try s.advance();
+            if (s.peekKind() == .minus) try s.advance();
+            switch (s.peekKind()) {
+                .number, .string, .kw_true, .kw_false, .kw_null => try s.advance(),
+                else => return false,
+            }
+        }
+        switch (s.peekKind()) {
+            .comma => try s.advance(),
+            .rparen => return true,
+            else => return false,
+        }
+    }
 }
 
 fn ensureDestructuringArgSlot(s: *State, arg_index: u32) Error!void {

@@ -65,6 +65,13 @@ pub const Error = error{
     BytecodeOverflow,
 };
 
+/// First allocation of each builder buffer. A function body of ordinary size
+/// (a few hundred bytes of code, a few dozen labels/relocs/atoms/markers)
+/// then fits without regrowing: starting at 16 bytes and 8 entries cost every
+/// compiled function a dozen allocate-copy-free rounds on the way up.
+const code_min_capacity: usize = 256;
+const side_table_min_capacity: usize = 32;
+
 /// Grow a backing without changing its initialized-prefix length. The visible
 /// slice always spans the full allocation; `used` alone identifies readable
 /// entries.
@@ -77,11 +84,32 @@ pub inline fn reserve(
     need: usize,
     min_cap: usize,
 ) Error!void {
+    return reserveInBlock(T, allocator, slice, capacity, used, need, min_cap, &.{});
+}
+
+/// `reserve` for a buffer that may still be its carve-out of `block`.
+inline fn reserveInBlock(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    slice: *[]T,
+    capacity: *usize,
+    used: u32,
+    need: usize,
+    min_cap: usize,
+    block: []const u8,
+) Error!void {
     const required = std.math.add(usize, @as(usize, used), need) catch
         return error.OutOfMemory;
     if (required <= capacity.*) return;
 
-    try reserveSlow(T, allocator, slice, capacity, used, required, min_cap);
+    try reserveSlow(T, allocator, slice, capacity, used, required, min_cap, block);
+}
+
+/// Whether `ptr` is one of the first-capacity buffers carved from `block`
+/// (`Builder.create`). Those are released with the block, never one by one.
+inline fn inBlock(block: []const u8, ptr: *const anyopaque) bool {
+    const address = @intFromPtr(ptr);
+    return address >= @intFromPtr(block.ptr) and address < @intFromPtr(block.ptr) + block.len;
 }
 
 /// QuickJS keeps the DynBuf capacity check in its inline `dbuf_put*` helpers
@@ -96,6 +124,7 @@ noinline fn reserveSlow(
     used: u32,
     required: usize,
     min_cap: usize,
+    block: []const u8,
 ) Error!void {
     std.debug.assert(required > capacity.*);
 
@@ -104,7 +133,7 @@ noinline fn reserveSlow(
     const new_items = allocator.alloc(T, new_capacity) catch return error.OutOfMemory;
     const used_count: usize = used;
     if (used_count != 0) @memcpy(new_items[0..used_count], slice.ptr[0..used_count]);
-    if (capacity.* != 0) allocator.free(slice.ptr[0..capacity.*]);
+    if (capacity.* != 0 and !inBlock(block, slice.ptr)) allocator.free(slice.ptr[0..capacity.*]);
     slice.* = new_items;
     capacity.* = new_capacity;
 }
@@ -122,6 +151,9 @@ pub const Snapshot = struct {
 pub const Builder = struct {
     /// Runtime native allocator. Not the parser scratch arena and not a GC cell.
     memory: std.mem.Allocator,
+    /// Where `create`'s shared block came from (`memory`, or the compilation
+    /// arena); unused by an `init` Builder.
+    block_memory: std.mem.Allocator = undefined,
     atoms: *core.atom.AtomTable,
 
     /// Compact temporary bytecode.
@@ -158,18 +190,84 @@ pub const Builder = struct {
     /// detaches once per loop). Entries of labels unbound since are dropped
     /// when a detach or rollback passes them.
     bind_log: std.ArrayList(u32) = .empty,
+    /// The single allocation `create` made for this Builder and the first
+    /// capacity of each buffer; empty for an `init` Builder. A buffer that
+    /// outgrows its first capacity moves to its own allocation and leaves its
+    /// carve-out behind in the block.
+    block: []align(block_alignment.toByteUnits()) u8 = &.{},
+
+    const block_alignment: std.mem.Alignment = .@"8";
+    const code_offset = std.mem.alignForward(usize, @sizeOf(Builder), 1);
+    const atom_offset = std.mem.alignForward(usize, code_offset + code_min_capacity, @alignOf(core.atom.Atom));
+    const label_offset = std.mem.alignForward(usize, atom_offset + side_table_min_capacity * @sizeOf(core.atom.Atom), @alignOf(labels.LabelSlot));
+    const reloc_offset = std.mem.alignForward(usize, label_offset + side_table_min_capacity * @sizeOf(labels.LabelSlot), @alignOf(labels.RelocEntry));
+    const source_offset = std.mem.alignForward(usize, reloc_offset + side_table_min_capacity * @sizeOf(labels.RelocEntry), @alignOf(SourceSlot));
+    const block_bytes = source_offset + side_table_min_capacity * @sizeOf(SourceSlot);
 
     pub fn init(memory: std.mem.Allocator, atoms: *core.atom.AtomTable) Builder {
         return .{ .memory = memory, .atoms = atoms };
     }
 
+    /// A Builder whose struct and first buffer capacities share one
+    /// allocation. Almost every compiled function fits its first capacities,
+    /// so this is one allocation per function instead of six. Release with
+    /// `destroy`.
+    pub fn create(memory: std.mem.Allocator, atoms: *core.atom.AtomTable) Error!*Builder {
+        return createWithBlockMemory(memory, memory, atoms);
+    }
+
+    /// `create` with the shared block taken from `block_memory` -- the
+    /// compilation's arena in production, so a function's Builder costs no
+    /// malloc/free pair. Buffers that outgrow their first capacity still come
+    /// from `memory`. The Builder must be destroyed before `block_memory`
+    /// releases its memory.
+    pub fn createWithBlockMemory(memory: std.mem.Allocator, block_memory: std.mem.Allocator, atoms: *core.atom.AtomTable) Error!*Builder {
+        comptime std.debug.assert(@alignOf(Builder) <= block_alignment.toByteUnits());
+        const block = block_memory.alignedAlloc(u8, block_alignment, block_bytes) catch return error.OutOfMemory;
+        const self: *Builder = @ptrCast(block.ptr);
+        self.* = .{ .memory = memory, .block_memory = block_memory, .atoms = atoms, .block = block };
+        self.code = block[code_offset..][0..code_min_capacity];
+        self.code_capacity = code_min_capacity;
+        self.atom_operands = carve(core.atom.Atom, block, atom_offset);
+        self.atom_capacity = side_table_min_capacity;
+        self.label_slots = carve(labels.LabelSlot, block, label_offset);
+        self.label_capacity = side_table_min_capacity;
+        self.relocs = carve(labels.RelocEntry, block, reloc_offset);
+        self.reloc_capacity = side_table_min_capacity;
+        self.source_slots = carve(SourceSlot, block, source_offset);
+        self.source_capacity = side_table_min_capacity;
+        return self;
+    }
+
+    fn carve(comptime T: type, block: []align(block_alignment.toByteUnits()) u8, offset: usize) []T {
+        const ptr: [*]T = @ptrCast(@alignCast(block.ptr + offset));
+        return ptr[0..side_table_min_capacity];
+    }
+
+    /// Release a Builder: `deinit`, then its storage -- the shared block of a
+    /// `create`d Builder, or the struct `struct_allocator` allocated for an
+    /// `init` one.
+    pub fn destroy(self: *Builder, struct_allocator: std.mem.Allocator) void {
+        self.deinit();
+        const block = self.block;
+        if (block.len == 0) {
+            struct_allocator.destroy(self);
+            return;
+        }
+        self.block_memory.free(block);
+    }
+
+    inline fn freeOwned(self: *Builder, comptime T: type, slice: []T, capacity: usize) void {
+        if (capacity != 0 and !inBlock(self.block, slice.ptr)) self.memory.free(slice.ptr[0..capacity]);
+    }
+
     /// Free every backing buffer by its full capacity.
     pub fn deinit(self: *Builder) void {
-        if (self.code_capacity != 0) self.memory.free(self.code);
-        if (self.atom_capacity != 0) self.memory.free(self.atom_operands);
-        if (self.label_capacity != 0) self.memory.free(self.label_slots);
-        if (self.reloc_capacity != 0) self.memory.free(self.relocs);
-        if (self.source_capacity != 0) self.memory.free(self.source_slots);
+        self.freeOwned(u8, self.code, self.code_capacity);
+        self.freeOwned(core.atom.Atom, self.atom_operands, self.atom_capacity);
+        self.freeOwned(labels.LabelSlot, self.label_slots, self.label_capacity);
+        self.freeOwned(labels.RelocEntry, self.relocs, self.reloc_capacity);
+        self.freeOwned(SourceSlot, self.source_slots, self.source_capacity);
 
         self.code = &.{};
         self.code_capacity = 0;
@@ -194,14 +292,15 @@ pub const Builder = struct {
 
     pub fn newLabel(self: *Builder) Error!LabelId {
         if (self.label_len == std.math.maxInt(u32)) return error.BytecodeOverflow;
-        try reserve(
+        try reserveInBlock(
             labels.LabelSlot,
             self.memory,
             &self.label_slots,
             &self.label_capacity,
             self.label_len,
             1,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
 
         const label_index = self.label_len;
@@ -217,14 +316,15 @@ pub const Builder = struct {
         if (label.index() >= self.label_len) return error.InvalidBytecode;
 
         try self.reserveCode(5);
-        try reserve(
+        try reserveInBlock(
             labels.RelocEntry,
             self.memory,
             &self.relocs,
             &self.reloc_capacity,
             self.reloc_len,
             1,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
 
         const opcode_offset = self.code_len;
@@ -484,14 +584,15 @@ pub const Builder = struct {
     /// immediate.
     fn beginAtomOp(self: *Builder, op_id: u8, atom_id: core.atom.Atom, size: u32) Error![]u8 {
         try self.reserveCode(size);
-        try reserve(
+        try reserveInBlock(
             core.atom.Atom,
             self.memory,
             &self.atom_operands,
             &self.atom_capacity,
             self.atom_len,
             1,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
 
         const opcode_offset = self.code_len;
@@ -524,23 +625,25 @@ pub const Builder = struct {
         }
 
         try self.reserveCode(11);
-        try reserve(
+        try reserveInBlock(
             labels.RelocEntry,
             self.memory,
             &self.relocs,
             &self.reloc_capacity,
             self.reloc_len,
             1,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
-        try reserve(
+        try reserveInBlock(
             core.atom.Atom,
             self.memory,
             &self.atom_operands,
             &self.atom_capacity,
             self.atom_len,
             1,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
 
         const opcode_offset = self.code_len;
@@ -686,14 +789,15 @@ pub const Builder = struct {
             std.debug.assert(self.source_len == 0 or
                 self.source_slots[self.source_len - 1].temp_offset <= self.code_len);
         }
-        try reserve(
+        try reserveInBlock(
             SourceSlot,
             self.memory,
             &self.source_slots,
             &self.source_capacity,
             self.source_len,
             1,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
 
         self.source_slots[self.source_len] = .{
@@ -974,32 +1078,35 @@ pub const Builder = struct {
 
         try self.reserveCode(seg.code.len);
         self.bind_log.ensureUnusedCapacity(self.memory, seg.binds.len) catch return error.OutOfMemory;
-        try reserve(
+        try reserveInBlock(
             labels.RelocEntry,
             self.memory,
             &self.relocs,
             &self.reloc_capacity,
             self.reloc_len,
             seg.relocs.len,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
-        try reserve(
+        try reserveInBlock(
             SourceSlot,
             self.memory,
             &self.source_slots,
             &self.source_capacity,
             self.source_len,
             seg.sources.len,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
-        try reserve(
+        try reserveInBlock(
             core.atom.Atom,
             self.memory,
             &self.atom_operands,
             &self.atom_capacity,
             self.atom_len,
             seg.atoms.len,
-            8,
+            side_table_min_capacity,
+            self.block,
         );
 
         const new_base = self.code_len;
@@ -1080,14 +1187,15 @@ pub const Builder = struct {
         // emission funnels rather than byte-identical totals.
         const required = @as(u64, self.code_len) + @as(u64, @intCast(need));
         if (required > std.math.maxInt(u32)) return error.BytecodeOverflow;
-        try reserve(
+        try reserveInBlock(
             u8,
             self.memory,
             &self.code,
             &self.code_capacity,
             self.code_len,
             need,
-            16,
+            code_min_capacity,
+            self.block,
         );
     }
 };
@@ -1728,4 +1836,41 @@ test "compiler.builder: inferred-name patches keep code and atom ownership in lo
     try std.testing.expectEqual(@as(u32, 5), b.source_slots[0].temp_offset);
 
     b.deinit();
+}
+
+test "compiler.builder: a created builder outgrows its shared block and releases everything" {
+    const acct = try runtime_owner.createAllocationTestRuntime(std.testing.allocator);
+    defer acct.destroy();
+    var table = core.atom.AtomTable.init(acct);
+    defer table.deinit();
+
+    // One that never leaves its first capacities.
+    const small = try Builder.create(acct.nativeAllocator(), &table);
+    const small_label = try small.newLabel();
+    try small.emitJump(0x21, small_label);
+    try small.bindLabel(small_label);
+    try small.addSourceMarker(1, 1);
+    try std.testing.expect(inBlock(small.block, small.code.ptr));
+    small.destroy(acct.nativeAllocator());
+
+    // One whose every buffer grows out of the block, with the contents kept.
+    const big = try Builder.create(acct.nativeAllocator(), &table);
+    defer big.destroy(acct.nativeAllocator());
+    var created: [3 * side_table_min_capacity]LabelId = undefined;
+    for (&created, 0..) |*label, index| {
+        label.* = try big.newLabel();
+        try big.addSourceMarker(@intCast(index + 1), 1);
+        try big.emitJump(0x21, label.*);
+        try big.emitAtomOpOwned(0x22, core.atom.ids.length);
+    }
+    try std.testing.expect(big.code_len > code_min_capacity);
+    for ([_]*const anyopaque{ big.code.ptr, big.atom_operands.ptr, big.label_slots.ptr, big.relocs.ptr, big.source_slots.ptr }) |ptr| {
+        try std.testing.expect(!inBlock(big.block, ptr));
+    }
+    for (created, 0..) |label, index| {
+        try std.testing.expectEqual(@as(u32, 1), big.label_slots[label.index()].ref_count);
+        try std.testing.expectEqual(@as(i32, @intCast(index + 1)), big.source_slots[index].line);
+        try std.testing.expectEqual(core.atom.ids.length, big.atom_operands[index]);
+    }
+    try std.testing.expectEqual(@as(u8, 0x21), big.code[0]);
 }

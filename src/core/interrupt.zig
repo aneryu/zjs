@@ -69,6 +69,21 @@ pub const State = struct {
         if (self.poll()) return error.Interrupted;
     }
 
+    /// `count` iterations' worth of `pollNativeWork` for a step that handles
+    /// them as one block (a block copy standing in for a per-element loop).
+    /// The handler is consulted exactly as often as that loop would have
+    /// consulted it, so collapsing the loop does not change when an embedder
+    /// gets to stop it.
+    pub fn pollNativeItems(self: *State, count: usize) error{Interrupted}!void {
+        var remaining = count;
+        while (remaining >= self.native_countdown) {
+            remaining -= self.native_countdown;
+            self.native_countdown = native_poll_interval;
+            if (self.poll()) return error.Interrupted;
+        }
+        self.native_countdown -= @intCast(remaining);
+    }
+
     /// `pollNativeWork` for a bulk step over `bytes` bytes: it uses up its
     /// share of the countdown, so a loop of large copies or scans polls as
     /// often as a loop of small iterations.

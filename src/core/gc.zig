@@ -326,6 +326,10 @@ pub const Policy = struct {
 
     external_weight: usize = 8,
     major_debt_threshold: usize = 64 * MB,
+    /// Also require external churn of half the live heap before a debt
+    /// major (`Registry.majorDebtThreshold`); false makes
+    /// `major_debt_threshold` the whole rule.
+    major_debt_scales_with_live_heap: bool = true,
     external_soft_limit: ?usize = null,
     external_hard_limit: ?usize = null,
 };
@@ -399,8 +403,8 @@ pub const RefKind = enum(u4) {
 /// guards that must not index the catalog.
 pub inline fn kindIsBlockCellKind(kind: RefKind) bool {
     return switch (kind) {
-        .object, .string, .symbol, .rope, .string_buffer, .property_storage, .array_storage, .payload => true,
-        .function_bytecode, .var_ref, .realm_context, .module, .shape, .big_int => false,
+        .object, .big_int, .string, .symbol, .rope, .string_buffer, .property_storage, .array_storage, .payload => true,
+        .function_bytecode, .var_ref, .realm_context, .module, .shape => false,
     };
 }
 
@@ -453,9 +457,10 @@ inline fn kindIsExtentCapable(kind: RefKind) bool {
     };
 }
 
-/// Legal allocation carriers for a kind.  Only plain objects may enter the
-/// collector block heap; every other Metadata kind is slab/standalone, while
-/// strings use their dedicated prefixed allocation family.
+/// Legal allocation carriers for a kind. Objects and inline BigInts may be
+/// block cells or slab/standalone list carriers; the string family and the
+/// storage kinds use their dedicated prefixed allocation family; every other
+/// Metadata kind is slab/standalone.
 pub const AllocationCarrier = enum(u8) {
     block_slab_or_standalone,
     slab_or_standalone,
@@ -474,7 +479,7 @@ pub const representation_kind_catalog = [_]RepresentationKindDescriptor{
     .{ .kind = .module, .allocation = .slab_or_standalone },
     .{ .kind = .shape, .allocation = .slab_or_standalone },
     .{ .kind = .string, .allocation = .block_slab_or_standalone },
-    .{ .kind = .big_int, .allocation = .slab_or_standalone },
+    .{ .kind = .big_int, .allocation = .block_slab_or_standalone },
     .{ .kind = .property_storage, .allocation = .block_slab_or_standalone },
     .{ .kind = .array_storage, .allocation = .block_slab_or_standalone },
     .{ .kind = .payload, .allocation = .block_slab_or_standalone },
@@ -534,11 +539,6 @@ pub const RequestUrgency = enum(u8) {
 pub const Request = struct {
     reason: RequestReason,
     urgency: RequestUrgency = .soon,
-};
-
-pub const ExternalTokenEntry = struct {
-    id: u64 = 0,
-    bytes: usize = 0,
 };
 
 /// Reserved pin count for a fully initialized but unpublished generator
@@ -716,6 +716,7 @@ comptime {
     std.debug.assert(@intFromEnum(GcKind.property_storage) == representation.property_storage_kind_tag);
     std.debug.assert(@intFromEnum(GcKind.array_storage) == representation.array_storage_kind_tag);
     std.debug.assert(@intFromEnum(GcKind.payload) == representation.payload_kind_tag);
+    std.debug.assert(@intFromEnum(GcKind.big_int) == representation.big_int_kind_tag);
 }
 
 /// The two owner facts that let a generational write barrier do nothing, as
@@ -1064,7 +1065,6 @@ pub const InvariantError = error{
     CarrierRawOwnedMismatch,
     CarrierGenerationMismatch,
     CarrierByteMismatch,
-    DuplicateExternalMemoryToken,
     EmptyExternalMemoryToken,
     ExternalTokenBytesMismatch,
     EmptyPinEntry,
@@ -1411,6 +1411,14 @@ pub const Registry = struct {
     // that fail halfway through construction.
     /// Mark epoch. See `gc_mark_epoch.zig`.
     marking: Marking = .{},
+    /// Whether a list carrier on the young suffix (or a young side-authority
+    /// Object) may carry a header mark. Newborns are unmarked (epoch 0) and
+    /// every completed collection retires the whole young set, so only a
+    /// collector that began marking and did not reach that retirement -- an
+    /// aborted collection, or a probe -- leaves one marked. Set when any
+    /// Collector starts, cleared when the young generation is retired; a
+    /// minor skips the young-list unmark walk while it is clear.
+    young_list_marks_dirty: bool = true,
 
     /// Page-radix map of published GC objects.
     address_registry: AddressRegistryTable = .{},
@@ -1427,9 +1435,20 @@ pub const Registry = struct {
     /// that cannot allocate cannot bump it, which is exactly why such a
     /// function may hold bare pointers freely.
     collection_epoch: u64 = 0,
+    /// Bumped each time a collection retires the young set, after tracing
+    /// every root: whatever a root held then and still holds is old now. A
+    /// root provider whose slots stopped changing before a bump can answer a
+    /// later minor with nothing (`RootVisitor.minor_old_skip`).
+    young_set_retirements: u64 = 0,
     /// The slab whose arena lifetimes the address registry observes, for
     /// recovery.
     arena_slab: ?*allocation.SmallObjectSlab = null,
+
+    /// The previous collection's scratch arena (mark stack, pin set), reset
+    /// and kept so a run of minor collections does not map and unmap the same
+    /// pages every cycle. Empty while a collector has it checked out; the
+    /// empty state owns nothing, so a half-built Registry tears down safely.
+    collector_scratch: std.heap.ArenaAllocator.State = .init,
 
     /// Host pins and construction roots. See `gc_registry_pins.zig`.
     pins: PinLedger = .{},
@@ -1520,6 +1539,7 @@ pub const Registry = struct {
     pub const createWithFamComptime = allocation.createWithFamComptime;
     pub const destroyWithFam = allocation.destroyWithFam;
     pub const createStringCell = allocation.createStringCell;
+    pub const createStringCellAccounted = allocation.createStringCellAccounted;
     pub const destroyStringCell = allocation.destroyStringCell;
     pub const createStringExtent = allocation.createStringExtent;
     pub const createExtent = allocation.createExtent;
@@ -1741,6 +1761,9 @@ pub const Registry = struct {
         // return path the sweep uses, so the accounting oracle balances.
         string.destroyAllStringCarriersForDeinit(rt);
 
+        self.collector_scratch.promote(std.heap.page_allocator).deinit();
+        self.collector_scratch = .init;
+
         self.hot.phase = .none;
     }
 
@@ -1806,11 +1829,23 @@ pub const Registry = struct {
         }
     }
 
+    /// Weighted external debt that requests a major: the policy floor, or
+    /// external churn of half the live heap, whichever is larger (owner GC
+    /// pacing decision, 2026-11-16). A fixed debt made a large heap pay a
+    /// whole-heap trace per 8 MB of ArrayBuffer churn -- babylonjs-scene ran
+    /// 36 of its 38 majors on debt at 60-150 MB live. qjs counts external
+    /// bytes into the same malloc total its 1.5x trigger grows with.
+    pub fn majorDebtThreshold(self: Registry) usize {
+        if (!self.scheduler.policy.major_debt_scales_with_live_heap) return self.scheduler.policy.major_debt_threshold;
+        const scaled = std.math.mul(usize, self.heap_budget.bytes / 2, self.scheduler.policy.external_weight) catch std.math.maxInt(usize);
+        return @max(self.scheduler.policy.major_debt_threshold, scaled);
+    }
+
     pub fn externalMemoryRequestReason(self: Registry) ?RequestReason {
         if (self.scheduler.policy.external_hard_limit) |limit| {
             if (self.stats.external_bytes >= limit) return .external_memory;
         }
-        if (self.stats.allocation_debt >= self.scheduler.policy.major_debt_threshold) return .allocation_debt;
+        if (self.stats.allocation_debt >= self.majorDebtThreshold()) return .allocation_debt;
         if (self.scheduler.policy.external_soft_limit) |limit| {
             if (self.stats.external_bytes >= limit) return .external_memory;
         }
@@ -2036,6 +2071,16 @@ pub const Registry = struct {
 
     pub fn heapByteSizeFromHeader(rt: *const JSRuntime, h: *const Header) usize {
         if (storedHeapBytes(h)) |bytes| return bytes;
+        // A nursery cell was stamped with its size when it was allocated.
+        if (h.metaConst().alloc_info.nursery) {
+            const stamped: usize = h.metaConst().size_class;
+            if (comptime std.debug.runtime_safety) {
+                if (!headerForwarded(h) and h.metaConst().flags.kind == .object and h.metaConst().alloc_info.heap_accounted) {
+                    std.debug.assert(stamped == object.Object.fromHeaderConst(h).allocationSize(rt));
+                }
+            }
+            return stamped;
+        }
         return switch (h.metaConst().flags.kind) {
             .object => blk: {
                 const obj = object.Object.fromHeaderConst(h);
@@ -2612,6 +2657,52 @@ pub const Registry = struct {
         };
     }
 
+    /// The `objectIterator(.all)` population, in the same order, for a walk
+    /// that allocates nothing on the GC heap while it runs (the minor audit
+    /// visits every live cell after every minor). The block phase is a flat
+    /// loop over each block's alloc words instead of a resumable iterator
+    /// re-entered per cell, which was half of the audit's time under stress.
+    /// `visit` must not allocate on, or otherwise change, the GC heap.
+    pub fn forEachCell(self: *const Registry, context: anytype, comptime visit: fn (@TypeOf(context), *Header) void) void {
+        var cursor = self.lists.objects.sentinel.next_non_object;
+        while (cursor) |current| {
+            if (current == &self.lists.objects.sentinel) break;
+            const next = current.nextNonObject();
+            visit(context, current);
+            cursor = next;
+        }
+        for (self.block_heap.superblocks.items) |sb| {
+            if (sb.kind != .classed) continue;
+            var blk_index: usize = 0;
+            while (blk_index < sb.used_blocks) : (blk_index += 1) {
+                const block: *BlockHeapMod.Block = @ptrFromInt(@intFromPtr(sb.bytes.ptr) + blk_index * BlockHeapMod.block_bytes);
+                if (block.magic != BlockHeapMod.block_magic) continue;
+                const cell_count = block.cell_count;
+                const words = block.allocWords();
+                const word_count = @min(words.len, (@as(usize, cell_count) + 63) / 64);
+                for (words[0..word_count], 0..) |alloc_word, word_index| {
+                    var word = alloc_word;
+                    while (word != 0) : (word &= word - 1) {
+                        const index: u32 = @intCast(word_index * 64 + @ctz(word));
+                        if (index >= cell_count) break;
+                        const header: *Header = @ptrFromInt(block.cellBase(index) + metadata_prefix_size);
+                        if (!header.metaConst().alloc_info.heap_accounted) continue;
+                        @call(.always_inline, visit, .{ context, header });
+                    }
+                }
+            }
+        }
+        if (self.nonblock_objects) |authority| {
+            for (authority.items.items) |header| visit(context, header);
+        }
+        var extents = self.block_heap.extentKeys();
+        while (extents.next()) |base| {
+            const header: *Header = @ptrFromInt(base + metadata_prefix_size);
+            if (!header.metaConst().alloc_info.heap_accounted) continue;
+            visit(context, header);
+        }
+    }
+
     pub fn heapAccountingIterator(self: *const Registry) HeapAccountingIterator {
         const authority = self.nonblock_objects;
         return .{
@@ -3066,6 +3157,11 @@ pub const Registry = struct {
         // authority; the nursery is the first carrier where disagreeing is
         // fatal rather than merely wasteful.
         if (owner.metaConst().flags.young) return;
+        // An unpublished owner (the detached generator shell) is in no
+        // generation yet: its construction root traces it in every
+        // collection, and publication always makes it young. Remembering it
+        // would cost a set insert and removal per generator call.
+        if (!owner.metaConst().alloc_info.heap_accounted) return;
         const summary = &owner.meta().lifetime.object_shape_summary;
         if (summary.* & trace_remembered_mask != 0) return;
         if (!self.generation.rememberOwner(addressRegistryAllocator(), owner)) return;
@@ -3096,6 +3192,7 @@ pub const Registry = struct {
         self.generation.openRetirementWindow();
         self.clearGenerationalRememberedBits();
         self.generation.retireYoungSet();
+        self.young_set_retirements += 1;
     }
 
     /// Detach-side counterpart of `rememberGenerationalOwner`.
@@ -3645,7 +3742,7 @@ pub const Registry = struct {
             if (header.metaConst().flags.kind == .object) {
                 self.space_histogram.recordObject(
                     bytes,
-                    object.Object.fromHeaderConst(header).hasSlots2Layout(),
+                    object.Object.fromHeaderConst(header).hasInlineSlots(),
                 );
             } else self.space_histogram.record(bytes);
         } else if (gc_trace_stw_reports.detailed_reports) {
@@ -3663,7 +3760,7 @@ pub const Registry = struct {
         if (header.metaConst().flags.kind == .object) {
             self.space_histogram.recordObject(
                 bytes,
-                object.Object.fromHeaderConst(header).hasSlots2Layout(),
+                object.Object.fromHeaderConst(header).hasInlineSlots(),
             );
         } else self.space_histogram.record(bytes);
     }

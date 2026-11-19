@@ -142,17 +142,29 @@ pub const BigInt = struct {
             // Every chunk below the leading one is zero-padded to full width.
             const min_digits: usize = if (index == chunks.items.len - 1) 1 else chunk_digits;
             var buf: [64]u8 = undefined;
-            var pos: usize = buf.len;
-            var value = chunks.items[index];
-            while (value != 0 or buf.len - pos < min_digits) {
-                const digit: u8 = @intCast(value % radix);
-                value /= radix;
-                pos -= 1;
-                buf[pos] = if (digit < 10) '0' + digit else 'a' + digit - 10;
-            }
+            // Base 10 divides by a constant (a multiply), not a runtime u64.
+            const pos = if (radix == 10)
+                chunkDigits(10, 10, chunks.items[index], min_digits, &buf)
+            else
+                chunkDigits(null, radix, chunks.items[index], min_digits, &buf);
             try out.appendSlice(allocator, buf[pos..]);
         }
         return try out.toOwnedSlice(allocator);
+    }
+
+    /// One chunk's digits, right-aligned in `buf`, at least `min_digits` wide;
+    /// returns the first digit's index.
+    inline fn chunkDigits(comptime fixed: ?u64, runtime_radix: u64, chunk: u64, min_digits: usize, buf: *[64]u8) usize {
+        const radix = fixed orelse runtime_radix;
+        var pos: usize = buf.len;
+        var value = chunk;
+        while (value != 0 or buf.len - pos < min_digits) {
+            const digit: u8 = @intCast(value % radix);
+            value /= radix;
+            pos -= 1;
+            buf[pos] = if (digit < 10) '0' + digit else 'a' + digit - 10;
+        }
+        return pos;
     }
 
     /// Radix 2/4/8/16/32: each digit is a fixed bit field, so read the fields
@@ -201,25 +213,39 @@ pub const BigInt = struct {
             out.negative = self.negative and (exp & 1) == 1;
             return out;
         }
-        var result = try BigInt.fromIntAlloc(allocator, 1);
-        errdefer result.deinit();
-        var base_value = try self.cloneWithAllocator(allocator);
-        defer base_value.deinit();
+        // Right-to-left square-and-multiply. The first set exponent bit takes
+        // the current power itself (moved when it is an owned square, cloned
+        // when it is still `self`) instead of multiplying it into a 1, so
+        // `x ** 2n` is one squaring rather than a clone, a squaring and a
+        // 1 * x^2 product.
+        var result: ?BigInt = null;
+        errdefer if (result) |*r| r.deinit();
+        // Owned square of the previous step; `null` while the power is `self`.
+        var square: ?BigInt = null;
+        defer if (square) |*sq| sq.deinit();
         var remaining = exp;
-        while (remaining != 0) {
+        while (true) {
             if ((remaining & 1) != 0) {
-                const next = try mulAlloc(allocator, result, base_value);
-                result.deinit();
-                result = next;
+                if (result) |current_result| {
+                    const next = try mulAlloc(allocator, current_result, square orelse self);
+                    result.?.deinit();
+                    result = next;
+                } else if (remaining == 1 and square != null) {
+                    result = square;
+                    square = null;
+                    return result.?;
+                } else {
+                    result = try (square orelse self).cloneWithAllocator(allocator);
+                }
             }
             remaining >>= 1;
-            if (remaining != 0) {
-                const next = try mulAlloc(allocator, base_value, base_value);
-                base_value.deinit();
-                base_value = next;
-            }
+            if (remaining == 0) break;
+            const power = square orelse self;
+            const next = try mulAlloc(allocator, power, power);
+            if (square) |*sq| sq.deinit();
+            square = next;
         }
-        return result;
+        return result.?;
     }
 
     pub fn bitNot(self: BigInt, allocator: std.mem.Allocator) !BigInt {
@@ -490,11 +516,15 @@ fn divRemAllocOutput(
     const lhs_abs = BigInt{ .negative = false, .limbs = lhs.limbs, .allocator = allocator };
     const rhs_abs = BigInt{ .negative = false, .limbs = rhs.limbs, .allocator = allocator };
     const div_rem = try divRemAbsAlloc(allocator, lhs_abs, rhs_abs, want);
-    var quotient = div_rem[0];
-    var remainder = div_rem[1];
-    quotient.negative = (lhs.negative != rhs.negative) and !quotient.isZero();
-    remainder.negative = lhs.negative and !remainder.isZero();
-    return .{ quotient, remainder };
+    // Built field by field: copying a whole BigInt also copies its padding
+    // bytes, which ReleaseFast does with unaligned word loads that straddle
+    // the byte store of `negative` and miss store forwarding on every call.
+    const quotient_limbs = div_rem[0].limbs;
+    const remainder_limbs = div_rem[1].limbs;
+    return .{
+        .{ .negative = (lhs.negative != rhs.negative) and quotient_limbs.len != 0, .limbs = quotient_limbs, .allocator = allocator },
+        .{ .negative = lhs.negative and remainder_limbs.len != 0, .limbs = remainder_limbs, .allocator = allocator },
+    };
 }
 
 pub fn parseBase10Alloc(allocator: std.mem.Allocator, bytes: []const u8) !BigInt {
@@ -578,27 +608,38 @@ noinline fn divRemAbsByLimbAlloc(
 
 /// `quotient.len` must be `lhs.len` or `lhs.len - 1`, matching whether the top
 /// quotient digit is non-zero. Returns the remainder.
-fn divRemAbsByLimb(lhs: []const Limb, divisor: Limb, quotient: []Limb) Limb {
+pub fn divRemAbsByLimb(lhs: []const Limb, divisor: Limb, quotient: []Limb) Limb {
     std.debug.assert(divisor != 0);
     std.debug.assert(lhs.len != 0);
     std.debug.assert(quotient.len == lhs.len or quotient.len + 1 == lhs.len);
-    var remainder: DoubleLimb = 0;
-    var index = lhs.len;
-    if (quotient.len + 1 == lhs.len) {
-        // The top quotient digit is zero by construction, so fold the top limb
-        // into the running remainder and leave the loop writing exactly one
-        // digit per slot.
-        index -= 1;
-        std.debug.assert(lhs[index] < divisor);
-        remainder = lhs[index];
+    if (lhs.len == 1) {
+        // One limb by one limb is a native division.
+        if (quotient.len != 0) quotient[0] = lhs[0] / divisor;
+        return lhs[0] % divisor;
     }
+    // Same kernel as `divRemByLimbInPlace`: normalize once, then one
+    // reciprocal step per limb. A `u128 / u64` per limb is a library call on
+    // targets without a wide divide instruction, and the quotient and the
+    // remainder each paid one.
+    const shift: u6 = @intCast(@clz(divisor));
+    const normalized = divisor << shift;
+    const reciprocal = normalizedReciprocalInit(normalized);
+    var remainder: Limb = if (shift == 0) 0 else lhs[lhs.len - 1] >> @intCast(limb_bits - @as(u7, shift));
+    var index = lhs.len;
     while (index > 0) {
         index -= 1;
-        const current = (remainder << limb_bits) | lhs[index];
-        quotient[index] = @intCast(current / divisor);
-        remainder = current % divisor;
+        var low = lhs[index] << shift;
+        if (shift != 0 and index > 0) low |= lhs[index - 1] >> @intCast(limb_bits - @as(u7, shift));
+        const step = divTwoByOneReciprocal(remainder, low, normalized, reciprocal);
+        if (index < quotient.len) {
+            quotient[index] = step.quotient;
+        } else {
+            // The top quotient digit the caller sized away is zero.
+            std.debug.assert(step.quotient == 0);
+        }
+        remainder = step.remainder;
     }
-    return @intCast(remainder);
+    return remainder >> shift;
 }
 
 /// `limbs / divisor` in place, returning the remainder: base conversion's
@@ -650,14 +691,23 @@ pub const DivOutput = enum { quotient, remainder, both };
 ///
 /// This is the one wide division that remains: a reciprocal-eligible division
 /// pays it once instead of once per quotient limb.
+///
+/// Modular code divides by the same modulus over and over, and a 128-by-64
+/// division is a software routine on targets without one, so the last result
+/// is kept per thread. Zero never names a normalized divisor, so the empty
+/// cache cannot hit.
 pub fn normalizedReciprocalInit(divisor: Limb) Limb {
     std.debug.assert(divisor >> (limb_bits - 1) == 1);
+    if (reciprocal_cache.divisor == divisor) return reciprocal_cache.reciprocal;
     const a1: Limb = (0 -% divisor) -% 1;
     const a0: Limb = std.math.maxInt(Limb);
     const reciprocal: Limb = @intCast(((@as(DoubleLimb, a1) << limb_bits) | a0) / divisor);
     std.debug.assert(reciprocal != 0);
+    reciprocal_cache = .{ .divisor = divisor, .reciprocal = reciprocal };
     return reciprocal;
 }
+
+threadlocal var reciprocal_cache: struct { divisor: Limb = 0, reciprocal: Limb = 0 } = .{};
 
 /// Exact `(high:low) / divisor` and its remainder, from the precomputed
 /// reciprocal. Mirrors qjs `udiv1norm`.
@@ -696,7 +746,7 @@ pub inline fn divTwoByOneReciprocal(
 /// itself, matching qjs `UDIV1NORM_THRESHOLD`. Below it the
 /// loop keeps the direct `u128 / u64` estimate, so short quotients pay neither
 /// the initialization nor the extra code.
-const reciprocal_threshold: usize = 3;
+const reciprocal_threshold: usize = 1;
 
 /// Multi-limb divisor: normalized schoolbook long division, one quotient limb
 /// per step. This is qjs's mechanism (`js_bigint_divrem` normalizes and then
@@ -716,6 +766,13 @@ const reciprocal_threshold: usize = 3;
 ///
 /// `noinline` for the reason P6-04b measured: a wide algorithm sharing a
 /// function with another branch pollutes it.
+/// Combined numerator-plus-divisor scratch, in limbs, that long division
+/// keeps on the stack (512 bytes).
+const division_stack_scratch_limbs = 64;
+/// Test hook: 0 forces the heap scratch so the allocation-failure sweep can
+/// reach it with small operands.
+var division_stack_scratch_limit_for_test: usize = division_stack_scratch_limbs;
+
 noinline fn divRemAbsNormalizedLong(
     allocator: std.mem.Allocator,
     lhs: BigInt,
@@ -742,10 +799,17 @@ noinline fn divRemAbsNormalizedLong(
     // allocations rather than one shared block is deliberate for this cut: it
     // keeps the allocation topology readable and the OOM sweep able to fail
     // each one separately.
-    const u = try allocator.alloc(Limb, na + 1);
-    defer allocator.free(u);
-    const v = try allocator.alloc(Limb, nb);
-    defer allocator.free(v);
+    //
+    // Short operands -- the modular arithmetic of field and curve code, a few
+    // limbs each -- take both from one stack buffer instead: at that size two
+    // heap round trips cost more than the division.
+    var stack_scratch: [division_stack_scratch_limbs]Limb = undefined;
+    const scratch_limit = if (comptime builtin.is_test) division_stack_scratch_limit_for_test else division_stack_scratch_limbs;
+    const on_stack = na + 1 + nb <= scratch_limit;
+    const u = if (on_stack) stack_scratch[0 .. na + 1] else try allocator.alloc(Limb, na + 1);
+    defer if (!on_stack) allocator.free(u);
+    const v = if (on_stack) stack_scratch[na + 1 ..][0..nb] else try allocator.alloc(Limb, nb);
+    defer if (!on_stack) allocator.free(v);
     // Empty when the caller only wants the remainder. Digits are still computed
     // into the scratch window; this length only decides whether they are stored.
     const q: []Limb = if (want_quotient) try allocator.alloc(Limb, quotient_len) else &.{};
@@ -801,9 +865,12 @@ noinline fn divRemAbsNormalizedLong(
             qhat = estimate.quotient;
             rhat = estimate.remainder;
         } else {
+            // One wide division; the remainder falls out of the quotient
+            // (it is below `v1`, so the low limb of the difference is all
+            // of it) rather than costing a second one.
             const numerator = (@as(DoubleLimb, top) << limb_bits) | high;
             qhat = @intCast(numerator / v1);
-            rhat = numerator % v1;
+            rhat = high -% qhat *% v1;
         }
         // Second-divisor-limb correction. `rhat` reaching the base means the
         // estimate is already exact, and shifting it would overflow the u128.
@@ -888,15 +955,42 @@ fn unshiftedLimbAt(normalized: []const Limb, index: usize, shift: u6) Limb {
 /// overflow flag ever has to become a value. Note the borrow is a full limb
 /// rather than 0 or 1, exactly as in qjs, which is why the top limb is handled
 /// with a wrapping subtract and an unsigned-greater test.
+/// `dst[0..src.len] += src * multiplier`; returns the carry out of the top
+/// limb. `src[j] * multiplier + dst[j]` cannot overflow two limbs and does
+/// not depend on the running carry, so only the carry's add and increment
+/// are on the loop's dependency chain; the one-expression
+/// `a*b + dst + carry` form put a third dependent add there.
+pub inline fn addMulRow(dst: []Limb, src: []const Limb, multiplier: Limb) Limb {
+    std.debug.assert(dst.len >= src.len);
+    var carry: Limb = 0;
+    for (src, 0..) |limb, j| {
+        const partial = @as(DoubleLimb, limb) * @as(DoubleLimb, multiplier) + @as(DoubleLimb, dst[j]);
+        const low = @as(Limb, @truncate(partial)) +% carry;
+        dst[j] = low;
+        carry = @as(Limb, @truncate(partial >> limb_bits)) + @intFromBool(low < carry);
+    }
+    return carry;
+}
+
 pub fn subMulAt(numerator: []Limb, divisor: []const Limb, qhat: Limb) bool {
     std.debug.assert(numerator.len == divisor.len + 1);
+    // `numerator[i] - product` first, then the running borrow: only the
+    // second subtraction and the borrow's increment depend on the previous
+    // limb. Written as one wide `n - d*q - borrow`, LLVM reassociated it to
+    // `n - (d*q + borrow)` and put the product's add, carry and the
+    // negation on that chain too (four dependent steps per limb against
+    // GCC's three for the identical expression in qjs's mp_sub_mul1).
     var borrow: Limb = 0;
     for (divisor, 0..) |limb, i| {
-        const wide: DoubleLimb = @as(DoubleLimb, numerator[i]) -%
-            @as(DoubleLimb, limb) *% @as(DoubleLimb, qhat) -%
-            @as(DoubleLimb, borrow);
-        numerator[i] = @truncate(wide);
-        borrow = 0 -% @as(Limb, @truncate(wide >> limb_bits));
+        // Comparisons, not overflow tuples: this function's tuples were
+        // given stack slots that every iteration stored to.
+        const product = @as(DoubleLimb, limb) * @as(DoubleLimb, qhat);
+        const low: Limb = @truncate(product);
+        const current = numerator[i];
+        const first = current -% low;
+        const high = @as(Limb, @truncate(product >> limb_bits)) + @intFromBool(current < low);
+        numerator[i] = first -% borrow;
+        borrow = high + @intFromBool(first < borrow);
     }
     const top = numerator[divisor.len];
     const updated = top -% borrow;
@@ -936,6 +1030,19 @@ fn divRemAbsAlloc(
     // output selection through it would risk a well-behaved path to save at
     // most one small allocation.
     if (rhs.limbs.len == 1) return divRemAbsByLimbAlloc(allocator, lhs, rhs.limbs[0]);
+    // Same length and below twice the divisor -- a modular sum reduced by its
+    // modulus -- is a quotient of one: the remainder is one subtraction, with
+    // no digit estimate (a software 128/64 division on targets without one).
+    if (want == .remainder and lhs.limbs.len == rhs.limbs.len) {
+        const top_lhs = lhs.limbs[lhs.limbs.len - 1];
+        const top_rhs = rhs.limbs[rhs.limbs.len - 1];
+        const maybe_one = top_rhs > std.math.maxInt(Limb) / 2 or top_lhs <= 2 * top_rhs + 1;
+        if (maybe_one) {
+            var difference = try subAbsAlloc(allocator, lhs, rhs);
+            if (compareAbs(difference, rhs) == .lt) return .{ .{ .allocator = allocator }, difference };
+            difference.deinit();
+        }
+    }
     return divRemAbsNormalizedLong(allocator, lhs, rhs, want);
 }
 
@@ -1011,12 +1118,7 @@ pub fn mulAlloc(allocator: std.mem.Allocator, lhs: BigInt, rhs: BigInt) !BigInt 
                 carry = current >> limb_bits;
             }
         } else {
-            for (inner, 0..) |b, j| {
-                const index = i + j;
-                const current: DoubleLimb = @as(DoubleLimb, a) * b + limbs[index] + carry;
-                limbs[index] = @truncate(current);
-                carry = current >> limb_bits;
-            }
+            carry = addMulRow(limbs[i..], inner, a);
         }
         limbs[i + inner.len] = @intCast(carry);
     }
@@ -1218,7 +1320,7 @@ fn compareAbs(lhs: BigInt, rhs: BigInt) std.math.Order {
     return compareAbsParts(lhs.limbs, rhs.limbs);
 }
 
-fn compareAbsParts(lhs_limbs: []const Limb, rhs_limbs: []const Limb) std.math.Order {
+pub fn compareAbsParts(lhs_limbs: []const Limb, rhs_limbs: []const Limb) std.math.Order {
     if (lhs_limbs.len != rhs_limbs.len) return std.math.order(lhs_limbs.len, rhs_limbs.len);
     var i = lhs_limbs.len;
     while (i > 0) {
@@ -1673,6 +1775,12 @@ test "multi-limb division survives a failure at every allocation point" {
         0xDEAD_BEEF_CAFE_BABE, 0x0000_0000_0000_0001, 0x4000_0000_0000_0000,
     };
 
+    // Operands this short normally keep both scratch buffers on the stack;
+    // force the heap scratch so every allocation the long path can make is
+    // in the sweep.
+    bigint.division_stack_scratch_limit_for_test = 0;
+    defer bigint.division_stack_scratch_limit_for_test = bigint.division_stack_scratch_limbs;
+
     // Reference results, computed with a plain allocator.
     const reference_lhs = bigint.BigInt{ .limbs = @constCast(lhs_limbs[0..]), .allocator = std.testing.allocator };
     const reference_rhs = bigint.BigInt{ .limbs = @constCast(rhs_limbs[0..]), .allocator = std.testing.allocator };
@@ -2066,5 +2174,29 @@ test "fused multiply-subtract matches the reference limb for limb" {
                 try std.testing.expectEqualSlices(Limb, reference, under_test);
             }
         }
+    }
+}
+
+test "same-length remainder: quotient one, quotient two and equal operands" {
+    const allocator = std.testing.allocator;
+    const Case = struct { lhs: []const u8, rhs: []const u8, expected: []const u8 };
+    // P = 2^255 - 19 and sums of residues reduced by it.
+    const cases = [_]Case{
+        .{ .lhs = "115792089237316195423570985008687907853269984665640564039457584007913129639927", .rhs = "57896044618658097711785492504343953926634992332820282019728792003956564819949", .expected = "29" },
+        .{ .lhs = "57896044618658097711785492504343953926634992332820282019728792003956564819949", .rhs = "57896044618658097711785492504343953926634992332820282019728792003956564819949", .expected = "0" },
+        .{ .lhs = "340282366920938463463374607431768211455", .rhs = "170141183460469231731687303715884105728", .expected = "170141183460469231731687303715884105727" },
+        .{ .lhs = "340282366920938463463374607431768211455", .rhs = "18446744073709551617", .expected = "0" },
+        .{ .lhs = "340282366920938463463374607431768211455", .rhs = "113427455640312821154458202477256070485", .expected = "0" },
+    };
+    for (cases) |case| {
+        var lhs = try parseBase10Alloc(allocator, case.lhs);
+        defer lhs.deinit();
+        var rhs = try parseBase10Alloc(allocator, case.rhs);
+        defer rhs.deinit();
+        var remainder = try lhs.rem(rhs);
+        defer remainder.deinit();
+        const text = try remainder.formatBase10Alloc(allocator, null);
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings(case.expected, text);
     }
 }

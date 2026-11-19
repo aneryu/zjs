@@ -294,6 +294,14 @@ pub inline fn cellClassForPayload(comptime n: usize) struct { idx: usize, size: 
     return .{ .idx = idx, .size = @intCast(space.classes[idx]) };
 }
 
+/// Runtime twin of `cellClassForPayload`: the small class serving a cell
+/// payload of `n` bytes, or null when `n` is not a small-class request.
+pub inline fn cellClassForRequest(n: usize) ?struct { idx: usize, size: u32 } {
+    if (n == 0 or n >= space.large_min_bytes) return null;
+    const idx = space.classIndexForPayload(n) orelse return null;
+    return .{ .idx = idx, .size = @intCast(space.classes[idx]) };
+}
+
 /// Accounting twin of `allocCell`: map a requested physical cell payload to
 /// the block class that serves it, then exclude the metadata prefix. This pure
 /// calculation is the shared credit/debit authority; tests pin it against the
@@ -321,7 +329,9 @@ const CellLifecycle = struct {
 };
 
 const Superblock = struct {
-    bytes: []align(block_bytes) u8,
+    /// Aligned to its own size so that the kernel can back it with one huge
+    /// page (`reserveSuperblock`).
+    bytes: []align(superblock_bytes) u8,
     kind: SuperblockKind,
     used_blocks: u32 = 0,
     /// Medium superblocks use this as their allocation-page bitmap. Classed
@@ -978,6 +988,13 @@ pub const Heap = struct {
     /// TinyBloomFilter bits: the OR of every key in `classed_blocks`.
     classed_block_filter: usize = 0,
     large: std.AutoHashMapUnmanaged(usize, LargeMap) = .empty,
+    /// Freed large mappings kept for reuse. A fresh mapping faults once per
+    /// page on first touch -- an array rebuilt in a loop (`toReversed`,
+    /// `with`, a regrown element cell) paid ~200 faults per 800 KB copy --
+    /// where a reused one costs a memset. Bounded per mapping and in total,
+    /// still counted as committed, and returned by the idle decommit scan.
+    large_spares: [large_spare_slots]?LargeSpare = @splat(null),
+    large_spare_bytes: usize = 0,
     medium: std.AutoHashMapUnmanaged(usize, MediumExtent) = .empty,
     /// `addr >> page_shift` -> the extent covering that page. Maintained by
     /// `allocMedium` / `allocLarge` / `free`; read only by
@@ -1070,7 +1087,54 @@ pub const Heap = struct {
         return .{ .backing = backing };
     }
 
+    const LargeSpare = struct { bytes: []u8, free_time_ns: u64 };
+    const large_spare_slots = 32;
+    const large_spare_max_bytes: usize = 16 * 1024 * 1024;
+    const large_spare_total_bytes: usize = 64 * 1024 * 1024;
+
+    /// Keep a freed large mapping for reuse; false when it does not fit.
+    fn parkLargeSpare(self: *Heap, bytes: []u8) bool {
+        if (bytes.len > large_spare_max_bytes or self.large_spare_bytes + bytes.len > large_spare_total_bytes) return false;
+        for (&self.large_spares) |*slot| {
+            if (slot.* != null) continue;
+            slot.* = .{ .bytes = bytes, .free_time_ns = self.clock_ns };
+            self.large_spare_bytes += bytes.len;
+            return true;
+        }
+        return false;
+    }
+
+    /// A parked mapping of at least `aligned` bytes and at most a quarter
+    /// more, zeroed over `n` as a fresh mapping would read.
+    fn takeLargeSpare(self: *Heap, aligned: usize, n: usize) ?[]u8 {
+        for (&self.large_spares) |*slot| {
+            const spare = slot.* orelse continue;
+            if (spare.bytes.len < aligned or spare.bytes.len > aligned + aligned / 4) continue;
+            slot.* = null;
+            self.large_spare_bytes -= spare.bytes.len;
+            @memset(spare.bytes[0..n], 0);
+            return spare.bytes;
+        }
+        return null;
+    }
+
+    /// Return parked mappings to the OS: idle ones, or all when `min_idle_ns`
+    /// is zero. Returns the bytes released.
+    fn releaseLargeSpares(self: *Heap, now_ns: u64, min_idle_ns: u64) usize {
+        var released: usize = 0;
+        for (&self.large_spares) |*slot| {
+            const spare = slot.* orelse continue;
+            if (min_idle_ns != 0 and now_ns -| spare.free_time_ns < min_idle_ns) continue;
+            slot.* = null;
+            self.large_spare_bytes -= spare.bytes.len;
+            released += spare.bytes.len;
+            self.backing.free(spare.bytes);
+        }
+        return released;
+    }
+
     pub fn deinit(self: *Heap) void {
+        _ = self.releaseLargeSpares(0, 0);
         var large_it = self.large.iterator();
         while (large_it.next()) |entry| {
             self.backing.free(entry.value_ptr.bytes);
@@ -1141,7 +1205,7 @@ pub const Heap = struct {
         return self.allocSmallCell(class_idx, cell_size) catch return null;
     }
 
-    inline fn allocSmallCell(self: *Heap, class_idx: usize, cell_size: u32) std.mem.Allocator.Error![*]u8 {
+    pub inline fn allocSmallCell(self: *Heap, class_idx: usize, cell_size: u32) std.mem.Allocator.Error![*]u8 {
         // Both `orelse` arms are the slow path -- the active block is missing
         // or exhausted and a block has to be opened. The injection question is
         // asked before any heap state moves, so a refusal is indistinguishable
@@ -1174,8 +1238,9 @@ pub const Heap = struct {
             self.unindexExtentPages(addr, kv.value.bytes.len);
             self.stats.live_bytes -= kv.value.bytes.len;
             self.stats.live_count -= 1;
-            self.stats.committed_bytes -= kv.value.bytes.len;
             self.stats.large_maps -= 1;
+            if (self.parkLargeSpare(kv.value.bytes)) return;
+            self.stats.committed_bytes -= kv.value.bytes.len;
             self.backing.free(kv.value.bytes);
             return;
         }
@@ -2317,6 +2382,8 @@ pub const Heap = struct {
                 released += decommit_bytes;
             }
         }
+        const spares_released = self.releaseLargeSpares(now_ns, decommit_min_idle_ns);
+        self.stats.committed_bytes -= spares_released;
         self.stats.decommitted_bytes += released;
         self.stats.committed_bytes -= released;
         self.stats.decommit_max_batch_bytes = @max(self.stats.decommit_max_batch_bytes, released);
@@ -2794,7 +2861,8 @@ pub const Heap = struct {
                     // (TGC S2-i tail buffer) in the same prefix byte -- the
                     // kind is the low nibble since TGC S4-a. TGC S4-b adds the
                     // bare storage cells 8 (property entries) / 9 (array
-                    // elements), TGC S4-c the a-class payload cells (10).
+                    // elements), TGC S4-c the a-class payload cells (10), and
+                    // inline BigInts (7) the cells their limbs fit.
                     const cell_kind = flags & gc_representation.kind_mask;
                     const prefix_valid = !standalone and
                         alloc_info & gc_representation.alloc_info_class_mask == block_cell_marker and
@@ -2805,7 +2873,8 @@ pub const Heap = struct {
                             cell_kind == gc_representation.string_buffer_kind_tag or
                             cell_kind == gc_representation.property_storage_kind_tag or
                             cell_kind == gc_representation.array_storage_kind_tag or
-                            cell_kind == gc_representation.payload_kind_tag);
+                            cell_kind == gc_representation.payload_kind_tag or
+                            cell_kind == gc_representation.big_int_kind_tag);
                     if (!accounted and prefix_valid) {
                         const allowed = if (allowance) |candidate|
                             candidate.classify(candidate.context, cell)
@@ -3219,8 +3288,18 @@ pub const Heap = struct {
                 }
             }
         }
-        const bytes = try self.backing.alignedAlloc(u8, block_align, superblock_bytes);
+        const bytes = try self.backing.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(superblock_bytes), superblock_bytes);
         errdefer self.backing.free(bytes);
+        // A heap past its first superblock walks enough pages for address
+        // translation to show (about 1% across the benchmark set, more on
+        // the larger heaps), and a superblock is exactly one huge page: ask
+        // for it. The first superblock is left on base pages so a small
+        // program does not commit 2 MiB to run. Advice only; a refusal
+        // changes nothing.
+        if (comptime builtin.os.tag == .linux) {
+            if (self.stats.committed_bytes >= superblock_bytes)
+                std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.HUGEPAGE) catch {};
+        }
         const fresh: Superblock = .{
             .bytes = bytes,
             .kind = kind,
@@ -3564,14 +3643,15 @@ pub const Heap = struct {
         const aligned = std.mem.alignForward(usize, n, page_bytes);
         self.stats.large_reserves += 1;
         try self.young_extents.ensureUnusedCapacity(self.backing, 1);
-        const bytes = try self.backing.alignedAlloc(u8, .fromByteUnits(page_bytes), aligned);
-        errdefer self.backing.free(bytes);
+        const spare = self.takeLargeSpare(aligned, n);
+        const bytes = spare orelse try self.backing.alignedAlloc(u8, .fromByteUnits(page_bytes), aligned);
+        errdefer if (spare == null) self.backing.free(bytes) else std.debug.assert(self.parkLargeSpare(bytes));
         try self.large.put(self.backing, @intFromPtr(bytes.ptr), .{ .bytes = bytes, .user_bytes = n });
         self.indexExtentPages(@intFromPtr(bytes.ptr), bytes.len, n);
         self.young_extents.appendAssumeCapacity(@intFromPtr(bytes.ptr));
         self.stats.live_bytes += bytes.len;
         self.stats.live_count += 1;
-        self.stats.committed_bytes += bytes.len;
+        if (spare == null) self.stats.committed_bytes += bytes.len;
         self.stats.large_maps += 1;
         self.stats.large_allocs += 1;
         return bytes.ptr[0..n];
@@ -4090,4 +4170,29 @@ fn setPage(bits: *[pages_per_superblock / 64]u64, page: u32) void {
 
 fn clearPage(bits: *[pages_per_superblock / 64]u64, page: u32) void {
     bits[page / 64] &= ~(@as(u64, 1) << @intCast(page % 64));
+}
+
+test "large mappings: a freed one is reused zeroed for a similar size and released when idle" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const n = space.large_min_bytes * 4;
+    const first = try heap.alloc(n);
+    @memset(first, 0xab);
+    const committed = heap.stats.committed_bytes;
+    heap.free(first.ptr);
+    try std.testing.expectEqual(committed, heap.stats.committed_bytes);
+    // Same size: the parked mapping comes back, reading as a fresh one.
+    const second = try heap.alloc(n - 100);
+    try std.testing.expectEqual(first.ptr, second.ptr);
+    try std.testing.expect(std.mem.allEqual(u8, second, 0));
+    try std.testing.expectEqual(committed, heap.stats.committed_bytes);
+    heap.free(second.ptr);
+    // Much smaller: not a match, so a new mapping is made.
+    const small = try heap.alloc(space.large_min_bytes);
+    try std.testing.expect(small.ptr != first.ptr);
+    heap.free(small.ptr);
+    // The idle scan returns every parked mapping.
+    _ = heap.releaseFreeBlockPages(std.math.maxInt(u64) / 2);
+    try std.testing.expectEqual(@as(usize, 0), heap.large_spare_bytes);
+    try std.testing.expectEqual(@as(usize, 0), heap.stats.committed_bytes);
 }

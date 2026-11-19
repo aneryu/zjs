@@ -91,7 +91,13 @@ pub fn constructLiteralOwnedDenseFromShape(rt: *JSRuntime, values: []const JSVal
 }
 
 inline fn constructLiteralOwnedDenseFromShapeWork(rt: *JSRuntime, values: []const JSValue, initial_shape: *shape_mod.Shape) !JSValue {
-    const object = try Object.createArrayFromInitialShape(rt, initial_shape);
+    // A short literal keeps its elements in the array's own cell. So does
+    // an empty one (`[]`, and the array a spread literal starts from): most
+    // arrays that are then pushed to or spread into stay short.
+    const object = if (values.len <= Object.inline_element_capacity)
+        try Object.createArrayWithInlineElements(rt, initial_shape)
+    else
+        try Object.createArrayFromInitialShape(rt, initial_shape);
     errdefer Object.destroyFromHeader(rt, object.gcHeader());
     try object.initDenseArrayLiteralValuesOwnedTrusted(rt, values);
     return object.value();
@@ -121,7 +127,7 @@ pub fn constructLiteralWithPrototype(rt: *JSRuntime, values: []const JSValue, pr
     root_frame.activate(rt);
     defer root_frame.deactivate(rt);
 
-    const object = try Object.createArray(rt, prototype);
+    const object = try Object.createArrayForElements(rt, prototype, values.len);
     array_value = object.value();
     errdefer Object.destroyFromHeader(rt, object.gcHeader());
 

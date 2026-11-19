@@ -8,6 +8,7 @@
 //! this module; it depends only on core/libs, never exec/runtime/binding.
 
 const gc_alloc = @import("gc_alloc.zig");
+const gc_block_heap = @import("gc_block_heap.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const gc = @import("gc.zig");
@@ -199,6 +200,27 @@ pub const BigInt = struct {
     pub fn createInlineUninitialized(rt: *JSRuntime, capacity: usize) !*BigInt {
         if (capacity > libs.bigint.max_limbs) return error.BigIntTooLarge;
         const fam_bytes = capacity * @sizeOf(Limb);
+        // A block cell when the limbs fit one: the sweep reclaims it by
+        // bitmap, with no list link, condemnation or per-object destroy
+        // (Object's carrier). The caller must publish (`register`) before
+        // anything can collect -- an unpublished cell is free to a sweep.
+        // Larger values keep the slab/standalone list carrier.
+        var accounted: usize = undefined;
+        if (try rt.gc.createStringCellAccounted(gc.representation.big_int_kind_tag, blockCellTotalBytes(fam_bytes), &accounted)) |cell| {
+            // The slab route latches the allocation trigger; keep the same
+            // pacing so BigInt churn still drives minors.
+            rt.gc.noteAllocationProbe(accounted);
+            const self: *BigInt = @ptrCast(@alignCast(cell + gc.string_prefix_size));
+            self.* = .{
+                .header = .{},
+                .limbs_ptr = if (capacity == 0) null else @ptrCast(@alignCast(inlineBase(self))),
+                .allocator = rt.nativeAllocator(),
+                .len = 0,
+                .capacity = @intCast(capacity),
+                .flags = .{ .inline_storage = true },
+            };
+            return self;
+        }
         const self = try rt.gc.createWithFam(BigInt, fam_bytes);
         self.* = .{
             .header = .{},
@@ -209,6 +231,16 @@ pub const BigInt = struct {
             .flags = .{ .inline_storage = true },
         };
         return self;
+    }
+
+    /// Cell bytes, Metadata prefix included, of a block-cell BigInt with
+    /// `fam_bytes` of limbs.
+    inline fn blockCellTotalBytes(fam_bytes: usize) usize {
+        return gc.string_prefix_size + @sizeOf(BigInt) + fam_bytes;
+    }
+
+    inline fn isBlockCell(self: *const BigInt) bool {
+        return gc.Registry.isBlockCellHeader(@constCast(&self.header));
     }
 
     inline fn inlineBase(self: *BigInt) [*]u8 {
@@ -264,6 +296,9 @@ pub const BigInt = struct {
     /// Bytes this wrapper (plus inline limbs) is registered with. External
     /// limbs are charged separately through the native allocator.
     pub fn accountedAllocationSize(self: *const BigInt) usize {
+        // A block cell is charged its whole class, as the bitmap reclaim
+        // discharges it (`cell_size - prefix`).
+        if (self.isBlockCell()) return gc_block_heap.accountedBodyBytesForRequest(blockCellTotalBytes(self.famBytes()), gc.string_prefix_size).?;
         return gc_alloc.gcSlabAccountedPayload(self) orelse
             (@sizeOf(BigInt) + if (self.flags.inline_storage) self.famBytes() else 0);
     }
@@ -287,7 +322,7 @@ pub const BigInt = struct {
     /// Production never frees a registered BigInt outside the collector.
     pub fn releaseForTest(self: *BigInt, rt: *JSRuntime) void {
         if (comptime !builtin.is_test) @compileError("test-only");
-        if (self.isRegistered()) {
+        if (self.isRegistered() and !self.isBlockCell()) {
             rt.gc.unlinkObjectWithBytes(&self.header, gc.Registry.heapByteSizeFromHeader(rt, &self.header));
         }
         destroyFromHeader(rt, &self.header);
@@ -388,7 +423,22 @@ pub const BigInt = struct {
         // quickjs.c), and each row's top carry slot is a pure write.
         const outer = if (lhs_limbs.len <= rhs_limbs.len) lhs_limbs else rhs_limbs;
         const inner = if (lhs_limbs.len <= rhs_limbs.len) rhs_limbs else lhs_limbs;
-        for (outer, 0..) |a, i| {
+        // 256-bit field elements (4 x 4 limbs): the same row algorithm with
+        // compile-time bounds, so every row is straight-line code.
+        if (outer.len == 4 and inner.len == 4) {
+            const b4: [4]Limb = inner[0..4].*;
+            inline for (0..4) |i| {
+                const a = outer[i];
+                var carry: Limb = 0;
+                inline for (0..4) |j| {
+                    const partial = @as(DoubleLimb, a) * b4[j] + (if (i == 0) 0 else @as(DoubleLimb, product[i + j]));
+                    const low = @as(Limb, @truncate(partial)) +% carry;
+                    product[i + j] = low;
+                    carry = @as(Limb, @truncate(partial >> limb_bits)) + @intFromBool(low < carry);
+                }
+                product[i + 4] = carry;
+            }
+        } else for (outer, 0..) |a, i| {
             var carry: DoubleLimb = 0;
             if (i == 0) {
                 for (inner, 0..) |b, j| {
@@ -397,12 +447,7 @@ pub const BigInt = struct {
                     carry = current >> limb_bits;
                 }
             } else {
-                for (inner, 0..) |b, j| {
-                    const index = i + j;
-                    const current: DoubleLimb = @as(DoubleLimb, a) * b + product[index] + carry;
-                    product[index] = @truncate(current);
-                    carry = current >> limb_bits;
-                }
+                carry = libs.bigint.addMulRow(product[i..], inner, a);
             }
             product[i + inner.len] = @intCast(carry);
         }
@@ -417,6 +462,49 @@ pub const BigInt = struct {
         std.debug.assert(len >= 2);
 
         self.publishInline(len, lhs.negative() != rhs.negative());
+        self.register(rt);
+        return self;
+    }
+
+    /// `lhs * multiplier` for a heap `lhs` of at least two limbs and a
+    /// non-zero one-limb `multiplier`: one carry pass written straight into
+    /// a single-allocation result. The product is at least `2^64`, so it never
+    /// compacts to a short BigInt (see `mulResultCannotCompactToShort`).
+    pub fn createMulLimbInline(rt: *JSRuntime, lhs: *const BigInt, multiplier: Limb, multiplier_negative: bool) !*BigInt {
+        std.debug.assert(lhs.len >= 2 and multiplier != 0);
+        const source = lhs.limbs();
+        const self = try createInlineUninitialized(rt, source.len + 1);
+        const product = self.capacitySliceMut();
+        var carry: Limb = 0;
+        for (source, 0..) |limb, i| {
+            const current: DoubleLimb = @as(DoubleLimb, limb) * multiplier + carry;
+            product[i] = @truncate(current);
+            carry = @intCast(current >> limb_bits);
+        }
+        product[source.len] = carry;
+        self.publishInline(if (carry == 0) source.len else source.len + 1, lhs.negative() != multiplier_negative);
+        self.register(rt);
+        return self;
+    }
+
+    /// A published inline BigInt holding a copy of `limbs` (normalized, at
+    /// least one limb). For results the library computed into its own
+    /// allocation: the caller frees that scratch right away -- the cheapest
+    /// thing an allocator does -- and the value itself is one cell that the
+    /// sweep reclaims without a second, scattered `free` per BigInt.
+    pub fn createInlineFromLimbs(rt: *JSRuntime, source: []const Limb, is_negative: bool) !*BigInt {
+        std.debug.assert(source.len != 0 and source[source.len - 1] != 0);
+        const self = try createInlineUninitialized(rt, source.len);
+        const dest = self.capacitySliceMut();
+        // Most results are one or two limbs (anything past the 48-bit short
+        // range up to 2^128); store those without the counted-copy call.
+        if (source.len <= 2) {
+            dest[0] = source[0];
+            if (source.len == 2) dest[1] = source[1];
+        } else {
+            @memcpy(dest, source);
+        }
+        self.publishInline(source.len, is_negative);
         self.register(rt);
         return self;
     }
@@ -441,6 +529,14 @@ pub const BigInt = struct {
     }
 
     pub fn destroyReserved(self: *BigInt, account: *@import("../runtime.zig").JSRuntime) void {
+        if (self.isBlockCell()) {
+            // Outside a sweep (teardown, an explicit test release) the cell
+            // is still published: unpublish it as the bitmap reclaim would
+            // have, then return it.
+            if (self.isRegistered()) account.gc.unpublishStringCell(&self.header, self.accountedAllocationSize());
+            account.gc.destroyStringCell(self, blockCellTotalBytes(self.famBytes()));
+            return;
+        }
         if (self.flags.inline_storage) {
             // Capacity, not len: an inline result normalized down from
             // `lhs.len + rhs.len` would otherwise be released at the wrong size.
@@ -947,4 +1043,44 @@ test "repeated heap multiplication retains nothing as the count grows" {
         if (previous_peak) |p| if (n != 0) try std.testing.expectEqual(p, rt.allocation_diagnostics.peak_allocation_count);
         if (n != 0) previous_peak = rt.allocation_diagnostics.peak_allocation_count;
     }
+}
+
+test "inline BigInts that fit a block cell are bitmap-swept leaves" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const roots_mod = @import("roots.zig");
+
+    const small_limbs = [_]Limb{ 7, 9, 11 };
+    var kept = (try BigInt.createInlineFromLimbs(rt, &small_limbs, true)).valueRef();
+    var roots = roots_mod.rootValues(.{&kept});
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    const dropped = try BigInt.createInlineFromLimbs(rt, &small_limbs, false);
+    try std.testing.expect(BigInt.fromValue(kept).?.isBlockCell());
+    try std.testing.expect(dropped.isBlockCell());
+    try std.testing.expect(dropped.isRegistered());
+    try std.testing.expectEqual(
+        gc_block_heap.accountedBodyBytesForRequest(BigInt.blockCellTotalBytes(small_limbs.len * @sizeOf(Limb)), gc.string_prefix_size).?,
+        dropped.accountedAllocationSize(),
+    );
+
+    // Past the largest cell class the value keeps the list carrier.
+    var large_limbs: [600]Limb = undefined;
+    for (&large_limbs, 0..) |*limb, i| limb.* = @intCast(i + 1);
+    var large = (try BigInt.createInlineFromLimbs(rt, &large_limbs, false)).valueRef();
+    var large_roots = roots_mod.rootValues(.{&large});
+    large_roots.activate(rt);
+    defer large_roots.deactivate(rt);
+    try std.testing.expect(!BigInt.fromValue(large).?.isBlockCell());
+
+    const live_before = rt.gc.liveCountKind(.big_int);
+    _ = try @import("gc_trace_stw.zig").collectMinor(rt, .declared_only);
+    _ = try rt.collectFull();
+    // The unrooted cell went back by bitmap; the rooted ones are intact.
+    try std.testing.expectEqual(live_before - 1, rt.gc.liveCountKind(.big_int));
+    const survivor = BigInt.fromValue(kept).?;
+    try std.testing.expect(survivor.isRegistered());
+    try std.testing.expect(survivor.negative());
+    try std.testing.expectEqualSlices(Limb, &small_limbs, survivor.limbs());
+    try std.testing.expectEqualSlices(Limb, &large_limbs, BigInt.fromValue(large).?.limbs());
 }

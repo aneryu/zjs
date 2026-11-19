@@ -67,6 +67,21 @@ swept) and registered when their FunctionBytecode is published; a builder
 that dies first destroys them by hand (`destroyIfReservedValue`). The qjs
 rc==1 in-place BigInt add is gone with the count.
 
+Since 2026-11-15 an inline BigInt whose wrapper and limbs fit a block cell
+(at most 463 limbs with the current 3760-byte top class) is a block cell of
+kind 7 instead (`BigInt.createInlineUninitialized` via `createStringCellAccounted`):
+no list link, no condemnation, reclaimed by the block bitmap like any leaf
+cell, with no finalizer bit because it owns nothing outside the cell. BigInt
+is therefore a dual carrier like Object (`kindIsBlockCellKind`, catalog
+`.block_slab_or_standalone`, but not a prefix carrier and not extent-capable):
+external, parser-reserved and oversized BigInts keep the list carrier and the
+`header` link word above. An unpublished block cell is free to any sweep, so
+the inline creators publish (`register`) before anything can collect, and the
+parser's reserved literals must stay on `createCell`. The cell is charged its
+whole class (`accountedAllocationSize`), which is what the bitmap reclaim
+discharges; teardown returns survivors through
+`string.destroyAllStringCarriersForDeinit`.
+
 Property storage, array storage, a-class payloads and the extensible string
 tail buffer (kinds 8 / 9 / 10 / 12) are GC cells of their own since
 S4-b/S4-c/S2-i. Each has exactly one mint funnel
@@ -94,10 +109,11 @@ The one deliberate exception is
 buffer because its fill loop allocates on every step and a bare cell has no
 precise root there.
 
-The `slots2_payloads` side table is gone (S4-c): a slots2 object that gains a
-payload spills its two inline property slots to a `.property_storage` cell
-instead, and `verifyObjectPropertyStorageLayouts` audits the invariant
-"slots2 and payload implies non-inline properties".
+The `slots2_payloads` side table is gone (S4-c): an object with inline
+property slots (two or four, `Object.inlineCapacity`) that gains a payload
+spills them to a `.property_storage` cell instead, and
+`verifyObjectPropertyStorageLayouts` audits the invariant "inline slots and
+payload implies non-inline properties".
 
 ## Edge enumeration authority
 
@@ -149,6 +165,21 @@ object named by `cell.value`, so the barrier remembers that object
 bootstrapping, or long after it went old (lexical environment, OOM error,
 `eval`, class prototypes, unhandled rejections), are ordinary stores into a
 traced owner that is not a root once its create-ref is consumed.
+
+A started sync generator, and an async generator body of the realm that
+resumes it, keeps its resume shells (`zjs_vm.ResidentGeneratorRun`:
+Machine, L0 state, Frame and Stack structs, backtrace and invocation links) in
+`GeneratorExecutionState.resident_run`. An async function runs on the same
+shells, but only a bounded few keep theirs while suspended
+(`max_retained_async_runs`); the others hand them back to the Runtime's spare
+slot after every run, with their views cleared. They are traced only while a run is
+published through `ActiveInvocation`; while the generator is parked nothing
+traces them. Every traced field (Frame, Stack, `vm.return_value`, and the L0
+generator root, which a copying minor may have moved) is therefore rewritten
+before a run can reach a GC point, and the Machine is drained at every exit.
+The execution record releases the shells; a completion that destroys the record
+during a run is deferred until the run unwinds
+(`finalizeGeneratorExecutionCompletion`).
 
 The barrier fast path is one 8-byte load of the owner's metadata ANDed with
 `barrier_gate` (`barrierOwnerSkips`). The two skip bits (`young`,
@@ -276,7 +307,11 @@ the window ends when the call does -- every Entry retirement
 (`deliverCatchable`) clears it -- and a host callback that re-enters the same
 Machine mid-push (`ctx.callFunction` from a weak-handle callback or the
 interrupt handler) runs inside a `NativeBoundaryScope` that saves and
-restores the outer site's window.
+restores the outer site's window. A native algorithm that keeps one scope
+open across its callbacks (`call_runtime.BoundarySession`) restores the
+window after every callback (`NativeBoundaryScope.settle`), not only when the
+session closes, so a collection between two callbacks reads the outer site's
+window and never a finished callback's.
 
 R1-a/c/d narrowed but did not close the precise-root gap: of the six
 attributable windows only the regexp match array was a genuine missing root,
@@ -323,6 +358,28 @@ registered. Two rules follow (`runtime.zig` `registerWeakObjectIdentity` /
 `visitWeakCollectionEntry` stays a no-op in the mark visitor: marking a weak
 edge would promote it to a strong one. Clearing is a separate phase
 (`processWeak`) that runs at the end of every collection.
+
+## Major pacing
+
+After a major, `resetGrowthThreshold` (`gc_registry_diagnostics.zig`) sets
+the next threshold to `max(factor * live, live + small_heap_major_headroom_bytes)`.
+The factor is 2.0, and cycle peak/live is held at 2.0 (the §1.3 cap, owner
+2026-08-29). From 2026-11-16 a live heap of at least
+`large_heap_growth_min_live_bytes` (32 MiB) grows by 2.5 instead, and the cap
+is 2.5 there (owner decision): a whole-heap trace of a large live set is the
+expensive part. Measured at 12 iterations, splay -6.5% and
+json-parse-inspector -8.6% in time, +22% peak RSS on both (splay 237 -> 289
+MB, qjs 147 MB); every case below the tier is unchanged.
+
+External allocations (`reportExternalAlloc`: ArrayBuffer and typed-array
+backing) also add `external_weight * bytes` of allocation debt, and a major is
+requested once the debt reaches `Registry.majorDebtThreshold`: the policy
+floor (`major_debt_threshold`, 64 MB) or, from 2026-11-16, `external_weight *
+live / 2` if larger (owner GC pacing decision). The fixed floor alone had a
+large heap pay a whole-heap trace per 8 MB of external churn: babylonjs-scene
+ran 36 of its 38 majors on debt at 60-150 MB live, and is 21% faster scaled,
+with peak RSS within +4.4% on every measured case.
+`Policy.major_debt_scales_with_live_heap = false` restores the absolute rule.
 
 ## Minor collections
 

@@ -186,15 +186,13 @@ comptime {
 }
 
 /// `original_args` (a pre-mutation snapshot of the call arguments) is only
-/// observable through the unmapped arguments object and implicit derived
-/// constructor calls. Sloppy simple-parameter functions always use the
-/// mapped arguments object, which reads live `frame.args`, so the snapshot
-/// duplication can be skipped for them.
+/// observable through the unmapped arguments object. A mapped arguments
+/// object reads live `frame.args`, and a function that never materializes
+/// `arguments` has no reader at all: an implicit derived constructor forwards
+/// `frame.args`, which nothing has written by then. The finalizer publishes
+/// the exact condition (`ExecutionFlags.snapshots_original_args`).
 pub fn argumentsNeedsOriginalSnapshot(function: *const bytecode.FunctionBytecode) bool {
-    return function.isDerivedClassConstructor() or
-        function.isStrictMode() or
-        function.runtimeStrictMode() or
-        !function.hasSimpleParameterList();
+    return function.executionFlags().snapshots_original_args;
 }
 
 pub fn frameArgCount(function: *const bytecode.FunctionBytecode, argc: usize) usize {
@@ -278,6 +276,40 @@ pub const Frame = struct {
         self.cold = null;
     }
 
+    /// `ensureCold` drawing a retired box from the runtime's spare slot first.
+    fn ensureColdFromRuntime(self: *Frame, rt: *JSRuntime) !*FrameCold {
+        if (self.cold) |c| return c;
+        const c: *FrameCold = if (rt.execution.spare_frame_cold) |spare| blk: {
+            rt.execution.spare_frame_cold = null;
+            break :blk @ptrCast(@alignCast(spare.ptr));
+        } else try rt.nativeAllocator().create(FrameCold);
+        c.* = .{};
+        self.cold = c;
+        return c;
+    }
+
+    /// `freeCold` that parks the box in the runtime's spare slot when it came
+    /// from that runtime's native account and the slot is free.
+    fn releaseCold(self: *Frame, account: std.mem.Allocator, rt: anytype) void {
+        if (comptime @TypeOf(rt) == *JSRuntime) {
+            const c = self.cold orelse return;
+            const native = rt.nativeAllocator();
+            if (rt.execution.spare_frame_cold == null and account.ptr == native.ptr and account.vtable == native.vtable) {
+                self.ownership.new_target = .borrowed;
+                self.cold = null;
+                c.* = .{};
+                rt.execution.spare_frame_cold = .{ .ptr = c, .retire = retireSpareCold };
+                return;
+            }
+        }
+        self.freeCold(account);
+    }
+
+    fn retireSpareCold(rt: *JSRuntime, ptr: *anyopaque) void {
+        const c: *FrameCold = @ptrCast(@alignCast(ptr));
+        rt.nativeAllocator().destroy(c);
+    }
+
     /// Reset storage-coupled cold state while retaining the box.
     pub fn releaseColdStorage(self: *Frame) void {
         const c = self.cold orelse return;
@@ -298,10 +330,10 @@ pub const Frame = struct {
     /// spread duplicates the callable into both operand slots, so the common
     /// case still resolves to the alias and drops the redundant reference
     /// instead of allocating a cold box for a value the frame already has.
-    pub fn takeConstructorNewTarget(self: *Frame, account: std.mem.Allocator, value: JSValue) !void {
+    pub fn takeConstructorNewTarget(self: *Frame, rt: *JSRuntime, value: JSValue) !void {
         std.debug.assert(self.ownership.new_target == .aliases_function);
         if (value.same(self.current_function)) return;
-        const c = try self.ensureCold(account);
+        const c = try self.ensureColdFromRuntime(rt);
         c.new_target = value;
         self.ownership.new_target = .owned;
     }
@@ -497,12 +529,12 @@ pub const Frame = struct {
         // releaseOwnedStorage frees the storage slices and clears the
         // storage-coupled original_args snapshot. Then free the cold box.
         self.releaseOwnedStorage(account, rt);
-        self.freeCold(account);
+        self.releaseCold(account, rt);
     }
 
     pub inline fn deinitInlineCall(self: *Frame, account: std.mem.Allocator, rt: anytype) void {
         if (self.open_var_refs.len != 0) self.closeOpenVarRefs(rt);
-        if (self.cold != null) self.freeCold(account);
+        if (self.cold != null) self.releaseCold(account, rt);
         if (self.ownership.storage == .owned and self.storage_values.len != 0) account.free(self.storage_values);
     }
 

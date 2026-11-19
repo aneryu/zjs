@@ -162,6 +162,50 @@ pub const PromiseReactionRecordPayload = struct {
     }
 };
 
+/// A CallSite object's frame record (`Error.prepareStackTrace` sites). Its own
+/// small cell: the five fields are all a site carries, where the general
+/// `OrdinaryPayload` costs every frame of every captured stack 256 bytes.
+pub const CallSitePayload = struct {
+    file: ?JSValue = null, // gc-slot: heap; Object.setCallSiteMetadata barriers the owner.
+    function: ?JSValue = null, // gc-slot: heap; Object.setCallSiteMetadata barriers the owner.
+    line: i32 = 1,
+    column: i32 = 1,
+    is_native: bool = false,
+
+    pub const gc_edges: gc_visit.Edges = .{
+        .strong = &.{ "file", "function" },
+    };
+
+    comptime {
+        gc_visit.assertClassified(@This());
+    }
+
+    pub fn traceChildEdges(self: *CallSitePayload, visitor: anytype) !void {
+        try gc_visit.traceDeclared(self, visitor);
+    }
+};
+
+/// An Error's captured stack (`Error.captureStackTrace` / construction): the
+/// formatted string or the unformatted CallSite array. Its own small cell for
+/// the same reason as `CallSitePayload`.
+pub const ErrorStackPayload = struct {
+    stack: ?JSValue = null, // gc-slot: heap; Object.setErrorStack barriers the owner.
+    sites: ?JSValue = null, // gc-slot: heap; Object.setErrorStackSites barriers the owner.
+    site_count: usize = 0,
+
+    pub const gc_edges: gc_visit.Edges = .{
+        .strong = &.{ "stack", "sites" },
+    };
+
+    comptime {
+        gc_visit.assertClassified(@This());
+    }
+
+    pub fn traceChildEdges(self: *ErrorStackPayload, visitor: anytype) !void {
+        try gc_visit.traceDeclared(self, visitor);
+    }
+};
+
 pub const OrdinaryPayload = struct {
     callsite_file: ?JSValue = null,
     callsite_function: ?JSValue = null,
@@ -181,7 +225,6 @@ pub const OrdinaryPayload = struct {
     callsite_column: i32 = 1,
     is_callsite: bool = false,
     callsite_is_native: bool = false,
-    promise_already_resolved: bool = false,
     promise_combinator_remaining: i32 = 0,
 
     pub const gc_edges: gc_visit.Edges = .{
@@ -220,7 +263,10 @@ pub const IteratorPayload = struct {
     zip_nexts: ?JSValue = null,
     zip_pads: ?JSValue = null,
     zip_keys: ?JSValue = null,
+    /// The for-in key snapshot. A short one points into `inline_atom_keys`,
+    /// so the iterator owes no destructor; a longer one is a native slice.
     atom_keys: []atom.Atom = &.{},
+    inline_atom_keys: [inline_atom_key_capacity]atom.Atom = undefined,
     index: usize = 0,
     length: u32 = 0,
     zip_alive: usize = 0,
@@ -236,15 +282,22 @@ pub const IteratorPayload = struct {
     /// anything either.
     collection_cursor_held: bool = false,
 
+    pub const inline_atom_key_capacity = 8;
+
+    pub fn atomKeysAreInline(self: *const IteratorPayload, keys: []const atom.Atom) bool {
+        return keys.len != 0 and keys.ptr == &self.inline_atom_keys;
+    }
+
     pub fn destroy(self: *IteratorPayload, rt: *JSRuntime) void {
         const atom_keys = self.atom_keys;
         self.atom_keys = &.{};
-        if (atom_keys.len != 0) rt.freeNative(atom.Atom, atom_keys);
+        if (atom_keys.len != 0 and !self.atomKeysAreInline(atom_keys)) rt.freeNative(atom.Atom, atom_keys);
     }
 
     pub const gc_edges: gc_visit.Edges = .{
         .strong = &.{ "target", "data", "next", "callback", "inner_next", "zip_nexts", "zip_pads", "zip_keys" },
-        .manual = &.{"atom_keys"},
+        // `inline_atom_keys` is reached through `atom_keys` when in use.
+        .manual = &.{ "atom_keys", "inline_atom_keys" },
     };
 
     comptime {
@@ -303,6 +356,17 @@ pub const CollectionPayload = struct {
     /// lookup relinks the index. Rollback restoring the old addresses only
     /// makes that relink a no-op.
     index_stale: bool = false,
+    /// How many leading `weak_entries` are settled: present when the last
+    /// completed minor swept this holder and not written since. A completed
+    /// minor promotes every survivor, so a settled entry has an old key and
+    /// an old value and a minor has nothing to resolve or drop in it -- it
+    /// walks only `weak_entries[weak_settled_len..]`.
+    ///
+    /// Appends land past the prefix and so are unsettled by construction;
+    /// every other writer (a WeakMap value replaced in place, a removal that
+    /// moves the last entry into a hole, a compaction) lowers the prefix to
+    /// cover what it touched. Only the minor's weak sweep raises it.
+    weak_settled_len: u32 = 0,
     weak_entries: std.ArrayListUnmanaged(WeakCollectionEntry) = .empty,
     weak_holder_link: WeakReferenceHolderLink = .{},
 
@@ -413,7 +477,7 @@ pub const SharedBufferStore = struct {
 pub const ExternalByteStorageDeinit = *const fn (context: ?*anyopaque, bytes: []u8) void;
 
 pub const BufferPayload = struct {
-    pub const inline_storage_capacity: usize = 32;
+    pub const inline_storage_capacity: usize = 128;
 
     bytes: []u8 = &.{},
     inline_bytes: [inline_storage_capacity]u8 = undefined,
@@ -1029,6 +1093,9 @@ pub const FunctionRarePayload = struct {
     promise_resolving_target: ?JSValue = null,
     promise_resolving_state: ?JSValue = null,
     promise_resolving_reject: bool = false,
+    /// [[AlreadyResolved]] of a resolving pair, kept on its resolve function
+    /// (the pair's shared `promise_resolving_state`).
+    promise_already_resolved: bool = false,
     promise_combinator_state: ?JSValue = null,
     promise_combinator_index: u32 = 0,
     promise_combinator_mode: u8 = 0,
@@ -1041,11 +1108,6 @@ pub const FunctionRarePayload = struct {
     async_dispose_rejected: bool = false,
     async_function_continuation: ?JSValue = null,
     async_function_rejected: bool = false,
-    /// Action discriminator for `.async_generator_resolve` trampolines (zjs
-    /// adaptation of the js_async_generator_resolve_function magic,
-    /// quickjs.c; extra actions carry the awaits qjs compiles into the
-    /// body bytecode — see exec/promise_ops.zig ResolveAction).
-    async_generator_action: u8 = 0,
 
     pub const gc_edges: gc_visit.Edges = .{
         .strong = &.{
@@ -1101,11 +1163,24 @@ pub const FunctionPayload = struct {
     borrowed_holder_index_lo: u8 = 0,
     borrowed_holder_index_mid: u8 = 0,
     borrowed_holder_index_hi: u8 = 0,
+    /// `rare` lives in the same allocation (`FunctionPayloadWithRare`): it
+    /// is not freed on its own, and the allocation is released as that type.
+    rare_embedded: bool = false,
 
     fn destroyRare(self: *FunctionPayload, rt: *JSRuntime) void {
         if (self.rare) |rare| {
             self.rare = null;
-            rt.destroyNative(FunctionRarePayload, rare);
+            if (!self.rare_embedded) rt.destroyNative(FunctionRarePayload, rare);
+        }
+    }
+
+    /// Release the payload allocation itself, as the type it was created as.
+    pub fn free(self: *FunctionPayload, rt: *JSRuntime) void {
+        if (self.rare_embedded) {
+            const combined: *FunctionPayloadWithRare = @fieldParentPtr("base", self);
+            rt.destroyNative(FunctionPayloadWithRare, combined);
+        } else {
+            rt.destroyNative(FunctionPayload, self);
         }
     }
 
@@ -1125,6 +1200,15 @@ pub const FunctionPayload = struct {
         std.debug.assert(@sizeOf(NativeFields) == 40);
         std.debug.assert(@sizeOf(FunctionPayload) == 56);
     }
+};
+
+/// A native function payload born together with its rare record. Internal
+/// callbacks (C_FUNCTION_DATA: promise resolving functions, async resume
+/// steps, ...) always carry captured state in the rare record, so the pair
+/// is one allocation instead of two for every such function.
+pub const FunctionPayloadWithRare = struct {
+    base: FunctionPayload = .{},
+    rare: FunctionRarePayload = .{},
 };
 
 /// Cold per-closure extension for zjs-only function metadata. The hot qjs

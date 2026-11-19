@@ -1997,14 +1997,14 @@ pub fn run(
     fd: *bytecode.function_def.FunctionDef,
 ) Error!ResolvedProduct {
     const input = fd.builder orelse return error.InvalidBytecode;
-    if (input.memory.ptr != fd.allocator.ptr or input.atoms != fd.atoms)
+    if (input.memory.ptr != fd.pipelineAllocator().ptr or input.atoms != fd.atoms)
         return error.InvalidBytecode;
     try validateInput(input);
     var ctx = binding_rules.JSContext.initWithFunctionDef(function, fd);
     try ctx.proveScopeLinksForResolution();
     try rules.resolveEvalGlobalVarTargets(fd);
 
-    const allocator = fd.allocator;
+    const allocator = fd.pipelineAllocator();
     const binds = try buildBindIndex(allocator, input);
     defer if (binds.len != 0) allocator.free(binds);
 

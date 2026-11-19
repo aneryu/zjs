@@ -58,7 +58,7 @@ GC safety net。每合并批仍只跑一轮批门禁。
 3. 批内触碰 GC、根、写屏障或对象存储布局时,另跑一次
    `mise run test262-gc-audit`(ReleaseSafe 全量 test262 + `ZJS_GC_AUDIT=fatal`:
    默认收集器 `ZJS_GC_STRESS=16`、`ZJS_GC_NURSERY=1` 下 `ZJS_GC_STRESS=64`
-   两轮分别报告;20 核本机约 18 分钟)。普通套件全绿时漏屏障与缺根仍会潜伏,这一门在
+   两轮并发运行、分别报告,nursery 轮固定在大核、默认轮固定在小核,各 10 线程,最慢的已记录测试先跑;20 核本机约 6 分钟，墙钟由 8 个 `staging/sm/Date/dst-offset-caching` 测试在审计下的单测时长决定)。普通套件全绿时漏屏障与缺根仍会潜伏,这一门在
    2026-09-25 抓到过默认配置下的多处此类缺陷。16-tick 的安全点覆盖 64-tick 的,
    所以本地不再单跑默认 `STRESS=64`;Nightly 的 `gc-audit-test262` job 每晚仍跑
    三轮(另含默认 `STRESS=64`);

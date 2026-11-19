@@ -77,6 +77,16 @@ pub fn propertyKeyAtom(rt: *core.JSRuntime, value: core.JSValue) !core.Atom {
 }
 
 fn stringPropertyKeyAtom(rt: *core.JSRuntime, value: core.JSValue) !core.Atom {
+    if (core.string.asFlat(value)) |flat| {
+        // Already flat (the common case): only the interning needs the
+        // carrier kept live, which a plain frame does.
+        const values = [_]core.JSValue{value};
+        const slices = [_]core.runtime.ValueRootSlice{.{ .borrowed = &values }};
+        var frame = core.runtime.ValueRootFrame{ .slices = &slices };
+        frame.activate(rt);
+        defer frame.deactivate(rt);
+        return flat.internAtom(rt);
+    }
     var roots = core.runtime.ExactValueRoots(1){};
     try roots.activate(rt);
     defer roots.deactivate();
@@ -218,18 +228,36 @@ fn fastOwnOrdinaryDataPropertyLookupForObject(object: *core.Object, atom_id: cor
 }
 
 pub fn ordinaryDataPropertyLookup(rt: *core.JSRuntime, value: core.JSValue, atom_id: core.Atom) OrdinaryComputedPropertyLookup {
-    if (rt.atoms.kind(atom_id) == .private) return .slow;
+    const key_kind = rt.atoms.kind(atom_id);
+    if (key_kind == .private) return .slow;
+    // A typed array is exotic only for canonical numeric strings, which a
+    // symbol never is: under a symbol key it is an ordinary shape walk.
+    const symbol_key = key_kind == .symbol or key_kind == .global_symbol;
     var cursor = objectFromValue(value) orelse return .slow;
     while (true) {
-        if (cursor.proxyTarget() != null) return .{ .proxy = cursor };
-        if (cursor.hasExoticMethods()) return .slow;
-        if (cursor.isArray()) {
+        // Plain objects -- most of every prototype chain -- need none of the
+        // per-class checks below.
+        if (cursor.class_id == core.class.ids.object and !cursor.hasExoticMethods()) {
+            // Shape entries only.
+        } else if (cursor.isProxy()) {
+            return .{ .proxy = cursor };
+        } else if (symbol_key and core.object.isTypedArrayObject(cursor)) {
+            // Shape entries only; fall through to the lookup below.
+        } else if (cursor.hasExoticMethods()) {
+            return .slow;
+        } else if (cursor.isArray()) {
             if (atom_id == core.atom.ids.length or core.array.arrayIndexFromAtom(rt.atoms, atom_id) != null) return .slow;
-        } else if (cursor.class_id != core.class.ids.object and !cursor.isGlobal() and !cursor.flags.is_native_object) return .slow;
-        if (cursor.findProperty(atom_id)) |index| {
-            return switch (cursor.propKindAt(index)) {
-                .data => .{ .value = cursor.propertyEntry(index).*.slot.data },
-                .accessor => .{ .getter = cursor.propertyEntry(index).*.slot.accessor.getterValue() },
+        } else if (cursor.class_id == core.class.ids.bytecode_function) {
+            // An ordinary function (a class constructor holding static
+            // members): every own property is a shape entry -- the lazy
+            // `prototype`/`name`/`length` are AUTOINIT and read as `.slow`
+            // -- except the legacy `arguments`/`caller` handling.
+            if (atom_id == core.atom.ids.arguments or atom_id == core.atom.ids.caller) return .slow;
+        } else if (cursor.class_id != core.class.ids.object and !isOrdinaryInternalSlotClass(cursor.class_id) and !cursor.isGlobal() and !cursor.flags.is_native_object) return .slow;
+        if (cursor.findOwnPropertySlotTrusted(atom_id)) |slot| {
+            return switch (slot.flags.kind) {
+                .data => .{ .value = slot.entry.*.slot.data },
+                .accessor => .{ .getter = slot.entry.*.slot.accessor.getterValue() },
                 .var_ref, .auto_init => .slow,
             };
         } else {
@@ -239,6 +267,33 @@ pub fn ordinaryDataPropertyLookup(rt: *core.JSRuntime, value: core.JSValue, atom
             };
         }
     }
+}
+
+/// Number/Boolean/Symbol/BigInt wrappers, Dates, Error instances,
+/// generators, the builtin iterators and keyed collections are ordinary
+/// objects plus internal slots: every property is a shape entry.
+pub fn isOrdinaryInternalSlotClass(class_id: core.ClassId) bool {
+    return switch (class_id) {
+        core.class.ids.number,
+        core.class.ids.boolean,
+        core.class.ids.symbol,
+        core.class.ids.big_int,
+        core.class.ids.date,
+        core.class.ids.error_,
+        core.class.ids.generator,
+        core.class.ids.async_generator,
+        core.class.ids.array_iterator,
+        core.class.ids.map_iterator,
+        core.class.ids.set_iterator,
+        core.class.ids.string_iterator,
+        core.class.ids.regexp_string_iterator,
+        core.class.ids.map,
+        core.class.ids.set,
+        core.class.ids.weakmap,
+        core.class.ids.weakset,
+        => true,
+        else => false,
+    };
 }
 
 pub fn ordinaryDataPropertyValueOrUndefinedForFastPath(rt: *core.JSRuntime, value: core.JSValue, atom_id: core.Atom) ?core.JSValue {

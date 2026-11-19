@@ -11,6 +11,7 @@ const builtin_dispatch = @import("builtin_dispatch.zig");
 const call = @import("call.zig");
 const call_runtime = @import("call_runtime.zig");
 const object_ops = @import("object_ops.zig");
+const vm_property = @import("vm_property.zig");
 const property_ops = @import("property_ops.zig");
 const value_ops = @import("value_ops.zig");
 
@@ -47,7 +48,7 @@ fn proxyRevocable(ctx: *core.JSContext, global: ?*core.Object, args: []const cor
     proxy_raw_owned = false;
     // QuickJS `js_proxy_revocable` uses JS_NewCFunctionData: the revoker is a
     // captured-data callable and therefore executes in its caller's realm.
-    const function_proto = functionPrototypeFromGlobal(realm_global) orelse return error.InvalidBuiltinRegistry;
+    const function_proto = object_ops.functionPrototypeForRealm(ctx.runtime, realm_global) orelse return error.InvalidBuiltinRegistry;
     const revoke = try core.function.nativeDataFunctionWithPrototype(rt, function_proto, "", 0);
     const revoke_object = thisObject(revoke) orelse return error.TypeError;
     // Data carriers deliberately do not populate the true-C-function record
@@ -280,6 +281,26 @@ fn reflectGetCall(
     // A missing target is not an Object; a missing key is ToPropertyKey(undefined).
     const object = object_ops.objectFromValue(value_ops.argOrUndefined(args, 0)) orelse return error.NotAnObject;
     const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, value_ops.argOrUndefined(args, 1), caller_function, caller_frame);
+    // An own data property answers [[Get]] whatever the receiver (it only
+    // matters to a getter): a dense or typed-array element, or an ordinary
+    // object's data slot.
+    if (atom_id.isTaggedInt()) {
+        const index = atom_id.toUInt32();
+        if (index <= std.math.maxInt(i32)) {
+            if (vm_property.fastIndexedElementValue(args[0], core.JSValue.int32(@intCast(index)))) |value| return value;
+        }
+    } else if (atom_id == core.atom.ids.length and object.isArray() and !object.hasExoticMethods() and object.proxyTarget() == null) {
+        // An Array's own `length` data property.
+        return value_ops.numberToValue(@floatFromInt(object.arrayLength()));
+    } else {
+        // A data property anywhere on an ordinary chain (a method on the
+        // prototype) answers whatever the receiver; a getter needs it.
+        switch (property_ops.ordinaryDataPropertyLookup(ctx.runtime, args[0], atom_id)) {
+            .value => |value| return value,
+            .undefined => return core.JSValue.undefinedValue(),
+            .getter, .proxy, .slow => {},
+        }
+    }
     const receiver = if (args.len >= 3) args[2] else args[0];
     return try object_ops.getValuePropertyWithReceiver(ctx, output, global, args[0], object, receiver, atom_id, caller_function, caller_frame);
 }
@@ -303,6 +324,7 @@ fn reflectOwnKeysCall(
     var out_roots = core.runtime.rootValues(.{&out_value});
     out_roots.activate(ctx.runtime);
     defer out_roots.deactivate(ctx.runtime);
+    if (std.math.cast(u32, keys.len)) |count| try object_ops.objectFromValue(out_value).?.reserveDenseArrayElements(ctx.runtime, count);
     for (keys) |key| {
         const key_value = try object_ops.proxyTrapKeyValue(ctx.runtime, key);
         const out = object_ops.objectFromValue(out_value).?;
@@ -335,24 +357,78 @@ fn reflectOwnKeysCall(
 pub const internal_entries = reflectEntries: {
     const Entry = core.host_function.InternalEntry;
     break :reflectEntries [_]Entry{
-        reflectEntry("apply", 3, @intFromEnum(StaticMethod.apply), &reflectCall),
-        reflectEntry("construct", 2, @intFromEnum(StaticMethod.construct), &reflectCall),
-        reflectEntry("defineProperty", 3, @intFromEnum(StaticMethod.define_property), &reflectCall),
-        reflectEntry("deleteProperty", 2, @intFromEnum(StaticMethod.delete_property), &reflectCall),
-        reflectEntry("get", 2, @intFromEnum(StaticMethod.get), &reflectCall),
-        reflectEntry("getOwnPropertyDescriptor", 2, @intFromEnum(StaticMethod.get_own_property_descriptor), &reflectCall),
-        reflectEntry("getPrototypeOf", 1, @intFromEnum(StaticMethod.get_prototype_of), &reflectCall),
-        reflectEntry("has", 2, @intFromEnum(StaticMethod.has), &reflectCall),
-        reflectEntry("isExtensible", 1, @intFromEnum(StaticMethod.is_extensible), &reflectCall),
-        reflectEntry("ownKeys", 1, @intFromEnum(StaticMethod.own_keys), &reflectCall),
-        reflectEntry("preventExtensions", 1, @intFromEnum(StaticMethod.prevent_extensions), &reflectCall),
-        reflectEntry("set", 3, @intFromEnum(StaticMethod.set), &reflectCall),
-        reflectEntry("setPrototypeOf", 2, @intFromEnum(StaticMethod.set_prototype_of), &reflectCall),
+        reflectDirectEntry("apply", 3, @intFromEnum(StaticMethod.apply)),
+        reflectDirectEntry("construct", 2, @intFromEnum(StaticMethod.construct)),
+        reflectDirectEntry("defineProperty", 3, @intFromEnum(StaticMethod.define_property)),
+        reflectDirectEntry("deleteProperty", 2, @intFromEnum(StaticMethod.delete_property)),
+        reflectGetEntry(),
+        reflectDirectEntry("getOwnPropertyDescriptor", 2, @intFromEnum(StaticMethod.get_own_property_descriptor)),
+        reflectDirectEntry("getPrototypeOf", 1, @intFromEnum(StaticMethod.get_prototype_of)),
+        reflectDirectEntry("has", 2, @intFromEnum(StaticMethod.has)),
+        reflectDirectEntry("isExtensible", 1, @intFromEnum(StaticMethod.is_extensible)),
+        reflectDirectEntry("ownKeys", 1, @intFromEnum(StaticMethod.own_keys)),
+        reflectDirectEntry("preventExtensions", 1, @intFromEnum(StaticMethod.prevent_extensions)),
+        reflectDirectEntry("set", 3, @intFromEnum(StaticMethod.set)),
+        reflectDirectEntry("setPrototypeOf", 2, @intFromEnum(StaticMethod.set_prototype_of)),
         reflectEntry("revocable", 2, @intFromEnum(StaticMethod.proxy_revocable), &reflectCall),
         reflectEntry("revoke", 0, @intFromEnum(StaticMethod.proxy_revoke), &reflectCall),
     };
 };
 const reflectEntry = builtin_dispatch.entryWithHandler;
+
+/// A Reflect static that also carries an environment-free body: the same
+/// `reflectCallForNativeRecord` dispatch `reflectCall` reaches, with the
+/// caller read from the VM instead of an environment built for every call.
+fn reflectDirectEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = reflectEntry(name, length, id, &reflectCall);
+    entry.managed = &reflectRecordDirect;
+    return entry;
+}
+
+/// `Reflect.get` carries its own body so the VM can tell it apart by target
+/// identity: as a forwarding entry, `op_call_method` answers a data property
+/// in place and runs a bytecode getter as a frame (`reflect_get_entry_target`).
+fn reflectGetEntry() core.host_function.InternalEntry {
+    var entry = reflectEntry("get", 2, @intFromEnum(StaticMethod.get), &reflectCall);
+    entry.managed = &reflectGetRecordDirect;
+    entry.forwards_call = true;
+    return entry;
+}
+
+noinline fn reflectGetRecordDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    return reflectRecordDirect(ctx, this_value, argv, argc, entry, func_obj);
+}
+
+pub const reflect_get_entry_target = builtin_dispatch.entryFromInternal(reflectGetEntry()).target;
+
+test "Reflect.get has its own forwarding entry target" {
+    try std.testing.expect(@intFromPtr(reflect_get_entry_target) == @intFromPtr(&reflectGetRecordDirect));
+    try std.testing.expect(reflectGetEntry().forwards_call);
+}
+
+noinline fn reflectRecordDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    // No function object: a synthetic record call, which publishes the
+    // environment `reflectCall` reads.
+    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, reflectCall(ctx, this_value, args, entry.magic));
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    const view = builtin_dispatch.vmCallerView(ctx);
+    return builtin_dispatch.hostResultToValue(ctx, reflectCallForNativeRecord(ctx, view.output, global, entry.magic, args, view.caller_function, view.caller_frame));
+}
 
 /// Shared record handler for the `.reflect` domain: the `Proxy.revocable`
 /// helper and its revoke closure run their reflect ops above, while the 13

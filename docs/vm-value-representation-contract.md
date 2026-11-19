@@ -148,13 +148,18 @@ offset 4  lifetime   : 4B    mark_epoch:u16 | object_shape_summary:u7+remembered
 ```text
 Object 头 24B:flags(u32)@0 | class_id@4 | shape_ref@8 | prop_values@16
 + class arm(窄 8B / 宽 24B,unionArmBytes(class_id))
-+ 可选 trailing 2 个 property.Entry(仅 ids.object,slots2 形态,@24)
-Metadata 8B + 普通对象 slots2 体 56B = 64B 块 cell(objectBodyBytes(ids.object,true)==56)
++ 可选 trailing 2 或 4 个 property.Entry(仅 ids.object,内联槽形态,@24;
+  `ObjectFlags.inline_slots` / `inline_slots_wide`,`Object.inlineCapacity()`)
+Metadata 8B + 普通对象 2 槽体 56B = 64B 块 cell(objectBodyBytes(ids.object,2)==56)
+Metadata 8B + 普通对象 4 槽体 88B = 96B 块 cell(objectBodyBytes(ids.object,4)==88)
++ Array 可选在宽臂之后带 4 个内联元素槽(`ObjectFlags.inline_elements`,
+  `Object.inlineElementsBase()`):体 80B,落在 96B 块 cell;短数组字面量、`[]`、
+  键值对与短 slice 用它,dense 臂的 `values` 指向这些槽直到数组长出去
 宽臂类(array/arguments/mapped_arguments/string/regexp/四种 bytecode 函数)体 48B → ≤64B cell
 ```
 
 - `prop_values` 是 qjs `JSObject.prop` 的常驻指针:指向空哨兵
-  (`emptyPropertyStorageBase`)、slots2 内联 tail(`Object+24`)或一个
+  (`emptyPropertyStorageBase`)、内联 tail(`Object+24`,2 或 4 槽)或一个
   **`.property_storage` 块 cell 的体**(`Object.createPropertyStorageCell`
   是唯一漏斗)。cell 体就是 `prop_values` 指向处,所以偏移 16、空哨兵与
   内联 tail 全部不变,`propertyEntry()` 只重载一个指针。

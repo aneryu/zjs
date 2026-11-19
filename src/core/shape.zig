@@ -56,6 +56,20 @@ pub const InitialProperty = struct {
     flags: u6,
 };
 
+/// The fixed property lists `Registry.sharedShapeFor` remembers an answer for.
+pub const SharedShapeUse = enum {
+    /// `{length, name}` of a nameless native closure (`function.nativeClosureWithPrototype`).
+    native_closure,
+
+    pub const count = @typeInfo(SharedShapeUse).@"enum".fields.len;
+};
+
+const SharedShapeMemo = struct {
+    proto: ?*Object = null,
+    shape: ?*Shape = null,
+    epoch: u32 = 0,
+};
+
 /// Byte size of a shape's inline FAM region (prop array + hash table) for a
 /// given allocated prop capacity and bucket count. Byte-total identical to qjs
 /// get_shape_size minus `sizeof(JSShape)`: `prop_size*8 +
@@ -318,6 +332,45 @@ pub const Shape = extern struct {
     }
 };
 
+/// One remembered append transition: the layout `parent_identity` plus the
+/// named data property `atom_raw` with `flags` is the shape `child`.
+///
+/// Both ends are checked by identity, which every in-place mutation
+/// refreshes, so a hit names the same two layouts the hash search matched.
+/// `child` is a non-owning address, so an entry is only good for the release
+/// epoch it was written in: releasing any shape cell moves the epoch
+/// (`Registry.releaseShapeCell`), which retires every entry at once without
+/// touching them, and the address is only read while the cell it names is
+/// live. Capacity is not part of an identity -- a grown shape keeps its own
+/// -- so a probe compares the child's.
+pub const TransitionMemo = struct {
+    /// Identities start at 1: a zeroed entry matches no parent.
+    parent_identity: u64 = 0,
+    child_identity: u64 = 0,
+    child: *Shape = undefined,
+    /// The property's atom and flags and the low half of
+    /// `Registry.release_epoch` the entry was written under, as one word so
+    /// that a probe settles all three with one compare.
+    key: u64 = 0,
+
+    pub inline fn keyOf(atom_id: atom.Atom, flags: u6, release_epoch: u32) u64 {
+        return @as(u64, atom_id.raw()) | @as(u64, flags) << 32 | @as(u64, @as(u16, @truncate(release_epoch))) << 48;
+    }
+
+    comptime {
+        std.debug.assert(@sizeOf(TransitionMemo) == 32);
+    }
+};
+
+/// 8 KiB: the transitions a program repeats are those of the literals and
+/// constructors on its hot paths, and the hash search still answers a miss.
+pub const transition_memo_size = 256;
+
+/// Two entries share a set. A direct-mapped memo forgets one of any two hot
+/// transitions that land on the same slot every time the other is used, and
+/// each forgotten append pays the full hash search again.
+pub const transition_memo_ways = 2;
+
 pub const Registry = struct {
     storage_allocator: std.mem.Allocator,
     allocator: std.mem.Allocator,
@@ -332,6 +385,20 @@ pub const Registry = struct {
     /// PERF-SHAPE-ID counter (see `Shape.identity`). Starts at 1 so that a
     /// zero-initialised site entry can never guard-match.
     next_identity: u64 = 1,
+    /// Memo of `findHashedShapeProperty` answers (see `TransitionMemo`), and
+    /// whether it has to be emptied before its next use: once per wrap of
+    /// the epoch half its entries carry.
+    transition_memo: [transition_memo_size]TransitionMemo = @splat(.{}),
+    transition_memo_stale: bool = false,
+    /// Shape cells released so far (wrapping). A cache that guards on a
+    /// layout identity compares it across two misses to tell a layout that
+    /// may simply have died from a second live layout at the same site.
+    release_epoch: u32 = 0,
+    /// The shape `sharedShapeFor` last returned to each of its fixed
+    /// callers, with the prototype and the release epoch it was found
+    /// under. A shape is immutable once shared and holds its prototype, so
+    /// the pair stays right until some shape cell is released.
+    shared_shape_memo: [SharedShapeUse.count]SharedShapeMemo = @splat(.{}),
     // No total-live-shape counter: qjs has none — it walks gc_obj_list when it
     // needs one. Diagnostics use `gc.liveCountKind(.shape)` (derived by walking),
     // keeping the shape link/unlink hot paths free of count maintenance.
@@ -438,6 +505,59 @@ pub const Registry = struct {
         return result;
     }
 
+    /// The hashed shape holding exactly `properties` (in order) under `proto`,
+    /// looked up by its final transition hash. Unlike `createInitialShape`
+    /// this allocates nothing while any object of that layout is still
+    /// around, so a producer of many identical objects can ask per object
+    /// without owning a cached pointer. A miss builds the shape through the
+    /// ordinary transition legs, which hash it under the same key.
+    ///
+    /// The result has no owner yet: adopt it (`Object.createFromShape`) before
+    /// anything else can collect.
+    ///
+    /// `reserve` extra slots are folded into the capacity key, for a producer
+    /// that knows its objects are about to grow.
+    /// `sharedShapeWithProperties` for a caller that asks for one fixed
+    /// property list every time (`use` names it): the previous answer is
+    /// returned without hashing while it is still valid.
+    pub inline fn sharedShapeFor(self: *Registry, rt: *JSRuntime, comptime use: SharedShapeUse, proto: ?*Object, comptime properties: []const InitialProperty) !*Shape {
+        const memo = &self.shared_shape_memo[@intFromEnum(use)];
+        if (memo.shape) |shape| {
+            if (memo.proto == proto and memo.epoch == self.release_epoch) return shape;
+        }
+        const shape = try self.sharedShapeWithProperties(rt, proto, properties, 0);
+        // The next caller adopts it without the lookup that would have
+        // marked it: a freshly built shape must not be mutated in place by
+        // its first owner.
+        shape.markShared();
+        memo.* = .{ .proto = proto, .shape = shape, .epoch = self.release_epoch };
+        return shape;
+    }
+
+    pub fn sharedShapeWithProperties(self: *Registry, rt: *JSRuntime, proto: ?*Object, properties: []const InitialProperty, reserve: usize) !*Shape {
+        const capacity = propertyCapacityForNeeded(properties.len + reserve);
+        var hash = initialHash(proto);
+        for (properties) |prop| hash = transitionHash(hash, prop.atom_id, prop.flags);
+        var current = self.firstShapeWithHash(hash);
+        candidates: while (current) |candidate| : (current = candidate.registry_hash_next) {
+            if (candidate.hash != hash or candidate.proto != proto) continue;
+            if (candidate.prop_count != properties.len or candidate.prop_size != capacity) continue;
+            const candidate_props = candidate.props();
+            for (properties, 0..) |prop, index| {
+                if (candidate_props[index].atom_id != prop.atom_id or candidate_props[index].flags != prop.flags) continue :candidates;
+            }
+            candidate.markShared();
+            return candidate;
+        }
+        var result = try self.createObjectRootWithPropertyCapacity(rt, proto, capacity);
+        errdefer self.dropUnshared(rt, result);
+        for (properties) |prop| {
+            if (!self.tryCachedTransition(rt, &result, prop.atom_id, prop.flags, capacity))
+                try self.transitionPropertyUncached(rt, &result, prop.atom_id, prop.flags, capacity);
+        }
+        return result;
+    }
+
     pub fn createShape(self: *Registry, rt: *JSRuntime, proto: ?*Object) !*Shape {
         return self.createShapeImpl(rt, proto, initial_prop_size, .published);
     }
@@ -450,7 +570,7 @@ pub const Registry = struct {
         const bucket_count: usize = @max(initial_hash_size, nextPowerOfTwo(property_capacity + 1));
         const fam_bytes = famRegionBytes(property_capacity, bucket_count);
         const shape = try rt.gc.createWithFam(Shape, fam_bytes);
-        errdefer rt.gc.destroyWithFam(Shape, shape, fam_bytes);
+        errdefer self.releaseShapeCell(rt, shape, fam_bytes);
         shape.* = .{
             .header = .{},
             .proto = proto,
@@ -474,12 +594,94 @@ pub const Registry = struct {
     /// a miss with the shape untouched; the caller falls to
     /// `transitionPropertyUncached` for the shared-clone / unshared in-place legs.
     pub inline fn tryCachedTransition(self: *Registry, rt: *JSRuntime, shape_ptr: **Shape, atom_id: atom.Atom, flags: u6, property_capacity: usize) bool {
+        const cached = self.findHashedShapeProperty(shape_ptr.*, atom_id, flags, property_capacity) orelse return false;
+        self.commitCachedTransition(rt, shape_ptr, cached);
+        return true;
+    }
+
+    /// The transition-cache hit for appending `atom_id` with `flags` to
+    /// `parent` at `property_capacity`, without committing it (and without
+    /// allocating): the probe half of `tryCachedTransition`.
+    pub inline fn cachedTransitionTarget(self: *Registry, parent: *Shape, atom_id: atom.Atom, flags: u6, property_capacity: usize) ?*Shape {
+        if (self.memoizedTransitionTarget(parent, atom_id, flags, property_capacity)) |child| return child;
+        const child = self.findHashedShapeProperty(parent, atom_id, flags, property_capacity) orelse return null;
+        // The newest transition takes the first way and the one it displaces
+        // keeps the second, so two transitions a program alternates between
+        // (two constructors whose keys share a set, or one append reached at
+        // two storage capacities) both stay remembered.
+        const set = self.transitionMemoSet(parent.identity, atom_id);
+        set[1] = set[0];
+        set[0] = .{
+            .parent_identity = parent.identity,
+            .child_identity = child.identity,
+            .child = child,
+            .key = TransitionMemo.keyOf(atom_id, flags, self.release_epoch),
+        };
+        return child;
+    }
+
+    /// `cachedTransitionTarget` answered from the memo alone: null when this
+    /// transition is not remembered, whether or not the hash search has it.
+    pub inline fn memoizedTransitionTarget(self: *Registry, parent: *const Shape, atom_id: atom.Atom, flags: u6, property_capacity: usize) ?*Shape {
+        if (self.transition_memo_stale) {
+            @branchHint(.unlikely);
+            self.resetTransitionMemo();
+        }
+        const set = self.transitionMemoSet(parent.identity, atom_id);
+        const key = TransitionMemo.keyOf(atom_id, flags, self.release_epoch);
+        inline for (0..transition_memo_ways) |way| {
+            const memo = &set[way];
+            if (memo.parent_identity == parent.identity and memo.key == key) {
+                const child = memo.child;
+                if (child.identity == memo.child_identity and child.prop_size == property_capacity) return child;
+            }
+        }
+        return null;
+    }
+
+    inline fn transitionMemoSet(self: *Registry, parent_identity: u64, atom_id: atom.Atom) *[transition_memo_ways]TransitionMemo {
+        comptime std.debug.assert(transition_memo_size == 256 and transition_memo_ways == 2);
+        const mixed = (parent_identity ^ (@as(u64, atom_id.raw()) << 32)) *% 0x9E3779B97F4A7C15;
+        return self.transition_memo[(mixed >> 57) * transition_memo_ways ..][0..transition_memo_ways];
+    }
+
+    noinline fn resetTransitionMemo(self: *Registry) void {
+        self.transition_memo = @splat(.{});
+        self.transition_memo_stale = false;
+    }
+
+    /// Return a shape cell's memory. Every release goes through here so the
+    /// transition memo never reads an address it remembered before: the
+    /// epoch step retires all its entries. Emptying the table instead cost a
+    /// 8 KiB clear per release, which a loop that adds and deletes one
+    /// property paid on every iteration; it is now needed only when the half
+    /// of the epoch the entries carry wraps.
+    inline fn releaseShapeCell(self: *Registry, rt: *JSRuntime, shape: *Shape, fam_bytes: usize) void {
+        self.release_epoch +%= 1;
+        if (@as(u16, @truncate(self.release_epoch)) == 0) self.transition_memo_stale = true;
+        rt.gc.destroyWithFam(Shape, shape, fam_bytes);
+    }
+
+    /// The commit half of `tryCachedTransition`: adopt `cached` (found by
+    /// `cachedTransitionTarget` for the current `shape_ptr.*`). Never
+    /// allocates.
+    pub inline fn commitCachedTransition(self: *Registry, rt: *JSRuntime, shape_ptr: **Shape, cached: *Shape) void {
         const parent = shape_ptr.*;
-        const cached = self.findHashedShapeProperty(parent, atom_id, flags, property_capacity) orelse return false;
         cached.markShared();
         shape_ptr.* = cached;
+        if (parent.header.metaConst().alloc_info.heap_accounted) {
+            // A shape left behind by its only holder is the one the next
+            // object built the same way will ask for: the empty root through
+            // `findRootShape`, an intermediate layout through this probe.
+            // Leave it hashed for the sweep instead of freeing it here, so a
+            // constructor called in a loop allocates its transition chain once
+            // per collection rather than a root (and usually one in-place
+            // mutation) per instance. (An unpublished shape is on no GC list
+            // and only the drop below can free it.)
+            parent.markShared();
+            return;
+        }
         self.dropUnshared(rt, parent);
-        return true;
     }
 
     /// Apply a named-property transition after a `tryCachedTransition` miss.
@@ -534,6 +736,27 @@ pub const Registry = struct {
         }
     }
 
+    /// Same atoms and flags entry by entry (each shape's own `hash_next`
+    /// chain links are ignored), compared four packed entries at a time.
+    inline fn samePropertyPrefix(a: []const Property, b: []const Property) bool {
+        std.debug.assert(a.len == b.len);
+        const key_mask: u64 = ~@as(u64, (1 << @bitSizeOf(@FieldType(Property, "hash_next"))) - 1);
+        const a_words: []const u64 = @ptrCast(a);
+        const b_words: []const u64 = @ptrCast(b);
+        const V = @Vector(4, u64);
+        const mask_vector: V = @splat(key_mask);
+        var index: usize = 0;
+        while (index + 4 <= a_words.len) : (index += 4) {
+            const left: V = a_words[index..][0..4].*;
+            const right: V = b_words[index..][0..4].*;
+            if (@reduce(.Or, ((left ^ right) & mask_vector) != @as(V, @splat(0)))) return false;
+        }
+        while (index < a_words.len) : (index += 1) {
+            if (((a_words[index] ^ b_words[index]) & key_mask) != 0) return false;
+        }
+        return true;
+    }
+
     inline fn findHashedShapeProperty(self: *Registry, parent: *Shape, atom_id: atom.Atom, flags: u6, property_capacity: usize) ?*Shape {
         if (!parent.isHashed()) return null;
         const expected_hash = transitionHash(parent.hash, atom_id, flags);
@@ -546,14 +769,7 @@ pub const Registry = struct {
             if (candidate.prop_count != n + 1) continue;
             if (candidate.prop_size != property_capacity) continue;
             const cand_props = candidate.props();
-            var matched = true;
-            for (0..n) |i| {
-                if (cand_props[i].atom_id != parent_props[i].atom_id or cand_props[i].flags != parent_props[i].flags) {
-                    matched = false;
-                    break;
-                }
-            }
-            if (!matched) continue;
+            if (!samePropertyPrefix(cand_props[0..n], parent_props[0..n])) continue;
             if (cand_props[n].atom_id != atom_id or cand_props[n].flags != flags) continue;
             return candidate;
         }
@@ -567,18 +783,12 @@ pub const Registry = struct {
 
     pub fn prepareUpdate(self: *Registry, rt: *JSRuntime, shape_ptr: **Shape) !void {
         const current = shape_ptr.*;
-        if (current.isHashed() and !current.isShared()) {
-            self.removeShapeHash(current);
-            current.setHashed(false);
-            std.debug.assert(self.shape_hash_count != 0);
-            self.shape_hash_count -= 1;
-            // PERF-SHAPE-ID: `prepareUpdate` is the universal gate in front of
-            // an in-place mutation; stamp here as well so that any future
-            // mutation site added behind it is covered by construction.
-            current.identity = self.freshIdentity();
-            return;
-        }
-        if (!current.isShared()) {
+        // A hashed shape is cloned even with a single holder (qjs unhashes it
+        // and edits in place): it stays in the hash for the next object built
+        // through the same transitions -- `delete o.a` on a fresh `{a, b}`
+        // literal would otherwise make every later literal rebuild `{a, b}`.
+        // Unreferenced, it is collected like any other hashed shape.
+        if (!current.isShared() and !current.isHashed()) {
             current.identity = self.freshIdentity();
             return;
         }
@@ -679,7 +889,7 @@ pub const Registry = struct {
         if (new_shape.isHashed()) self.insertShapeHash(new_shape);
 
         // Free the OLD block's raw memory only — proto + atoms have moved.
-        rt.gc.destroyWithFam(Shape, old, old_fam_bytes);
+        self.releaseShapeCell(rt, old, old_fam_bytes);
 
         shape_ptr.* = new_shape;
     }
@@ -763,14 +973,14 @@ pub const Registry = struct {
         // succeeded. Unlike qjs's best-effort realloc, zjs must know the exact
         // value-buffer capacity from shape.prop_size for later free accounting.
         const new_shape = try rt.gc.createWithFam(Shape, new_fam_bytes);
-        errdefer rt.gc.destroyWithFam(Shape, new_shape, new_fam_bytes);
+        errdefer self.releaseShapeCell(rt, new_shape, new_fam_bytes);
         const Entry = property.Entry;
         // TGC S4-c: a slots2 object that carries a class payload keeps its
         // payload POINTER in the arm word the inline tail would occupy, so it
         // can never be compacted back into that tail.
-        const compact_to_tail = object.hasSlots2Layout() and
+        const compact_to_tail = object.hasInlineSlots() and
             object.flags.class_payload_kind == .none and
-            new_prop_size <= Object.trailing_property_capacity;
+            new_prop_size <= object.inlineCapacity();
         // TGC S4-b spec 2.2: the compacted buffer is a `.property_storage` GC
         // cell. No errdefer free -- an abandoned cell is swept, not returned.
         var new_values: []Entry = &.{};
@@ -848,7 +1058,7 @@ pub const Registry = struct {
             // old-to-young edge, exactly like the Shape adoption above.
             self.gc_registry.rememberOwnerForBulkWrite(object.gcHeader());
         }
-        rt.gc.destroyWithFam(Shape, old, old_fam_bytes);
+        self.releaseShapeCell(rt, old, old_fam_bytes);
         // TGC S4-b: the old property buffer is a GC cell; dropping the pointer
         // is the whole release.
     }
@@ -883,7 +1093,7 @@ pub const Registry = struct {
         // in place, so this allocates and swaps.
         const fam_bytes = famRegionBytes(target_capacity, bucket_count);
         const new_shape = try rt.gc.createWithFam(Shape, fam_bytes);
-        errdefer rt.gc.destroyWithFam(Shape, new_shape, fam_bytes);
+        errdefer self.releaseShapeCell(rt, new_shape, fam_bytes);
         new_shape.* = .{
             .header = .{},
             .trace_list_previous = .init(if (old.isHashed()) .hashed else .unhashed),
@@ -913,7 +1123,7 @@ pub const Registry = struct {
 
         // Discard the old block. Shape property atoms are not refcounted,
         // so there is nothing to release.
-        rt.gc.destroyWithFam(Shape, old, old_fam_bytes);
+        self.releaseShapeCell(rt, old, old_fam_bytes);
 
         shape_ptr.* = new_shape;
     }
@@ -1002,7 +1212,7 @@ pub const Registry = struct {
         // qjs js_free_shape0 releases the prop atoms + proto before the single
         // allocation; here the atoms are not owned by the shape and the proto
         // is a traced edge, so only the block goes.
-        rt.gc.destroyWithFam(Shape, shape, fam_bytes);
+        self.releaseShapeCell(rt, shape, fam_bytes);
     }
 
     fn cloneShape(
@@ -1028,7 +1238,7 @@ pub const Registry = struct {
         // js_malloc(get_shape_size(...)).
         const fam_bytes = famRegionBytes(capacity, bucket_count);
         const shape = try rt.gc.createWithFam(Shape, fam_bytes);
-        errdefer rt.gc.destroyWithFam(Shape, shape, fam_bytes);
+        errdefer self.releaseShapeCell(rt, shape, fam_bytes);
         shape.* = .{
             .header = .{},
             .hash = source.hash,
@@ -1508,4 +1718,23 @@ test "ordinary object additions reuse transition shapes" {
     try std.testing.expectEqual(@as(usize, 2), first.shape_ref.prop_count);
     try std.testing.expectEqual(@as(?i32, 1), (try first.getProperty(a)).as(.int));
     try std.testing.expectEqual(@as(?i32, 4), (try second.getProperty(b)).as(.int));
+}
+
+test "samePropertyPrefix ignores hash links and finds any atom or flag difference" {
+    var a: [9]Property = undefined;
+    var b: [9]Property = undefined;
+    for (0..9) |i| {
+        a[i] = .{ .hash_next = @intCast(i), .flags = @intCast(i % 7), .atom_id = atom.Atom.taggedInt(@intCast(i + 100)) };
+        b[i] = a[i];
+        b[i].hash_next = @intCast(8 - i);
+    }
+    for (0..10) |len| try std.testing.expect(Registry.samePropertyPrefix(a[0..len], b[0..len]));
+    for (0..9) |pos| {
+        var c = b;
+        c[pos].flags +%= 1;
+        try std.testing.expect(!Registry.samePropertyPrefix(a[0..9], c[0..9]));
+        c = b;
+        c[pos].atom_id = atom.Atom.taggedInt(@intCast(pos + 500));
+        try std.testing.expect(!Registry.samePropertyPrefix(a[0..9], c[0..9]));
+    }
 }

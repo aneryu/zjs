@@ -167,6 +167,13 @@ pub const NativePin = roots_mod.NativePin;
 /// initialized the Runtime.
 pub const RuntimeMutationError = error{WrongRuntimeThread};
 
+pub const RegExpProtoSlots = struct {
+    /// 0 never names a shape (identities start at 1).
+    shape_identity: u64 = 0,
+    /// `std.math.maxInt(u16)` for a key the shape does not hold.
+    slots: [10]u16 = @splat(std.math.maxInt(u16)),
+};
+
 pub const JSRuntime = struct {
     /// Iterations a long native loop runs between interrupt polls.
     pub const native_poll_interval = interrupt_mod.native_poll_interval;
@@ -253,6 +260,14 @@ pub const JSRuntime = struct {
     weak: gc_weak.Registry = .{},
     property_tables: property_state.State = .{},
     strings: string_cache.Cache = .{},
+    /// RegExp.prototype slot indices behind the pristine-RegExp checks
+    /// (`object_ops.regExpProtoSlot`), valid for one prototype shape
+    /// identity. Identities and indices only: nothing to trace.
+    regexp_proto_slots: RegExpProtoSlots = .{},
+    /// Small native blocks held for reuse (`native_allocation.BlockCache`).
+    /// Last: the lists are touched only by native allocation, and the fields
+    /// above keep the offsets the interpreter addresses them by.
+    block_cache: native_allocation.BlockCache = .{},
 
     /// Zero means timing is unavailable when no diagnostic hook was installed.
     pub fn diagnosticNanos(self: *const JSRuntime) u64 {
@@ -284,6 +299,7 @@ pub const JSRuntime = struct {
         rt.* = .{
             .diagnostic_clock = options.diagnostic_clock,
             .allocator = allocator,
+            .block_cache = native_allocation.BlockCache.init(allocator),
             .owner_thread_id = std.Thread.getCurrentId(),
             .gc = gc,
             .atoms = undefined,
@@ -301,6 +317,8 @@ pub const JSRuntime = struct {
             .interrupt = .{ .hook = if (options.interrupt_handler) |handler| .{ .handler = handler, .context = options.interrupt_context } else null },
             .host_wait = .{ .can_block = options.can_block },
         };
+
+        errdefer rt.block_cache.flush(allocator);
 
         // The tables keep allocators bound to `rt` but must not allocate
         // through them during construction; check that nothing did.
@@ -341,7 +359,7 @@ pub const JSRuntime = struct {
     /// Engine primitives that are also hot internal paths (atom interning,
     /// symbol materialization) check only in safety-checked builds, like
     /// `ClassTable.assertOwnerThread`.
-    inline fn debugAssertOwnerThread(self: *const JSRuntime) void {
+    pub inline fn debugAssertOwnerThread(self: *const JSRuntime) void {
         if (comptime std.debug.runtime_safety) self.assertOwnerThread();
     }
 
@@ -403,6 +421,8 @@ pub const JSRuntime = struct {
         // rest of the graph.
         context_registry.assertNoHostRealmRefs(self);
         self.gc.deinit(self);
+        // Generators destroyed above pooled their resume shells.
+        execution.retireSpareGeneratorRun(self);
         // Shapes and every other GC-managed atom owner are now gone. Clear
         // residual dynamic symbol bodies (notably Symbol.for's registry ref)
         // before AtomTable.deinit asserts that no materialized bodies remain.
@@ -429,6 +449,7 @@ pub const JSRuntime = struct {
         const allocator = self.allocator;
         self.deinit();
         self.gc.destroy();
+        self.block_cache.flush(allocator);
         allocator.destroy(self);
     }
 
@@ -1001,11 +1022,27 @@ test "value handle uses runtime persistent root slot" {
     try std.testing.expectEqual(@as(usize, 0), rt.roots.persistent_root_slots.items.len);
 }
 
+test "external debt requests a major only after churn of half the live heap" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{
+        .gc_policy = .{ .external_weight = 2, .major_debt_threshold = 16 },
+    });
+    defer rt.destroy();
+    const live = rt.gc.heap_budget.bytes;
+    try std.testing.expectEqual(@max(@as(usize, 16), live / 2 * 2), rt.gc.majorDebtThreshold());
+    var below = try rt.gc.reportExternalAlloc(@max(1, live / 2) - 1);
+    defer below.release();
+    try std.testing.expect(!rt.gc.hasPendingMajorRequest());
+    var crossing = try rt.gc.reportExternalAlloc(8);
+    defer crossing.release();
+    try std.testing.expect(rt.gc.hasPendingMajorRequest());
+}
+
 test "external memory accounting records debt and requests GC" {
     const rt = try JSRuntime.create(std.testing.allocator, .{
         .gc_policy = .{
             .external_weight = 2,
             .major_debt_threshold = 16,
+            .major_debt_scales_with_live_heap = false,
         },
     });
     defer rt.destroy();

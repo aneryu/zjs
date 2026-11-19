@@ -119,7 +119,8 @@ test "runtime create initializes defaults and options on prefilled storage" {
         try std.testing.expect(rt.exception.value.is(.uninitialized));
         try std.testing.expect(!rt.exception.uncatchable);
         try std.testing.expect(!rt.exception.out_of_memory);
-        try std.testing.expectEqual(@as(usize, 1), rt.weak.next_id);
+        try std.testing.expectEqual(@as(usize, 0), rt.weak.id_slots.items.len);
+        try std.testing.expectEqual(@as(usize, 0), rt.weak.liveIdCount());
         try std.testing.expectEqual(@as(usize, 0), rt.stack.call_depth);
         try std.testing.expectEqual(@as(usize, 0), rt.vm_stack.chunk_count);
         for (rt.vm_stack.chunks, rt.vm_stack.used) |chunk, used| {

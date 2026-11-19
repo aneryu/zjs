@@ -50,22 +50,111 @@ pub fn prototypeMethodId(name: []const u8) ?u32 {
 /// `builtin_glue`/`object_ops` (shared with the fast-call entry points);
 /// bare-runtime parse callers use the primitive-only `parse*Value` fallback.
 pub const internal_entries = [_]core.host_function.InternalEntry{
-    numberEntry("parseInt", 2, @intFromEnum(StaticMethod.parse_int), &numberCall),
-    numberEntry("parseFloat", 1, @intFromEnum(StaticMethod.parse_float), &numberCall),
-    numberEntry("isNaN", 1, @intFromEnum(StaticMethod.is_nan), &numberCall),
-    numberEntry("isFinite", 1, @intFromEnum(StaticMethod.is_finite), &numberCall),
-    numberEntry("isNaN", 1, @intFromEnum(StaticMethod.global_is_nan), &numberCall),
-    numberEntry("isFinite", 1, @intFromEnum(StaticMethod.global_is_finite), &numberCall),
-    numberEntry("isInteger", 1, @intFromEnum(StaticMethod.is_integer), &numberCall),
-    numberEntry("isSafeInteger", 1, @intFromEnum(StaticMethod.is_safe_integer), &numberCall),
-    numberEntry("toString", 1, @intFromEnum(PrototypeMethod.to_string), &numberCall),
-    numberEntry("toLocaleString", 0, @intFromEnum(PrototypeMethod.to_locale_string), &numberCall),
-    numberEntry("toFixed", 1, @intFromEnum(PrototypeMethod.to_fixed), &numberCall),
-    numberEntry("toExponential", 1, @intFromEnum(PrototypeMethod.to_exponential), &numberCall),
-    numberEntry("toPrecision", 1, @intFromEnum(PrototypeMethod.to_precision), &numberCall),
+    numberParseEntry("parseInt", 2, @intFromEnum(StaticMethod.parse_int)),
+    numberParseEntry("parseFloat", 1, @intFromEnum(StaticMethod.parse_float)),
+    numberPredicateEntry("isNaN", @intFromEnum(StaticMethod.is_nan)),
+    numberPredicateEntry("isFinite", @intFromEnum(StaticMethod.is_finite)),
+    numberPredicateEntry("isNaN", @intFromEnum(StaticMethod.global_is_nan)),
+    numberPredicateEntry("isFinite", @intFromEnum(StaticMethod.global_is_finite)),
+    numberPredicateEntry("isInteger", @intFromEnum(StaticMethod.is_integer)),
+    numberPredicateEntry("isSafeInteger", @intFromEnum(StaticMethod.is_safe_integer)),
+    numberPrototypeEntry("toString", 1, @intFromEnum(PrototypeMethod.to_string)),
+    numberPrototypeEntry("toLocaleString", 0, @intFromEnum(PrototypeMethod.to_locale_string)),
+    numberPrototypeEntry("toFixed", 1, @intFromEnum(PrototypeMethod.to_fixed)),
+    numberPrototypeEntry("toExponential", 1, @intFromEnum(PrototypeMethod.to_exponential)),
+    numberPrototypeEntry("toPrecision", 1, @intFromEnum(PrototypeMethod.to_precision)),
 };
 
 const numberEntry = builtin_dispatch.entryWithHandler;
+
+/// The numeric predicates also carry an environment-free body: they are
+/// called in inner loops and their work is a tag test. `numberCall` stays
+/// the record handler for every other route.
+/// `parseInt` / `parseFloat` (global and `Number.*`) with an
+/// environment-free body for ordinary calls.
+fn numberParseEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = numberEntry(name, length, id, &numberCall);
+    entry.managed = &numberParseDirect;
+    return entry;
+}
+
+noinline fn numberParseDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, numberCall(ctx, this_value, args, entry.magic));
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    const view = builtin_dispatch.vmCallerView(ctx);
+    return builtin_dispatch.hostResultToValue(ctx, if (entry.magic == @intFromEnum(StaticMethod.parse_int))
+        builtin_glue.globalParseInt(ctx, view.output, global, args, view.caller_function, view.caller_frame)
+    else
+        builtin_glue.globalParseFloat(ctx, view.output, global, args, view.caller_function, view.caller_frame));
+}
+
+/// A `Number.prototype` formatter with an environment-free body for
+/// ordinary calls (the record handler stays the synthetic-call arm).
+fn numberPrototypeEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = numberEntry(name, length, id, &numberCall);
+    entry.managed = &numberPrototypeDirect;
+    return entry;
+}
+
+noinline fn numberPrototypeDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    // No function object: synthetic record reuse, which publishes the
+    // environment `numberCall` reads.
+    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, numberCall(ctx, this_value, args, entry.magic));
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    const view = builtin_dispatch.vmCallerView(ctx);
+    return builtin_dispatch.hostResultToValue(ctx, numberPrototypeMethod(ctx, view.output, global, this_value, @intCast(entry.magic), args));
+}
+
+fn numberPredicateEntry(comptime name: []const u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = numberEntry(name, 1, id, &numberCall);
+    entry.managed = &numberPredicateDirect;
+    return entry;
+}
+
+noinline fn numberPredicateDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    _: ?*core.Object,
+) callconv(.c) core.JSValue {
+    _ = this_value;
+    const args = argv[0..argc];
+    const value = value_ops.argOrUndefined(args, 0);
+    const number = value_ops.numberValue(value);
+    return switch (@as(u32, @intCast(entry.magic))) {
+        @intFromEnum(StaticMethod.is_nan) => core.JSValue.boolean(number != null and std.math.isNan(number.?)),
+        @intFromEnum(StaticMethod.is_finite) => core.JSValue.boolean(number != null and std.math.isFinite(number.?)),
+        @intFromEnum(StaticMethod.is_integer) => core.JSValue.boolean(numberIsInteger(value)),
+        @intFromEnum(StaticMethod.is_safe_integer) => core.JSValue.boolean(numberIsInteger(value) and @abs(number.?) <= 9007199254740991.0),
+        @intFromEnum(StaticMethod.global_is_nan), @intFromEnum(StaticMethod.global_is_finite) => {
+            const is_nan = entry.magic == @intFromEnum(StaticMethod.global_is_nan);
+            // A Number needs no ToNumber; anything else may run user code.
+            if (number) |n| return core.JSValue.boolean(if (is_nan) std.math.isNan(n) else std.math.isFinite(n));
+            const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+            return builtin_dispatch.hostResultToValue(ctx, builtin_glue.globalIsNaNOrFinite(ctx, builtin_dispatch.vmCallerView(ctx).output, global, args, is_nan));
+        },
+        // Only `numberPredicateEntry` installs this body, for the ids above.
+        else => unreachable,
+    };
+}
 
 /// Shared record handler for the `.number` domain: realm parse/predicate
 /// and prototype methods take the VM-coercing exec ops, the bare-runtime
@@ -230,6 +319,39 @@ fn toStringMethod(rt: *core.JSRuntime, receiver: core.JSValue, args: []const cor
 
     if (radix == 10 or !std.math.isFinite(number)) return numberStringValue(rt, number);
 
+    // An integer below 2^53 has an exact digit expansion in any radix: the
+    // remainder loop is what js_dtoa's free format emits for it.
+    if (@abs(number) < 9007199254740992.0 and @trunc(number) == number) {
+        var digits: [65]u8 = undefined;
+        var at: usize = digits.len;
+        var magnitude: u64 = @intFromFloat(@abs(number));
+        const base: u64 = @intCast(radix);
+        const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+        if (base & (base - 1) == 0) {
+            // 2, 4, 8, 16, 32: a digit is a bit field.
+            const shift: u6 = @intCast(@ctz(base));
+            const mask = base - 1;
+            while (true) {
+                at -= 1;
+                digits[at] = alphabet[@intCast(magnitude & mask)];
+                magnitude >>= shift;
+                if (magnitude == 0) break;
+            }
+        } else while (true) {
+            at -= 1;
+            digits[at] = alphabet[@intCast(magnitude % base)];
+            magnitude /= base;
+            if (magnitude == 0) break;
+        }
+        // -0 prints as "0", like the dtoa path.
+        if (number < 0) {
+            at -= 1;
+            digits[at] = '-';
+        }
+        const string = try core.string.String.createAscii(rt, digits[at..]);
+        return string.value();
+    }
+
     // qjs js_number_toString -> js_dtoa2(d, base, 0, JS_DTOA_FORMAT_FREE |
     // JS_DTOA_EXP_DISABLED). The same faithful js_dtoa port
     // that radix 10 goes through, with the radix actually passed: it emits
@@ -239,11 +361,17 @@ fn toStringMethod(rt: *core.JSRuntime, receiver: core.JSValue, args: []const cor
     // doubles at radices 3/5/7/11/36 decoded back to a NEIGHBOURING double.
     const options: dtoa.FormatOptions = .{ .exp = .disabled };
     const needed = try dtoa.radixMaxLen(number, @intCast(radix), 0, options);
+    // Integers and short fractions fit on the stack; only long expansions
+    // (small magnitudes in a low radix) need the heap.
+    var stack_buffer: [128]u8 = undefined;
     var out = std.ArrayList(u8).empty;
     defer out.deinit(rt.nativeAllocator());
-    try out.resize(rt.nativeAllocator(), needed);
+    const buffer = if (needed <= stack_buffer.len) stack_buffer[0..needed] else blk: {
+        try out.resize(rt.nativeAllocator(), needed);
+        break :blk out.items;
+    };
     // formatRadix returns NoSpaceLeft only when the buffer is shorter than radixMaxLen, which `needed` is.
-    const text = dtoa.formatRadix(out.items, number, @intCast(radix), 0, options) catch unreachable;
+    const text = dtoa.formatRadix(buffer, number, @intCast(radix), 0, options) catch unreachable;
     const string = try core.string.String.createAscii(rt, text);
     return string.value();
 }
@@ -264,6 +392,8 @@ fn dtoaStringValue(rt: *core.JSRuntime, number: f64, n_digits: i32, options: dto
 
 fn integerDigitsArgument(rt: *core.JSRuntime, args: []const core.JSValue, default: i32) !i32 {
     if (args.len == 0 or args[0].is(.undefined_value)) return default;
+    // ToIntegerOrInfinity of an int is the int itself.
+    if (args[0].as(.int)) |int_value| return int_value;
     if (args[0].is(.symbol)) return error.SymbolToNumber;
     if (args[0].isBigInt()) return error.BigIntToNumber;
     const number = try core.number.toNumber(rt, args[0]);

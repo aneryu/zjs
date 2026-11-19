@@ -30,7 +30,7 @@ pub const max_object_bytes: usize = page_bytes / 8;
 /// off pages rather than object counts: what a copying minor costs is the
 /// survivors it copies, and what it reclaims is pages, so bytes are the
 /// honest unit on both sides.
-pub const collection_trigger_bytes: usize = 4 * page_bytes;
+pub const collection_trigger_bytes: usize = 64 * page_bytes;
 
 pub const Page = struct {
     base: usize,

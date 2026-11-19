@@ -1699,7 +1699,13 @@ test "accessors Proxy traps and primitive coercion stay on the active Machine" {
 
     const metrics = inline_calls.machineTestMetrics();
     try std.testing.expectEqual(@as(usize, 1), metrics.machine_inits);
-    try std.testing.expectEqual(@as(usize, 21), metrics.same_machine_sync_calls);
+    // Six fewer than the callbacks above: the own-accessor store
+    // `propertyCohortAccessor.value = 4` enters its bytecode setter as an
+    // inline frame, and so do the three named-get Proxy traps
+    // (`getProxy.value`, the nested accessor's proxy, the throwing trap),
+    // the named-set trap (`setProxy.value = 2`) and the has trap
+    // (`"value" in hasProxy`), with no native fence to count.
+    try std.testing.expectEqual(@as(usize, 15), metrics.same_machine_sync_calls);
     try std.testing.expectEqual(@as(usize, 1), metrics.entry_chunk_allocations);
     try std.testing.expectEqual(baseline_call_depth, js.runtime.stack.call_depth);
     try std.testing.expectEqual(baseline_native_depth, js.runtime.stack.native_call_depth);
@@ -2381,9 +2387,12 @@ test "Promise executor reuses the active Machine while reactions remain roots" {
     try std.testing.expect(!js.runtime.execution.hasLiveRecords());
 
     try js.runJobs();
+    // Both reaction handlers run on the Runtime's resident host Machine
+    // (`call_site.callOnce`): one more Machine in all, not one per job, and
+    // each handler is one more synchronous entry on it.
     const reaction_metrics = inline_calls.machineTestMetrics();
-    try std.testing.expectEqual(@as(usize, 3), reaction_metrics.machine_inits);
-    try std.testing.expectEqual(@as(usize, 6), reaction_metrics.same_machine_sync_calls);
+    try std.testing.expectEqual(@as(usize, 2), reaction_metrics.machine_inits);
+    try std.testing.expectEqual(@as(usize, 8), reaction_metrics.same_machine_sync_calls);
     try std.testing.expect(!js.runtime.execution.hasLiveRecords());
 
     const reaction_value_key = try js.runtime.internAtom("__promiseExecutorReactionValue");
@@ -2439,9 +2448,11 @@ test "Promise executor reuses the active Machine while reactions remain roots" {
 
     js.runtime.setInterruptHandler(null, null);
     try js.runJobs();
+    // The rejection handler enters the resident host Machine the earlier
+    // reactions created: no Machine of its own, one more synchronous entry.
     const interrupt_metrics = inline_calls.machineTestMetrics();
-    try std.testing.expectEqual(@as(usize, 2), interrupt_metrics.machine_inits);
-    try std.testing.expectEqual(@as(usize, 1), interrupt_metrics.same_machine_sync_calls);
+    try std.testing.expectEqual(@as(usize, 1), interrupt_metrics.machine_inits);
+    try std.testing.expectEqual(@as(usize, 2), interrupt_metrics.same_machine_sync_calls);
     const interrupt_reason_key = try js.runtime.internAtom("__promiseExecutorInterruptReason");
     const interrupt_reason = try global.getProperty(interrupt_reason_key);
     try helpers.expectStringValueBytes(interrupt_reason, "InternalError:interrupted");
@@ -3539,7 +3550,7 @@ test "W1 two own layouts keep the VM property site active" {
     try std.testing.expectEqual(@as(u16, 1), hot.prop_site_count);
     const site = &hot.prop_sites.?[0];
     try std.testing.expectEqual(engine.exec.vm_property_field.site_own, site.state);
-    try std.testing.expectEqual(@as(u8, 1), site.misses);
+    try std.testing.expectEqual(@as(u8, 1), engine.exec.vm_property_field.siteMissCount(site));
     try std.testing.expect(site.secondary_guard_key != 0);
     try std.testing.expect(site.secondary_guard_key != site.guard_key);
     try std.testing.expect(site.secondary_slot != site.slot);
@@ -3553,8 +3564,14 @@ test "W1 two own layouts keep the VM property site active" {
         \\assert.sameValue(getterCalls, 1);
         \\assert.sameValue(readTwo(a), 3);
     );
-    try std.testing.expectEqual(engine.exec.vm_property_field.site_mega, site.state);
+    // b's accessor took the own-accessor arm, and a's re-capture must not
+    // keep that accessor layout as a second own-DATA arm.
+    try std.testing.expectEqual(engine.exec.vm_property_field.site_own, site.state);
     try std.testing.expectEqual(@as(u64, 0), site.secondary_guard_key);
+    _ = try js.eval(
+        \\assert.sameValue(readTwo(b), 7);
+        \\assert.sameValue(getterCalls, 2);
+    );
 
     // A site encountering more than two layouts retains the existing finite
     // miss policy. A second arm must not bypass retirement.
@@ -3683,7 +3700,7 @@ test "W1 native-getter sites re-resolve the accessor out of the guarded slot" {
     const js = helpers.sharedTestEngine();
     defer helpers.endSharedTest();
 
-    // The `.native_getter` arm caches the accessor SLOT, never the resolved
+    // The `.proto_accessor` arm caches the accessor SLOT, never the resolved
     // NativeEntry: `defineProperty` can swap the getter function without
     // touching a shape flag.
     const result = try js.eval(
@@ -3708,6 +3725,90 @@ test "W1 native-getter sites re-resolve the accessor out of the guarded slot" {
         \\assert.sameValue(readG(k), 1, "js getter warm");
         \\Object.defineProperty(K.prototype, "g", { get: function () { return 2; }, configurable: true });
         \\assert.sameValue(readG(k), 2, "js getter replaced");
+    );
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "W1 accessor sites (own and one prototype link up) follow replacement and layout changes" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    // Get and put sites cache the prototype's accessor SLOT for bytecode
+    // getters and setters; every hit re-reads the function, and a layout
+    // change on either link re-captures or retires the site.
+    const result = try js.eval(
+        \\"use strict";
+        \\class P { constructor() { this._x = 0; } get x() { return this._x; } set x(v) { this._x = v; } }
+        \\function rd(o) { return o.x; }
+        \\function wr(o, v) { o.x = v; }
+        \\var p = new P();
+        \\for (var i = 0; i < 200; i++) { wr(p, i); rd(p); }
+        \\assert.sameValue(rd(p), 199, "warm getter");
+        \\wr(p, 7);
+        \\assert.sameValue(p._x, 7, "warm setter");
+        \\
+        \\Object.defineProperty(P.prototype, "x", {
+        \\  get() { return -this._x; }, set(v) { this._x = v * 2; }, configurable: true });
+        \\wr(p, 5);
+        \\assert.sameValue(p._x, 10, "replaced setter");
+        \\assert.sameValue(rd(p), -10, "replaced getter");
+        \\
+        \\P.prototype.extra = 1; // the holder's layout changes
+        \\wr(p, 3);
+        \\assert.sameValue(rd(p), -6, "holder layout change");
+        \\
+        \\var q = new P();
+        \\Object.defineProperty(q, "x", { value: 42, writable: true }); // own data shadows
+        \\wr(q, 9);
+        \\assert.sameValue(rd(q), 9, "own data property shadows the accessor");
+        \\
+        \\var other = { set x(v) { this.seen = v; }, get x() { return "other"; } };
+        \\Object.setPrototypeOf(p, other);
+        \\wr(p, 11);
+        \\assert.sameValue(p.seen, 11, "new prototype's setter");
+        \\assert.sameValue(rd(p), "other", "new prototype's getter");
+        \\
+        \\var so = Object.create({ set x(v) { this.y = v; } });
+        \\for (var i = 0; i < 50; i++) { wr(so, i); assert.sameValue(rd(so), undefined, "setter-only reads undefined"); }
+        \\var go = Object.create({ get x() { return 1; } });
+        \\assert.throws(TypeError, function () { wr(go, 1); }, "getter-only strict write throws");
+        \\
+        \\var calls = 0;
+        \\var proto = { set x(v) { calls++; } };
+        \\var objs = [];
+        \\for (var i = 0; i < 8; i++) { var o = Object.create(proto); o["k" + i] = i; objs.push(o); }
+        \\for (var r = 0; r < 20; r++) for (var i = 0; i < 8; i++) wr(objs[i], r);
+        \\assert.sameValue(calls, 160, "polymorphic receivers all reach the setter");
+        \\
+        \\function wrSize(m) { m.size = 1; }
+        \\var nm = Object.create(new Map());
+        \\assert.throws(TypeError, function () { wrSize(nm); }, "getter-only native accessor");
+        \\
+        \\// Own accessors: the holder is the receiver itself.
+        \\var lit = { _v: 1, get v() { return this._v; }, set v(x) { this._v = x + 1; } };
+        \\function rv(o) { return o.v; }
+        \\function wv(o, x) { o.v = x; }
+        \\for (var i = 0; i < 200; i++) { wv(lit, i); rv(lit); }
+        \\assert.sameValue(rv(lit), 200, "own accessor warm");
+        \\Object.defineProperty(lit, "v", { get() { return "g2"; }, set(x) { this._v = -x; }, configurable: true });
+        \\wv(lit, 4);
+        \\assert.sameValue(lit._v, -4, "own setter replaced");
+        \\assert.sameValue(rv(lit), "g2", "own getter replaced");
+        \\Object.defineProperty(lit, "v", { value: "data", writable: true, configurable: true });
+        \\assert.sameValue(rv(lit), "data", "own accessor became data");
+        \\wv(lit, 5);
+        \\assert.sameValue(lit.v, 5, "own data write after accessor");
+        \\var dl = { get v() { return 1; }, set v(x) {} };
+        \\for (var i = 0; i < 50; i++) { rv(dl); wv(dl, i); }
+        \\delete dl.v;
+        \\assert.sameValue(rv(dl), undefined, "deleted own accessor");
+        \\wv(dl, 3);
+        \\assert.sameValue(dl.v, 3, "write after delete adds data");
+        \\class S { static get k() { return this.name; } }
+        \\function rk(c) { return c.k; }
+        \\for (var i = 0; i < 50; i++) assert.sameValue(rk(S), "S", "static getter");
+        \\var gonly = { get v() { return 9; } };
+        \\for (var i = 0; i < 20; i++) assert.throws(TypeError, function () { wv(gonly, 1); }, "own getter-only strict write");
     );
     try std.testing.expect(result.is(.undefined_value));
 }

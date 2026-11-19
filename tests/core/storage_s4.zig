@@ -331,7 +331,8 @@ test "TGC S4-b: storage over the block-cell ceiling takes the extent route and i
     // 3760 bytes is the small-class ceiling (TGC S2-f), so both of these run
     // off the end of it and land in the block heap's extent tables instead.
     try defineS4bNamedProperties(rt, owner_slot.?, "s4b-extent-", 200);
-    try fillS4bDenseArray(rt, array_slot.?, 400);
+    // 500 elements is 4000 bytes of JSValues whatever the growth sequence.
+    try fillS4bDenseArray(rt, array_slot.?, 500);
 
     const property_storage: *core.gc.Header = @ptrCast(@alignCast(owner_slot.?.prop_values));
     const array_storage: *core.gc.Header = @ptrCast(@alignCast(array_slot.?.arrayElements().ptr));
@@ -345,8 +346,8 @@ test "TGC S4-b: storage over the block-cell ceiling takes the extent route and i
     // back on the kind-dispatched pure-memory arm.
     _ = try rt.collectForTest();
     try expectS4bNamedProperties(rt, owner_slot.?, "s4b-extent-", 200);
-    try std.testing.expectEqual(@as(usize, 400), array_slot.?.arrayElements().len);
-    try std.testing.expectEqual(@as(?i32, 399), array_slot.?.arrayElements()[399].as(.int));
+    try std.testing.expectEqual(@as(usize, 500), array_slot.?.arrayElements().len);
+    try std.testing.expectEqual(@as(?i32, 499), array_slot.?.arrayElements()[499].as(.int));
 
     owner_slot = null;
     array_slot = null;
@@ -403,7 +404,7 @@ test "promise coallocation: state and reactions survive through the sole owner" 
     const payload = promise.?.promisePayload().?;
     const base = @intFromPtr(promise.?);
     try std.testing.expect(@intFromPtr(payload) >= base + @sizeOf(core.Object));
-    try std.testing.expect(@intFromPtr(payload) + @sizeOf(@TypeOf(payload.*)) <= base + core.Object.objectBodyBytes(core.class.ids.promise, false));
+    try std.testing.expect(@intFromPtr(payload) + @sizeOf(@TypeOf(payload.*)) <= base + core.Object.objectBodyBytes(core.class.ids.promise, 0));
     const result_slot = promise.?.promiseResultSlot();
     _ = try core.gc_trace_stw.collectMinor(rt, .declared_only);
     try std.testing.expect(!promise.?.gcHeader().metaConst().flags.young);

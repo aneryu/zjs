@@ -6,6 +6,7 @@ const runtime_mod = @import("../runtime.zig");
 const var_ref_mod = @import("var_ref.zig");
 const JSRuntime = runtime_mod.JSRuntime;
 const JSValue = @import("value.zig").JSValue;
+const SpareFrameStorage = @import("execution.zig").SpareFrameStorage;
 const std = @import("std");
 
 const closeOpenVarRefCellSlots = payloads.closeOpenVarRefCellSlots;
@@ -294,7 +295,7 @@ pub const SuspendedExecutionState = struct {
     }
 };
 
-const no_suspended_catch_target = std.math.maxInt(u32);
+pub const no_suspended_catch_target = std.math.maxInt(u32);
 
 pub const empty_suspended_execution_state: SuspendedExecutionState = .{};
 
@@ -323,6 +324,11 @@ pub const GeneratorExecutionState = struct {
     /// incorrectly rejected those ordinary calls even though qjs accepts up to
     /// JS_MAX_LOCAL_VARS (65534) actual arguments.
     combined_frame_metadata: u32 = 0,
+    /// Exec's resident resume shells for a started sync generator (the
+    /// Machine, L0 state and backtrace links a resume would otherwise build
+    /// on the C stack), released with this record. They hold no JS values
+    /// while the generator is parked; see `zjs_vm.ResidentGeneratorRun`.
+    resident_run: ?SpareFrameStorage = null,
 
     const completion_pending_bit: u32 = 1 << 31;
     const frame_slot_count_mask: u32 = completion_pending_bit - 1;
@@ -391,6 +397,10 @@ pub const GeneratorExecutionState = struct {
         // qjs async_func_free_frame releases the resident frame before cur_func
         // and this_val. Keep the same ownership order; yield-star's separate
         // zjs root belongs to this execution record as well.
+        if (self.resident_run) |run| {
+            self.resident_run = null;
+            run.retire(rt, run.ptr);
+        }
         if (!self.suspended.running_aliases and self.stackUsesCombinedStorage()) {
             self.suspended.storage.stack = .{};
         }

@@ -146,6 +146,10 @@ pub const LogicalOpcode = enum(u16) {
     set_home_object = 77,
     define_array_el = 78,
     append = 79,
+    /// `[iterable] -> [argument array]` for a call whose whole argument list
+    /// is one spread (`f(...xs)`): the array `apply` reads next, which is the
+    /// iterable itself when it is an Array whose iteration is unobservable.
+    spread_args = 116,
     copy_data_properties = 80,
     define_method = 81,
     define_method_computed = 82,
@@ -316,6 +320,8 @@ pub const LogicalOpcode = enum(u16) {
     cmp_if_false8 = 250,
     put_loc8_get_loc8 = 251,
     push_this_put_loc0 = 252,
+    /// `object_slots2` for a literal of three or four unique static keys.
+    object_slots4 = 253,
     /// zjs-only object-literal capacity hint (a variant of `object`): the
     /// parser back-patches it in when all keys are static and the final
     /// unique named-property count is one or two. Landed on main 2026-08-29
@@ -517,6 +523,7 @@ pub const SemanticFamily = enum {
     null,
     object,
     object_slots2,
+    object_slots4,
     @"or",
     perm3,
     perm4,
@@ -588,6 +595,7 @@ pub const SemanticFamily = enum {
     shl,
     shr,
     special_object,
+    spread_args,
     strict_eq,
     strict_neq,
     sub,
@@ -641,6 +649,7 @@ pub fn familyOf(form: LogicalOpcode) SemanticFamily {
         .push_true => .push_true,
         .object => .object,
         .object_slots2 => .object_slots2,
+        .object_slots4 => .object_slots4,
         .special_object => .special_object,
         .rest => .rest,
         .drop => .drop,
@@ -705,6 +714,7 @@ pub fn familyOf(form: LogicalOpcode) SemanticFamily {
         .set_home_object => .set_home_object,
         .define_array_el => .define_array_el,
         .append => .append,
+        .spread_args => .spread_args,
         .copy_data_properties => .copy_data_properties,
         .define_method => .define_method,
         .define_method_computed => .define_method_computed,
@@ -1451,6 +1461,7 @@ pub const form_decls: []const FormDecl = &.{
     .{ .form = .set_home_object, .fmt = .none, .pop = 2, .push = 2 },
     .{ .form = .define_array_el, .fmt = .none, .pop = 3, .push = 2 },
     .{ .form = .append, .fmt = .none, .pop = 3, .push = 2 },
+    .{ .form = .spread_args, .fmt = .none, .pop = 1, .push = 1 },
     .{ .form = .copy_data_properties, .fmt = .u8, .pop = 3, .push = 3 },
     .{ .form = .define_method, .fmt = .atom_u8, .pop = 2, .push = 1 },
     .{ .form = .define_method_computed, .fmt = .u8, .pop = 3, .push = 1 },
@@ -1618,6 +1629,7 @@ pub const form_decls: []const FormDecl = &.{
     .{ .form = .cmp_if_false8, .fmt = .none, .pop = 2, .push = 1 },
     .{ .form = .put_loc8_get_loc8, .fmt = .loc8, .pop = 1, .push = 0 },
     .{ .form = .push_this_put_loc0, .fmt = .none, .pop = 0, .push = 1 },
+    .{ .form = .object_slots4, .fmt = .none, .pop = 0, .push = 1 },
     .{ .form = .object_slots2, .fmt = .none, .pop = 0, .push = 1 },
     .{ .form = .enter_scope, .fmt = .u16, .pop = 0, .push = 0 },
     .{ .form = .leave_scope, .fmt = .u16, .pop = 0, .push = 0 },
@@ -1746,6 +1758,7 @@ pub fn asyncSuspension(form: LogicalOpcode) AsyncSuspension {
         .set_home_object,
         .define_array_el,
         .append,
+        .spread_args,
         .copy_data_properties,
         .define_method,
         .define_method_computed,
@@ -1905,6 +1918,7 @@ pub fn asyncSuspension(form: LogicalOpcode) AsyncSuspension {
         .cmp_if_false8,
         .put_loc8_get_loc8,
         .push_this_put_loc0,
+        .object_slots4,
         .object_slots2,
         .using_create,
         .using_is_undefined,

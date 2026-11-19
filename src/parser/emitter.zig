@@ -208,7 +208,8 @@ pub const Emitter = struct {
     pub fn discardDetachedSources(s: *State, seg: *compiler.builder.DetachedSegment) void {
         const sources = seg.sources;
         seg.sources = &.{};
-        if (sources.len != 0) s.allocator.free(sources);
+        // The Builder allocated the segment (`detachTail`); free it there.
+        if (sources.len != 0) s.activeBuilder().memory.free(sources);
     }
     pub fn spliceSegment(s: *State, seg: *compiler.builder.DetachedSegment) Error!void {
         try s.activeBuilder().spliceSegment(seg);

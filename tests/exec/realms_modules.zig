@@ -475,7 +475,7 @@ test "async generator return awaits its value once before a yielding finalizer" 
 test "EventLoop drain returns timer exception while Context runJobs leaves host events pending" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
-    js.context.preserve_uncaught_exception = true;
+    js.context.lifecycle.preserve_uncaught_exception = true;
 
     _ = try js.eval("var __zjs_timer_throw = function() { throw new Error('timer boom'); };");
     const global = try engine.exec.zjs_vm.contextGlobal(js.context);
@@ -530,9 +530,14 @@ test "dynamic import failures preserve unsupported not-found and host I/O mappin
     try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
     try expectRejectedPromiseNamedError(&js, unsupported, "TypeError", "dynamic import is not supported");
 
-    const dir = ".zig-cache/q16-host-errors";
-    const main_path = dir ++ "/main.mjs";
-    const large_path = dir ++ "/large.mjs";
+    const dir = helpers.scratchDirForProcess(".zig-cache/q16-host-errors");
+    var dir_large_mjs_buf: [512]u8 = undefined;
+    const dir_large_mjs = try std.fmt.bufPrint(&dir_large_mjs_buf, "{s}/large.mjs", .{dir});
+    var dir_main_mjs_buf: [512]u8 = undefined;
+    const dir_main_mjs = try std.fmt.bufPrint(&dir_main_mjs_buf, "{s}/main.mjs", .{dir});
+    var expected_message_buf: [512]u8 = undefined;
+    const main_path = dir_main_mjs;
+    const large_path = dir_large_mjs;
     std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
     try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
@@ -578,16 +583,21 @@ test "dynamic import failures preserve unsupported not-found and host I/O mappin
         large_specifier,
     );
     try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
-    try expectRejectedPromiseNamedError(&js, too_large, "Error", "could not load module '.zig-cache/q16-host-errors/large.mjs': StreamTooLong");
+    try expectRejectedPromiseNamedError(&js, too_large, "Error", (try std.fmt.bufPrint(&expected_message_buf, "could not load module '{s}/large.mjs': StreamTooLong", .{dir})));
 }
 
 test "static module read failures are named JS exceptions" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
 
-    const dir = ".zig-cache/q16-static-host-error";
-    const main_path = dir ++ "/main.mjs";
-    const large_path = dir ++ "/large.mjs";
+    const dir = helpers.scratchDirForProcess(".zig-cache/q16-static-host-error");
+    var dir_large_mjs_buf: [512]u8 = undefined;
+    const dir_large_mjs = try std.fmt.bufPrint(&dir_large_mjs_buf, "{s}/large.mjs", .{dir});
+    var dir_main_mjs_buf: [512]u8 = undefined;
+    const dir_main_mjs = try std.fmt.bufPrint(&dir_main_mjs_buf, "{s}/main.mjs", .{dir});
+    var expected_message_buf: [512]u8 = undefined;
+    const main_path = dir_main_mjs;
+    const large_path = dir_large_mjs;
     std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
     try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
@@ -613,7 +623,7 @@ test "static module read failures are named JS exceptions" {
     defer exception.deinit();
     const message = try exception.getMessage(std.testing.allocator);
     defer std.testing.allocator.free(message);
-    try std.testing.expectEqualStrings("Error: could not load module '.zig-cache/q16-static-host-error/large.mjs': StreamTooLong", message);
+    try std.testing.expectEqualStrings((try std.fmt.bufPrint(&expected_message_buf, "Error: could not load module '{s}/large.mjs': StreamTooLong", .{dir})), message);
 }
 
 test "stalled module host progress is a named InternalError" {
@@ -650,16 +660,23 @@ test "missing synthetic modules report the request-order dependency first" {
     // main imports a.mjs, mid.json, b.mjs. a.mjs imports first.json and
     // b.mjs imports second.json. Request-order postorder reads first.json
     // before second.json and before the parent's mid.json.
-    const dir = ".zig-cache/m2-synthetic-order";
+    const dir = helpers.scratchDirForProcess(".zig-cache/m2-synthetic-order");
+    var dir_a_mjs_buf: [512]u8 = undefined;
+    const dir_a_mjs = try std.fmt.bufPrint(&dir_a_mjs_buf, "{s}/a.mjs", .{dir});
+    var dir_b_mjs_buf: [512]u8 = undefined;
+    const dir_b_mjs = try std.fmt.bufPrint(&dir_b_mjs_buf, "{s}/b.mjs", .{dir});
+    var dir_main_mjs_buf: [512]u8 = undefined;
+    const dir_main_mjs = try std.fmt.bufPrint(&dir_main_mjs_buf, "{s}/main.mjs", .{dir});
+    var expected_message_buf: [512]u8 = undefined;
     std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
     try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
-        .sub_path = dir ++ "/a.mjs",
+        .sub_path = dir_a_mjs,
         .data = "import './first.json' with { type: 'json' };\nexport {};\n",
     });
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
-        .sub_path = dir ++ "/b.mjs",
+        .sub_path = dir_b_mjs,
         .data = "import './second.json' with { type: 'json' };\nexport {};\n",
     });
 
@@ -673,7 +690,7 @@ test "missing synthetic modules report the request-order dependency first" {
             \\import './b.mjs';
         ,
             &output,
-            dir ++ "/main.mjs",
+            dir_main_mjs,
             std.testing.io,
             std.testing.allocator,
             4096,
@@ -685,7 +702,7 @@ test "missing synthetic modules report the request-order dependency first" {
     const message = try exception.getMessage(std.testing.allocator);
     defer std.testing.allocator.free(message);
     try std.testing.expectEqualStrings(
-        "ReferenceError: could not load module filename '.zig-cache/m2-synthetic-order/first.json'",
+        (try std.fmt.bufPrint(&expected_message_buf, "ReferenceError: could not load module filename '{s}/first.json'", .{dir})),
         message,
     );
 }
@@ -1333,9 +1350,13 @@ test "Runtime loader keeps same-path TLA continuations and waiters in parent and
     var parent_facade = zjs.borrowContext(js.context);
     _ = try zjs.globalObjectPtr(&parent_facade);
 
-    const dir = ".zig-cache/w1e-cross-realm-tla";
-    const main_path = dir ++ "/main.js";
-    const module_path = dir ++ "/shared.mjs";
+    const dir = helpers.scratchDirForProcess(".zig-cache/w1e-cross-realm-tla");
+    var dir_main_js_buf: [512]u8 = undefined;
+    const dir_main_js = try std.fmt.bufPrint(&dir_main_js_buf, "{s}/main.js", .{dir});
+    var dir_shared_mjs_buf: [512]u8 = undefined;
+    const dir_shared_mjs = try std.fmt.bufPrint(&dir_shared_mjs_buf, "{s}/shared.mjs", .{dir});
+    const main_path = dir_main_js;
+    const module_path = dir_shared_mjs;
     std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
     try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);

@@ -7,4 +7,5 @@ test {
     _ = @import("zjs.zig");
     _ = @import("run_test262.zig");
     _ = @import("run_test262_host.zig");
+    _ = @import("run_test262_schedule.zig");
 }

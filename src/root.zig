@@ -89,7 +89,14 @@ pub fn printSmallInlineProbe() void {
     exec.small_inline.printProbe();
 }
 
+// Exports the engine's vectorized `memset` (see the file for why).
+const mem_rt = @import("core/mem_rt.zig");
+comptime {
+    _ = mem_rt;
+}
+
 test {
+    _ = mem_rt;
     try std.testing.expect(Object == core.Object);
     try std.testing.expect(@hasDecl(Object, "create"));
 

@@ -80,6 +80,13 @@ pub const CallSite = struct {
     /// slots; refresh snapshots before use. Internal sites use the in-place
     /// writable frame below instead of allocating persistent slots.
     pins: Pins = .{},
+    /// `gc.collection_epoch` at which `global` / `this_value` / `callee` were
+    /// last read back from their root slots (`refreshRoots`).
+    roots_epoch: u64,
+    /// The fence an internal site keeps open across its calls
+    /// (`call_runtime.BoundarySession`); `deinit` closes it. Host sites
+    /// outlive the native call they were made in and never open one.
+    session: call_runtime.BoundarySession = .{},
     internal_roots: struct {
         values: [3]JSValue = undefined,
         view: []JSValue = &.{},
@@ -134,7 +141,29 @@ pub const CallSite = struct {
             .route = resolveRoute(ctx, output, global, this_value, callee),
             .lean = undefined,
             .lean_state = .unknown,
+            .roots_epoch = ctx.runtime.gc.collection_epoch,
         };
+    }
+
+    /// `initInternal` + `activateRoots` into caller-owned storage, for a
+    /// site that exists only on some paths. Pair with `deinit` on the
+    /// returned pointer. Use this instead of an eager `?CallSite`: wrapping
+    /// the literal in an optional makes ReleaseFast materialize the whole
+    /// 640-byte site (mostly `undefined` lean frame) from a rodata constant
+    /// on every call, even on the `null` arm.
+    pub inline fn startInternalAt(
+        storage: *CallSite,
+        ctx: *core.JSContext,
+        output: ?*std.Io.Writer,
+        global: *core.Object,
+        this_value: JSValue,
+        callee: JSValue,
+        caller_function: ?*const bytecode.FunctionBytecode,
+        caller_frame: ?*frame_mod.Frame,
+    ) *CallSite {
+        storage.* = initInternal(ctx, output, global, this_value, callee, caller_function, caller_frame);
+        storage.activateRoots();
+        return storage;
     }
 
     inline fn leanFrame(self: *CallSite, route: *const BytecodeRoute) ?*inline_calls.LeanFrame {
@@ -154,7 +183,19 @@ pub const CallSite = struct {
         return null;
     }
 
+    /// The active invocation, when this call may run under the site's
+    /// session: an internal site (scoped to one native call, closed by its
+    /// `deinit`) whose callee takes the copied-args prologue on the Machine
+    /// that is running.
+    inline fn sessionInvocation(self: *const CallSite, route: *const BytecodeRoute) ?*inline_calls.ActiveInvocation {
+        if (!route.simple or !self.internal_roots.active) return null;
+        const active = inline_calls.activeInvocation(self.ctx.runtime) orelse return null;
+        if (active != route.invocation and !call_runtime.machineMatches(active.machine, self.ctx, self.output, self.global)) return null;
+        return active;
+    }
+
     pub fn deinit(self: *CallSite) void {
+        self.session.close();
         if (self.internal_roots.active) {
             self.internal_roots.frame.deactivate(self.ctx.runtime);
             self.internal_roots.active = false;
@@ -178,8 +219,17 @@ pub const CallSite = struct {
         roots.active = true;
     }
 
-    fn refreshRoots(self: *CallSite) void {
+    pub inline fn refreshRoots(self: *CallSite) void {
         std.debug.assert(self.internal_roots.active or self.pins.global.slot != null);
+        // Only a collection rewrites a root slot, and every collection bumps
+        // the epoch: between two of them the cached operands are current.
+        const epoch = self.ctx.runtime.gc.collection_epoch;
+        if (self.roots_epoch == epoch) return;
+        self.refreshRootsAfterCollection(epoch);
+    }
+
+    noinline fn refreshRootsAfterCollection(self: *CallSite, epoch: u64) void {
+        self.roots_epoch = epoch;
         const values = if (self.internal_roots.active) self.internal_roots.values else [_]JSValue{ self.pins.global.get(), self.pins.this_value.get(), self.pins.callee.get() };
         const global = core.Object.fromHeader(values[0].refHeader().?);
         const receiver = values[1];
@@ -206,7 +256,11 @@ pub const CallSite = struct {
         self.refreshRoots();
         try pollCallInterrupt(self.ctx, self.global, self.this_value, self.callee, args);
         switch (self.route) {
-            .bytecode => |*route| return enterBytecode(null, self.ctx, self.output, self.global, route, &route.target, &self.this_value, &self.callee, args, self.caller_function, self.caller_frame, self.leanFrame(route), out),
+            .bytecode => |*route| {
+                if (self.sessionInvocation(route)) |active|
+                    return call_runtime.runSyncInlineRouteInSession(&self.session, active, &route.target, self.global, &self.this_value, args, self.leanFrame(route), out);
+                return enterBytecode(null, self.ctx, self.output, self.global, route, &route.target, &self.this_value, &self.callee, args, self.caller_function, self.caller_frame, self.leanFrame(route), out);
+            },
             .generic => {},
         }
         return callGeneric(self.ctx, self.output, self.global, self.this_value, self.callee, args, self.caller_function, self.caller_frame, out);
@@ -280,6 +334,8 @@ pub const CallSite = struct {
             .bytecode => |*route| {
                 var target = route.target;
                 target.this_value = this_value;
+                if (self.sessionInvocation(route)) |active|
+                    return call_runtime.runSyncInlineRouteInSession(&self.session, active, &target, self.global, &this_value, args, self.leanFrame(route), out);
                 return enterBytecode(null, self.ctx, self.output, self.global, route, &target, &this_value, &self.callee, args, self.caller_function, self.caller_frame, self.leanFrame(route), out);
             },
             .generic => {},
@@ -353,10 +409,40 @@ pub inline fn callOnceInto(
     }
 }
 
+/// One call from native code that keeps no site and is not the embedder's
+/// outermost entry (a promise reaction job calling its handler): the same
+/// routing as `callOnceInto`, without the microtask checkpoint that entry
+/// owes its caller. `args` must stay rooted by the caller.
+pub fn callOnce(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    this_value: JSValue,
+    callee: JSValue,
+    args: []const JSValue,
+    caller_function: ?*const bytecode.FunctionBytecode,
+    caller_frame: ?*frame_mod.Frame,
+) HostError!JSValue {
+    var out: JSValue = undefined;
+    try callOnceIntoInternal(ctx, output, global, this_value, callee, args, caller_function, caller_frame, &out);
+    return pinnedLoad(&out);
+}
+
 /// Protect raw ABI snapshots only across the pre-dispatch callback. Once
 /// dispatched, the callee/frame owns its roots and may permit relocation.
 /// Extending this pin through execution would suppress that handoff.
-fn pollCallInterrupt(ctx: *core.JSContext, global: *core.Object, this_value: JSValue, callee: JSValue, args: []const JSValue) HostError!void {
+///
+/// The cadence tick is the whole cost of a call that does not reach the
+/// handler; the root frame is built only on the call that does.
+inline fn pollCallInterrupt(ctx: *core.JSContext, global: *core.Object, this_value: JSValue, callee: JSValue, args: []const JSValue) HostError!void {
+    ctx.runtime.assertExecutionAllowed();
+    if (!ctx.runtime.isExecutionTerminating() and !ctx.pollInterruptTick()) return;
+    // A cadence hit leaves the counter at or below zero, so the full poll
+    // below takes its slow leg (`RealmContext.pollInterruptTick`).
+    return pollCallInterruptSlow(ctx, global, this_value, callee, args);
+}
+
+noinline fn pollCallInterruptSlow(ctx: *core.JSContext, global: *core.Object, this_value: JSValue, callee: JSValue, args: []const JSValue) HostError!void {
     const values = [_]JSValue{ global.value(), this_value, callee };
     const slices = [_]core.runtime.ValueRootSlice{ .{ .borrowed = &values }, .{ .borrowed = args } };
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };

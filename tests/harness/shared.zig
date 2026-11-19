@@ -680,6 +680,53 @@ fn runnerTestName() []const u8 {
     return "";
 }
 
+/// One literal replacement: `.{ from, to }`.
+pub const TextEdit = struct { []const u8, []const u8 };
+
+/// `expectPrints` (or `expectPrintsFresh`) whose loop bounds shrink under
+/// `ZJS_GC_STRESS`, where every safepoint collects and a workload sized to
+/// reach the collector's own thresholds is pure cost. Under stress each edit
+/// rewrites `source` / `expected` in place -- same line, so reported line
+/// numbers do not move -- and must match exactly once, so an edit that stops
+/// matching fails the test instead of silently running the full size.
+pub fn expectPrintsStressScaled(
+    fresh: bool,
+    source: []const u8,
+    expected: []const u8,
+    source_edits: []const TextEdit,
+    expected_edits: []const TextEdit,
+) !void {
+    if (!gcStressed()) {
+        return if (fresh) expectPrintsFresh(source, expected) else expectPrints(source, expected);
+    }
+    const scaled_source = try applyTextEdits(source, source_edits);
+    defer std.testing.allocator.free(scaled_source);
+    const scaled_expected = try applyTextEdits(expected, expected_edits);
+    defer std.testing.allocator.free(scaled_expected);
+    return if (fresh) expectPrintsFresh(scaled_source, scaled_expected) else expectPrints(scaled_source, scaled_expected);
+}
+
+fn applyTextEdits(text: []const u8, edits: []const TextEdit) ![]u8 {
+    var current = try std.testing.allocator.dupe(u8, text);
+    errdefer std.testing.allocator.free(current);
+    for (edits) |edit| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, current, edit[0]));
+        const next = try std.mem.replaceOwned(u8, std.testing.allocator, current, edit[0], edit[1]);
+        std.testing.allocator.free(current);
+        current = next;
+    }
+    return current;
+}
+
+/// Whether this process runs under `ZJS_GC_STRESS`. The collector reads its
+/// forensics settings when a runtime is created, so this makes sure the
+/// shared one exists first: a test that runs alone would otherwise ask
+/// before any runtime did and always read "not stressed".
+pub fn gcStressed() bool {
+    _ = sharedTestEngine();
+    return core.gc.forensics.stressing();
+}
+
 pub fn sharedTestEngine() *TestEngine {
     if (shared_engine_storage == null) {
         shared_engine_storage = TestEngine.init(std.heap.page_allocator) catch |err|

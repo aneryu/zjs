@@ -14,6 +14,9 @@ const sort_erased = @import("sort_erased.zig");
 const OwnKeysError = std.mem.Allocator.Error;
 
 pub fn ownKeys(self: *const Object, rt: *JSRuntime) OwnKeysError![]atom.Atom {
+    // Listing a String wrapper's keys is what its deferred index properties
+    // were deferred until; from here on it is an ordinary object.
+    if (self.hasLazyStringIndices()) try @constCast(self).materializeLazyStringIndices(rt);
     if (self.exoticMethods(rt)) |methods| {
         if (methods.own_keys) |hook| return try hook(@constCast(self), rt);
     }

@@ -57,9 +57,10 @@ pub fn traceHeaderEdges(rt: *JSRuntime, visitor: anytype, header: *gc.Header) Co
         if (cell_kind != .object) {
             // TGC S4-a: the string family is two kinds now, so the prefix
             // re-read `traceStringEdges` used to do is this dispatch instead.
-            std.debug.assert(gc.kindIsPrefixCarrier(cell_kind));
+            std.debug.assert(gc.kindIsPrefixCarrier(cell_kind) or cell_kind == .big_int);
             if (cell_kind == .rope) return string_mod.traceRopeEdges(rt, visitor, header);
-            // A flat body and a `.string_buffer` tail buffer are leaves.
+            // A flat body, a `.string_buffer` tail buffer and an inline
+            // BigInt are leaves.
             return;
         }
     } else switch (header.meta().flags.kind) {
@@ -145,6 +146,14 @@ fn traceFunctionBytecodeAtoms(fb: *FunctionBytecode, visitor: anytype) CollectEr
     const VisType = @TypeOf(visitor);
     const CleanType = comptime if (@typeInfo(VisType) == .pointer) @typeInfo(VisType).pointer.child else VisType;
     if (comptime !@hasDecl(CleanType, "visitAtom")) return;
+    // A minor has nothing to learn from these edges: atom liveness is decided
+    // by the major's epoch stamps alone, and the only heap cells an id edge
+    // can keep alive -- young value-symbol bodies -- are all minor roots
+    // already (`AtomTable.traceYoungSymbolBodies`). Skipping them spares a
+    // decode of the whole bytecode per young function.
+    if (comptime CleanType == Collector) {
+        if (visitor.minor_mode) return;
+    }
 
     try gc_visit.atom(visitor, fb.funcName());
     try gc_visit.atom(visitor, fb.filenameAtom());
@@ -407,6 +416,9 @@ pub fn collectCycles(rt: *JSRuntime, scan: gc.RootScan) CollectError!usize {
     } else {
         rt.gc.generation.commitMajorRetirement();
     }
+    // Only once the retirement transaction is over: these entries belong to
+    // the next young generation's remembered set.
+    collector.rememberHoldersOfRetained();
     // A major resets the experiment: it changes what is old, and with it the
     // survival rate the next minor would measure.
     rt.gc.generation.decayLowYieldStreak();
@@ -513,25 +525,6 @@ pub fn collectMinor(rt: *JSRuntime, scan: gc.RootScan) CollectError!?usize {
             rt.gc.generation.stats.remembered_without_young += 1;
         }
     }
-    // A retained nursery page stays young across a collection that promotes
-    // its holders and retires the remembered set. No subsequent STORE is
-    // needed to leave an old Shape/array/payload pointing into that page.
-    // Revisit old holders before evacuation completes. This experimental
-    // nursery path deliberately pays an old-generation edge walk while any
-    // previously retained page remains; the default collector is unchanged.
-    if (rt.gc.nursery.enabled) {
-        for (rt.gc.nursery.pages.items) |page| {
-            if (!page.survived_collection) continue;
-            var owners = rt.gc.objectIterator(.all);
-            while (owners.next()) |header| {
-                if (header.metaConst().flags.young or gc.headerCondemned(header)) continue;
-                if (!rt.gc.headerMarked(header)) continue;
-                if (rt.gc.generation.remembered.contains(@intFromPtr(header))) continue;
-                try collector.traceRememberedOwner(header);
-            }
-            break;
-        }
-    }
     phase_timer.lap(rt, .remembered);
     try collector.drain();
     try collector.ephemeronFixedPoint();
@@ -562,12 +555,14 @@ pub fn collectMinor(rt: *JSRuntime, scan: gc.RootScan) CollectError!?usize {
         }
         promoteYoungSurvivorsInBulk(rt);
         closeYoungGeneration(rt);
+        collector.rememberHoldersOfRetained();
         phase_timer.lap(rt, .sweep);
         return 0;
     }
     if (rt.gc.nursery.enabled) finalizeNurseryCorpses(rt, nursery_boundary);
     const reclaimed = collector.sweepUnmarkedYoung(if (full_reachable) |*reachable| reachable else null);
     if (rt.gc.nursery.enabled) reclaimNursery(rt, nursery_boundary);
+    collector.rememberHoldersOfRetained();
     rt.gc.generation.noteMinorYield(young_before, reclaimed);
     phase_timer.lap(rt, .sweep);
 
@@ -636,6 +631,7 @@ fn promoteYoungSurvivorsInBulk(rt: *JSRuntime) void {
 /// so a destructor's own publication starts the NEXT young generation instead
 /// of being stranded in a census that has already been zeroed.
 fn closeYoungGeneration(rt: *JSRuntime) void {
+    rt.gc.young_list_marks_dirty = false;
     rt.gc.block_heap.retireYoungExtents();
     _ = rt.gc.block_heap.clearYoungBlocks();
     // TGC S3-c: a value symbol's body is only reachable from an old holder
@@ -660,6 +656,7 @@ fn closeYoungGeneration(rt: *JSRuntime) void {
 /// (`verifyHeapAccounting`) is what caught this: with `young_head` null, any
 /// surviving young bit is a corruption report.
 fn clearYoungState(rt: *JSRuntime) void {
+    rt.gc.young_list_marks_dirty = false;
     // Intrusive carriers use the young suffix; non-block Objects use their
     // side authority and are filtered by the same young bit.
     var young_nonblock = rt.gc.objectIterator(.young_list);
@@ -797,16 +794,19 @@ fn auditNoEdgesIntoNursery(rt: *JSRuntime, at: gc.nursery_mod.Nursery.Boundary) 
     auditor.owner = @ptrFromInt(@alignOf(gc.Header));
     rt.traceActiveRoots(&root_visitor) catch {};
 
-    var iterator = rt.gc.objectIterator(.all);
-    while (iterator.next()) |header| {
-        if (gc.headerCondemned(header)) continue;
-        // Only LIVE owners. An unmarked object is garbage this collection is
-        // about to reclaim; the edges it still holds name whatever it named
-        // when it died and nothing has to update them.
-        if (!rt.gc.headerMarked(header)) continue;
-        auditor.owner = header;
-        traceHeaderEdges(rt, &auditor, header) catch {};
-    }
+    // The walk only reads (`forEachCell`'s contract): edges are checked, not
+    // traced into a mark stack.
+    rt.gc.forEachCell(&auditor, struct {
+        fn visit(a: *Auditor, header: *gc.Header) void {
+            if (gc.headerCondemned(header)) return;
+            // Only LIVE owners. An unmarked object is garbage this collection is
+            // about to reclaim; the edges it still holds name whatever it named
+            // when it died and nothing has to update them.
+            if (!a.rt.gc.headerMarked(header)) return;
+            a.owner = header;
+            traceHeaderEdges(a.rt, a, header) catch {};
+        }
+    }.visit);
     if (auditor.found != 0) {
         std.debug.print("gc: NURSERY EDGE AUDIT: {d} stale young edges\n", .{auditor.found});
         @panic("gc: an evacuation left an edge pointing into the nursery");
@@ -899,13 +899,14 @@ fn reclaimNursery(rt: *JSRuntime, at: gc.nursery_mod.Nursery.Boundary) void {
             pub fn visitAtom(_: *@This(), _: atom_mod.Atom) void {}
         };
         var post: Post = .{ .rt = rt };
-        var it = rt.gc.objectIterator(.all);
-        while (it.next()) |header| {
-            if (gc.headerCondemned(header)) continue;
-            if (!rt.gc.headerMarked(header)) continue;
-            post.owner = header;
-            traceHeaderEdges(rt, &post, header) catch {};
-        }
+        rt.gc.forEachCell(&post, struct {
+            fn visit(p: *Post, header: *gc.Header) void {
+                if (gc.headerCondemned(header)) return;
+                if (!p.rt.gc.headerMarked(header)) return;
+                p.owner = header;
+                traceHeaderEdges(p.rt, p, header) catch {};
+            }
+        }.visit);
         if (post.found != 0) {
             std.debug.print("gc: RECLAIMED-PAGE EDGE: {d} live edges into pages just handed back\n", .{post.found});
             @panic("gc: a reclaimed page was still reachable");
@@ -1005,9 +1006,11 @@ inline fn condemnIntoBucket(rt: *JSRuntime, header: *gc.Header) void {
 /// as much: it leaves the suffix when `young_head` resets, and a stale young
 /// bit would make the barrier remember its owner on every store, forever.
 ///
-/// Returns the number of headers condemned.
+/// A dead BigInt is freed on the spot rather than condemned onto its bucket
+/// (`destroyCondemnedBigInt`). Returns the number freed that way, which the
+/// caller adds to the destruction pass's count.
 fn condemnListSweep(rt: *JSRuntime, young_only: bool) usize {
-    var condemned: usize = 0;
+    var destroyed: usize = 0;
 
     // List carriers are singly linked in trace. Walk them with an explicit
     // predecessor so every condemnation is an O(1) splice.
@@ -1038,8 +1041,12 @@ fn condemnListSweep(rt: *JSRuntime, young_only: bool) usize {
                 continue;
             }
             rt.gc.condemnHeaderAfter(previous, header);
-            condemnIntoBucket(rt, header);
-            condemned += 1;
+            if (header.metaConst().flags.kind == .big_int) {
+                destroyCondemnedBigInt(rt, header);
+                destroyed += 1;
+            } else {
+                condemnIntoBucket(rt, header);
+            }
             cursor = next;
         }
     }
@@ -1061,10 +1068,25 @@ fn condemnListSweep(rt: *JSRuntime, young_only: bool) usize {
                 continue;
             }
             rt.gc.condemnNonBlockObject(header);
-            condemned += 1;
         }
     }
-    return condemned;
+    return destroyed;
+}
+
+/// Free a condemned BigInt during the condemnation walk instead of parking
+/// it on the morgue.
+///
+/// A BigInt is a leaf: its destructor reads only its own limbs, and no other
+/// destructor reads a BigInt body (collection rehashing runs only on live
+/// maps, host finalizers see their opaque state, and constant pools are
+/// dropped wholesale with their bytecode). Freeing it here therefore cannot
+/// expose freed memory to the ordered teardown, and it saves the bucket
+/// append plus the second visit of every dead BigInt header.
+inline fn destroyCondemnedBigInt(rt: *JSRuntime, header: *gc.Header) void {
+    rt.gc.lists.sweep_current = header;
+    rt.gc.unlinkObjectWithBytes(header, gc.Registry.heapByteSizeFromHeader(rt, header));
+    bigint_mod.BigInt.destroyFromHeader(rt, header);
+    rt.gc.lists.sweep_current = null;
 }
 
 /// Ordered teardown of the whole morgue. Returns the number destroyed.
@@ -1264,6 +1286,8 @@ const Collector = struct {
         },
     };
     rt: *JSRuntime,
+    /// `Registry.young_list_marks_dirty` as this collector found it.
+    young_list_marks_dirty: bool,
     arena: std.heap.ArenaAllocator,
     work: std.ArrayList(*gc.Header),
     evacuation_enabled: bool = true,
@@ -1280,9 +1304,18 @@ const Collector = struct {
     /// The nursery as it stood when this collection began. Everything
     /// allocated after it belongs to the next one.
     nursery_boundary: gc.nursery_mod.Nursery.Boundary = .{ .pages = 0 },
-    /// Whose edges are being walked right now, for stale-reference reports.
-    tracing_owner: if (std.debug.runtime_safety) ?*gc.Header else void =
-        if (std.debug.runtime_safety) null else {},
+    /// Whose edges are being walked right now: null while roots are seeded.
+    tracing_owner: ?*gc.Header = null,
+    /// Holders this trace found naming an object that stayed in the nursery
+    /// (pinned on a retained page). The object is still young when the
+    /// generation closes and the remembered set is retired with it, so each
+    /// holder that is old by then is remembered again
+    /// (`rememberHoldersOfRetained`): the next minor reaches the object the
+    /// way it reaches any young object, through a remembered owner or a root,
+    /// with no walk of the old generation. A root needs no entry (every
+    /// collection scans it); a holder that stays young is reached through
+    /// its own holder.
+    retained_holders: std.ArrayListUnmanaged(*gc.Header) = .empty,
     /// `computeFullReachable`'s probe: walk the atom edges for their shading
     /// effect but write nothing into the table. Its epoch is not the cycle's,
     /// so a stamp here would destroy the verdict the probe exists to check
@@ -1307,11 +1340,23 @@ const Collector = struct {
         const no_waiter = std.math.maxInt(u32);
     };
 
+    /// Scratch kept between collections. A minor's mark stack fits well
+    /// inside this; a major over a large heap gives the excess back.
+    const collector_scratch_retain_bytes = 256 * 1024;
+
     fn init(rt: *JSRuntime, scan: gc.RootScan) std.mem.Allocator.Error!Collector {
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        errdefer arena.deinit();
+        // Read before this collector can mark anything (see
+        // `Registry.young_list_marks_dirty`).
+        const young_list_marks_dirty = rt.gc.young_list_marks_dirty;
+        rt.gc.young_list_marks_dirty = true;
+        // Check the runtime's retained scratch out; `deinit` hands it back.
+        // A nested collector (the reachability probe) finds it empty and
+        // starts from nothing, exactly as before.
+        const arena = rt.gc.collector_scratch.promote(std.heap.page_allocator);
+        rt.gc.collector_scratch = .init;
         return .{
             .rt = rt,
+            .young_list_marks_dirty = young_list_marks_dirty,
             .arena = arena,
             .work = .empty,
             // Production STW adds the conservative pass whenever the host is
@@ -1333,9 +1378,18 @@ const Collector = struct {
 
     fn deinit(self: *Collector) void {
         self.rollbackEvacuations();
-        // The pin set lives on the collection arena, which the line below
-        // releases whole.
-        self.arena.deinit();
+        // The pin set lives on the collection arena, which is released whole
+        // here: reset and parked on the runtime for the next collection when
+        // it is the page-backed arena `init` handed out, freed otherwise (a
+        // test swapped in its own, or a nested collector already parked one).
+        const scratch = &self.rt.gc.collector_scratch;
+        const page_backed = self.arena.child_allocator.vtable == std.heap.page_allocator.vtable;
+        if (page_backed and scratch.used_list == null and scratch.free_list == null) {
+            _ = self.arena.reset(.{ .retain_with_limit = collector_scratch_retain_bytes });
+            scratch.* = self.arena.state;
+        } else {
+            self.arena.deinit();
+        }
     }
 
     fn commitEvacuations(self: *Collector) void {
@@ -1451,9 +1505,14 @@ const Collector = struct {
     /// O(heap) -- which is how a large live set turns frequent minors
     /// quadratic.
     inline fn clearYoungMarks(self: *Collector) void {
+        // One write (and usually one cache miss) per young list carrier,
+        // for nothing when no collector has marked since the young set was
+        // last retired.
         var iterator = self.rt.gc.objectIterator(.young_list);
-        while (iterator.next()) |header| {
-            self.rt.gc.setHeaderUnmarked(header);
+        if (self.young_list_marks_dirty) {
+            while (iterator.next()) |header| self.rt.gc.setHeaderUnmarked(header);
+        } else if (std.debug.runtime_safety) {
+            while (iterator.next()) |header| std.debug.assert(!self.rt.gc.headerMarked(header));
         }
         self.rt.gc.block_heap.clearYoungBlockMarksStw();
         self.rt.gc.block_heap.clearYoungExtentMarksStw();
@@ -1496,6 +1555,20 @@ const Collector = struct {
 
     fn shadeExact(self: *Collector, header: *gc.Header) void {
         if (self.err != null) return;
+        // A block cell -- nearly every object -- tests and sets its mark
+        // through one block lookup instead of two.
+        const meta = header.metaConst();
+        if (meta.alloc_info.block_size_idx == gc.representation.block_cell_size_class) {
+            const block = BlockHeapMod.Block.fromCellTrusted(@intFromPtr(header) - gc.metadata_prefix_size);
+            const epoch = self.rt.gc.block_heap.mark_epoch;
+            const index = meta.size_class;
+            if (block.isMarked(index, epoch)) return;
+            if (!meta.alloc_info.heap_accounted) return;
+            if (gc.headerCondemned(header)) return;
+            block.setMark(index, epoch);
+            self.finishShaded(header);
+            return;
+        }
         if (self.rt.gc.headerMarked(header)) return;
         // UNPUBLISHED: a published container can briefly hold a pointer to an
         // object still under construction (the store happens, the barrier
@@ -1514,6 +1587,20 @@ const Collector = struct {
         // `condemnHeader` already writes the stamp; this is the read.
         if (gc.headerCondemned(header)) return;
         self.rt.gc.setHeaderMarked(header);
+        self.finishShaded(header);
+    }
+
+    /// A header just marked: queue it for its edges, or finish it here when
+    /// it has none -- a flat string, symbol or BigInt (`traceHeaderEdges`
+    /// returns at once for them and only objects carry ephemeron edges).
+    inline fn finishShaded(self: *Collector, header: *gc.Header) void {
+        switch (header.metaConst().flags.kind) {
+            .string, .symbol, .big_int => {
+                self.rt.gc.retireTracedYoung(header);
+                return;
+            },
+            else => {},
+        }
         self.work.append(self.allocator(), header) catch |err| {
             self.err = err;
         };
@@ -1555,7 +1642,29 @@ const Collector = struct {
             val.* = value_heap_layout.relocate(stored, value_heap_layout.reference(moved));
             return;
         }
+        self.noteEdgeToRetained(header);
         self.shadeExact(header);
+    }
+
+    /// `evacuate` left `target` where it is. If that is the nursery, the
+    /// holder whose edges are being walked has to be found again by the next
+    /// minor.
+    inline fn noteEdgeToRetained(self: *Collector, target: *gc.Header) void {
+        const nursery = &self.rt.gc.nursery;
+        if (!nursery.enabled or !nursery.contains(@intFromPtr(target))) return;
+        const owner = self.tracing_owner orelse return;
+        const held = self.retained_holders.items;
+        if (held.len != 0 and held[held.len - 1] == owner) return;
+        self.retained_holders.append(self.allocator(), owner) catch |err| {
+            self.err = err;
+        };
+    }
+
+    /// See `retained_holders`. After the generation has closed: the holders
+    /// the trace retired are old, and the remembered set is the next one.
+    fn rememberHoldersOfRetained(self: *Collector) void {
+        for (self.retained_holders.items) |owner| self.rt.gc.rememberOwnerForBulkWrite(owner);
+        self.retained_holders.clearRetainingCapacity();
     }
 
     pub fn visitObject(self: *Collector, obj_ptr: *?*Object) void {
@@ -1565,6 +1674,7 @@ const Collector = struct {
             obj_ptr.* = Object.fromHeader(moved);
             return;
         }
+        self.noteEdgeToRetained(obj.gcHeader());
         self.shadeExact(obj.gcHeader());
     }
 
@@ -1738,13 +1848,17 @@ const Collector = struct {
         // contexts are reached through host-create-ref `root_providers`
         // (registered by ownership, unregistered when that ref is consumed)
         // and `traceActiveRoots`.
-        for (self.rt.gc.pins.headers(), self.rt.gc.pins.pinCounts()) |header, pin_count| {
+        for (self.rt.gc.pins.headers()) |header| {
+            self.retainPinnedYoungPage(header);
+            self.shadeExact(header);
+        }
+        for (self.rt.gc.pins.constructionRoots()) |header| {
             // Detached generator shells have a complete payload but no Shape
             // until parameter initialization resolves the final prototype.
             // shade() correctly rejects unpublished objects; mark the block
             // cell directly and trace only its initialized payload.
             self.retainPinnedYoungPage(header);
-            if (pin_count == gc.construction_pin_count and self.rt.gc.pins.isConstructionRoot(header)) {
+            if (self.rt.gc.pins.isConstructionRoot(header)) {
                 self.rt.gc.setHeaderMarked(header);
                 const object = Object.fromHeader(header);
                 try object.traceDetachedGeneratorShellEdges(self);
@@ -1805,6 +1919,9 @@ const Collector = struct {
             .visit_value = Adaptor.visitValue,
             .visit_object = Adaptor.visitObject,
             .visit_atom = Adaptor.visitAtom,
+            // A copying nursery keeps retained pages young across a
+            // retirement, so only the non-moving minor may skip old slots.
+            .minor_old_skip = self.minor_mode and !self.rt.gc.nursery.enabled,
         };
         try self.rt.traceActiveRoots(&visitor);
         // TGC S3-c: the minor's extra root set. A young symbol body's only
@@ -1892,7 +2009,8 @@ const Collector = struct {
     }
 
     fn traceHeader(self: *Collector, header: *gc.Header) CollectError!void {
-        if (comptime std.debug.runtime_safety) self.tracing_owner = header;
+        self.tracing_owner = header;
+        defer self.tracing_owner = null;
         try traceHeaderEdges(self.rt, self, header);
         if (self.err) |err| return err;
         if (self.ephemerons != null) self.traceEphemeronEdges(header);
@@ -1926,6 +2044,8 @@ const Collector = struct {
     /// remembered, so dropping it would leave the shell's young children
     /// unmarked.
     fn traceRememberedOwner(self: *Collector, header: *gc.Header) CollectError!void {
+        self.tracing_owner = header;
+        defer self.tracing_owner = null;
         if (header.metaConst().flags.kind == .object) {
             const shell = Object.fromHeader(header);
             if (shell.isDetachedGeneratorShellForGc()) {
@@ -2022,7 +2142,21 @@ const Collector = struct {
 
     fn offerEphemeronHolder(self: *Collector, holder: *Object) void {
         const payload = holder.collectionPayload() orelse return;
-        for (payload.weak_entries.items) |*entry| self.offerEphemeron(entry);
+        const start = self.weakEntryScanStart(payload);
+        for (payload.weak_entries.items[start..]) |*entry| self.offerEphemeron(entry);
+    }
+
+    /// In a minor every old object carries a sticky mark, and a completed
+    /// collection promotes all of its survivors. The settled prefix of a weak
+    /// collection (`weak_settled_len`: entries the last minor kept and nothing
+    /// has written since) therefore holds only old keys and old values: no
+    /// ephemeron to resolve and no entry to drop. Walking it would make every
+    /// minor cost the size of every WeakMap in the heap even when only a
+    /// handful of entries are new. A major walks everything, and so does the
+    /// copying nursery, which can keep survivors young.
+    inline fn weakEntryScanStart(self: *const Collector, payload: *const object_payloads.CollectionPayload) usize {
+        if (!self.minor_mode or self.rt.gc.nursery.enabled) return 0;
+        return @min(payload.weak_settled_len, payload.weak_entries.items.len);
     }
 
     fn offerEphemeron(self: *Collector, entry: *WeakCollectionEntry) void {
@@ -2088,23 +2222,38 @@ const Collector = struct {
             }
         }
 
-        if (holder.collectionPayload()) |payload| {
-            var read_index: usize = 0;
-            var write_index: usize = 0;
+        if (holder.collectionPayload()) |payload| sweep_entries: {
+            const start = self.weakEntryScanStart(payload);
+            const settled_before = @min(payload.weak_settled_len, payload.weak_entries.items.len);
+            // Nothing can fail between here and the end of a minor, which
+            // promotes every survivor: everything kept is settled.
+            defer if (self.minor_mode) {
+                payload.weak_settled_len = @intCast(payload.weak_entries.items.len);
+            };
+            if (start == payload.weak_entries.items.len) break :sweep_entries;
+            var read_index: usize = start;
+            var write_index: usize = start;
+            // Kept entries that were inside the settled prefix: a major's
+            // compaction shifts entries down, and the prefix must not grow
+            // over one that moved in from beyond it.
+            var settled_kept: usize = start;
             var removed = false;
             while (read_index < payload.weak_entries.items.len) : (read_index += 1) {
                 const entry = payload.weak_entries.items[read_index];
                 if (keyIsMarked(self.rt, entry.key_identity)) {
                     if (write_index != read_index) payload.weak_entries.items[write_index] = entry;
                     write_index += 1;
+                    if (read_index < settled_before) settled_kept += 1;
                     continue;
                 }
                 gc_weak.release(self.rt, entry.key_identity);
                 removed = true;
             }
             if (removed) {
+                payload.weak_settled_len = @intCast(@min(settled_before, settled_kept));
                 payload.weak_entries.shrinkRetainingCapacity(write_index);
-                holder.clearCollectionIndex(self.rt);
+                // Compaction moved entries: relink in place, no allocation.
+                @import("collection.zig").relinkWeakIndexInPlace(holder);
             }
         }
 
@@ -2200,6 +2349,7 @@ const Collector = struct {
         const snapshot_doomed = full_reachable != null or gc.forensics.auditing();
         var doomed: std.ArrayList(*gc.Header) = .empty;
         defer doomed.deinit(self.allocator());
+        var swept_in_place: usize = 0;
         // Every condemned kind is freed, not just `.object` -- see
         // `destroyCondemned`. A young var_ref or shape the trace did not reach
         // is exactly as dead as a young object it did not reach. The trace is
@@ -2251,7 +2401,7 @@ const Collector = struct {
             self.stampYoungBlockCorpses();
             // The list half is the young suffix and the side-authority half
             // is filtered by the young bit; both are the shared walk.
-            _ = condemnListSweep(self.rt, true);
+            swept_in_place = condemnListSweep(self.rt, true);
         }
         if (full_reachable) |reachable| {
             var violations: usize = 0;
@@ -2295,15 +2445,18 @@ const Collector = struct {
         if (snapshot_doomed) {
             for (doomed.items) |header| {
                 const doomed_kind = header.metaConst().flags.kind;
-                if (gc.kindIsBlockCellKind(doomed_kind)) {
-                    // String cells share the block route; a string is never a
-                    // list carrier (extents are not young-listed). A nursery
-                    // cell cannot appear here -- it is in no young structure
-                    // this set is drawn from -- and stamping one would hand a
-                    // page-owned address to a membership authority.
-                    if (gc.Registry.isBlockCellHeader(header))
-                        gc.Registry.detachBlockObjectCandidate(header)
-                    else if (!gc.Registry.isNurseryHeader(header))
+                // The carrier, not the kind, picks the route: Object and
+                // BigInt are both block cells or list carriers. String
+                // cells share the block route; a string is never a list
+                // carrier (extents are not young-listed). A nursery cell
+                // cannot appear here -- it is in no young structure this
+                // set is drawn from -- and stamping one would hand a
+                // page-owned address to a membership authority.
+                if (gc.Registry.isBlockCellHeader(header)) {
+                    std.debug.assert(gc.kindIsBlockCellKind(doomed_kind));
+                    gc.Registry.detachBlockObjectCandidate(header);
+                } else if (doomed_kind == .object) {
+                    if (!gc.Registry.isNurseryHeader(header))
                         self.rt.gc.condemnNonBlockObject(header);
                 } else {
                     self.rt.gc.condemnHeader(header);
@@ -2324,7 +2477,7 @@ const Collector = struct {
         // without this a short-lived >128 B string had to survive to the next
         // major. It runs before the close because it reads both structures the
         // close retires (`young_extents` and the young bit).
-        var reclaimed: usize = 0;
+        var reclaimed: usize = swept_in_place;
         const published_before = self.rt.gc.generation.stats.young_publications;
         reclaimed += string_mod.sweepYoungExtents(self.rt);
         // What licenses running this before the close: an extent's death
@@ -2377,7 +2530,7 @@ const Collector = struct {
         );
 
         // The whole live list plus the rare side-authoritative Objects.
-        _ = condemnListSweep(self.rt, false);
+        const swept_in_place = condemnListSweep(self.rt, false);
 
         // The compact trace header has no predecessor.  Close the retired
         // pre-sweep suffix here; any allocation performed by destruction opens
@@ -2388,7 +2541,7 @@ const Collector = struct {
         self.rt.gc.hot.phase = .tracer_destroy;
         defer self.rt.gc.hot.phase = old_phase;
 
-        const garbage_count = destroyCondemned(self.rt, true);
+        const garbage_count = swept_in_place + destroyCondemned(self.rt, true);
         sweepAtomTable(self.rt);
         // The pages go back only now: the destructors above allocate, and an
         // object one of them created must not be on a page already handed away.
@@ -2426,16 +2579,27 @@ const Collector = struct {
             /// scan otherwise. Diagnostic memory comes from the page
             /// allocator, never from the heap being audited.
             doomed_set: ?*const std.AutoHashMapUnmanaged(*gc.Header, void) = null,
-            fn isDoomed(a: *const @This(), h: *gc.Header) bool {
+            inline fn isDoomed(a: *const @This(), h: *gc.Header) bool {
+                // Every doomed cell is young and unmarked (the condemnation
+                // snapshot is `young & ~mark`, minus pins), so any other child
+                // is answered without the index. Most edges of a survivor
+                // name old or marked cells; the set stays the authority for
+                // the rest.
+                if (!h.metaConst().flags.young) return false;
+                if (a.rt.gc.headerMarked(h)) return false;
                 if (a.doomed_set) |set| return set.contains(h);
                 for (a.doomed) |d| {
                     if (d == h) return true;
                 }
                 return false;
             }
-            fn hit(a: *@This(), h: ?*gc.Header) void {
+            /// Per edge: the check stays inline, the report stays out of line.
+            inline fn hit(a: *@This(), h: ?*gc.Header) void {
                 const child = h orelse return;
                 if (!a.isDoomed(child)) return;
+                a.report(child);
+            }
+            noinline fn report(a: *@This(), child: *gc.Header) void {
                 gc.forensics.audit_reports +|= 1;
                 if (!gc.forensics.auditPrints()) return;
                 // The condemned cell is not necessarily an object: since
@@ -2476,6 +2640,19 @@ const Collector = struct {
                             .{ "ordinary.promise_combinator_keys", op.promise_combinator_keys },
                             .{ "ordinary.error_stack", op.error_stack },
                             .{ "ordinary.error_stack_sites", op.error_stack_sites },
+                        };
+                        inline for (fields) |field| {
+                            if (field[1]) |v| if (v.cycleMarkHeader() == child) {
+                                where = field[0];
+                            };
+                        }
+                    }
+                    if (o.flags.class_payload_kind == .callsite or o.flags.class_payload_kind == .error_stack) {
+                        const fields = .{
+                            .{ "callsite.file", o.callSiteFile() },
+                            .{ "callsite.function", o.callSiteFunctionName() },
+                            .{ "error_stack.stack", o.errorStack() },
+                            .{ "error_stack.sites", o.errorStackSites() },
                         };
                         inline for (fields) |field| {
                             if (field[1]) |v| if (v.cycleMarkHeader() == child) {
@@ -2570,54 +2747,66 @@ const Collector = struct {
             pub fn visitWeakCollectionEntry(_: *@This(), _: *object_payloads.WeakCollectionEntry) void {}
             pub fn visitFinalizationCell(_: *@This(), _: *object_payloads.FinalizationRegistryCell) void {}
         };
+        // Nothing condemned: no edge can name a condemned cell.
+        if (doomed_items.len == 0) return;
+        // Diagnostic memory never comes from the heap being audited. A small
+        // index fits the stack buffer; only a large one maps pages (a page
+        // mapping per minor was a visible share of a stressed run).
+        var index_memory = std.heap.stackFallback(16 * 1024, std.heap.page_allocator);
+        const index_allocator = index_memory.get();
         var doomed_set: std.AutoHashMapUnmanaged(*gc.Header, void) = .empty;
-        defer doomed_set.deinit(std.heap.page_allocator);
+        defer doomed_set.deinit(index_allocator);
         const indexed = blk: {
-            doomed_set.ensureTotalCapacity(std.heap.page_allocator, @intCast(doomed_items.len)) catch break :blk false;
+            doomed_set.ensureTotalCapacity(index_allocator, @intCast(doomed_items.len)) catch break :blk false;
             for (doomed_items) |d| doomed_set.putAssumeCapacity(d, {});
             break :blk true;
         };
         var audit = Audit{ .doomed = doomed_items, .rt = self.rt, .doomed_set = if (indexed) &doomed_set else null };
-        var it = self.rt.gc.objectIterator(.all);
-        while (it.next()) |h| {
-            if (audit.isDoomed(h)) continue;
-            audit.owner_kind = h.metaConst().flags.kind;
-            audit.owner_ptr = h;
-            audit.owner_young = h.metaConst().flags.young;
-            switch (h.metaConst().flags.kind) {
-                .object => {
-                    const owner = Object.fromHeader(h);
-                    audit.owner_class = owner.class_id;
-                    owner.traceChildEdgesFallible(self.rt, &audit) catch {};
-                },
-                .shape => {
-                    const sh: *shape.Shape = @alignCast(@fieldParentPtr("header", h));
-                    audit.owner_class = 0;
-                    sh.traceChildEdgesFallible(self.rt, &audit) catch {};
-                },
-                .var_ref => {
-                    const cell: *var_ref_mod.VarRef = @alignCast(@fieldParentPtr("header", h));
-                    audit.owner_class = if (cell.is_open) 1 else 2;
-                    audit.visitValue(&cell.value);
-                },
-                .function_bytecode => {
-                    const fb: *FunctionBytecode = @alignCast(@fieldParentPtr("header", h));
-                    audit.owner_class = 0;
-                    audit.visitRealm(&fb.realm.ptr);
-                    for (fb.cpoolSlice()) |*stored| audit.visitValue(stored);
-                },
-                .realm_context => {
-                    const ctx: *context_mod.JSContext = @alignCast(@fieldParentPtr("header", h));
-                    audit.owner_class = 0;
-                    ctx.traceChildEdgesNoFail(&audit);
-                },
-                .module => {
-                    const record: *module_mod.ModuleRecord = @alignCast(@fieldParentPtr("header", h));
-                    audit.owner_class = 0;
-                    record.traceChildEdgesFallible(self.rt, &audit) catch {};
-                },
-                else => {},
+        self.rt.gc.forEachCell(&audit, struct {
+            fn visit(a: *Audit, h: *gc.Header) void {
+                @call(.always_inline, auditOwner, .{ a, h });
             }
+        }.visit);
+    }
+
+    fn auditOwner(audit: anytype, h: *gc.Header) void {
+        if (audit.isDoomed(h)) return;
+        audit.owner_kind = h.metaConst().flags.kind;
+        audit.owner_ptr = h;
+        audit.owner_young = h.metaConst().flags.young;
+        switch (h.metaConst().flags.kind) {
+            .object => {
+                const owner = Object.fromHeader(h);
+                audit.owner_class = owner.class_id;
+                owner.traceChildEdgesFallible(audit.rt, audit) catch {};
+            },
+            .shape => {
+                const sh: *shape.Shape = @alignCast(@fieldParentPtr("header", h));
+                audit.owner_class = 0;
+                sh.traceChildEdgesFallible(audit.rt, audit) catch {};
+            },
+            .var_ref => {
+                const cell: *var_ref_mod.VarRef = @alignCast(@fieldParentPtr("header", h));
+                audit.owner_class = if (cell.is_open) 1 else 2;
+                audit.visitValue(&cell.value);
+            },
+            .function_bytecode => {
+                const fb: *FunctionBytecode = @alignCast(@fieldParentPtr("header", h));
+                audit.owner_class = 0;
+                audit.visitRealm(&fb.realm.ptr);
+                for (fb.cpoolSlice()) |*stored| audit.visitValue(stored);
+            },
+            .realm_context => {
+                const ctx: *context_mod.JSContext = @alignCast(@fieldParentPtr("header", h));
+                audit.owner_class = 0;
+                ctx.traceChildEdgesNoFail(audit);
+            },
+            .module => {
+                const record: *module_mod.ModuleRecord = @alignCast(@fieldParentPtr("header", h));
+                audit.owner_class = 0;
+                record.traceChildEdgesFallible(audit.rt, audit) catch {};
+            },
+            else => {},
         }
     }
 };
@@ -2732,7 +2921,7 @@ test "nursery ephemeron OOM rolls back table slots and weak identities" {
         try std.testing.expectEqual(gc_weak.Identity.objectId(entry.key_identity).?, rt.weak.object_ids.get(@intFromPtr(key.cycleMarkHeader().?)).?);
     }
     try std.testing.expectEqual(@as(usize, original.len - 2), rt.weak.object_ids.count());
-    try std.testing.expectEqual(rt.weak.object_ids.count(), rt.weak.id_objects.count());
+    try std.testing.expectEqual(rt.weak.object_ids.count(), rt.weak.liveIdCount());
     try rt.gc.verifyHeapAccounting(rt);
     // Retry with the same minimal roots and prove the whole chain is live.
     @memset(values[2..], JSValue.undefinedValue());

@@ -418,6 +418,12 @@ pub inline fn pollNativeLoop(ctx: *core.JSContext, global: *core.Object) !void {
     ctx.runtime.interrupt.pollNativeWork() catch return throwInterrupted(ctx, global);
 }
 
+/// `count` iterations of `pollNativeLoop` for a loop that handles them as
+/// one block; the handler runs exactly as often as the per-item loop's would.
+pub inline fn pollNativeLoopItems(ctx: *core.JSContext, global: *core.Object, count: usize) !void {
+    ctx.runtime.interrupt.pollNativeItems(count) catch return throwInterrupted(ctx, global);
+}
+
 /// Gives a bare `error.Interrupted` from `interrupt.State.pollNativeWork` its
 /// uncatchable InternalError before a JavaScript catch can see the sentinel;
 /// an interrupt the VM already raised keeps its pending error. Seams that
@@ -489,6 +495,12 @@ fn backtraceFunctionNameAtom(ctx: *core.JSContext, fallback: core.Atom, current_
     const name_desc = (try function_object.getOwnProperty(ctx.runtime, core.atom.ids.name)) orelse return core.atom.ids.empty_string;
     if (name_desc.kind != .data or !name_desc.value.isString()) return core.atom.ids.empty_string;
 
+    // An ASCII flat name is already its own UTF-8 spelling: intern it in
+    // place instead of copying it into a native buffer per frame of every
+    // error. The function object holds the string throughout.
+    if (core.string.asFlat(name_desc.value)) |flat| {
+        if (!flat.isWide() and core.string.isAsciiBytes(flat.latin1())) return ctx.runtime.atoms.internString(flat.latin1());
+    }
     var bytes = std.ArrayList(u8).empty;
     defer bytes.deinit(ctx.runtime.nativeAllocator());
     try value_ops.appendRawString(ctx.runtime, &bytes, name_desc.value);
@@ -1087,7 +1099,10 @@ pub fn callSiteFunctionNameValue(ctx: *core.JSContext, entry: core.BacktraceFram
     const name = ctx.runtime.atoms.name(entry.function_name) orelse "";
     const file = ctx.runtime.atoms.name(entry.filename) orelse "";
     if (name.len == 0) return core.JSValue.nullValue();
-    if (isTopLevelFrameName(name, file)) return value_ops.createStringValue(ctx.runtime, "<eval>");
+    // Hand out the interned bodies (as the file name does) instead of a fresh
+    // copy per frame of every error.
+    if (isTopLevelFrameName(name, file)) return ctx.runtime.atoms.toStringValue(ctx.runtime, comptime core.atom.predefinedId("<eval>", .string).?);
+    if (ctx.runtime.atoms.kind(entry.function_name) == .string) return ctx.runtime.atoms.toStringValue(ctx.runtime, entry.function_name);
     return value_ops.createStringValueLossy(ctx.runtime, name);
 }
 

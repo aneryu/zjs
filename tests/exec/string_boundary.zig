@@ -1343,7 +1343,15 @@ test "string boundary wrapper and repeat preserve rope input" {
     const object = core.value_semantics.objectFromValue(wrapped).?;
     try std.testing.expect(object.objectData().?.same(try source.get(rt)));
     try std.testing.expectEqual(@as(i32, 3), (try object.getProperty(core.atom.ids.length)).as(.int).?);
+    // The index properties are deferred: read through the own-property
+    // funnel, then force them into the shape and read the stored one.
+    try std.testing.expect(object.hasLazyStringIndices());
+    try std.testing.expectEqual(@as(u16, 0xd800), core.string.stringValueCodeUnitAtUnchecked((try object.getOwnProperty(rt, core.Atom.taggedInt(2))).?.value, 0));
+    try std.testing.expect(!rope.isLinearized());
+    try object.materializeLazyStringIndices(rt);
+    try std.testing.expect(!object.hasLazyStringIndices());
     try std.testing.expectEqual(@as(u16, 0xd800), core.string.stringValueCodeUnitAtUnchecked(try object.getProperty(core.Atom.taggedInt(2)), 0));
+    try std.testing.expectEqual(@as(u16, 'a'), core.string.stringValueCodeUnitAtUnchecked(try object.getProperty(core.Atom.taggedInt(0)), 0));
     try std.testing.expect(!rope.isLinearized());
     const repeated = try engine.exec.string_ops.methodCall(rt, try source.get(rt), 33, &.{core.JSValue.int32(3)});
     var units = std.ArrayList(u16).empty;
@@ -1439,12 +1447,34 @@ test "primitive boxing boundary cleans partial wrappers on native allocation fai
         const before = rt.active_value_roots;
         failing.fail_index = failing.alloc_index + offset;
         failing.resize_fail_index = failing.resize_index;
-        const result = object_ops.primitiveObjectForAccess(rt, global, input);
+        // Boxing defers the 256 index properties; creating them is part of
+        // the same boundary, so the failure sweep covers both steps.
+        const boxed = object_ops.primitiveObjectForAccess(rt, global, input);
+        const result = if (boxed) |value| materialized: {
+            core.Object.fromHeader(value.refHeader().?).materializeLazyStringIndices(rt) catch |err| {
+                // A failed materialization leaves a wrapper that still
+                // answers every index and can be retried.
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                const wrapper = core.Object.fromHeader(value.refHeader().?);
+                try std.testing.expect(wrapper.hasLazyStringIndices());
+                try std.testing.expectEqual(@as(u16, 0x100), core.string.stringValueCodeUnitAtUnchecked((try wrapper.getOwnProperty(rt, core.Atom.taggedInt(255))).?.value, 0));
+                try wrapper.materializeLazyStringIndices(rt);
+                const keys = try wrapper.ownKeys(rt);
+                defer core.Object.freeKeys(rt, keys);
+                try std.testing.expectEqual(units.len + 1, keys.len);
+                break :materialized @as(@TypeOf(boxed), err);
+            };
+            break :materialized boxed;
+        } else |err| @as(@TypeOf(boxed), err);
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         try std.testing.expect(rt.active_value_roots == before);
         if (result) |value| {
-            try std.testing.expectEqual(@as(?i32, units.len), (try core.Object.fromHeader(value.refHeader().?).getProperty(core.atom.ids.length)).as(.int));
+            const wrapper = core.Object.fromHeader(value.refHeader().?);
+            try std.testing.expectEqual(@as(?i32, units.len), (try wrapper.getProperty(core.atom.ids.length)).as(.int));
+            try std.testing.expect(!wrapper.hasLazyStringIndices());
+            try std.testing.expectEqual(@as(u16, 0x100), core.string.stringValueCodeUnitAtUnchecked(try wrapper.getProperty(core.Atom.taggedInt(255)), 0));
             saw_success = true;
             break;
         } else |err| {
@@ -2838,7 +2868,7 @@ test "replacement captures release storage when match append fails" {
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
 }
 
-test "replacement captures report exhausted root generations as OOM" {
+test "replacement captures root through a frame, not exact-root generations" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
     var source = core.JSValue.undefinedValue();
@@ -2846,12 +2876,18 @@ test "replacement captures report exhausted root generations as OOM" {
     var roots = core.runtime.rootValues(.{ &source, &result_value });
     roots.activate(js.runtime);
     defer roots.deactivate(js.runtime);
-    source = try js.evalWithOptions("'a'", .{ .filename = "<repl>" });
-    result_value = try js.evalWithOptions("({0: 'a', index: 0, length: 1})", .{ .filename = "<repl>" });
+    source = try js.evalWithOptions("'ab'", .{ .filename = "<repl>" });
+    result_value = try js.evalWithOptions("({0: 'b', 1: 'x', index: 1, length: 2})", .{ .filename = "<repl>" });
+    // Exhausted generations would make any ExactValueRoots activation fail;
+    // a capture snapshot needs none.
     const saved = js.runtime.roots.exact_root_generation;
     js.runtime.roots.exact_root_generation = std.math.maxInt(u64);
     defer js.runtime.roots.exact_root_generation = saved;
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.captureReplaceMatch(js.context, null, js.context.global.?, result_value, source, null, null));
+    var matches = [_]engine.exec.string_ops.ReplaceMatch{try engine.exec.string_ops.captureReplaceMatch(js.context, null, js.context.global.?, result_value, source, null, null)};
+    defer engine.exec.string_ops.freeReplaceMatches(js.runtime, &matches);
+    try std.testing.expectEqual(@as(usize, 1), matches[0].index);
+    try std.testing.expectEqual(@as(usize, 1), matches[0].captures.len);
+    try std.testing.expect(js.runtime.roots.exact_root_generation == std.math.maxInt(u64));
     try std.testing.expect(js.runtime.roots.active_exact_roots == null);
 }
 

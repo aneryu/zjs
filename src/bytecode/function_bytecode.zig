@@ -307,7 +307,11 @@ pub const ExecutionFlags = packed struct(u16) {
     /// (`op.call_method_apply_fwd`). Consulted by constructor TAKE and
     /// D8-L1 native_caller attach — not by vanilla `op_call_method`.
     apply_forward_inlined: bool = false,
-    _reserved: u1 = 0,
+    /// The function can build an UNMAPPED arguments object, the one reader
+    /// that must see the call's arguments as they were passed rather than the
+    /// live parameter slots: it materializes `arguments` and is strict or has
+    /// a non-simple parameter list. Only such a frame keeps a snapshot.
+    snapshots_original_args: bool = false,
 };
 
 /// Immutable execution policy published before a FunctionBytecode escapes.
@@ -382,6 +386,8 @@ pub const PropSiteCache = extern struct {
     /// Receiver `class_id` for the arms that need it (see above).
     class_id: u16 = 0,
     state: u8 = @intFromEnum(State.empty),
+    /// Overwrites charged toward `miss_budget`, packed with the shape
+    /// release epoch they were charged in (`vm_property.noteSiteMiss`).
     misses: u8 = 0,
     /// Second own-data arm; its guard is zero on every non-own state.
     secondary_slot: u16 = 0,
@@ -396,11 +402,36 @@ pub const PropSiteCache = extern struct {
         own,
         /// Data slot one prototype link up.
         proto,
-        /// Native (K3) accessor `get` one prototype link up.
-        native_getter,
+        /// Data slot two prototype links up (a base-class method read on a
+        /// subclass instance). `secondary_guard_key` holds the first link's
+        /// identity tagged with `proto2_link_tag`, so it can never equal a
+        /// receiver identity on the resident own-data arm.
+        proto2,
+        /// Accessor on the receiver (`proto_key == own_holder_key`) or one
+        /// prototype link up; its function is re-read from the slot on every
+        /// hit (native getters keep their direct-call arms).
+        proto_accessor,
+        /// `put_field` only: the key is absent from the receiver and no link
+        /// of its prototype chain -- at most three plain objects -- can
+        /// intercept a [[Set]] of it, so the write is an own-property add.
+        /// `secondary_guard_key` is the receiver layout before the add,
+        /// `proto_key` the first link's identity and `guard_key` the
+        /// second's tagged with `proto2_link_tag` (the bare tag when there is
+        /// none), so the resident own-store arm can never match it. `slot`,
+        /// `class_id` and `secondary_slot` together hold the chain length and
+        /// the third link's identity (`vm_property.OwnAddTail`).
+        own_add,
         /// Retired after `miss_budget` misses; never captured again.
         mega,
     };
+
+    /// High bit marking a `.proto2` first-link identity in
+    /// `secondary_guard_key`; live identities count up from 1 and never set it.
+    pub const proto2_link_tag: u64 = 1 << 63;
+
+    /// `proto_key` of an accessor arm whose holder is the receiver itself.
+    /// Identities are a monotonic counter from 1 and never reach it.
+    pub const own_holder_key: u64 = std.math.maxInt(u64);
 
     /// The operand value that means "this site has no cache slot".
     pub const no_cache_idx: u8 = 255;
@@ -1166,12 +1197,27 @@ pub const FunctionBytecodeImpl = extern struct {
         byte_code: []const u8,
         pc: usize = 0,
 
+        /// Per final-form id: low 7 bits = `opcode.sizeOf`, top bit = an
+        /// atom operand. Every major GC walks every live FunctionBytecode
+        /// through this loop, so one byte-table load replaces the size and
+        /// format lookups.
+        const scan_rows: [256]u8 = blk: {
+            @setEvalBranchQuota(60_000);
+            var rows: [256]u8 = undefined;
+            for (&rows, 0..) |*row, i| {
+                const size = opcode.sizeOf(@intCast(i));
+                if (size >= 0x80) @compileError("opcode size does not fit the atom scan row");
+                row.* = size | if (hasAtomOperandFmt(@intCast(i))) @as(u8, 0x80) else 0;
+            }
+            break :blk rows;
+        };
+
         pub fn next(self: *BytecodeAtomIterator) ?atom.Atom {
             while (self.pc < self.byte_code.len) {
-                const op_id = self.byte_code[self.pc];
-                const size: usize = opcode.sizeOf(op_id);
+                const row = scan_rows[self.byte_code[self.pc]];
+                const size: usize = row & 0x7f;
                 if (size == 0) return null; // unknown id: stop
-                const has_atom = self.pc + size <= self.byte_code.len and hasAtomOperandFmt(op_id);
+                const has_atom = row & 0x80 != 0 and self.pc + size <= self.byte_code.len;
                 const atom_id: ?atom.Atom = if (has_atom)
                     atom.Atom.fromRaw(std.mem.readInt(u32, self.byte_code[self.pc + 1 ..][0..4], .little))
                 else

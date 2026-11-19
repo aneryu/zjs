@@ -1719,7 +1719,8 @@ test "inline empty leaf warm constructor preserves miss fallback and ownership" 
     var region_start = l0_stack.topPtr() - 1;
     l0_stack.setTopPtr(region_start);
     const l0_resume_pc = l0_frame.function.byteCode().ptr + l0_frame.pc;
-    try std.testing.expect(machine.tryPushEmptyLeafCallFast(.sloppy_global, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc) == null);
+    var fresh: inline_calls.Machine.FreshRegs = undefined;
+    try std.testing.expect(machine.tryPushEmptyLeafCallFast(.sloppy_global, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc, &fresh) == null);
     try std.testing.expectEqual(initial_call_depth, ctx.runtime.stack.call_depth);
     try std.testing.expect(!region_start[0].is(.undefined_value));
 
@@ -1736,7 +1737,7 @@ test "inline empty leaf warm constructor preserves miss fallback and ownership" 
     l0_stack.setTopPtr(region_start);
     const alloc_calls = rt.allocation_diagnostics.alloc_calls;
     const create_calls = rt.allocation_diagnostics.create_calls;
-    const warm = machine.tryPushEmptyLeafCallFast(.sloppy_global, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc) orelse
+    const warm = machine.tryPushEmptyLeafCallFast(.sloppy_global, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc, &fresh) orelse
         return error.Unexpected;
     try std.testing.expect(warm.isEmptyLeaf());
     try std.testing.expectEqual(alloc_calls, rt.allocation_diagnostics.alloc_calls);
@@ -1753,7 +1754,7 @@ test "inline empty leaf warm constructor preserves miss fallback and ownership" 
     try l0_stack.pushOwned(callable);
     region_start = l0_stack.topPtr() - 1;
     l0_stack.setTopPtr(region_start);
-    try std.testing.expect(machine.tryPushEmptyLeafCallFast(.sloppy_global, ctx.runtime, global, &l0_stack, oversized, oversized.callFacts(), region_start, l0_resume_pc) == null);
+    try std.testing.expect(machine.tryPushEmptyLeafCallFast(.sloppy_global, ctx.runtime, global, &l0_stack, oversized, oversized.callFacts(), region_start, l0_resume_pc, &fresh) == null);
     try std.testing.expectEqual(initial_call_depth, ctx.runtime.stack.call_depth);
     const heap_entry = try machine.pushEmptyLeafCall(.sloppy_global, global, &l0_stack, oversized, oversized.callFacts(), region_start);
     try std.testing.expect(!heap_entry.isEmptyLeaf());
@@ -1981,7 +1982,8 @@ test "method empty leaf warm constructor moves receiver ownership" {
     var region_start = l0_stack.topPtr() - 2;
     l0_stack.setTopPtr(region_start);
     const l0_resume_pc = l0_frame.function.byteCode().ptr + l0_frame.pc;
-    try std.testing.expect(machine.tryPushEmptyLeafCallFast(.receiver, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc) == null);
+    var fresh: inline_calls.Machine.FreshRegs = undefined;
+    try std.testing.expect(machine.tryPushEmptyLeafCallFast(.receiver, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc, &fresh) == null);
     try std.testing.expectEqual(initial_call_depth, ctx.runtime.stack.call_depth);
     try std.testing.expect(!region_start[0].is(.undefined_value));
     try std.testing.expect(!region_start[1].is(.undefined_value));
@@ -2003,7 +2005,7 @@ test "method empty leaf warm constructor moves receiver ownership" {
     l0_stack.setTopPtr(region_start);
     const alloc_calls = rt.allocation_diagnostics.alloc_calls;
     const create_calls = rt.allocation_diagnostics.create_calls;
-    const warm = machine.tryPushEmptyLeafCallFast(.receiver, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc) orelse
+    const warm = machine.tryPushEmptyLeafCallFast(.receiver, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc, &fresh) orelse
         return error.Unexpected;
     try std.testing.expect(warm.isEmptyLeaf());
     try std.testing.expect(warm.frame.this_value.same(receiver));
@@ -2171,7 +2173,8 @@ test "strict empty leaf frame preserves undefined this and borrowed ownership" {
     const l0_resume_pc = l0_frame.function.byteCode().ptr + l0_frame.pc;
     const alloc_calls = rt.allocation_diagnostics.alloc_calls;
     const create_calls = rt.allocation_diagnostics.create_calls;
-    const warm = machine.tryPushEmptyLeafCallFast(.raw_undefined, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc) orelse
+    var fresh: inline_calls.Machine.FreshRegs = undefined;
+    const warm = machine.tryPushEmptyLeafCallFast(.raw_undefined, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc, &fresh) orelse
         return error.Unexpected;
     try std.testing.expect(warm.isEmptyLeaf());
     try std.testing.expect(warm.frame.this_value.is(.undefined_value));
@@ -2217,11 +2220,13 @@ test "inline call teardown releases every escaped storage shape" {
         .this_value = core.JSValue.undefinedValue(),
     };
 
-    // Warm the Machine's Entry chunk and the VM stack-arena chunk; neither is
+    // Warm the Machine's Entry chunk, the VM stack-arena chunk and the
+    // runtime's spare frame cold box (a retired box parks there); none is
     // per-call storage, so take the balance baseline only after this call.
     try l0_stack.pushOwned(core.JSValue.undefinedValue());
     l0_stack.setLen(0);
-    _ = try machine.pushCall(global, &l0_stack, &target, l0_stack.topPtr(), 0, .plain);
+    var warm_entry = try machine.pushCall(global, &l0_stack, &target, l0_stack.topPtr(), 0, .plain);
+    _ = try warm_entry.frame.ensureCold(rt.nativeAllocator());
     var continuation = machine.popFrame();
     continuation.deinit();
     const baseline_bytes = rt.allocation_diagnostics.allocated_bytes;
@@ -4952,28 +4957,28 @@ test "array named proto field uses ordinary lookup; length and index stay exotic
     try std.testing.expect(result.is(.undefined_value));
 }
 
-test "iterator results use ordinary transitions without a sixth realm shape" {
+test "iterator results adopt the realm's cached value/done shape in one allocation" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
     const global = try engine.exec.zjs_vm.contextGlobal(js.context);
 
-    try std.testing.expect(!@hasField(core.RealmContext, "iterator_result_shape"));
-
-    _ = try engine.exec.iterator_ops.createIteratorResult(js.runtime, global, core.JSValue.int32(1), false);
+    const first = try core.Object.expect(try engine.exec.iterator_ops.createIteratorResult(js.runtime, global, core.JSValue.int32(1), false));
+    const cached = js.context.iterator_result_shape orelse return error.TestUnexpectedResult;
+    try std.testing.expect(cached.isShared());
+    try std.testing.expectEqual(cached, first.shape_ref);
     const alloc_calls = js.runtime.allocation_diagnostics.alloc_calls;
     const create_calls = js.runtime.allocation_diagnostics.create_calls;
     const result = try engine.exec.iterator_ops.createIteratorResult(js.runtime, global, core.JSValue.int32(2), true);
 
-    // QuickJS's js_create_iterator_result performs the ordinary `value` then
-    // `done` transitions. With no realm-pinned iterator layout, zjs likewise
-    // creates the object and the transient one-property Shape. The exact
-    // two-slot property payload now trails the Object, so there is no second
-    // general `alloc` call for the value array.
+    // Every later result is the Object alone: no transition Shape, and the
+    // two-slot property payload trails the Object.
     try std.testing.expectEqual(alloc_calls, js.runtime.allocation_diagnostics.alloc_calls);
-    try std.testing.expectEqual(create_calls + 2, js.runtime.allocation_diagnostics.create_calls);
+    try std.testing.expectEqual(create_calls + 1, js.runtime.allocation_diagnostics.create_calls);
     const object = try core.Object.expect(result);
+    try std.testing.expectEqual(cached, object.shape_ref);
     try std.testing.expectEqual(@as(?i32, 2), object.asDataAt(0).?.as(.int));
     try std.testing.expect(object.asDataAt(1).?.as(.boolean).?);
+    try std.testing.expect(object.traceShapeSummaryMatches());
 }
 
 test "bytecode closures reuse the final function-prototype shape" {
@@ -5534,4 +5539,915 @@ test "generator async and wrapper noncarriers derive cross-realm state across GC
         \\assert.sameValue(Object.getPrototypeOf(__w1b3eAsyncGeneratorStep), __w1b3eOther.Object.prototype);
     );
     try std.testing.expect(verify_async.is(.undefined_value));
+}
+
+test "base class constructors keep constructor semantics on the simple frame" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    const result = try js.eval(
+        \\class Point { constructor(x, y) { this.x = x; this.y = y; } }
+        \\class Counted { constructor(a, b) { this.count = arguments.length; this.b = b; } }
+        \\class Target { constructor() { this.target = new.target; } }
+        \\class Fields { a = 1; #b = 2; constructor(c) { this.sum = this.a + this.#b + c; } }
+        \\class Returning { constructor(value) { return value; } }
+        \\class Derived extends Point { constructor(x) { super(x, 2); this.z = 3; } }
+        \\for (let i = 0; i < 64; i++) {
+        \\  const point = new Point(i, i + 1);
+        \\  assert.sameValue(point.x + point.y, 2 * i + 1);
+        \\  assert.sameValue(Object.getPrototypeOf(point), Point.prototype);
+        \\  const padded = new Counted(i);
+        \\  assert.sameValue(padded.count, 1);
+        \\  assert.sameValue(padded.b, undefined);
+        \\  assert.sameValue(new Counted(1, 2, 3).count, 3);
+        \\  assert.sameValue(new Target().target, Target);
+        \\  assert.sameValue(new Fields(i).sum, 3 + i);
+        \\  const replaced = {};
+        \\  assert.sameValue(new Returning(replaced), replaced);
+        \\  assert.sameValue(new Returning(1) instanceof Returning, true);
+        \\  const derived = new Derived(i);
+        \\  assert.sameValue(derived.x + derived.y + derived.z, i + 5);
+        \\  const reflected = Reflect.construct(Target, [], Derived);
+        \\  assert.sameValue(reflected.target, Derived);
+        \\  assert.sameValue(Object.getPrototypeOf(reflected), Derived.prototype);
+        \\  assert.throws(TypeError, () => Point(1, 2));
+        \\  assert.throws(TypeError, () => Point.call({}, 1, 2));
+        \\  assert.throws(TypeError, () => Reflect.apply(Point, {}, [1, 2]));
+        \\}
+    );
+
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "profiled constructor instances keep every own property across layouts" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    // Field counts straddle the inline two-slot layout (1-3 observed writes)
+    // and the reserved external buffer (4 or more); the first calls run
+    // before the allocation profile is live.
+    const result = try js.eval(
+        \\function make(count) {
+        \\  return function Ctor(seed) {
+        \\    for (let i = 0; i < count; i++) this["p" + i] = seed + i;
+        \\  };
+        \\}
+        \\function One(a) { this.a = a; }
+        \\function Three(a) { this.a = a; this.b = a + 1; this.c = a + 2; }
+        \\function Five(a) { this.a = a; this.b = a + 1; this.c = a + 2; this.d = a + 3; this.e = a + 4; }
+        \\function Varying(n) { this.a = n; if (n & 1) { this.b = n; this.c = n; this.d = n; this.e = n; } }
+        \\const dynamic = [0, 1, 2, 3, 4, 5, 9, 33].map(make);
+        \\for (let round = 0; round < 48; round++) {
+        \\  const one = new One(round);
+        \\  one.late = round;
+        \\  assert.sameValue(Object.keys(one).join(), "a,late");
+        \\  const three = new Three(round);
+        \\  assert.sameValue(three.a + three.b + three.c, 3 * round + 3);
+        \\  delete three.b;
+        \\  three.f = 7;
+        \\  assert.sameValue(Object.keys(three).join(), "a,c,f");
+        \\  const five = new Five(round);
+        \\  five.g = 1;
+        \\  assert.sameValue(Object.keys(five).join(), "a,b,c,d,e,g");
+        \\  assert.sameValue(five.a + five.b + five.c + five.d + five.e, 5 * round + 10);
+        \\  const varying = new Varying(round);
+        \\  assert.sameValue(Object.keys(varying).length, round & 1 ? 5 : 1);
+        \\  assert.sameValue(varying.a, round);
+        \\  [0, 1, 2, 3, 4, 5, 9, 33].forEach(function (count, index) {
+        \\    const object = new dynamic[index](round);
+        \\    assert.sameValue(Object.keys(object).length, count);
+        \\    for (let i = 0; i < count; i++) assert.sameValue(object["p" + i], round + i);
+        \\  });
+        \\}
+    );
+
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "intrinsic Promise.resolve and reject settle without observable capability steps" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    const result = try js.eval(
+        \\globalThis.__prLog = [];
+        \\const thenable = { then(resolve) { __prLog.push("then-called"); resolve("adopted"); } };
+        \\const resolved = Promise.resolve(1);
+        \\assert.sameValue(Object.getPrototypeOf(resolved), Promise.prototype);
+        \\assert.sameValue(Promise.resolve(resolved), resolved);
+        \\resolved.then(function (value) { __prLog.push("value:" + value); });
+        \\Promise.resolve(thenable).then(function (value) { __prLog.push("thenable:" + value); });
+        \\assert.sameValue(__prLog.length, 0);
+        \\Promise.reject("why").catch(function (reason) { __prLog.push("rejected:" + reason); });
+        \\const throwing = { get then() { throw new RangeError("getter"); } };
+        \\Promise.resolve(throwing).catch(function (error) { __prLog.push("getter:" + (error instanceof RangeError)); });
+        \\// A subclass and a foreign constructor still take NewPromiseCapability.
+        \\let executorCalls = 0;
+        \\class Sub extends Promise { constructor(executor) { executorCalls++; super(executor); } }
+        \\const sub = Sub.resolve(2);
+        \\assert.sameValue(sub instanceof Sub, true);
+        \\assert.sameValue(executorCalls, 1);
+        \\assert.sameValue(Sub.reject(3).catch(function () {}) instanceof Sub, true);
+        \\function Foreign(executor) { executor(function (value) { __prLog.push("foreign:" + value); }, function () {}); }
+        \\Promise.resolve.call(Foreign, 4);
+        \\assert.throws(TypeError, function () { Promise.resolve.call({}, 1); });
+        \\assert.throws(TypeError, function () { Promise.reject.call(undefined, 1); });
+        \\// Internal resolving functions keep their observable surface.
+        \\let captured;
+        \\new Promise(function (resolve, reject) { captured = [resolve, reject]; });
+        \\for (const fn of captured) {
+        \\  assert.sameValue(fn.length, 1);
+        \\  assert.sameValue(fn.name, "");
+        \\  assert.sameValue(Object.getPrototypeOf(fn), Function.prototype);
+        \\  assert.sameValue(Object.getOwnPropertyNames(fn).join(), "length,name");
+        \\  const length = Object.getOwnPropertyDescriptor(fn, "length");
+        \\  assert.sameValue(length.writable || length.enumerable, false);
+        \\  assert.sameValue(length.configurable, true);
+        \\  const name = Object.getOwnPropertyDescriptor(fn, "name");
+        \\  assert.sameValue(name.writable || name.enumerable, false);
+        \\  assert.sameValue(name.configurable, true);
+        \\}
+        \\delete captured[0].name;
+        \\captured[0].extra = 1;
+        \\assert.sameValue(Object.getOwnPropertyNames(captured[0]).join(), "length,extra");
+        \\assert.sameValue(Object.getOwnPropertyNames(captured[1]).join(), "length,name");
+    );
+    try std.testing.expect(result.is(.undefined_value));
+
+    try js.runJobs();
+    const verify = try js.eval(
+        \\assert.sameValue(__prLog.join("|"), "foreign:4|value:1|then-called|rejected:why|getter:true|thenable:adopted");
+        \\delete globalThis.__prLog;
+    );
+    try std.testing.expect(verify.is(.undefined_value));
+}
+
+test "non-simple parameter lists keep their semantics on the simple frame" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    const result = try js.eval(
+        \\function defaults(a, b = a + 1, ...rest) { return [a, b, rest]; }
+        \\function patterns({ x, y } = { x: 1, y: 2 }, [p, q] = [3, 4]) { return [x, y, p, q]; }
+        \\function unmapped(a = 1) { a = 7; return arguments[0]; }
+        \\function unmappedEval(a = 1) { a = 5; return eval("arguments[0]") + eval("arguments.length"); }
+        \\function sloppyThis(a = 1) { return this === globalThis; }
+        \\function lexicalThis(a = (() => this)()) { return a; }
+        \\function tdz(a = b, b = 2) { return a; }
+        \\function restWrites(a, ...r) { a = 3; r.push(9); return [a, r, arguments.length]; }
+        \\function restEval(...r) { return eval("r.length + arguments.length"); }
+        \\function Ctor(a = 1, ...r) { this.v = [a, r]; }
+        \\const holder = { k: 3, method(a = this.k, ...r) { return [a, r]; } };
+        \\const arrow = (a = 2, ...r) => [a, r];
+        \\for (let i = 0; i < 64; i++) {
+        \\  assert.sameValue(JSON.stringify(defaults(1)), "[1,2,[]]");
+        \\  assert.sameValue(JSON.stringify(defaults(1, 5, 6, 7)), "[1,5,[6,7]]");
+        \\  assert.sameValue(JSON.stringify(defaults(1, undefined, 6)), "[1,2,[6]]");
+        \\  assert.sameValue(patterns().join(), "1,2,3,4");
+        \\  assert.sameValue(patterns({ x: 9, y: 8 }, [7, 6]).join(), "9,8,7,6");
+        \\  assert.sameValue(unmapped(2), 2);
+        \\  assert.sameValue(unmapped(), undefined);
+        \\  assert.sameValue(unmappedEval(2, 3), 4);
+        \\  assert.sameValue(sloppyThis(), true);
+        \\  assert.sameValue(lexicalThis(), globalThis);
+        \\  assert.sameValue(typeof lexicalThis.call(5), "object");
+        \\  assert.throws(ReferenceError, () => tdz());
+        \\  assert.sameValue(JSON.stringify(restWrites(1, 2)), "[3,[2,9],2]");
+        \\  assert.sameValue(restEval(1, 2, 3), 6);
+        \\  assert.sameValue(JSON.stringify(new Ctor(4, 5).v), "[4,[5]]");
+        \\  assert.sameValue(JSON.stringify(holder.method()), "[3,[]]");
+        \\  assert.sameValue(JSON.stringify(arrow(undefined, 1)), "[2,[1]]");
+        \\}
+    );
+
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "closures and derived instances are born in their final layouts" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    const result = try js.eval(
+        \\function make(i) { return function named(a, b) { return i; }; }
+        \\class Base { constructor(a) { this.a = a; } }
+        \\class Derived extends Base { constructor(a, b) { super(a); this.b = b; this.c = a + b; } }
+        \\class Wide extends Base { constructor(a) { super(a); this.b = 1; this.c = 2; this.d = 3; this.e = 4; } }
+        \\for (let i = 0; i < 64; i++) {
+        \\  const closure = make(i);
+        \\  assert.sameValue(closure(), i);
+        \\  assert.sameValue(Object.getOwnPropertyNames(closure).join(), "length,name,prototype");
+        \\  assert.sameValue(closure.length, 2);
+        \\  assert.sameValue(closure.name, "named");
+        \\  assert.sameValue(closure.prototype.constructor, closure);
+        \\  const arrow = () => i;
+        \\  assert.sameValue(Object.getOwnPropertyNames(arrow).join(), "length,name");
+        \\  assert.sameValue(arrow.name, "arrow");
+        \\  assert.sameValue(arrow.hasOwnProperty("prototype"), false);
+        \\  delete arrow.name;
+        \\  arrow.extra = 1;
+        \\  assert.sameValue(Object.getOwnPropertyNames(arrow).join(), "length,extra");
+        \\  const descriptor = Object.getOwnPropertyDescriptor(closure, "length");
+        \\  assert.sameValue(descriptor.configurable && !descriptor.writable && !descriptor.enumerable, true);
+        \\  const derived = new Derived(i, 2);
+        \\  assert.sameValue(Object.keys(derived).join(), "a,b,c");
+        \\  assert.sameValue(derived.a + derived.b + derived.c, 2 * i + 4);
+        \\  assert.sameValue(Object.getPrototypeOf(derived), Derived.prototype);
+        \\  assert.sameValue(Object.keys(new Wide(i)).join(), "a,b,c,d,e");
+        \\  const reflected = Reflect.construct(Base, [i], Derived);
+        \\  assert.sameValue(Object.getPrototypeOf(reflected), Derived.prototype);
+        \\  assert.sameValue(Object.keys(reflected).join(), "a");
+        \\  const array = [i, 2];
+        \\  array.named = 3;
+        \\  array.other = 4;
+        \\  array.third = 5;
+        \\  assert.sameValue(Object.keys(array).join(), "0,1,named,other,third");
+        \\  assert.sameValue(array.named + array.other + array.third + array.length, 14);
+        \\}
+    );
+
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "own enumerable listings agree between the plain walk and the generic protocol" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    const result = try js.eval(
+        \\const symbol = Symbol("s");
+        \\const mixed = { b: 1, a: 2, [symbol]: 3, 10: "x", 2: "y" };
+        \\Object.defineProperty(mixed, "hidden", { value: 9, enumerable: false });
+        \\Object.defineProperty(mixed, "getter", { get() { return 7; }, enumerable: true });
+        \\const plain = { x: 1, y: { z: 2 }, w: "s" };
+        \\delete plain.x;
+        \\plain.q = 5;
+        \\Object.defineProperty(plain, "hid", { value: 1, enumerable: false, configurable: true, writable: true });
+        \\class Private { #p = 1; a = 2; static keys(o) { return Object.keys(o); } }
+        \\const big = {};
+        \\for (let i = 0; i < 300; i++) big["k" + i] = i;
+        \\for (let round = 0; round < 32; round++) {
+        \\  assert.sameValue(JSON.stringify(Object.keys(mixed)), '["2","10","b","a","getter"]');
+        \\  assert.sameValue(JSON.stringify(Object.values(mixed)), '["y","x",1,2,7]');
+        \\  assert.sameValue(JSON.stringify(Object.entries(mixed)), '[["2","y"],["10","x"],["b",1],["a",2],["getter",7]]');
+        \\  assert.sameValue(JSON.stringify(Object.keys(plain)), '["y","w","q"]');
+        \\  assert.sameValue(JSON.stringify(Object.values(plain)), '[{"z":2},"s",5]');
+        \\  assert.sameValue(JSON.stringify(Object.entries(plain)), '[["y",{"z":2}],["w","s"],["q",5]]');
+        \\  assert.sameValue(Object.values(plain)[0], plain.y);
+        \\  assert.sameValue(Object.keys({}).length + Object.values({}).length + Object.entries({}).length, 0);
+        \\  assert.sameValue(Private.keys(new Private()).join(), "a");
+        \\  assert.sameValue(Object.keys([5, 6]).join(), "0,1");
+        \\  assert.sameValue(JSON.stringify(Object.entries("ab")), '[["0","a"],["1","b"]]');
+        \\  assert.sameValue(Object.keys(new Proxy({ a: 1 }, {})).join(), "a");
+        \\  assert.sameValue(Object.keys(Object.assign(Object.create(null), { m: 1 })).join(), "m");
+        \\  assert.sameValue(Object.values(big).length + Object.keys(big)[299], "300k299");
+        \\  assert.sameValue(Array.isArray(Object.entries(plain)[0]), true);
+        \\}
+    );
+
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "array iteration entry points observe every iterator protocol override" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    const result = try js.eval(
+        \\const source = [1, 2, 3];
+        \\for (let i = 0; i < 32; i++) {
+        \\  let sum = 0;
+        \\  for (const value of source) sum += value;
+        \\  assert.sameValue(sum, 6);
+        \\  const [first, second, ...tail] = source;
+        \\  assert.sameValue(first + second + tail.length + tail[0], 7);
+        \\  assert.sameValue([...source, 4].join(), "1,2,3,4");
+        \\  assert.sameValue(Math.max(...source), 3);
+        \\}
+        \\const own = [1, 2, 3];
+        \\let ownCalls = 0;
+        \\own[Symbol.iterator] = function () { ownCalls++; return [9][Symbol.iterator](); };
+        \\for (const value of own) assert.sameValue(value, 9);
+        \\const [fromOwn] = own;
+        \\assert.sameValue(fromOwn + [...own][0], 18);
+        \\assert.sameValue(ownCalls, 3);
+        \\const original = Array.prototype[Symbol.iterator];
+        \\let patchedCalls = 0;
+        \\Array.prototype[Symbol.iterator] = function () { patchedCalls++; return original.call(this); };
+        \\try {
+        \\  let sum = 0;
+        \\  for (const value of source) sum += value;
+        \\  const [a] = source;
+        \\  assert.sameValue(sum + a + [...source].length, 10);
+        \\  assert.sameValue(patchedCalls, 3);
+        \\} finally { Array.prototype[Symbol.iterator] = original; }
+        \\const iteratorPrototype = Object.getPrototypeOf(source[Symbol.iterator]());
+        \\assert.sameValue(iteratorPrototype, Object.getPrototypeOf([].values()));
+        \\const originalNext = iteratorPrototype.next;
+        \\let nextCalls = 0;
+        \\iteratorPrototype.next = function () { nextCalls++; return originalNext.call(this); };
+        \\try {
+        \\  let sum = 0;
+        \\  for (const value of source) sum += value;
+        \\  assert.sameValue(sum, 6);
+        \\  assert.sameValue(nextCalls, 4);
+        \\} finally { iteratorPrototype.next = originalNext; }
+        \\class Sub extends Array { *[Symbol.iterator]() { yield 7; } }
+        \\assert.sameValue([...Sub.from([1, 2])].join(), "7");
+        \\const growing = [1, 2];
+        \\const seen = [];
+        \\for (const value of growing) { seen.push(value); if (seen.length < 4) growing.push(value + 10); }
+        \\assert.sameValue(seen.join(), "1,2,11,12,21");
+        \\assert.sameValue([...[1, , 3]].length, 3);
+    );
+
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "try blocks restore the enclosing handler on every exit" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    const result = try js.eval(
+        \\let log = [];
+        \\function basic(i) { try { if (i & 1) throw i; return "r" + i; } catch (e) { return "c" + e; } finally { log.push(i); } }
+        \\function nested(i) {
+        \\  try {
+        \\    try { if (i == 1) throw 1; } finally { log.push("f1"); }
+        \\    try { if (i == 2) throw 2; } catch (e) { log.push("c2"); throw e + 10; }
+        \\    return 0;
+        \\  } catch (e) { return e; }
+        \\}
+        \\function loop() { for (const x of [1, 2, 3]) { try { if (x == 2) continue; if (x == 3) break; log.push(x); } finally { log.push("f" + x); } } }
+        \\function labelled() { outer: for (let i = 0; i < 3; i++) { try { for (const j of [1, 2]) { try { if (j == 2) continue outer; } finally { log.push(i + ":" + j); } } } catch (e) {} } }
+        \\function* generator() { try { yield 1; yield 2; } finally { log.push("gf"); } }
+        \\for (let i = 0; i < 32; i++) {
+        \\  log = [];
+        \\  assert.sameValue(basic(0) + basic(1) + log.join(), "r0c10,1");
+        \\  log = [];
+        \\  assert.sameValue([nested(0), nested(1), nested(2)].join() + log.join(), "0,1,12f1,f1,f1,c2");
+        \\  log = [];
+        \\  loop();
+        \\  assert.sameValue(log.join(), "1,f1,f2,f3");
+        \\  log = [];
+        \\  labelled();
+        \\  assert.sameValue(log.join(), "0:1,0:2,1:1,1:2,2:1,2:2");
+        \\  log = [];
+        \\  for (const value of generator()) { if (value == 1) break; }
+        \\  assert.sameValue(log.join(), "gf");
+        \\  let outer = false;
+        \\  try { try { null.x; } catch (e) { (void 0)(); } } catch (e) { outer = e instanceof TypeError; }
+        \\  assert.sameValue(outer, true);
+        \\  // A handler that completed must not catch a later throw in the same frame.
+        \\  let leaked = "none";
+        \\  try { try { } catch (e) { leaked = "inner"; } throw new RangeError("after"); } catch (e) { leaked = e.name; }
+        \\  assert.sameValue(leaked, "RangeError");
+        \\}
+    );
+
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "object spread and rest copy plain sources exactly like the generic protocol" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+
+    const result = try js.eval(
+        \\const symbol = Symbol("s");
+        \\const plain = { a: 1, b: { n: 2 }, c: "x" };
+        \\Object.defineProperty(plain, "hidden", { value: 9, enumerable: false });
+        \\const withGetter = { a: 1, get g() { return this.a + 1; } };
+        \\const withSymbol = { a: 1, [symbol]: 2, 3: "i" };
+        \\for (let round = 0; round < 32; round++) {
+        \\  const copy = { ...plain, d: round };
+        \\  assert.sameValue(Object.keys(copy).join(), "a,b,c,d");
+        \\  assert.sameValue(copy.b, plain.b);
+        \\  assert.sameValue(copy.d, round);
+        \\  const overridden = { a: 0, z: 1, ...plain, c: "y" };
+        \\  assert.sameValue(JSON.stringify(overridden), '{"a":1,"z":1,"b":{"n":2},"c":"y"}');
+        \\  const { a, ...rest } = plain;
+        \\  assert.sameValue(a + Object.keys(rest).join(), "1b,c");
+        \\  const { missing, c, ...others } = plain;
+        \\  assert.sameValue(String(missing) + c + Object.keys(others).join(), "undefinedxa,b");
+        \\  assert.sameValue(JSON.stringify({ ...withGetter }), '{"a":1,"g":2}');
+        \\  assert.sameValue(Object.getOwnPropertyDescriptor({ ...withGetter }, "g").value, 2);
+        \\  const symbolCopy = { ...withSymbol };
+        \\  assert.sameValue(Object.keys(symbolCopy).join() + symbolCopy[symbol], "3,a2");
+        \\  const accessorTarget = { get a() { return "getter"; }, ...plain };
+        \\  assert.sameValue(accessorTarget.a, 1);
+        \\  assert.sameValue(Object.getOwnPropertyDescriptor(accessorTarget, "a").writable, true);
+        \\  assert.sameValue(JSON.stringify({ ...null, ...undefined, ...1, ..."ab", ...[7] }), '{"0":7,"1":"b"}');
+        \\  const twice = { ...plain, ...plain };
+        \\  assert.sameValue(Object.keys(twice).join(), "a,b,c");
+        \\  const frozenSource = Object.freeze({ p: 1, q: 2 });
+        \\  const thawed = { ...frozenSource };
+        \\  thawed.p = 5;
+        \\  assert.sameValue(thawed.p + thawed.q, 7);
+        \\  const proxied = { ...new Proxy({ k: 1 }, {}) };
+        \\  assert.sameValue(proxied.k, 1);
+        \\}
+    );
+
+    try std.testing.expect(result.is(.undefined_value));
+}
+
+test "builtin iterators step without a result object and still honour overrides" {
+    // Rewrites intrinsic prototypes, so it runs on its own engine.
+    try helpers.expectPrintsFresh(
+        \\print([..."aé☃😀z\ud800"].map(c => c.length).join(""));
+        \\const set = new Set([1, 2, 3]), map = new Map([[1, "a"], [2, "b"]]);
+        \\print([...set].join(), [...map].join("|"), [...map.keys()].join(), [...map.values()].join(), [...set.entries()].join("|"), Array.from(set).join(), Array.from(map.entries(), e => e[1]).join());
+        \\function* gen() { yield 1; yield 2; return 3; } print([...gen()].join(), Array.from(gen()).join());
+        \\const [a, b, ...rest] = "hello"; print(a + b + rest.join("")); const [x, , y] = new Set([7, 8, 9]); print(x + y);
+        \\print(Array.from("abc").join("-"), new Set("hello").size, new Map(new Map([[1, 2]])).get(1));
+        \\const manual = "ab"[Symbol.iterator](); print(JSON.stringify([manual.next(), manual.next(), manual.next(), manual.next()]));
+        \\const partial = set.values(); partial.next(); print([...partial].join());
+        \\const overridden = [1, 2, 3][Symbol.iterator](); overridden.next = function () { return {done: true}; }; print([...overridden].length);
+        \\const stringProto = Object.getPrototypeOf("x"[Symbol.iterator]()), original = stringProto.next; let calls = 0;
+        \\stringProto.next = function () { calls++; return original.call(this); }; print([..."abc"].join(""), calls); stringProto.next = original;
+        \\const growing = [1, 2, 3], seen = []; for (const v of growing) { seen.push(v); if (v == 1) growing.push(4); } print(seen.join());
+        \\const growingSet = new Set([1]), order = []; for (const v of growingSet) { order.push(v); if (v < 4) growingSet.add(v + 1); } print(order.join());
+        \\function* endless() { let i = 0; while (true) yield i++; } const [p, q] = endless(); print(p + q);
+        \\const started = gen(); started.next(); print([...started].join(), Object.fromEntries(new Map([["k", 1]])).k);
+    ,
+        \\111211
+        \\1,2,3 1,a|2,b 1,2 a,b 1,1|2,2|3,3 1,2,3 a,b
+        \\1,2 1,2
+        \\hello
+        \\16
+        \\a-b-c 4 2
+        \\[{"value":"a","done":false},{"value":"b","done":false},{"done":true},{"done":true}]
+        \\2,3
+        \\0
+        \\abc 4
+        \\1,2,3,4
+        \\1,2,3,4
+        \\1
+        \\2 1
+        \\
+    );
+}
+
+test "spread of a pristine dense array skips the iterator and observes every override" {
+    // Rewrites intrinsic prototypes, so it runs on its own engine.
+    try helpers.expectPrintsFresh(
+        \\const a = [1, 2, 3];
+        \\print([...a].join(), [0, ...a, 4, ...a].join(), [...a, ...[]].length, JSON.stringify([...[1, , 3]]), [...a.keys()].join(), [...a.entries()].join("|"));
+        \\const big = []; for (let i = 0; i < 5000; i++) big.push(i); const doubled = [...big, ...big]; print(doubled.length, doubled[9999], doubled[5000]);
+        \\const partial = a[Symbol.iterator](); partial.next(); print([...partial].join(), [...partial].length);
+        \\function count() { return arguments.length; } print(count(...a, ...a), Math.max(...big), count(...[]));
+        \\let self = [1, 2]; self = [...self, ...self]; print(self.join());
+        \\const getter = [1, 2, 3]; Object.defineProperty(getter, 1, {get() { return "G"; }}); print([...getter].join());
+        \\const copy = [...a]; copy.push(9); copy[10] = 1; print(copy.length, copy.join());
+        \\const iteratorProto = Object.getPrototypeOf([][Symbol.iterator]()), originalNext = iteratorProto.next; let nextCalls = 0;
+        \\iteratorProto.next = function () { nextCalls++; return originalNext.call(this); }; print([...a].join(), nextCalls); iteratorProto.next = originalNext;
+        \\nextCalls = 0; print([...a].join(), nextCalls);
+        \\const own = [5, 6]; own[Symbol.iterator] = function* () { yield 9; }; print([...own].join(), [...Object.freeze([7, 8])].join());
+        \\Array.prototype[1] = "P"; print([...[1, , 3]].join()); delete Array.prototype[1];
+        \\const originalValues = Array.prototype[Symbol.iterator]; let valuesCalls = 0;
+        \\Array.prototype[Symbol.iterator] = function () { valuesCalls++; return originalValues.call(this); }; print([...a].length, valuesCalls); Array.prototype[Symbol.iterator] = originalValues;
+        \\function three(x, y, z) { return [x, y, z, arguments.length].join(); } print(three(...a), three(...a, 4, ...a), new (class { constructor(...v) { this.n = v.length; } })(...a, ...a).n);
+    ,
+        \\1,2,3 0,1,2,3,4,1,2,3 3 [1,null,3] 0,1,2 0,1|1,2|2,3
+        \\10000 4999 0
+        \\2,3 0
+        \\6 4999 0
+        \\1,2,1,2
+        \\1,G,3
+        \\11 1,2,3,9,,,,,,,1
+        \\1,2,3 4
+        \\1,2,3 0
+        \\9 7,8
+        \\1,P,3
+        \\3 1
+        \\1,2,3,3 1,2,3,7 6
+        \\
+    );
+}
+
+test "bound functions run on the calling machine with merged arguments" {
+    try helpers.expectPrints(
+        \\function f(a, b, c) { return [this && this.t, a, b, c, arguments.length].join(); }
+        \\const g = f.bind({t: 1}, 10);
+        \\print(g(1, 2), g(), f.bind(null).call({t: 5}, 1), g.bind({t: 9}, 7)(8, 9, 10), f.bind({t: 2}, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)(11));
+        \\class K { constructor(a, b) { this.s = a + b; } } const BoundK = K.bind(null, 1); print(new BoundK(2).s);
+        \\function rec(n) { return n == 0 ? 0 : 1 + recBound(n - 1); } const recBound = rec.bind(null); print(rec(300));
+        \\try { (function () { throw new Error("thrown"); }).bind(null)(); } catch (e) { print(e.message); }
+        \\print(Math.max.bind(null, 5)(3, 9), [...(function* (a) { yield a; yield this.t; }).bind({t: 4}, 3)()].join());
+    ,
+        \\1,10,1,2,3 1,10,,,1 ,1,,,1 1,10,7,8,5 2,1,2,3,11
+        \\3
+        \\300
+        \\thrown
+        \\9 3,4
+        \\
+    );
+}
+
+test "parked generators resume through every completion kind" {
+    try helpers.expectPrints(
+        \\const log = [];
+        \\function* g() { const x = yield 1; try { const y = yield x * 2; log.push("y" + y); } finally { log.push("fin"); } return 9; }
+        \\let it = g(); print(JSON.stringify([it.next(), it.next(5), it.next(7), it.next()]));
+        \\it = g(); it.next(); it.next(1); print(JSON.stringify(it.return(4)), JSON.stringify(it.next()));
+        \\it = g(); it.next(); try { it.throw(new Error("boom")); } catch (e) { print(e.message); } print(JSON.stringify(it.next()), log.join());
+        \\function* inner() { const a = yield "i1"; log.push("a" + a); return "ir"; }
+        \\function* outer() { const v = yield* inner(); log.push("v" + v); yield* [1, 2]; return "or"; }
+        \\print(JSON.stringify([...outer()])); it = outer(); it.next(); print(JSON.stringify(it.next("A")), JSON.stringify(it.return("R")));
+        \\let reentrant; function* re() { try { reentrant.next(); } catch (e) { print(e.constructor.name); } yield 1; } reentrant = re(); reentrant.next();
+        \\function* thrower() { yield 1; throw new RangeError("t"); } it = thrower(); it.next(); try { it.next(); } catch (e) { print(e.constructor.name); } print(JSON.stringify(it.next()));
+        \\function* deep(n) { if (n > 0) yield* deep(n - 1); yield n; } print([...deep(50)].length);
+        \\function* closure() { let c = 0; const f = () => ++c; yield f; yield f(); yield c; } it = closure(); it.next().value(); print(it.next().value, it.next().value);
+        \\function* args(a, b) { yield arguments.length; yield a + b; arguments[0] = 10; yield a; } print([...args(1, 2, 3)].join());
+        \\function* fib() { let [a, b] = [0, 1]; for (;;) { yield a; [a, b] = [b, a + b]; } } const firsts = []; for (const v of fib()) { if (v > 50) break; firsts.push(v); } print(firsts.join());
+        \\print((function* () { yield typeof this; }).call(5).next().value);
+        \\function* sum() { let s = 0; for (let i = 0; i < 20000; i++) s += yield i; return s; } it = sum(); let step = it.next(), steps = 0; while (!step.done) { steps++; step = it.next(1); } print(steps, step.value);
+        \\function* calls() { function h(q) { return q * 2; } for (let i = 0; i < 5; i++) yield h(i) + [i].map(z => z + 1)[0]; } print([...calls()].join());
+        \\function* objects() { for (let i = 0; i < 5000; i++) yield {i, a: [i]}; } let total = 0; for (const o of objects()) total += o.a[0]; print(total);
+    ,
+        \\[{"value":1,"done":false},{"value":10,"done":false},{"value":9,"done":true},{"done":true}]
+        \\{"value":4,"done":true} {"done":true}
+        \\boom
+        \\{"done":true} y7,fin,fin
+        \\["i1",1,2]
+        \\{"value":1,"done":false} {"value":"R","done":true}
+        \\TypeError
+        \\RangeError
+        \\{"done":true}
+        \\51
+        \\2 2
+        \\3,3,10
+        \\0,1,1,2,3,5,8,13,21,34
+        \\object
+        \\20000 20000
+        \\1,4,7,10,13
+        \\12497500
+        \\
+    );
+}
+
+test "private fields read, write and define directly on the instance shape" {
+    try helpers.expectPrints(
+        \\class A { #x = 1; #y; static #s = 5; #m() { return this.#x * 2; } get #g() { return this.#x + 10; } set #g(v) { this.#x = v; }
+        \\  constructor(y) { this.#y = y; } get x() { return this.#x; } inc() { this.#x++; return this.#x; } sum() { return this.#x + this.#y + this.#m() + this.#g; }
+        \\  setG(v) { this.#g = v; return this.#x; } static s() { return A.#s++; } has(o) { return #x in o; } bad(o) { return o.#x; } setM() { this.#m = 1; } wr(o, v) { o.#y = v; return o.#y; } }
+        \\const a = new A(3); print(a.x, a.inc(), a.sum(), a.setG(7), A.s(), A.s(), a.has(a), a.has({}), a.wr(a, 9));
+        \\for (const attempt of [() => a.bad({}), () => a.setM(), () => a.wr({}, 1)]) { try { attempt(); } catch (e) { print(e.constructor.name); } }
+        \\class B extends A { #z = 2; z() { return this.#z + this.x; } } print(new B(1).z());
+        \\const frozen = Object.freeze(new A(1)); print(frozen.inc(), frozen.wr(frozen, 4));
+        \\class C { #p = 1; constructor(o) { return o; } } class D extends C { #q = 2; static q(o) { return o.#q; } }
+        \\const stamped = {}; new D(stamped); print(D.q(stamped)); try { new D(stamped); } catch (e) { print(e.constructor.name); }
+        \\try { new D(Object.preventExtensions({})); } catch (e) { print(e.constructor.name); }
+        \\const proxy = new Proxy({}, {}); new D(proxy); print(D.q(proxy));
+    ,
+        \\1 2 21 7 5 6 true false 9
+        \\TypeError
+        \\TypeError
+        \\TypeError
+        \\3
+        \\2 4
+        \\2
+        \\TypeError
+        \\TypeError
+        \\2
+        \\
+    );
+}
+
+test "accessor setters are found on plain prototype chains" {
+    // Rewrites intrinsic prototypes, so it runs on its own engine.
+    try helpers.expectPrintsFresh(
+        \\const log = [];
+        \\class P { constructor() { this._x = 1; } get x() { return this._x; } set x(v) { this._x = v * 2; } } const p = new P(); p.x = 5; print(p.x);
+        \\class Q extends P {} const q = new Q(); q.x = 7; print(q.x, Object.keys(q).join());
+        \\const getterOnly = {get g() { return 1; }}; getterOnly.g = 5; print(getterOnly.g); (function () { "use strict"; try { getterOnly.g = 6; } catch (e) { print(e.constructor.name); } })();
+        \\const inherited = Object.create({set s(v) { this.got = v; }}); inherited.s = 3; print(inherited.got, inherited.hasOwnProperty("s"));
+        \\const shadow = Object.create({d: 1}); shadow.d = 2; print(shadow.hasOwnProperty("d"), shadow.d);
+        \\const array = []; Object.defineProperty(Array.prototype, "zz", {set(v) { this.seen = v; }, configurable: true}); array.zz = 4; print(array.seen); delete Array.prototype.zz;
+        \\const trapped = Object.create(new Proxy({}, {set(t, k) { log.push("trap:" + String(k)); return true; }})); trapped.foo = 1; print(log.join());
+        \\function F() {} Object.defineProperty(F.prototype, "w", {set(v) { this.ww = v + 1; }}); const f = new F(); f.w = 1; print(f.ww);
+        \\class St { static set v(x) { St.vv = x; } } St.v = 9; print(St.vv);
+        \\const overFrozen = Object.create(Object.freeze({k: 1})); overFrozen.k = 2; print(overFrozen.k, overFrozen.hasOwnProperty("k"));
+        \\const sym = Symbol(); const bySymbol = Object.create({set [sym](v) { this.sv = v; }}); bySymbol[sym] = 8; print(bySymbol.sv);
+        \\const byIndex = Object.create({set 5(v) { this.nv = v; }}); byIndex[5] = 6; print(byIndex.nv);
+        \\try { Object.create({set t(v) { throw new RangeError("x"); }}).t = 1; } catch (e) { print(e.constructor.name); }
+    ,
+        \\10
+        \\14 _x
+        \\1
+        \\TypeError
+        \\3 false
+        \\true 2
+        \\4
+        \\trap:foo
+        \\2
+        \\9
+        \\1 false
+        \\8
+        \\6
+        \\RangeError
+        \\
+    );
+}
+
+test "object patterns check coercibility without boxing the source" {
+    // Rewrites intrinsic prototypes, so it runs on its own engine.
+    try helpers.expectPrintsFresh(
+        \\const {length, 0: first} = "hello"; print(length, first); const {toFixed} = 5; print(typeof toFixed);
+        \\for (const nullish of [null, undefined]) { try { const {q} = nullish; } catch (e) { print(e.constructor.name); } }
+        \\function len({length}) { return length; } print(len("abc"), len([1, 2]), (({a, ...rest}) => Object.keys(rest).join())("xyz"));
+        \\String.prototype.kind = function () { return typeof this; }; const {kind} = "s"; print(kind.call("s")); delete String.prototype.kind;
+        \\const long = "long".repeat(1000); let total = 0; for (let i = 0; i < 200; i++) { const {length: n} = long; total += n; } print(total);
+    ,
+        \\5 h
+        \\function
+        \\TypeError
+        \\TypeError
+        \\3 2 0,1,2
+        \\object
+        \\800000
+        \\
+    );
+}
+
+test "sloppy arguments of a function without formals keep the sloppy property set" {
+    try helpers.expectPrints(
+        \\function z() { return arguments; } const a = z(1, 2, 3);
+        \\print(a.length, a[0] + a[2], typeof a.callee, a.callee === z, Object.prototype.toString.call(a), Object.keys(a).join(), JSON.stringify(Object.getOwnPropertyNames(a)), Array.prototype.slice.call(a).join(), [...a].join());
+        \\print(JSON.stringify(Object.getOwnPropertyDescriptor(a, "length")), Object.getOwnPropertyDescriptor(a, "callee").enumerable, Object.getOwnPropertyDescriptor(a, "callee").writable);
+        \\a[1] = 9; a[5] = 7; a.length = 2; print(a[1], a[5], a.length, Array.from(a).join(), delete a[0], 0 in a, a[0]);
+        \\Object.defineProperty(a, 1, {get() { return "G"; }}); print(a[1]); Object.freeze(a); print(Object.isFrozen(a));
+        \\function tgt() { return arguments.length + ":" + Array.prototype.join.call(arguments, ""); }
+        \\function fwd() { return tgt.apply(this, arguments); } print(fwd(1, 2, 3), fwd(), fwd.call(null, "a"));
+        \\function mut() { arguments[0] = 5; arguments.length = 1; return tgt.apply(null, arguments); } print(mut(1, 2, 3));
+        \\function sp() { return Math.max(...arguments); } function cnt() { let n = 0; for (let i = 0; i < arguments.length; i++) n += arguments[i]; return n; } print(sp(3, 9, 4), cnt(1, 2, 3, 4), cnt());
+        \\function lk() { return arguments; } const keep = []; for (let i = 0; i < 20000; i++) { const q = lk({i}, i); if (i % 1000 == 0) keep.push(q); } print(keep.length, keep[7][0].i, keep[7][1]);
+        \\function m1(x) { arguments[0] = 9; return x; } function m2(x) { x = 8; return arguments[0]; } print(m1(1), m2(1), m1(), m2());
+        \\function st() { "use strict"; return arguments; } try { st(1).callee; } catch (e) { print(e.constructor.name); }
+        \\function ev() { return eval("arguments.length") + arguments[0]; } function nest() { const f = () => arguments[0] + arguments.length; return f(); } print(ev(4, 5), nest(10, 20));
+        \\function re() { return arguments.callee === re && arguments.callee.length === 0; } function many() { return arguments.length; }
+        \\const big = []; for (let i = 0; i < 300; i++) big.push(i); print(re(1), many.apply(null, big), many(...big), (function () { return JSON.stringify(arguments); })("a", 1));
+    ,
+        \\3 4 function true [object Arguments] 0,1,2 ["0","1","2","length","callee"] 1,2,3 1,2,3
+        \\{"value":3,"writable":true,"enumerable":false,"configurable":true} false true
+        \\9 7 2 1,9 true false undefined
+        \\G
+        \\true
+        \\3:123 0: 1:a
+        \\1:5
+        \\9 10 0
+        \\20 7000 7000
+        \\9 8 undefined undefined
+        \\TypeError
+        \\6 12
+        \\true 300 300 {"0":"a","1":1}
+        \\
+    );
+}
+
+test "function naming and error stacks survive the direct paths" {
+    try helpers.expectPrints(
+        \\function a() { return new Error("m"); } function b() { return a(); } const e = b();
+        \\print(e.stack.split("\n").length, e.stack.includes("at a ("), e.stack.includes("at b ("), e.message, Object.keys(e).join(), JSON.stringify(Object.getOwnPropertyDescriptor(e, "message")));
+        \\class MyErr extends Error { constructor(m) { super(m); this.name = "MyErr"; } } function thrower() { throw new MyErr("boom"); }
+        \\try { thrower(); } catch (ex) { print(ex.stack.includes("at thrower ("), String(ex)); }
+        \\Error.prepareStackTrace = function (err, sites) { return sites.map(s => [s.getFunctionName(), typeof s.getFileName(), s.getLineNumber() > 0].join("/")).join(";"); };
+        \\function c() { return new Error("p").stack; } print(c()); delete Error.prepareStackTrace;
+        \\const f1 = () => 1, f2 = function () {}, f3 = function named() {}; const o2 = {m() {}, n: () => 2, ["k" + 1]: function () {}}; class K { static s() {} t() {} }
+        \\print(f1.name, f2.name, f3.name, o2.m.name, o2.n.name, o2.k1.name, K.s.name, new K().t.name, JSON.stringify((() => {}).name), JSON.stringify(Object.getOwnPropertyDescriptor(f1, "name")));
+        \\const g1 = function () {}; Object.defineProperty(g1, "name", {value: "custom"}); const alias = g1; let h = class {}; const arr = [() => 1]; print(alias.name, h.name, JSON.stringify(arr[0].name));
+        \\const names = []; for (let i = 0; i < 3; i++) { const j = i; const cl = () => j + 1; names.push(cl.name + cl()); } print(names.join());
+        \\print(String({}), String([1, 2]), [1, [2, 3]] + "", ({toString() { return "T"; }}) + "", ({valueOf() { return 7; }}) + 1, `${{}}`, String(Object.create(null, {toString: {value() { return "N"; }}})), [] + {});
+        \\try { String(Object.create(null)); } catch (ex) { print(ex.constructor.name); }
+        \\print(new Proxy({}, {get(t, k) { return k === Symbol.toPrimitive ? undefined : () => "P"; }}) + "", ({get toString() { return () => "getter"; }}) + "");
+    ,
+        \\4 true true m  {"value":"m","writable":true,"enumerable":false,"configurable":true}
+        \\true MyErr: boom
+        \\c/string/true;<eval>/string/true
+        \\f1 f2 named m n k1 s t "" {"value":"f1","writable":false,"enumerable":false,"configurable":true}
+        \\custom h ""
+        \\cl1,cl2,cl3
+        \\[object Object] 1,2 1,2,3 T 8 [object Object] N [object Object]
+        \\TypeError
+        \\P getter
+        \\
+    );
+}
+
+test "bytecode setters run as frames of the calling machine and drop their result" {
+    try helpers.expectPrints(
+        \\const out = [];
+        \\class P { constructor() { this._x = 1; } get x() { return this._x; } set x(v) { this._x = v * 2; return "ignored"; } } const p = new P();
+        \\out.push((p.x = 5), p.x, (p.x = p.x = 3), p.x); p.x += 1; out.push(p.x); p.x++; out.push(p.x);
+        \\class Q extends P { set x(v) { super.x = v + 1; } get x() { return super.x; } } const s = new Q(); s.x = 1; out.push(s.x);
+        \\const thrower = Object.create({set t(v) { throw new RangeError("t" + v); }});
+        \\try { thrower.t = 1; } catch (e) { out.push(e.message); } try { thrower.t = 2; } catch (e) { out.push(e.message); } finally { out.push("f"); }
+        \\const sloppy = Object.create({set s(v) { this.kind = typeof this; this.argc = arguments.length; }}); sloppy.s = 1; out.push(sloppy.kind, sloppy.argc);
+        \\const recursive = Object.create({set a(v) { if (v > 0) this.a = v - 1; else this.done = true; }}); recursive.a = 50; out.push(recursive.done);
+        \\const counter = Object.create({set d(v) { this.n = (this.n || 0) + v; }}); for (let i = 0; i < 20000; i++) counter.d = 1; out.push(counter.n);
+        \\const viaGenerator = Object.create({set g(v) { this.it = (function* () { yield v; })(); }}); viaGenerator.g = 7; out.push(viaGenerator.it.next().value);
+        \\const native = {}; Object.defineProperty(native, "len", {set: Array.prototype.push}); native.len = 4; out.push(native[0], native.length);
+        \\const captured = [], arrow = {}; Object.defineProperty(arrow, "z", {set: (v) => { captured.push(v); }}); arrow.z = 1; arrow.z = 2; out.push(captured.join());
+        \\const own = {set o(v) { this._o = v; }}; own.o = 3; out.push(own._o, Object.keys(own).join());
+        \\function store(o) { o.x = 10; return o.x; } out.push(store(new P()), store({x: 0}), store(new P()));
+        \\let calls = 0; const counted = {set k(v) { calls++; }}; function hot(o, v) { o.k = v; } for (let i = 0; i < 1000; i++) hot(counted, i); hot({k: 1}, 2); out.push(calls);
+        \\try { (function () { "use strict"; const g = {get only() { return 1; }}; g.only = 2; })(); } catch (e) { out.push(e.constructor.name); }
+        \\const catching = {set e(v) { try { throw v; } catch (x) { this.caught = x; } }}; catching.e = "E"; out.push(catching.caught);
+        \\function* inGenerator(o) { o.x = 1; yield o.x; o.x = 2; yield o.x; } out.push([...inGenerator(new P())].join());
+        \\print(JSON.stringify(out));
+    ,
+        \\[5,10,3,6,14,30,4,"t1","t2","f","object",1,true,20000,7,4,1,"1,2",3,"o,_o",20,10,20,1000,"TypeError","E","2,4"]
+        \\
+    );
+}
+
+test "next() on a generator parked in yield* over a generator steps the delegate directly" {
+    try helpers.expectPrintsFresh(
+        \\const out = [];
+        \\function* inner(n) { const got = []; for (let i = 0; i < n; i++) got.push(yield i); return "ret:" + got.join("/"); }
+        \\function* outer(n) { const r = yield* inner(n); out.push("outer got " + r); yield "after"; return "fin"; }
+        \\let g = outer(3);
+        \\out.push(JSON.stringify(g.next("a")), JSON.stringify(g.next("b")), JSON.stringify(g.next("c")), JSON.stringify(g.next("d")), JSON.stringify(g.next("e")), JSON.stringify(g.next("f")));
+        \\// for-of over a chain
+        \\function* chain(d) { if (d === 0) { yield 1; yield 2; return 7; } const r = yield* chain(d - 1); yield r + d; }
+        \\out.push([...chain(4)].join());
+        \\let s = 0; for (const x of chain(6)) s += x; out.push(s);
+        \\// errors from the delegate caught by the delegator
+        \\function* bad() { yield 1; throw new Error("boom"); }
+        \\function* catcher() { try { yield* bad(); } catch (e) { yield "caught " + e.message; } yield "end"; }
+        \\out.push([...catcher()].join());
+        \\// uncaught: delegator completes
+        \\function* passthru() { yield* bad(); }
+        \\const p = passthru(); p.next(); try { p.next(); } catch (e) { out.push("threw " + e.message); } out.push(JSON.stringify(p.next()));
+        \\// finally in delegator runs on delegate error
+        \\function* fin() { try { yield* bad(); } finally { out.push("finally ran"); } }
+        \\try { for (const x of fin()) out.push("x" + x); } catch (e) { out.push("outer caught " + e.message); }
+        \\// re-entrancy: delegate calls next on the delegator
+        \\let o2;
+        \\function* reent() { yield 1; try { o2.next(); } catch (e) { yield e.constructor.name; } }
+        \\function* host() { yield* reent(); }
+        \\o2 = host(); out.push([o2.next().value, o2.next().value].join());
+        \\// stack trace includes the delegating frame
+        \\function* thrower() { yield 0; throw new Error("st"); }
+        \\function* mid() { yield* thrower(); }
+        \\function* top() { yield* mid(); }
+        \\const t = top(); t.next(); try { t.next(); } catch (e) { out.push(e.stack.split("\n").filter(l => /thrower|mid|top/.test(l)).map(l => l.trim().split(" ")[1]).join(",")); }
+        \\// return / throw during delegation still route through the delegate
+        \\function* inner2() { try { yield 1; yield 2; } finally { out.push("inner2 cleanup"); } }
+        \\function* outer2() { yield* inner2(); }
+        \\const g2 = outer2(); g2.next(); out.push(JSON.stringify(g2.return(9)));
+        \\const g3 = outer2(); g3.next(); try { g3.throw(new Error("t3")); } catch (e) { out.push("t3 " + e.message); }
+        \\// non-intrinsic delegate
+        \\function* userIter() { yield* { [Symbol.iterator]() { let i = 0; return { next(v) { return { value: i, done: i++ > 2 }; } }; } }; }
+        \\out.push([...userIter()].join());
+        \\// patched Generator.prototype.next is honoured
+        \\const proto = Object.getPrototypeOf(inner).prototype;
+        \\const origNext = proto.next;
+        \\proto.next = function (v) { out.push("patched"); return origNext.call(this, v); };
+        \\const g4 = outer(1); g4.next(); g4.next(); proto.next = origNext;
+        \\// result object identity passes through yield*
+        \\function* ident() { yield* inner(2); }
+        \\const gi = ident(); const r1 = gi.next(); out.push(typeof r1, Object.keys(r1).join());
+        \\// delegate already running (self delegation)
+        \\let selfg; function* selfdel() { yield 0; yield* selfg; } selfg = selfdel(); selfg.next(); try { selfg.next(); } catch (e) { out.push("self " + e.constructor.name); }
+        \\// deep recursion overflows catchably
+        \\print(out.join("\n"));
+    ,
+        \\outer got ret:b/c/d
+        \\{"value":0,"done":false}
+        \\{"value":1,"done":false}
+        \\{"value":2,"done":false}
+        \\{"value":"after","done":false}
+        \\{"value":"fin","done":true}
+        \\{"done":true}
+        \\1,2,8,NaN,NaN,NaN
+        \\NaN
+        \\1,caught boom,end
+        \\threw boom
+        \\{"done":true}
+        \\x1
+        \\finally ran
+        \\outer caught boom
+        \\1,TypeError
+        \\thrower,mid,top
+        \\inner2 cleanup
+        \\{"value":9,"done":true}
+        \\inner2 cleanup
+        \\t3 t3
+        \\0,1,2
+        \\patched
+        \\patched
+        \\patched
+        \\patched
+        \\outer got ret:
+        \\object
+        \\value,done
+        \\self TypeError
+        \\
+    );
+}
+
+test "a generator resumed on its parked views keeps every completion, catch and binding" {
+    try helpers.expectPrintsFresh(
+        \\const out = [];
+        \\// steady next() then return() / throw() after resident parks
+        \\function* g(n) { let fs = []; try { for (let i = 0; i < n; i++) { fs.push(() => i); yield i; } } finally { out.push("fin " + fs.map(f => f()).join("")); } return "done"; }
+        \\let a = g(5); a.next(); a.next(); a.next(); out.push(JSON.stringify(a.return("R")), JSON.stringify(a.next()));
+        \\let b = g(5); b.next(); b.next(); try { b.throw(new Error("T")); } catch (e) { out.push("caught " + e.message); } out.push(JSON.stringify(b.next()));
+        \\// a throw caught inside the generator, then more steps
+        \\function* h() { let k = 0; while (true) { try { yield k++; } catch (e) { out.push("inner " + e); k += 10; } } }
+        \\let c = h(); c.next(); c.next(); out.push(JSON.stringify(c.throw("x")), JSON.stringify(c.next()), JSON.stringify(c.next()));
+        \\// interleaved generators and arguments / closures over parameters
+        \\function* p(x, y) { let s = 0; for (let i = 0; i < 4; i++) { s += arguments[0] + y; x++; yield s + ":" + x; } }
+        \\const p1 = p(1, 2), p2 = p(10, 20); const seq = [];
+        \\for (let i = 0; i < 5; i++) { seq.push(JSON.stringify(p1.next().value), JSON.stringify(p2.next().value)); }
+        \\out.push(seq.join(","));
+        \\// values survive collections while parked
+        \\function* keep() { const big = []; for (let i = 0; i < 200; i++) { big.push({ i, s: "v" + i }); if (i % 50 === 0) yield big.length; } yield big.map(o => o.i).reduce((x, y) => x + y) + big[199].s; }
+        \\const kk = keep(); const vals = []; for (const v of kk) { vals.push(v); const junk = []; for (let j = 0; j < 20000; j++) junk.push({ j }); }
+        \\out.push(vals.join(","));
+        \\// deep stack growth inside a generator body between parks
+        \\function* grow() { for (let r = 0; r < 3; r++) { const v = [].concat(...Array.from({ length: 50 }, (_, i) => [i])); yield v.length + r; } }
+        \\out.push([...grow()].join(","));
+        \\print(out.join("\n"));
+    ,
+        \\fin 012
+        \\{"value":"R","done":true}
+        \\{"done":true}
+        \\fin 01
+        \\caught T
+        \\{"done":true}
+        \\inner x
+        \\{"value":12,"done":false}
+        \\{"value":13,"done":false}
+        \\{"value":14,"done":false}
+        \\"3:2","30:11","7:3","61:12","12:4","93:13","18:5","126:14",,
+        \\1,51,101,151,19900v199
+        \\50,51,52
+        \\
+    );
+}
+
+test "a finished generator's resume shells are pooled for the next generator and released at teardown" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    var output_buffer: [64]u8 = undefined;
+    var stream = std.Io.Writer.fixed(&output_buffer);
+    _ = try js.evalWithOutput(
+        \\globalThis.two = function* () { yield 1; yield 2; };
+        \\let total = 0; for (const v of two()) total += v; print(total);
+    , &stream);
+    const pooled = js.runtime.execution.spare_generator_run orelse return error.TestUnexpectedResult;
+    // The next generator adopts that shell instead of allocating one, and
+    // gives it back when it finishes.
+    _ = try js.evalWithOutput(
+        \\let more = 0; for (const v of two()) more += v * 10; print(more);
+    , &stream);
+    const again = js.runtime.execution.spare_generator_run orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(pooled.ptr, again.ptr);
+    try std.testing.expectEqualStrings("3\n30\n", stream.buffered());
+}
+
+test "return() at a plain yield completes directly only when nothing would run" {
+    try helpers.expectPrintsFresh(
+        \\const out = [];
+        \\function* plain() { let fs = []; for (let i = 0; i < 5; i++) { fs.push(() => i); yield i; } }
+        \\let g = plain(); g.next(); g.next(); out.push(JSON.stringify(g.return(7)), JSON.stringify(g.next()));
+        \\function* fin() { try { yield 1; yield 2; } finally { out.push("finally"); } }
+        \\g = fin(); g.next(); out.push(JSON.stringify(g.return(8)));
+        \\function* catcher() { try { yield 1; } catch (e) { out.push("no"); } yield 2; }
+        \\g = catcher(); g.next(); out.push(JSON.stringify(g.return(9)));
+        \\function* inner() { try { yield "a"; yield "b"; } finally { out.push("inner closed"); } }
+        \\function* forof() { for (const x of inner()) yield x; }
+        \\g = forof(); g.next(); out.push(JSON.stringify(g.return(10)));
+        \\function* destr() { const [a = yield 1, b] = inner(); out.push("after " + a + b); }
+        \\g = destr(); out.push(JSON.stringify(g.next())); out.push(JSON.stringify(g.return(11)));
+        \\// closures see final values after early return
+        \\let saved; function* cap() { let k = 0; saved = () => k; k = 5; yield; k = 6; yield; }
+        \\g = cap(); g.next(); g.return(); out.push(saved());
+        \\// early exit from for-of over a generator
+        \\function every(fn, it) { for (const x of it) if (!fn(x)) return false; return true; }
+        \\function* range(a, b) { for (let i = a; i < b; i++) yield i; }
+        \\let cnt = 0; for (let n = 2; n < 200; n++) if (every(x => n % x, range(2, n))) cnt++; out.push("primes " + cnt);
+        \\const r = range(0, 10); for (const x of r) { if (x == 3) break; } out.push(JSON.stringify(r.next()));
+        \\// return during execution is still a TypeError
+        \\function* self() { try { me.return(1); } catch (e) { yield e.constructor.name; } } const me = self(); out.push(me.next().value);
+        \\// using declarations / labelled blocks
+        \\function* lbl() { outer: { yield 1; break outer; } yield 2; } g = lbl(); g.next(); out.push(JSON.stringify(g.return(12)));
+        \\print(out.join("\n"));
+    ,
+        \\{"value":7,"done":true}
+        \\{"done":true}
+        \\finally
+        \\{"value":8,"done":true}
+        \\{"value":9,"done":true}
+        \\inner closed
+        \\{"value":10,"done":true}
+        \\inner closed
+        \\after ab
+        \\{"done":true}
+        \\{"value":11,"done":true}
+        \\5
+        \\primes 46
+        \\{"done":true}
+        \\TypeError
+        \\{"value":12,"done":true}
+        \\
+    );
 }

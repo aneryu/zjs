@@ -94,13 +94,15 @@ pub fn recentTwoUnit(rt: *JSRuntime, first: u16, second: u16) !*string.String {
     return created;
 }
 
+/// `bytes` is the decimal spelling of a tagged-int atom, hence ASCII.
 pub fn recentAtom(rt: *JSRuntime, atom_id: atom.Atom, bytes: []const u8) !*string.String {
     for (rt.strings.recent_atoms) |slot| {
         if (slot) |cached| {
             if (cached.atom_id == atom_id) return cached.string;
         }
     }
-    const created = try string.String.createUtf8(rt, bytes);
+    std.debug.assert(string.isAsciiBytes(bytes));
+    const created = try string.String.createLatin1(rt, bytes);
     rt.atoms.cacheString(rt, atom_id, created);
     const slot_index: usize = rt.strings.recent_atom_next;
     rt.strings.recent_atoms[slot_index] = .{

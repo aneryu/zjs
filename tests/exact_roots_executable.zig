@@ -4564,7 +4564,7 @@ fn verifyEvacuationRollback() !void {
             try require((try second.get(rt)).bits == before[1].bits);
             try require(weak.get().bits == before[0].bits);
             try require(weak.slot.?.identity.? == weak_identity);
-            try require(rt.weak.object_ids.count() == 1 and rt.weak.id_objects.count() == 1);
+            try require(rt.weak.object_ids.count() == 1 and rt.weak.liveIdCount() == 1);
             try require(rt.weak.object_ids.get(@intFromPtr(first_object.gcHeader())).? == weak_identity >> 1);
             for (probe.aliases, before) |restored, previous| {
                 try require(restored.bits == previous.bits);
@@ -4657,7 +4657,7 @@ fn verifyWeakEphemeronRelocation() !void {
                     try require(table.weakCollectionEntries().len == 0);
                     try require(!weak_middle.isAlive() and !weak_value.isAlive());
                     try require(weak_middle.get().is(.undefined_value) and weak_value.get().is(.undefined_value));
-                    try require(rt.weak.object_ids.count() == 0 and rt.weak.id_objects.count() == 0);
+                    try require(rt.weak.object_ids.count() == 0 and rt.weak.liveIdCount() == 0);
                     try require(callback.calls == 1);
                     _ = try rt.collectFull();
                     try require(callback.calls == 1);
@@ -5675,7 +5675,15 @@ fn verifyStringWrapperAndRepeat(rt: *core.JSRuntime) !void {
             try require(stored.same(input));
             try require(!stored.ropeBody().?.isLinearized());
             try require((try object.getProperty(core.atom.ids.length)).as(.int).? == 3);
+            // Index properties are deferred; the own-property funnel serves
+            // them from the rope. This frame holds the wrapper unrooted, so
+            // the reads below must not collect.
+            rt.setGCThreshold(threshold);
+            try require(object.hasLazyStringIndices());
+            try require(core.string.stringValueCodeUnitAtUnchecked((try object.getOwnProperty(rt, core.Atom.taggedInt(2))).?.value, 0) == 0xd800);
+            try object.materializeLazyStringIndices(rt);
             try require(core.string.stringValueCodeUnitAtUnchecked(try object.getProperty(core.Atom.taggedInt(2)), 0) == 0xd800);
+            try require(core.string.stringValueCodeUnitAtUnchecked(try object.getProperty(core.Atom.taggedInt(1)), 0) == 0x100);
         }
         try require(rt.gc.collection_epoch > epoch);
         try require(rt.active_value_roots == before);

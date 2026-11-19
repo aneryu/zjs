@@ -651,7 +651,7 @@ test "nursery weak identity follows live target and clears after death" {
         try std.testing.expect(!weak.isAlive());
         try std.testing.expect(weak.get().is(.undefined_value));
         try std.testing.expectEqual(@as(usize, 0), rt.weak.object_ids.count());
-        try std.testing.expectEqual(@as(usize, 0), rt.weak.id_objects.count());
+        try std.testing.expectEqual(@as(usize, 0), rt.weak.liveIdCount());
     }
 }
 

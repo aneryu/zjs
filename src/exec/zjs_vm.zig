@@ -143,7 +143,7 @@ pub fn runWithArgs(env: CallEnv) !core.JSValue {
 }
 
 fn clearStaleException(ctx: *core.JSContext, err: anyerror) void {
-    if (!ctx.preserve_uncaught_exception and err != error.JSException and err != error.Interrupted and ctx.hasException()) ctx.clearException();
+    if (!ctx.lifecycle.preserve_uncaught_exception and err != error.JSException and err != error.Interrupted and ctx.hasException()) ctx.clearException();
 }
 
 const SuppliedRootCaptures = struct {
@@ -359,6 +359,71 @@ pub fn runWithCallEnvAfterInterruptPoll(env: CallEnv) HostError!core.JSValue {
     return runWithArgsState(effective);
 }
 
+/// Creation of a sync generator whose bytecode starts with OP_initial_yield:
+/// there is no parameter prologue to run, so build the resident frame and
+/// park it at the start boundary directly, as executing that one opcode
+/// would (`initialYield` under `stop_on_yield`), instead of starting the
+/// interpreter for it. Same entry guards and realm switch as
+/// `runWithCallEnvAfterInterruptPoll`; the caller has run the interrupt and
+/// stack preflight.
+pub fn parkFreshSyncGeneratorAtInitialYield(env: CallEnv) HostError!void {
+    const generator = env.generator_state.?;
+    std.debug.assert(env.function.functionKind() == .generator);
+    const this_prologue = generatorPrologueBindsThisOnly(env.function);
+    std.debug.assert(this_prologue or env.function.byteCode()[0] == bytecode.opcode.op.initial_yield);
+    std.debug.assert(!generator.generatorExecutionState().has_frame);
+    env.ctx.runtime.assertExecutionAllowed();
+    const ctx = env.function.realmContext() orelse env.ctx;
+    const global = if (env.function.realmContext() != null) ctx.global orelse return error.InvalidBuiltinRegistry else env.global;
+    const rt = ctx.runtime;
+
+    const frame_arena_mark = rt.vm_stack.mark();
+    defer rt.vm_stack.restore(frame_arena_mark);
+    var frame_storage = frame_mod.Frame.initResidentExecution(
+        env.function,
+        env.initial_this_value,
+        env.current_function_value,
+        generator.generatorActualArgCount(),
+    );
+    defer {
+        if (!frame_storage.isEmptyResidentExecutionShell()) {
+            frame_storage.deinit(rt.nativeAllocator(), rt);
+        }
+    }
+    try initFreshEntryFrame(ctx, env.stack, env.function, &frame_storage, env.args, env.var_refs, generator, env.prepared_entry_frame);
+    var park_pc: usize = 1;
+    if (this_prologue) {
+        // `push_this; put_loc0`, the two opcodes this prologue runs, done
+        // here: `push_this` on a generator frame pushes an object or a
+        // strict receiver as it is and the realm global for a sloppy
+        // undefined or null (`createGeneratorObject` has boxed a sloppy
+        // primitive already).
+        const this_value = frame_storage.this_value;
+        const strict = env.function.isStrictMode() or env.function.runtimeStrictMode();
+        frame_storage.locals[0] = if (this_value.is(.object) or strict) this_value else global.value();
+        park_pc = 3;
+    }
+    if (try vm_opcodes.parkFreshGeneratorAtInitialYieldDirect(rt, env.stack, &frame_storage, generator, park_pc)) return;
+    frame_storage.pc = 0;
+    const resume_state = try vm_opcodes.resumeExecutionState(ctx, env.stack, env.function, &frame_storage, generator, env.resume_value);
+    defer vm_opcodes.finishExecutionStateRun(rt, env.stack, &frame_storage, generator);
+    try reserveEntryFrameCapacity(env.stack, env.function);
+    const catch_target = try vm_opcodes.completeResumeState(ctx, env.output, global, env.stack, env.function, &frame_storage, resume_state, env.resume_value);
+    // The dispatcher publishes the pc past the executed `initial_yield`.
+    frame_storage.pc = park_pc;
+    try vm_opcodes.parkGeneratorStartBoundary(ctx, env.stack, &frame_storage, generator, frame_storage.pc, catch_target);
+}
+
+/// A generator whose whole parameter prologue is `push_this; put_loc0`
+/// before `initial_yield`: what every generator method that mentions `this`
+/// compiles to. Nothing in it can be observed, so creating the generator
+/// can do it without entering the dispatch loop.
+pub fn generatorPrologueBindsThisOnly(function: *const bytecode.FunctionBytecode) bool {
+    const op = bytecode.opcode.op;
+    const code = function.byteCode();
+    return code.len >= 3 and function.var_count != 0 and code[0] == op.push_this and code[1] == op.put_loc0 and code[2] == op.initial_yield;
+}
+
 fn runWithArgsState(env: CallEnv) HostError!core.JSValue {
 
     // Ordinary canonical entry always has the real function object built by
@@ -496,6 +561,551 @@ fn runWithArgsState(env: CallEnv) HostError!core.JSValue {
         return machine.vm.return_value;
     }
 }
+
+/// Resume a generator body -- sync, or an async generator's -- whose
+/// resident frame is parked (`has_frame`).
+///
+/// This is the generator arm of `call_runtime.callFunctionBytecodeModeState`
+/// -> `runWithCallEnvAfterInterruptPoll` -> `runWithArgsState` written out as
+/// one function: the same guards, the same teardown order, and none of the
+/// arms a parked resume can never take (frame construction, argument
+/// snapshots, eval/module flags, the by-value `CallEnv` hand-offs). `yield`
+/// is the hottest suspension point there is, and the general entry spends
+/// more on deciding what kind of entry it is than a resume spends running.
+/// `next()` for a sync generator that already holds resident run shells
+/// (its second and later resumes): the route through
+/// `resumeParkedSyncGeneratorNext` and `resumeParkedGeneratorBody` without
+/// re-deriving the function, realm and shells those layers look up. The
+/// executing guard, the `next` completion, the caller-realm preflight
+/// (native stack, interrupt) and the completion of a generator whose resume
+/// throws are kept. Null, having touched nothing, for any other generator.
+pub inline fn resumeResidentSyncGeneratorNext(
+    caller_ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    receiver: core.JSValue,
+    generator: *core.Object,
+) HostError!?core.JSValue {
+    const payload = generator.generatorPayloadPtr();
+    const execution = payload.execution orelse return null;
+    const held = execution.resident_run orelse return null;
+    if (!execution.suspended.has_frame) return null;
+    const caller_global = caller_ctx.global orelse return null;
+    const run = ResidentGeneratorRun.fromRetained(held.ptr);
+    const current_function_value = if (execution.current_function.is(.undefined_value)) receiver else execution.current_function;
+    const this_value = execution.this_value;
+    payload.resume_completion = .next;
+    payload.executing = true;
+    defer payload.executing = false;
+    return resumeResidentRunGuarded(caller_ctx, caller_global, output, generator, run, current_function_value, this_value) catch |err| {
+        generator.completeGeneratorExecution(caller_ctx.runtime);
+        return err;
+    };
+}
+
+fn resumeResidentRunGuarded(
+    caller_ctx: *core.JSContext,
+    caller_global: *core.Object,
+    output: ?*std.Io.Writer,
+    generator: *core.Object,
+    run: *ResidentGeneratorRun,
+    current_function_value: core.JSValue,
+    this_value: core.JSValue,
+) HostError!core.JSValue {
+    const resident_guard = try preflightResidentEntry(caller_ctx, caller_global, false);
+    defer if (resident_guard) |guard| guard.deinit();
+    caller_ctx.runtime.assertExecutionAllowed();
+    const ctx = run.machine.ctx;
+    return run.resumeRun(ctx.runtime, ctx, run.machine.global, output, generator, run.function, current_function_value, this_value, core.JSValue.undefinedValue());
+}
+
+pub fn resumeParkedGeneratorBody(
+    caller_ctx: *core.JSContext,
+    caller_global: *core.Object,
+    output: ?*std.Io.Writer,
+    generator: *core.Object,
+    function: *const bytecode.FunctionBytecode,
+    current_function_value: core.JSValue,
+    this_value: core.JSValue,
+    resume_value: core.JSValue,
+) HostError!core.JSValue {
+    // An async generator body stops on `yield` too, and its awaits suspend
+    // under the same L0 flag (`vm_opcodes.awaitValueRaw`).
+    std.debug.assert(function.functionKind() == .generator or function.functionKind() == .async_generator);
+    std.debug.assert(generator.generatorExecutionState().has_frame);
+    // QuickJS async_func_resume: native SP check with alloca_size=0, then
+    // the caller-realm interrupt poll, before entering the body.
+    const resident_guard = try preflightResidentEntry(caller_ctx, caller_global, false);
+    defer if (resident_guard) |guard| guard.deinit();
+    caller_ctx.runtime.assertExecutionAllowed();
+    const ctx = function.realmContext() orelse return error.InvalidBuiltinRegistry;
+    const global = ctx.global orelse return error.InvalidBuiltinRegistry;
+    const rt = ctx.runtime;
+
+    // The resume shells live with the execution record from the first resume
+    // on; retired shells are pooled (`spare_generator_run`), so a one-shot
+    // generator allocates none.
+    const execution = generator.generatorPayloadPtr().execution.?;
+    const run = if (execution.resident_run) |held|
+        ResidentGeneratorRun.fromRetained(held.ptr)
+    else
+        try ResidentGeneratorRun.attach(rt, ctx, global, function, execution, .yield);
+    return run.resumeRun(rt, ctx, global, output, generator, function, current_function_value, this_value, resume_value);
+}
+
+/// Run an async function body on the shells a sync generator resumes on:
+/// the Machine, L0 state, backtrace view and invocation link are the
+/// Runtime's pooled ones instead of being rebuilt on the C stack for every
+/// reaction. `ctx` and `global` are the function's
+/// own realm, which the caller has matched against the job's. The caller
+/// owns what `promise_ops.asyncFunctionRunState` does around every run: the
+/// executing guard, the resume completion, the call-depth charge and the
+/// interrupt poll. A rejected resume takes `resumeRun`'s general arm, which
+/// throws into the frame.
+pub fn resumeParkedAsyncFunction(
+    ctx: *core.JSContext,
+    global: *core.Object,
+    output: ?*std.Io.Writer,
+    continuation: *core.Object,
+    function: *const bytecode.FunctionBytecode,
+    current_function_value: core.JSValue,
+    this_value: core.JSValue,
+    resume_value: core.JSValue,
+) HostError!core.JSValue {
+    std.debug.assert(function.functionKind() == .async and !function.isModule());
+    std.debug.assert(function.realmContext() == ctx and ctx.global == global);
+    std.debug.assert(continuation.generatorExecutionState().has_frame);
+    const rt = ctx.runtime;
+    rt.assertExecutionAllowed();
+    const execution = continuation.generatorPayloadPtr().execution.?;
+    // Unlike a generator, which is resumed by whoever holds it, a suspended
+    // async function may wait among thousands of others, and 688 bytes of
+    // shells each is not a price they can all pay. A few keep theirs across
+    // awaits (`max_retained_async_runs`: an `await` in a loop resumes on
+    // views still in place); every other one hands its shells back to the
+    // Runtime's spare slot after each run, unless completing the function
+    // has already released them with its execution record.
+    const run = if (execution.resident_run) |held|
+        ResidentGeneratorRun.fromRetained(held.ptr)
+    else attached: {
+        const fresh = try ResidentGeneratorRun.attach(rt, ctx, global, function, execution, .await);
+        if (rt.execution.retained_async_runs < max_retained_async_runs) {
+            rt.execution.retained_async_runs += 1;
+            fresh.retains_slot = true;
+        }
+        break :attached fresh;
+    };
+    const retained = run.retains_slot;
+    defer if (!retained) {
+        if (continuation.generatorPayloadPtr().execution) |live| {
+            if (live.resident_run) |held| {
+                std.debug.assert(!ResidentGeneratorRun.fromRetained(held.ptr).views_live);
+                live.resident_run = null;
+                held.retire(rt, held.ptr);
+            }
+        }
+    };
+    return run.resumeRun(rt, ctx, global, output, continuation, function, current_function_value, this_value, resume_value);
+}
+
+/// Step a parked sync generator as a frame of `machine` -- the Machine whose
+/// for-of asked for the step -- instead of entering a dispatch loop of its
+/// own: link the generator's resident Entry and let the caller's loop run the
+/// body. Null unless the generator is a sync generator of this Machine's
+/// realm parked on its resident frame -- at its initial yield or at a plain
+/// `yield` -- and the call depth and interrupt cadence admit it; the caller
+/// then takes the native step, which makes the same checks and reports what
+/// failed. (A miss may leave freshly attached, empty shells behind, exactly
+/// what the native step would attach.)
+///
+/// On success the generator is executing and `machine.top` is its Entry. The
+/// body leaves through `unlinkGeneratorStepSuspended` (a suspension) or
+/// `unlinkGeneratorStepFinished` (return or abrupt completion).
+pub noinline fn linkGeneratorStep(machine: *inline_calls.Machine, receiver: core.JSValue, generator: *core.Object, for_of_depth: u8) ?*inline_calls.Entry {
+    const payload = generator.generatorPayloadPtr();
+    if (payload.executing or payload.done or payload.yield_star_suspended) return null;
+    const execution = payload.execution orelse return null;
+    const rt = machine.ctx.runtime;
+    const run = if (execution.resident_run) |held| ResidentGeneratorRun.fromRetained(held.ptr) else fresh: {
+        // Never resumed: the shells a native first step would attach are
+        // attached here, so that step is taken in this loop as well.
+        if (!execution.suspended.has_frame) return null;
+        const function = call_runtime.parkedGeneratorFunctionBytecode(generator, execution) orelse return null;
+        if (function.functionKind() != .generator) return null;
+        const ctx = function.realmContext() orelse return null;
+        if (ctx != machine.ctx or ctx.global != machine.global) return null;
+        break :fresh ResidentGeneratorRun.attach(rt, ctx, machine.global, function, execution, .yield) catch return null;
+    };
+    if (run.function.functionKind() != .generator) return null;
+    if (run.machine.ctx != machine.ctx or run.machine.global != machine.global) return null;
+    // The native entry's preflight: one interrupt tick and the depth charge.
+    if (machine.ctx.pollInterruptTick()) return null;
+    if (!vm_opcodes.tryCommitInlineCallDepthBytesRt(rt, 0)) return null;
+    const entry = &run.entry;
+    const this_value = execution.this_value;
+    const current_function = if (execution.current_function.is(.undefined_value)) receiver else execution.current_function;
+    run.step_ready = false;
+    payload.resume_completion = .next;
+    const catch_pc = (if (run.views_live)
+        vm_opcodes.resumeResidentGeneratorNextLive(&entry.stack, run.function, &entry.frame, generator, core.JSValue.undefinedValue())
+    else empty: {
+        // Empty shells (just attached, or torn down by a general
+        // suspension): rebuilt as `resumeRun` rebuilds them before it
+        // installs the parked windows.
+        entry.stack = stack_mod.Stack.init(rt, rt.stackSize());
+        entry.frame = frame_mod.Frame.initResidentExecution(run.function, this_value, current_function, generator.generatorActualArgCount());
+        break :empty vm_opcodes.resumeResidentGeneratorNext(&entry.stack, run.function, &entry.frame, generator, core.JSValue.undefinedValue());
+    }) orelse {
+        vm_opcodes.leaveInlineCallDepthBytesRt(rt, 0);
+        return null;
+    };
+    run.views_live = false;
+    payload.executing = true;
+    entry.frame.this_value = this_value;
+    entry.frame.current_function = current_function;
+    entry.catch_target = if (catch_pc == core.generator_state.no_suspended_catch_target) null else catch_pc;
+    entry.arena_mark = rt.vm_stack.mark();
+    entry.continuation_payload = for_of_depth;
+    entry.native_caller_hi = @intFromPtr(generator);
+    std.debug.assert(entry.return_action == .generator_step and entry.teardown.special_return);
+    machine.linkResidentEntry(entry);
+    return entry;
+}
+
+/// `linkGeneratorStep` for the steady state: the generator's last suspension
+/// was a `yield` of a step taken this way (`ResidentGeneratorRun.step_ready`),
+/// so it is a started sync generator parked at a plain `yield` with its
+/// views in place, and its Entry still carries the bindings and the
+/// generator that step installed. Null, with nothing changed, otherwise.
+pub const ReadyGeneratorStep = struct { entry: *inline_calls.Entry, pc: usize, sp: [*]core.JSValue };
+
+pub inline fn linkGeneratorStepReady(machine: *inline_calls.Machine, generator: *core.Object, for_of_depth: u8) ?ReadyGeneratorStep {
+    const payload = generator.generatorPayloadPtr();
+    const execution = payload.execution orelse return null;
+    const held = execution.resident_run orelse return null;
+    const run = ResidentGeneratorRun.fromRetained(held.ptr);
+    if (!run.step_ready or payload.executing) return null;
+    if (run.machine.ctx != machine.ctx or run.machine.global != machine.global) return null;
+    // The frameless for-of arm republishes this frame without the accessor
+    // that can call.
+    if (run.entry.frame.function.byte_code == null) return null;
+    const rt = machine.ctx.runtime;
+    if (machine.ctx.pollInterruptTick()) return null;
+    if (!vm_opcodes.tryCommitInlineCallDepthBytesRt(rt, 0)) return null;
+    const entry = &run.entry;
+    const resumed = vm_opcodes.resumeGeneratorStepNext(&entry.stack, &entry.frame, generator, run.step_push_false) orelse {
+        vm_opcodes.leaveInlineCallDepthBytesRt(rt, 0);
+        return null;
+    };
+    const catch_pc = resumed.catch_target_pc;
+    run.step_ready = false;
+    run.views_live = false;
+    payload.executing = true;
+    entry.catch_target = if (catch_pc == core.generator_state.no_suspended_catch_target) null else catch_pc;
+    entry.arena_mark = rt.vm_stack.mark();
+    entry.continuation_payload = for_of_depth;
+    std.debug.assert(entry.native_caller_hi == @intFromPtr(generator));
+    machine.linkResidentEntry(entry);
+    return .{ .entry = entry, .pc = resumed.pc, .sp = resumed.sp };
+}
+
+/// The generator a `.generator_step` Entry is running.
+pub inline fn generatorOfStepEntry(entry: *const inline_calls.Entry) *core.Object {
+    std.debug.assert(entry.return_action == .generator_step);
+    return @ptrFromInt(entry.native_caller_hi);
+}
+
+/// `unlinkGeneratorStepSuspended` after `vm_opcodes.parkGeneratorStepYield`:
+/// the views stay, so there is nothing to tear down, and `push_false` is
+/// that park's answer for the next resume.
+pub inline fn unlinkGeneratorStepYielded(machine: *inline_calls.Machine, entry: *inline_calls.Entry, push_false: bool) void {
+    const run: *ResidentGeneratorRun = @fieldParentPtr("entry", entry);
+    const rt = machine.ctx.runtime;
+    run.views_live = true;
+    run.step_ready = true;
+    run.step_push_false = push_false;
+    rt.vm_stack.restore(entry.arena_mark);
+    machine.unlinkResidentEntry(entry);
+    vm_opcodes.leaveInlineCallDepthBytesRt(rt, 0);
+    generatorOfStepEntry(entry).generatorPayloadPtr().executing = false;
+}
+
+/// The body suspended (its handler has parked the frame): take the Entry off
+/// `machine` and leave the shells as `resumeRun` leaves them after a
+/// suspension -- views in place after a resident park, torn down after a
+/// general one.
+pub fn unlinkGeneratorStepSuspended(machine: *inline_calls.Machine, entry: *inline_calls.Entry) void {
+    const run: *ResidentGeneratorRun = @fieldParentPtr("entry", entry);
+    const rt = machine.ctx.runtime;
+    const generator = generatorOfStepEntry(entry);
+    vm_opcodes.finishExecutionStateRun(rt, &entry.stack, &entry.frame, generator);
+    if (!run.views_live and !entry.frame.isEmptyResidentExecutionShell()) entry.frame.deinit(rt.nativeAllocator(), rt);
+    rt.vm_stack.restore(entry.arena_mark);
+    if (!run.views_live) entry.stack.deinit(rt);
+    machine.unlinkResidentEntry(entry);
+    vm_opcodes.leaveInlineCallDepthBytesRt(rt, 0);
+    generator.generatorPayloadPtr().executing = false;
+}
+
+/// The body returned or completed abruptly: the generator is done. Same
+/// teardown as a run that ends in the native driver, then the completion,
+/// which releases the execution record and these shells with it -- `entry`
+/// is dead when this returns.
+pub fn unlinkGeneratorStepFinished(machine: *inline_calls.Machine, entry: *inline_calls.Entry) void {
+    const run: *ResidentGeneratorRun = @fieldParentPtr("entry", entry);
+    const rt = machine.ctx.runtime;
+    const generator = generatorOfStepEntry(entry);
+    std.debug.assert(!run.views_live);
+    vm_opcodes.finishExecutionStateRun(rt, &entry.stack, &entry.frame, generator);
+    if (!entry.frame.isEmptyResidentExecutionShell()) entry.frame.deinit(rt.nativeAllocator(), rt);
+    rt.vm_stack.restore(entry.arena_mark);
+    entry.stack.deinit(rt);
+    machine.unlinkResidentEntry(entry);
+    vm_opcodes.leaveInlineCallDepthBytesRt(rt, 0);
+    generator.generatorPayloadPtr().executing = false;
+    generator.completeGeneratorExecution(rt);
+}
+
+/// Suspended async functions that may keep run shells of their own at once.
+const max_retained_async_runs = 8;
+
+/// `generator` suspends on shells it keeps for its next run, so an `await`
+/// leaves their views in place: an async generator always, an async function
+/// when it holds one of the retained slots.
+pub fn residentRunKeepsViews(generator: *core.Object, function: *const bytecode.FunctionBytecode) bool {
+    if (function.functionKind() == .async_generator) return true;
+    const execution = generator.generatorPayloadPtr().execution orelse return false;
+    const held = execution.resident_run orelse return false;
+    return ResidentGeneratorRun.fromRetained(held.ptr).retains_slot;
+}
+
+/// The backtrace frame of a sync generator's resident run shells, which
+/// reports its parked frame; null when it has none.
+pub fn residentRunBacktraceFrame(execution: *core.object.GeneratorExecutionState) ?*core.ActiveBacktraceFrame {
+    const held = execution.resident_run orelse return null;
+    return &ResidentGeneratorRun.fromRetained(held.ptr).backtrace_frame;
+}
+
+/// `&run.views_live` when `frame` is the Frame of `generator`'s resident run
+/// shells and can keep its views across a park (it owns no cold record).
+pub fn residentRunViewsFlag(generator: *core.Object, frame: *frame_mod.Frame) ?*bool {
+    const execution = generator.generatorPayloadPtr().execution orelse return null;
+    const held = execution.resident_run orelse return null;
+    const run = ResidentGeneratorRun.fromRetained(held.ptr);
+    if (&run.entry.frame != frame or frame.cold != null) return null;
+    return &run.views_live;
+}
+
+/// The resume shells of a sync generator, kept with its execution
+/// record the way qjs keeps `JSAsyncFunctionState` resident. A resume then
+/// rebinds a few per-run fields instead of building the Machine, L0 state,
+/// backtrace view and invocation link on the C stack.
+///
+/// Between runs the shells hold no JS values the GC must see: every traced
+/// field (`vm.return_value`, the L0 generator root, the Frame's call
+/// bindings) is rewritten before the run can reach a GC point, the Frame and
+/// Stack windows are either empty or borrowed views of the storage the
+/// payload traces (`views_live`), and the Machine is drained at every exit.
+/// While running, GC reaches the shells through `ActiveInvocation`, exactly
+/// as it reaches `call_site.HostInvocation`.
+/// The generator's `executing` guard rules out a second concurrent run.
+pub const ResidentGeneratorRun = struct {
+    machine: inline_calls.Machine,
+    /// The Frame and Stack below still alias the parked storage: the last run
+    /// ended in a resident park, which publishes the live length and pc but
+    /// leaves the views in place. The next resume reuses them instead of
+    /// building fresh shells and reinstalling every window. Between runs the
+    /// views are borrowed, untraced and never torn down: the generator's
+    /// payload owns and traces that storage.
+    views_live: bool = false,
+    /// The last suspension was a plain `yield` of a step taken in a caller's
+    /// loop and nothing has resumed the generator since: the next such step
+    /// is `vm_opcodes.resumeGeneratorStepNext`, with none of the general
+    /// resume's shape tests. Cleared by every other resume. `step_push_false`
+    /// is that park's answer for the resume's second push.
+    step_ready: bool = false,
+    step_push_false: bool = false,
+    /// These shells stay with a suspended async function and count against
+    /// `max_retained_async_runs` until they are retired.
+    retains_slot: bool = false,
+    l0: inline_calls.L0State,
+    /// The generator's Frame, Stack and catch target, as an Entry so that the
+    /// body can also run as a frame of another Machine (`linkGeneratorStep`).
+    /// The shells' own Machine reaches the same three through its L0 level.
+    entry: inline_calls.Entry,
+    root_view: inline_calls.MachineBacktraceView,
+    backtrace_frame: core.ActiveBacktraceFrame,
+    invocation: inline_calls.ActiveInvocation,
+    function: *const bytecode.FunctionBytecode,
+
+    fn fromRetained(ptr: *anyopaque) *ResidentGeneratorRun {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    noinline fn attach(
+        rt: *core.JSRuntime,
+        ctx: *core.JSContext,
+        global: *core.Object,
+        function: *const bytecode.FunctionBytecode,
+        execution: *core.object.GeneratorExecutionState,
+        /// How the body suspends at depth 0: a generator stops on `yield`,
+        /// an async function on `await` -- the L0 flags the stack-built
+        /// entries set for each.
+        comptime suspension: enum { yield, await },
+    ) !*ResidentGeneratorRun {
+        const run: *ResidentGeneratorRun = if (rt.execution.spare_generator_run) |spare| blk: {
+            rt.execution.spare_generator_run = null;
+            break :blk fromRetained(spare.ptr);
+        } else try rt.nativeAllocator().create(ResidentGeneratorRun);
+        run.views_live = false;
+        run.step_ready = false;
+        run.retains_slot = false;
+        run.function = function;
+        run.entry.frame = frame_mod.Frame.initResidentExecution(function, core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), 0);
+        run.entry.stack = stack_mod.Stack.init(rt, rt.stackSize());
+        run.entry.catch_target = null;
+        run.entry.arena_mark = undefined;
+        run.entry.teardown = .{ .special_return = true };
+        run.entry.return_action = .generator_step;
+        run.entry.continuation_payload = 0;
+        run.entry.native_caller = core.JSValue.undefinedValue();
+        run.entry.native_caller_hi = 0;
+        run.entry.prev = null;
+        run.l0 = .{
+            .level = .{
+                .frame = &run.entry.frame,
+                .stack = &run.entry.stack,
+                .catch_target = &run.entry.catch_target,
+            },
+            .stop_on_yield = suspension == .yield,
+            .suspend_on_module_await = suspension == .await,
+        };
+        run.machine = inline_calls.Machine.init(ctx, null, global, &run.l0);
+        run.root_view = inline_calls.MachineBacktraceView.root(&run.machine);
+        run.backtrace_frame = .{
+            .data = &run.root_view,
+            .resolver = inline_calls.resolveMachineBacktraceView,
+        };
+        run.invocation = .{
+            .machine = &run.machine,
+            .current_backtrace_view = &run.root_view,
+        };
+        execution.resident_run = .{ .ptr = run, .retire = retire };
+        return run;
+    }
+
+    fn retire(rt: *core.JSRuntime, ptr: *anyopaque) void {
+        const run = fromRetained(ptr);
+        std.debug.assert(run.machine.depth == 0);
+        if (run.retains_slot) {
+            run.retains_slot = false;
+            rt.execution.retained_async_runs -= 1;
+        }
+        // Everything `attach` reads is rewritten there, so a parked shell is
+        // as good as a fresh allocation for the next generator.
+        if (rt.execution.spare_generator_run == null) {
+            rt.execution.spare_generator_run = .{ .ptr = run, .retire = destroy };
+            return;
+        }
+        destroy(rt, ptr);
+    }
+
+    fn destroy(rt: *core.JSRuntime, ptr: *anyopaque) void {
+        rt.nativeAllocator().destroy(fromRetained(ptr));
+    }
+
+    /// `resumeParkedGeneratorBody`'s body on the resident shells; the
+    /// teardown order matches the stack-built path below.
+    fn resumeRun(
+        run: *ResidentGeneratorRun,
+        rt: *core.JSRuntime,
+        ctx: *core.JSContext,
+        global: *core.Object,
+        output: ?*std.Io.Writer,
+        generator: *core.Object,
+        function: *const bytecode.FunctionBytecode,
+        current_function_value: core.JSValue,
+        this_value: core.JSValue,
+        resume_value: core.JSValue,
+    ) HostError!core.JSValue {
+        std.debug.assert(run.function == function and run.machine.ctx == ctx and run.machine.global == global);
+        std.debug.assert(run.machine.depth == 0);
+        // Runs last: completion may destroy the execution record, and these
+        // shells with it.
+        defer generator.finalizeGeneratorExecutionCompletion(rt);
+        // `views_live` describes the shells between runs; during this run it
+        // is set again only by a resident park, and the teardown below leaves
+        // the shells alone exactly then.
+        const reuse_views = run.views_live;
+        run.views_live = false;
+        run.step_ready = false;
+        if (!reuse_views) run.entry.stack = stack_mod.Stack.init(rt, rt.stackSize());
+        defer if (!run.views_live) run.entry.stack.deinit(rt);
+
+        const frame_arena_mark = rt.vm_stack.mark();
+        defer rt.vm_stack.restore(frame_arena_mark);
+        if (reuse_views) {
+            std.debug.assert(run.entry.frame.function == function and run.entry.frame.cold == null);
+            run.entry.frame.this_value = this_value;
+            run.entry.frame.current_function = current_function_value;
+        } else run.entry.frame = frame_mod.Frame.initResidentExecution(
+            function,
+            this_value,
+            current_function_value,
+            generator.generatorActualArgCount(),
+        );
+        defer {
+            if (!run.views_live and !run.entry.frame.isEmptyResidentExecutionShell()) {
+                run.entry.frame.deinit(rt.nativeAllocator(), rt);
+            }
+        }
+        run.entry.catch_target = null;
+        run.l0.strict_unresolved_get_var = function.isStrictMode() or function.runtimeStrictMode();
+        run.l0.generator_state = generator;
+        run.machine.output = output;
+        run.machine.vm.output = output;
+        run.machine.vm.return_value = core.JSValue.undefinedValue();
+        run.machine.pending_call_region = .{};
+        run.root_view = inline_calls.MachineBacktraceView.root(&run.machine);
+        rt.execution.pushBacktrace(&run.backtrace_frame);
+        defer rt.execution.popBacktrace(&run.backtrace_frame);
+        run.invocation.current_backtrace_view = &run.root_view;
+        run.invocation.previous = rt.execution.enterInvocation(&run.invocation);
+        defer rt.execution.leaveInvocation(run.invocation.previous);
+        defer run.machine.deinit();
+
+        run.entry.frame.pc = 0;
+        const resident_catch_pc = if (reuse_views)
+            vm_opcodes.resumeResidentGeneratorNextLive(&run.entry.stack, function, &run.entry.frame, generator, resume_value)
+        else
+            vm_opcodes.resumeResidentGeneratorNext(&run.entry.stack, function, &run.entry.frame, generator, resume_value);
+        if (resident_catch_pc) |catch_pc| {
+            if (catch_pc == core.generator_state.no_suspended_catch_target) {
+                run.entry.catch_target = null;
+            } else {
+                run.entry.catch_target = catch_pc;
+            }
+        } else {
+            // The general resume installs into empty shells.
+            if (reuse_views) {
+                vm_opcodes.clearLiveExecutionViews(&run.entry.stack, &run.entry.frame);
+                run.entry.stack = stack_mod.Stack.init(rt, rt.stackSize());
+                run.entry.frame = frame_mod.Frame.initResidentExecution(function, this_value, current_function_value, generator.generatorActualArgCount());
+            }
+            const resume_state = try vm_opcodes.resumeExecutionState(ctx, &run.entry.stack, function, &run.entry.frame, generator, resume_value);
+            errdefer vm_opcodes.finishExecutionStateRun(rt, &run.entry.stack, &run.entry.frame, generator);
+            run.entry.catch_target = try vm_opcodes.completeResumeState(ctx, output, global, &run.entry.stack, function, &run.entry.frame, resume_state, resume_value);
+        }
+        defer vm_opcodes.finishExecutionStateRun(rt, &run.entry.stack, &run.entry.frame, generator);
+
+        while (true) {
+            runTC(&run.machine) catch |err| {
+                if (run.machine.depth > 0 and try run.machine.unwindForError(global, err)) continue;
+                return err;
+            };
+            return run.machine.vm.return_value;
+        }
+    }
+};
 
 /// First-entry-only frame/slab construction. A resumed generator already owns
 /// all of these windows in its execution state, so keeping this allocation and

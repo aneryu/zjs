@@ -29,6 +29,16 @@ pub fn createJsonStringValue(rt: *core.JSRuntime, bytes: []const u8) !core.JSVal
 /// materialization point; a surrogate pair may span two different leaves.
 pub fn appendJsonStringValue(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) !void {
     if (!value.isString()) return appendEscapedJsonString(rt, buffer, "");
+    // A flat Latin-1 string is one leaf: nothing below allocates on the GC
+    // heap, so the borrow needs no scope and no leaf iterator.
+    if (core.string.asFlat(value)) |flat| {
+        if (flat.borrowLatin1()) |bytes| {
+            try buffer.ensureUnusedCapacity(rt.nativeAllocator(), bytes.len + 2);
+            buffer.appendAssumeCapacity('"');
+            try appendEscapedJsonLatin1Units(rt, buffer, bytes);
+            return buffer.append(rt.nativeAllocator(), '"');
+        }
+    }
     var borrow = core.runtime.NoGcScope{};
     borrow.activate(rt);
     defer borrow.deactivate();
@@ -75,8 +85,8 @@ pub fn appendJsonAtomName(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), atom_
     // Property KEYS escape like string values: atom names are WTF-8, and a
     // lone-surrogate key must emit as \udXXX (qjs JO key via the same
     // string_buffer escaper) instead of leaking raw WTF-8 bytes into the
-    // output (audit json#5).
-    if (std.unicode.wtf8ValidateSlice(name) and !std.unicode.utf8ValidateSlice(name)) {
+    // output (audit json#5). An ASCII name holds no surrogate.
+    if (!core.string.isAsciiBytes(name) and std.unicode.wtf8ValidateSlice(name) and !std.unicode.utf8ValidateSlice(name)) {
         const view = std.unicode.Wtf8View.init(name) catch return appendEscapedJsonString(rt, buffer, name);
         var iter = view.iterator();
         try buffer.append(rt.nativeAllocator(), '"');
@@ -97,21 +107,57 @@ pub fn appendJsonAtomName(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), atom_
 
 /// Append `bytes` (treated as ASCII/UTF-8 source) as a JSON quoted string.
 pub fn appendEscapedJsonString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), bytes: []const u8) !void {
-    try buffer.append(rt.nativeAllocator(), '"');
-    for (bytes) |byte| {
-        try appendEscapedJsonByte(rt, buffer, byte);
+    try buffer.ensureUnusedCapacity(rt.nativeAllocator(), bytes.len + 2);
+    buffer.appendAssumeCapacity('"');
+    var rest = bytes;
+    while (true) {
+        const plain = jsonVerbatimPrefix(rest);
+        try buffer.appendSlice(rt.nativeAllocator(), rest[0..plain]);
+        if (plain == rest.len) break;
+        // UTF-8 source: a non-ASCII byte is already encoded and passes through.
+        try appendEscapedJsonByte(rt, buffer, rest[plain]);
+        rest = rest[plain + 1 ..];
     }
     try buffer.append(rt.nativeAllocator(), '"');
 }
 
 fn appendEscapedJsonLatin1Units(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), bytes: []const u8) !void {
-    for (bytes) |byte| {
+    var rest = bytes;
+    while (true) {
+        const plain = jsonVerbatimPrefix(rest);
+        try buffer.appendSlice(rt.nativeAllocator(), rest[0..plain]);
+        if (plain == rest.len) return;
+        const byte = rest[plain];
         if (byte <= 0x7f) {
             try appendEscapedJsonByte(rt, buffer, byte);
         } else {
             try appendUtf8CodePoint(rt, buffer, byte);
         }
+        rest = rest[plain + 1 ..];
     }
+}
+
+/// Length of the prefix of `bytes` a JSON string copies as it is: ASCII
+/// with no control character, quote or backslash. Sixteen bytes at a time,
+/// so the usual key or value is one or two block tests and a block copy
+/// rather than a decision and an append per byte. The same bytes end the
+/// plain part of a string literal being parsed.
+pub fn jsonVerbatimPrefix(bytes: []const u8) usize {
+    const Block = @Vector(16, u8);
+    var index: usize = 0;
+    while (index + 16 <= bytes.len) : (index += 16) {
+        const block: Block = bytes[index..][0..16].*;
+        // `block -% 0x20 >= 0x60` is "below 0x20 or at least 0x80".
+        const special = @intFromBool((block -% @as(Block, @splat(0x20))) >= @as(Block, @splat(0x60))) |
+            @intFromBool(block == @as(Block, @splat('"'))) |
+            @intFromBool(block == @as(Block, @splat('\\')));
+        if (@reduce(.Or, special) != 0) break;
+    }
+    while (index < bytes.len) : (index += 1) {
+        const byte = bytes[index];
+        if (byte -% 0x20 >= 0x60 or byte == '"' or byte == '\\') break;
+    }
+    return index;
 }
 
 fn appendEscapedJsonUtf16Units(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), units: []const u16) !void {

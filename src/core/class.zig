@@ -128,6 +128,8 @@ pub const PayloadKind = enum(u5) {
     realm_record,
     weak_ref,
     promise_reaction_record,
+    callsite,
+    error_stack,
 };
 
 pub const Payload = ?*anyopaque;
@@ -148,6 +150,15 @@ pub inline fn isNumericTypedArrayClass(id: ClassId) bool {
         ids.float32_array,
         ids.float64_array,
         => true,
+        else => false,
+    };
+}
+
+/// The float subset of `isNumericTypedArrayClass`: a double stores into
+/// these with no observable conversion.
+pub inline fn isFloatTypedArrayClass(id: ClassId) bool {
+    return switch (id) {
+        ids.float16_array, ids.float32_array, ids.float64_array => true,
         else => false,
     };
 }

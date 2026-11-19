@@ -124,6 +124,8 @@ pub const FinalizationRegistryCell = object_payloads.FinalizationRegistryCell;
 pub const DataPropertyLookup = object_payloads.DataPropertyLookup;
 pub const OrdinaryPayload = object_payloads.OrdinaryPayload;
 pub const PromiseReactionRecordPayload = object_payloads.PromiseReactionRecordPayload;
+pub const CallSitePayload = object_payloads.CallSitePayload;
+pub const ErrorStackPayload = object_payloads.ErrorStackPayload;
 pub const IntrinsicPromiseReaction = object_payloads.IntrinsicPromiseReaction;
 pub const IteratorPayload = object_payloads.IteratorPayload;
 pub const WeakReferenceHolderLink = object_payloads.WeakReferenceHolderLink;
@@ -181,14 +183,16 @@ pub fn destroyDetachedClassPayload(rt: *JSRuntime, class_id: class.ClassId, payl
     // same waste S4-d deleted from `destroyFromHeaderSlow`'s payload switch.
     // (Built-in regexp and Promise state live in the Object allocation;
     // neither owns a resource requiring a destructor.)
+    if (payload_kind == .iterator) {
+        // A `.payload` cell the sweep returns; release only what it holds
+        // outside the GC heap (an atom snapshot, a collection cursor).
+        const typed: *IteratorPayload = @ptrCast(@alignCast(ptr));
+        Object.releaseIteratorCollectionCursor(class_id, typed);
+        typed.destroy(rt);
+        return;
+    }
     if (Object.payloadKindIsTracerOwnedCellOrNone(payload_kind)) return;
     switch (payload_kind) {
-        .iterator => {
-            const typed: *IteratorPayload = @ptrCast(@alignCast(ptr));
-            Object.releaseIteratorCollectionCursor(class_id, typed);
-            typed.destroy(rt);
-            rt.destroyNative(IteratorPayload, typed);
-        },
         .collection => {
             const typed: *CollectionPayload = @ptrCast(@alignCast(ptr));
             typed.destroy(rt);
@@ -227,13 +231,15 @@ pub fn destroyDetachedClassPayload(rt: *JSRuntime, class_id: class.ClassId, payl
         .function => {
             const typed: *FunctionPayload = @ptrCast(@alignCast(ptr));
             typed.destroyNative(rt);
-            rt.destroyNative(FunctionPayload, typed);
+            typed.free(rt);
         },
         // Filtered out above; naming them keeps the switch exhaustive so a new
         // payload kind cannot be added without classifying it.
         .none,
         .ordinary,
         .promise_reaction_record,
+        .callsite,
+        .error_stack,
         .arguments,
         .object_data,
         .bound_function,
@@ -243,6 +249,7 @@ pub fn destroyDetachedClassPayload(rt: *JSRuntime, class_id: class.ClassId, payl
         .disposable_stack,
         .global,
         .regexp,
+        .iterator,
         => unreachable,
     }
 }
@@ -277,13 +284,33 @@ pub const ObjectFlags = packed struct(u32) {
     /// token instead of by pointer. The layout fact is a flag, so it lives
     /// with the flags; the head is still 24 bytes because the word at offset 0
     /// was pointer-alignment padding either way.
-    slots2_layout: bool = false,
+    ///
+    /// The tail holds `inline_capacity_narrow` entries, or
+    /// `inline_capacity_wide` when `inline_slots_wide` is also set
+    /// (`Object.inlineCapacity`).
+    inline_slots: bool = false,
     /// NB2 §8.1: a `NativeObject` (embedder class instance): the payload arm
     /// word is the opaque `self` pointer (null once disposed) and the class
     /// record carries the `NativeType`. Lets `nativeSelf` answer without a
     /// class-table probe.
     is_native_object: bool = false,
-    reserved: u14 = 0,
+    /// A String wrapper whose index properties ("0".."length-1") have not
+    /// been created: they are answered from the wrapped string until an
+    /// operation needs them in the shape (`materializeLazyStringIndices`).
+    /// Set together with `has_exotic_methods`, which is what keeps every
+    /// shape-only fast path away from the object while it is in this state.
+    lazy_string_indices: bool = false,
+    /// `asyncResumeAction`: meaningful only on the internal Await handler
+    /// classes (`class.isAsyncFunctionResumeClass`).
+    async_resume_action: u3 = 0,
+    /// The inline property tail is the wide one. Only ever set together with
+    /// `inline_slots`.
+    inline_slots_wide: bool = false,
+    /// An Array cell with `Object.inline_element_capacity` element slots
+    /// after its dense arm. The arm's `values` names them until the array
+    /// outgrows them; the cell keeps the tail either way.
+    inline_elements: bool = false,
+    reserved: u8 = 0,
 };
 
 var test_standard_exotic_methods: [class.ids.init_count]?*const ExoticMethods = @splat(null);
@@ -442,8 +469,22 @@ comptime {
 
 pub const Object = extern struct {
     pub const gc_kind_tag: u8 = @intFromEnum(gc.GcKind.object);
-    pub const trailing_property_capacity: usize = 2;
-    pub const trailing_property_bytes: usize = trailing_property_capacity * @sizeOf(property.Entry);
+    /// Property entries an object may keep in its own cell, after the head:
+    /// two (a 64-byte cell in release builds, the form `{}` literals with one
+    /// or two keys and small constructors take) or four (96 bytes, for three
+    /// or four). The head has no room for a count, so a cell is one or the
+    /// other for life (`ObjectFlags.inline_slots` / `inline_slots_wide`).
+    pub const inline_capacity_narrow: usize = 2;
+    pub const inline_capacity_wide: usize = 4;
+    const inline_narrow_bytes: usize = inline_capacity_narrow * @sizeOf(property.Entry);
+    /// Element slots a small Array literal keeps in its own cell, after the
+    /// dense arm: one 96-byte allocation in place of the array and a separate
+    /// element cell (`createArrayWithInlineElements`).
+    pub const inline_element_capacity: usize = 4;
+    /// Property counts the trace summary byte states exactly
+    /// (`traceShapeSummary`); a longer object is traced from its Shape. Not an
+    /// allocation fact: a wide inline tail simply overflows the summary.
+    const trace_summary_exact_capacity: usize = 2;
     comptime {
         // Terminal M: the Object pointer is the GC handle and the body start.
         // Metadata remains at Object-8; unlike the other tracing kinds Object
@@ -464,7 +505,7 @@ pub const Object = extern struct {
         std.debug.assert(@offsetOf(@This(), "prop_values") == 16);
         // The widest body must still be what the pre-knife fixed struct was, so
         // no wide class silently changed size class.
-        std.debug.assert(objectBodyBytes(class.ids.array, false) == 48);
+        std.debug.assert(objectBodyBytes(class.ids.array, 0) == 48);
         // ③'s size-class contract, stated where it is checked rather than in a
         // comment: the trailing-property form (only `ids.object` may have one)
         // must land in the 64-byte block class in ReleaseFast, and the dense
@@ -472,13 +513,15 @@ pub const Object = extern struct {
         // phase costs 1.5 lines/object -- a net regression for 33% of the
         // traced population).
         if (builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSmall) {
-            std.debug.assert(trailing_property_bytes == 32);
-            std.debug.assert(objectBodyBytes(class.ids.object, true) == 56);
-            std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.object, true) == 64);
-            std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.object, false) <= 48);
-            std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.array, false) <= 64);
+            std.debug.assert(inline_narrow_bytes == 32);
+            std.debug.assert(objectBodyBytes(class.ids.object, inline_capacity_narrow) == 56);
+            std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.object, inline_capacity_narrow) == 64);
+            std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.object, inline_capacity_wide) == 96);
+            std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.object, 0) <= 48);
+            std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.array, 0) <= 64);
+            std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.array, inline_element_capacity) <= 96);
         } else {
-            std.debug.assert(trailing_property_bytes == 48);
+            std.debug.assert(inline_narrow_bytes == 48);
         }
     }
     flags: ObjectFlags = .{},
@@ -491,8 +534,8 @@ pub const Object = extern struct {
 
     /// Head + class-data arm. The single authority for how many bytes an
     /// `.object` allocation owns before its optional trailing property FAM.
-    pub inline fn objectBodyBytes(class_id: class.ClassId, slots2_layout: bool) usize {
-        return @sizeOf(Object) + objectTailBytes(class_id, slots2_layout);
+    pub inline fn objectBodyBytes(class_id: class.ClassId, inline_capacity: usize) usize {
+        return @sizeOf(Object) + objectTailBytes(class_id, inline_capacity);
     }
 
     /// Round a block-cell request to its physical body capacity without reading
@@ -505,7 +548,7 @@ pub const Object = extern struct {
     }
 
     pub inline fn bodyBytes(self: *const Object) usize {
-        return self.accountedBodyBytesForPhysical(objectBodyBytes(self.class_id, self.hasSlots2Layout()));
+        return self.accountedBodyBytesForPhysical(objectBodyBytes(self.class_id, self.inlineCapacity()));
     }
 
     /// Convert physical alloc/free size to lifetime-account size. The metadata
@@ -551,10 +594,19 @@ pub const Object = extern struct {
     /// allocation and every matching free MUST pass, and the reason ③ cannot
     /// silently corrupt the heap: alloc and free derive it from the same pure
     /// function of the same immutable `class_id`.
-    pub inline fn objectTailBytes(class_id: class.ClassId, slots2_layout: bool) usize {
-        if (slots2_layout) {
+    ///
+    /// `inline_capacity` is `Object.inlineCapacity()`: property entries that
+    /// take the arm's place in a plain object, or element slots that follow
+    /// the dense arm of an Array.
+    pub inline fn objectTailBytes(class_id: class.ClassId, inline_capacity: usize) usize {
+        if (inline_capacity != 0) {
+            if (class_id == class.ids.array) {
+                std.debug.assert(inline_capacity == inline_element_capacity);
+                return unionArmBytes(class.ids.array) + inline_capacity * @sizeOf(JSValue);
+            }
             std.debug.assert(class_id == class.ids.object);
-            return trailing_property_bytes;
+            std.debug.assert(inline_capacity == inline_capacity_narrow or inline_capacity == inline_capacity_wide);
+            return inline_capacity * @sizeOf(property.Entry);
         }
         // The built-in Promise owns its unchanged state in the same cell.
         // Keep the payload-pointer arm so all existing slot APIs stay stable;
@@ -588,10 +640,10 @@ pub const Object = extern struct {
         rt.prepareHeapCharge(total);
     }
 
-    inline fn allocCell(rt: *JSRuntime, class_id: class.ClassId, comptime has_trailing: bool) !*Object {
+    inline fn allocCell(rt: *JSRuntime, class_id: class.ClassId, comptime inline_capacity: usize) !*Object {
         return rt.gc.createObjectWithFamNoTrigger(
             Object,
-            objectTailBytes(class_id, has_trailing),
+            objectTailBytes(class_id, inline_capacity),
         );
     }
 
@@ -602,11 +654,11 @@ pub const Object = extern struct {
     inline fn allocCellConst(
         rt: *JSRuntime,
         comptime class_id: class.ClassId,
-        comptime has_trailing: bool,
+        comptime inline_capacity: usize,
     ) !*Object {
         return rt.gc.createObjectConstFamNoTrigger(
             Object,
-            comptime objectTailBytes(class_id, has_trailing),
+            comptime objectTailBytes(class_id, inline_capacity),
         );
     }
 
@@ -614,22 +666,22 @@ pub const Object = extern struct {
         rt: *JSRuntime,
         self: *Object,
         comptime class_id: class.ClassId,
-        comptime has_trailing: bool,
+        comptime inline_capacity: usize,
     ) void {
-        rt.gc.destroyConstFam(Object, comptime objectTailBytes(class_id, has_trailing), self);
+        rt.gc.destroyConstFam(Object, comptime objectTailBytes(class_id, inline_capacity), self);
     }
 
     /// Free a cell whose head was never initialized past `class_id`: the
     /// construction error paths. `has_trailing` is the caller's own allocation
     /// decision, not a header read.
-    inline fn freeRawCell(rt: *JSRuntime, self: *Object, class_id: class.ClassId, comptime has_trailing: bool) void {
-        rt.gc.destroyWithFam(Object, self, objectTailBytes(class_id, has_trailing));
+    inline fn freeRawCell(rt: *JSRuntime, self: *Object, class_id: class.ClassId, comptime inline_capacity: usize) void {
+        rt.gc.destroyWithFam(Object, self, objectTailBytes(class_id, inline_capacity));
     }
 
     /// The class-data region's base. Slots2 has no arm: its Entry[2] starts at
     /// this same offset and all payload access must use the sparse side table.
     inline fn armBase(self: *const Object) usize {
-        std.debug.assert(!self.hasSlots2Layout());
+        std.debug.assert(!self.hasInlineSlots());
         return @intFromPtr(self) + @sizeOf(Object);
     }
 
@@ -653,19 +705,31 @@ pub const Object = extern struct {
     /// Word 0 of the class-data region: the out-of-line class payload pointer
     /// (qjs `JSObject.u.opaque`). Valid only for the non-slots2 layout.
     pub inline fn payloadArm(self: *const Object) *class.Payload {
-        std.debug.assert(!self.hasSlots2Layout());
+        std.debug.assert(!self.hasInlineSlots());
         return @ptrFromInt(self.armBase());
     }
 
     fn asyncResumeArm(self: *const Object) *?*Object {
         std.debug.assert(class.isAsyncFunctionResumeClass(self.class_id));
         std.debug.assert(self.flags.class_payload_kind == .none);
-        std.debug.assert(!self.hasSlots2Layout());
+        std.debug.assert(!self.hasInlineSlots());
         return @ptrFromInt(self.armBase());
     }
 
     pub fn asyncResumeContinuation(self: *const Object) ?*Object {
         return self.asyncResumeArm().*;
+    }
+
+    /// The async generator Await action of an internal Await handler; zero
+    /// (`ResolveAction.none`) for an async function's. Kept in the flags:
+    /// these classes' Object.u is the 8-byte continuation pointer.
+    pub fn asyncResumeAction(self: *const Object) u8 {
+        return self.flags.async_resume_action;
+    }
+
+    pub fn setAsyncResumeAction(self: *Object, action: u8) void {
+        std.debug.assert(class.isAsyncFunctionResumeClass(self.class_id));
+        self.flags.async_resume_action = @intCast(action);
     }
 
     pub fn setAsyncResumeContinuation(self: *Object, rt: *JSRuntime, continuation: ?*Object) void {
@@ -695,7 +759,7 @@ pub const Object = extern struct {
     /// on a payload-arm object depend on that zero fill, so it must cover the
     /// whole owned arm and nothing beyond it.
     inline fn initArmPayload(self: *Object, payload: class.Payload) void {
-        std.debug.assert(!self.hasSlots2Layout());
+        std.debug.assert(!self.hasInlineSlots());
         const arm = unionArmBytes(self.class_id);
         if (arm > union_arm_min_bytes) {
             const bytes: [*]u8 = @ptrFromInt(self.armBase() + union_arm_min_bytes);
@@ -732,7 +796,7 @@ pub const Object = extern struct {
         std.debug.assert(trace_shape_slot_deleted_state == 4);
         const max_exact_summary =
             ((trace_shape_slot_state_radix * trace_shape_slot_state_radix - 1) << trace_shape_summary_payload_shift) |
-            @as(u8, @intCast(trailing_property_capacity));
+            @as(u8, @intCast(trace_summary_exact_capacity));
         std.debug.assert(max_exact_summary < gc.trace_remembered_mask);
         // The third append increments the full byte from exact count 2 to the
         // low-bit overflow sentinel. Even the maximum base-5 payload must not
@@ -776,11 +840,11 @@ pub const Object = extern struct {
 
     fn shapeSummaryFor(shape_ref: *const shape.Shape) u8 {
         const count: usize = shape_ref.prop_count;
-        if (count > trailing_property_capacity) return trace_shape_summary_overflow;
+        if (count > trace_summary_exact_capacity) return trace_shape_summary_overflow;
         var payload: u8 = 0;
         if (count != 0)
             payload = traceShapeSlotState(property.Flags.fromBits(shape_ref.props()[0].flags));
-        if (count == trailing_property_capacity)
+        if (count == trace_summary_exact_capacity)
             payload += trace_shape_slot_state_radix * traceShapeSlotState(property.Flags.fromBits(shape_ref.props()[1].flags));
         return @as(u8, @intCast(count)) | (payload << trace_shape_summary_payload_shift);
     }
@@ -814,8 +878,8 @@ pub const Object = extern struct {
 
     inline fn commitTraceShapeAppend(self: *Object, old_len: usize, flags: property.Flags) void {
         const state = &self.gcHeader().meta().lifetime;
-        if (old_len >= trailing_property_capacity) {
-            if (old_len == trailing_property_capacity)
+        if (old_len >= trace_summary_exact_capacity) {
+            if (old_len == trace_summary_exact_capacity)
                 // Exact count 2 ends in binary `10`; incrementing makes the
                 // overflow sentinel `11` while retaining both the remembered
                 // bit and now-ignored payload. This keeps the third live-data
@@ -924,12 +988,33 @@ pub const Object = extern struct {
         return self.prop_values != emptyPropertyStorageBase();
     }
 
-    pub inline fn hasSlots2Layout(self: *const Object) bool {
-        return self.flags.slots2_layout;
+    pub inline fn hasInlineSlots(self: *const Object) bool {
+        return self.flags.inline_slots;
+    }
+
+    /// Entries in this object's inline tail -- property entries, or element
+    /// slots for an Array (`flags.inline_elements`): zero without one. The
+    /// argument `objectTailBytes` takes.
+    pub inline fn inlineCapacity(self: *const Object) usize {
+        if (self.flags.inline_elements) return inline_element_capacity;
+        if (!self.flags.inline_slots) return 0;
+        return if (self.flags.inline_slots_wide) inline_capacity_wide else inline_capacity_narrow;
+    }
+
+    /// The element slots an inline-element Array carries after its arm.
+    pub inline fn inlineElementsBase(self: *const Object) [*]JSValue {
+        std.debug.assert(self.flags.inline_elements);
+        return @ptrFromInt(@intFromPtr(self) + @sizeOf(Object) + unionArmBytes(class.ids.array));
+    }
+
+    /// The dense arm's `values` currently names this cell's own element
+    /// slots rather than an `.array_storage` cell.
+    pub inline fn arrayElementsAreInline(self: *const Object) bool {
+        return self.flags.inline_elements and self.arrayArm().*.values == self.inlineElementsBase();
     }
 
     pub inline fn propertyStorageIsInline(self: *const Object) bool {
-        return self.hasSlots2Layout() and self.prop_values == trailingPropertyStorageBase(self);
+        return self.hasInlineSlots() and self.prop_values == trailingPropertyStorageBase(self);
     }
 
     pub inline fn needsSlowPropertyAccess(self: *const Object) bool {
@@ -1031,12 +1116,12 @@ pub const Object = extern struct {
         // fallible payload allocation first, then service the boundary and take
         // the block cell as the final fallible step. No collection can observe
         // a raw, uninitialized cell in between.
-        const alloc_size = objectBodyBytes(class_id, false);
+        const alloc_size = objectBodyBytes(class_id, 0);
         const accounted = prospectiveAccountedBodyBytes(alloc_size);
         rt.collectBeforeObjectAllocation(accounted);
         prepareConstructionCharges(rt, accounted, 0, 0);
-        const self = try allocCell(rt, class_id, false);
-        errdefer freeRawCell(rt, self, class_id, false);
+        const self = try allocCell(rt, class_id, 0);
+        errdefer freeRawCell(rt, self, class_id, 0);
 
         const has_exotic_methods = classHasExoticMethods(class_id, definition.has_exotic);
         self.* = .{
@@ -1099,7 +1184,7 @@ pub const Object = extern struct {
         freeClassPayloadAllocation(rt, self.payloadArm().*, self.flags.class_payload_kind);
         self.payloadArm().* = null;
         self.flags.class_payload_kind = .none;
-        freeRawCell(rt, self, self.class_id, false);
+        freeRawCell(rt, self, self.class_id, 0);
     }
 
     /// Create a fresh object with the same class, prototype, shared shape, and
@@ -1160,6 +1245,19 @@ pub const Object = extern struct {
     /// `createPreparedPropertyTemplate` is the same mirror for property-shaped
     /// templates; this is its dense-array sibling (no entries, header length).
     pub fn createArrayFromInitialShape(rt: *JSRuntime, initial_shape: *shape.Shape) !*Object {
+        return createArrayFromInitialShapeWithTail(rt, initial_shape, 0);
+    }
+
+    /// `createArrayFromInitialShape` in a cell that also holds
+    /// `inline_element_capacity` element slots, which the dense arm names
+    /// with a count of zero: for a caller about to store that many elements
+    /// or fewer (a short array literal). The array regrows into an
+    /// `.array_storage` cell like any other once it needs more.
+    pub fn createArrayWithInlineElements(rt: *JSRuntime, initial_shape: *shape.Shape) !*Object {
+        return createArrayFromInitialShapeWithTail(rt, initial_shape, inline_element_capacity);
+    }
+
+    inline fn createArrayFromInitialShapeWithTail(rt: *JSRuntime, initial_shape: *shape.Shape, comptime inline_elements: usize) !*Object {
         std.debug.assert(initial_shape.prop_count == 0);
         if (builtin.mode == .Debug) {
             // The hardcoded layout facts below must stay in lockstep with the
@@ -1171,13 +1269,13 @@ pub const Object = extern struct {
         }
         initial_shape.markShared();
 
-        // qjs allocates `prop[shape->prop_size]` for every object built from a
-        // shape; the initial array shape's buffer is reused by
-        // later named-property appends, which trust `shape.prop_size` slots.
-        // Prepare it before taking the collector-owned cell: a limit or
-        // test-injected collection inside this allocation must not see an
-        // allocated-but-unpublished block cell.
-        const property_capacity: usize = initial_shape.prop_size;
+        // The initial array shape names no property (length is header
+        // storage), so a fresh array defers its named-property VALUE buffer to
+        // the first append exactly like `createPlainObject`: the dangling
+        // sentinel reads as capacity zero whatever `shape.prop_size` says.
+        // Nearly every array lives and dies without a named property, and the
+        // buffer was a second GC cell per array.
+        const property_capacity: usize = 0;
         // TGC S4-b spec 2.2: the buffer is a `.property_storage` GC cell,
         // minted immediately before the object cell so that NOTHING that can
         // collect runs between its publication and the install below -- a bare
@@ -1185,19 +1283,19 @@ pub const Object = extern struct {
         // never hand-returned, an abandoned one is swept.
         var property_storage: [*]property.Entry = undefined;
 
-        const alloc_size = objectBodyBytes(class.ids.array, false);
+        const alloc_size = objectBodyBytes(class.ids.array, inline_elements);
         const accounted = prospectiveAccountedBodyBytes(alloc_size);
         rt.collectBeforeObjectAllocation(accounted);
         prepareConstructionCharges(rt, accounted, property_capacity, 0);
         if (property_capacity != 0) {
             property_storage = try createPropertyStorageCell(rt, property_capacity);
         }
-        const self = try allocCellConst(rt, class.ids.array, false);
+        const self = try allocCellConst(rt, class.ids.array, inline_elements);
         var initialized = false;
         errdefer if (initialized)
             destroyFromHeader(rt, self.gcHeader())
         else
-            freeRawCellConst(rt, self, class.ids.array, false);
+            freeRawCellConst(rt, self, class.ids.array, inline_elements);
 
         self.* = .{
             .class_id = class.ids.array,
@@ -1212,6 +1310,7 @@ pub const Object = extern struct {
                 // it (hardcoding true regressed dense_array fills 4x).
                 .has_exotic_methods = false,
                 .fast_array = true,
+                .inline_elements = inline_elements != 0,
             },
             .shape_ref = initial_shape,
         };
@@ -1219,8 +1318,61 @@ pub const Object = extern struct {
         // Null first word = qjs empty array pointer + no-payload sentinel;
         // count/capacity/length stay zero (see createInternal's array arm).
         self.initArmPayload(null);
+        if (comptime inline_elements != 0) {
+            self.arrayArm().*.values = self.inlineElementsBase();
+            self.arrayArm().*.capacity = inline_elements;
+        }
         std.debug.assert(!self.isWeakReferenceHolderClass());
         std.debug.assert(self.shape_ref.prop_count == 0);
+        initialized = true;
+        try registerObjectWithBytes(rt, self, self.accountedBodyBytesForPhysical(alloc_size));
+        initialized = false;
+        return self;
+    }
+
+    /// `createArrayFromInitialShape` for a hashed array shape of exactly three
+    /// data slots (the RegExp match array's index/input/groups): the same
+    /// hardcoded array-class construction plus the property cell, with slot 0
+    /// set to `first` and slots 1-2 undefined for the caller to fill.
+    fn createArrayWithThreeDataSlots(rt: *JSRuntime, shape_ref: *shape.Shape, first: JSValue) !*Object {
+        std.debug.assert(shape_ref.prop_count == 3);
+        std.debug.assert(!first.isHeapReference());
+        if (builtin.mode == .Debug) {
+            const definition = rt.classes.standardPlan(class.ids.array);
+            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
+            std.debug.assert(definition.payload_kind == .none);
+            for (shape_ref.props()[0..3]) |prop| std.debug.assert(property.Flags.fromBits(prop.flags).kind == .data);
+        }
+        shape_ref.markShared();
+        const property_capacity: usize = @max(shape_ref.prop_size, 3);
+        const alloc_size = objectBodyBytes(class.ids.array, 0);
+        const accounted = prospectiveAccountedBodyBytes(alloc_size);
+        collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted);
+        prepareConstructionCharges(rt, accounted, property_capacity, 0);
+        // Minted immediately before the object cell: nothing that can collect
+        // runs between this bare cell and its install below.
+        const property_storage = try createPropertyStorageCell(rt, property_capacity);
+        const self = try allocCellConst(rt, class.ids.array, 0);
+        var initialized = false;
+        errdefer if (initialized)
+            destroyFromHeader(rt, self.gcHeader())
+        else
+            freeRawCellConst(rt, self, class.ids.array, 0);
+        self.* = .{
+            .class_id = class.ids.array,
+            .flags = .{
+                .class_payload_kind = .none,
+                .has_exotic_methods = false,
+                .fast_array = true,
+            },
+            .shape_ref = shape_ref,
+        };
+        self.prop_values = property_storage;
+        property_storage[0] = .{ .slot = .{ .data = first } };
+        property_storage[1] = .{ .slot = .{ .data = JSValue.undefinedValue() } };
+        property_storage[2] = .{ .slot = .{ .data = JSValue.undefinedValue() } };
+        self.initArmPayload(null);
+        self.refreshTraceShapeSummary();
         initialized = true;
         try registerObjectWithBytes(rt, self, self.accountedBodyBytesForPhysical(alloc_size));
         initialized = false;
@@ -1273,16 +1425,16 @@ pub const Object = extern struct {
         shape_roots.activate(rt);
         defer shape_roots.deactivate(rt);
 
-        const alloc_size = objectBodyBytes(class.ids.object, false);
+        const alloc_size = objectBodyBytes(class.ids.object, 0);
         const accounted = prospectiveAccountedBodyBytes(alloc_size);
         collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted);
         prepareConstructionCharges(rt, accounted, 0, 0);
-        const self = try allocCellConst(rt, class.ids.object, false);
+        const self = try allocCellConst(rt, class.ids.object, 0);
         var initialized = false;
         errdefer if (initialized)
             destroyFromHeader(rt, self.gcHeader())
         else
-            freeRawCellConst(rt, self, class.ids.object, false);
+            freeRawCellConst(rt, self, class.ids.object, 0);
 
         self.* = .{
             .class_id = class.ids.object,
@@ -1311,12 +1463,241 @@ pub const Object = extern struct {
         return self;
     }
 
-    /// Object-literal allocation for a compiler-proven one/two-slot Shape.
-    /// The Shape capacity is exactly two, so its value entries trail the
-    /// Object in the same GC allocation. This does not add dormant slots to
-    /// `{}`: the ordinary zero-capacity constructor above keeps its own,
-    /// smaller cell class (`objectBodyBytes(ids.object, false)`).
-    pub fn createPlainObjectReserved2(rt: *JSRuntime, prototype: ?*Object) !*Object {
+    /// `createFromShape` for a bytecode function (closure) class: the hardcoded
+    /// construction with its inline bytecode arm and the shape's property
+    /// cell, minted immediately before the object cell, filled from `entries`.
+    /// The caller roots any heap values in `entries`.
+    pub fn createBytecodeFunctionFromShape(
+        rt: *JSRuntime,
+        class_id: class.ClassId,
+        shape_ref: *shape.Shape,
+        entries: []const property.Entry,
+    ) !*Object {
+        std.debug.assert(class.isBytecodeFunctionClass(class_id));
+        std.debug.assert(entries.len == shape_ref.prop_count and entries.len != 0);
+        if (builtin.mode == .Debug) {
+            const definition = rt.classes.standardPlan(class_id);
+            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
+            std.debug.assert(definition.payload_kind == .function);
+            std.debug.assert(!classHasExoticMethods(class_id, definition.has_exotic));
+        }
+        const shape_headers = [_]runtime_mod.HeaderRootValue{.{ .header = &shape_ref.header }};
+        var shape_roots = runtime_mod.ValueRootFrame{ .headers = &shape_headers };
+        shape_roots.activate(rt);
+        defer shape_roots.deactivate(rt);
+
+        const property_capacity: usize = shape_ref.prop_size;
+        const alloc_size = objectBodyBytes(class_id, 0);
+        const accounted = prospectiveAccountedBodyBytes(alloc_size);
+        collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted);
+        prepareConstructionCharges(rt, accounted, property_capacity, 0);
+        // Bare until installed: nothing that can collect runs before then.
+        const property_storage = try createPropertyStorageCell(rt, property_capacity);
+        const self = try allocCell(rt, class_id, 0);
+        var initialized = false;
+        errdefer if (initialized)
+            destroyFromHeader(rt, self.gcHeader())
+        else
+            freeRawCell(rt, self, class_id, 0);
+
+        self.* = .{
+            .class_id = class_id,
+            .flags = .{
+                .class_payload_kind = .function,
+                .has_exotic_methods = false,
+            },
+            .shape_ref = shape_ref,
+        };
+        self.prop_values = property_storage;
+        self.bytecodeArm().* = .{};
+        @memcpy(self.propertyStorageEntries(entries.len), entries);
+        self.refreshTraceShapeSummary();
+        initialized = true;
+        try registerObjectWithBytes(rt, self, self.accountedBodyBytesForPhysical(alloc_size));
+        initialized = false;
+        return self;
+    }
+
+    /// `createFromShape` for a nameless C_FUNCTION_DATA closure (resolving
+    /// functions, combinator elements, internal callbacks): the hardcoded
+    /// construction with its native function payload (rare record embedded)
+    /// and the shape's property cell, filled from `entries`. The payload is
+    /// native memory released by the object's finalizer, as `createInternal`
+    /// arranges for this class. The caller roots heap values in `entries`.
+    pub fn createNativeDataClosureFromShape(
+        rt: *JSRuntime,
+        shape_ref: *shape.Shape,
+        entries: []const property.Entry,
+    ) !*Object {
+        const class_id = class.ids.c_function_data;
+        std.debug.assert(entries.len == shape_ref.prop_count and entries.len != 0);
+        if (builtin.mode == .Debug) {
+            const definition = rt.classes.standardPlan(class_id);
+            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
+            std.debug.assert(definition.payload_kind == .function);
+            std.debug.assert(!definition.has_payload_finalizer);
+            std.debug.assert(!classHasExoticMethods(class_id, definition.has_exotic));
+        }
+        const shape_headers = [_]runtime_mod.HeaderRootValue{.{ .header = &shape_ref.header }};
+        var shape_roots = runtime_mod.ValueRootFrame{ .headers = &shape_headers };
+        shape_roots.activate(rt);
+        defer shape_roots.deactivate(rt);
+
+        // The native payload is the fallible preparation; it is freed here
+        // until the object owns it.
+        const payload = try allocFunctionPayload(rt, true);
+        var payload_owned = true;
+        errdefer if (payload_owned) freeClassPayloadAllocation(rt, payload, .function);
+
+        const property_capacity: usize = shape_ref.prop_size;
+        const alloc_size = objectBodyBytes(class_id, 0);
+        const accounted = prospectiveAccountedBodyBytes(alloc_size);
+        collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted);
+        prepareConstructionCharges(rt, accounted, property_capacity, 0);
+        // Bare until installed: nothing that can collect runs before then.
+        const property_storage = try createPropertyStorageCell(rt, property_capacity);
+        const self = try allocCellConst(rt, class_id, 0);
+        var initialized = false;
+        errdefer if (initialized)
+            destroyFromHeader(rt, self.gcHeader())
+        else
+            freeRawCellConst(rt, self, class_id, 0);
+
+        self.* = .{
+            .class_id = class_id,
+            .flags = .{
+                .class_payload_kind = .function,
+                .has_exotic_methods = false,
+            },
+            .shape_ref = shape_ref,
+        };
+        self.prop_values = property_storage;
+        self.initArmPayload(payload);
+        @memcpy(self.propertyStorageEntries(entries.len), entries);
+        self.refreshTraceShapeSummary();
+        payload_owned = false;
+        initialized = true;
+        try registerObjectWithBytes(rt, self, self.accountedBodyBytesForPhysical(alloc_size));
+        initialized = false;
+        // The native payload owes a destructor (`payloadKindNeedsFinalizer`).
+        self.markNeedsFinalizer(rt);
+        return self;
+    }
+
+    /// `createPlainObject` for a built-in Promise: the same hardcoded
+    /// construction with the promise state inline in the object cell
+    /// (`objectTailBytes`), initialized pending.
+    pub fn createPromiseShell(rt: *JSRuntime, prototype: ?*Object) !*Object {
+        if (builtin.mode == .Debug) {
+            const definition = rt.classes.standardPlan(class.ids.promise);
+            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
+            std.debug.assert(definition.payload_kind == .promise);
+            std.debug.assert(!classHasExoticMethods(class.ids.promise, definition.has_exotic));
+            std.debug.assert(rt.classes.destructionPlan(class.ids.promise).?.has_payload_finalizer == false);
+        }
+        const shape_ref = try rt.shapes.createObjectRootReserved(rt, prototype);
+        var shape_owned = true;
+        errdefer if (shape_owned) rt.shapes.dropUnshared(rt, shape_ref);
+        const shape_headers = [_]runtime_mod.HeaderRootValue{.{ .header = &shape_ref.header }};
+        var shape_roots = runtime_mod.ValueRootFrame{ .headers = &shape_headers };
+        shape_roots.activate(rt);
+        defer shape_roots.deactivate(rt);
+
+        const alloc_size = objectBodyBytes(class.ids.promise, 0);
+        const accounted = prospectiveAccountedBodyBytes(alloc_size);
+        collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted);
+        prepareConstructionCharges(rt, accounted, 0, 0);
+        const self = try allocCellConst(rt, class.ids.promise, 0);
+        var initialized = false;
+        errdefer if (initialized)
+            destroyFromHeader(rt, self.gcHeader())
+        else
+            freeRawCellConst(rt, self, class.ids.promise, 0);
+
+        self.* = .{
+            .class_id = class.ids.promise,
+            .flags = .{
+                .class_payload_kind = .promise,
+                .has_exotic_methods = false,
+            },
+            .shape_ref = shape_ref,
+        };
+        self.prop_values = emptyPropertyStorageBase();
+        const payload: *PromisePayload = @ptrFromInt(@intFromPtr(self) + @sizeOf(Object) + unionArmBytes(class.ids.promise));
+        payload.* = .{};
+        self.initArmPayload(payload);
+        std.debug.assert(self.shape_ref.prop_count == 0);
+        shape_owned = false;
+        initialized = true;
+        try registerObjectWithBytes(rt, self, self.accountedBodyBytesForPhysical(alloc_size));
+        initialized = false;
+        return self;
+    }
+
+    /// `createPlainObject` for a built-in iterator class (Array, String,
+    /// for-in, ...): the same hardcoded construction plus its iterator payload
+    /// cell, minted immediately before the object cell. The caller fills the
+    /// payload (target, index, kind).
+    pub fn createIteratorShell(rt: *JSRuntime, comptime class_id: class.ClassId, prototype: ?*Object) !*Object {
+        if (builtin.mode == .Debug) {
+            const definition = rt.classes.standardPlan(class_id);
+            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
+            std.debug.assert(definition.payload_kind == .iterator);
+            std.debug.assert(payloadKindIsTracerOwnedCell(definition.payload_kind));
+            std.debug.assert(!classHasExoticMethods(class_id, definition.has_exotic));
+            std.debug.assert(rt.classes.destructionPlan(class_id).?.has_payload_finalizer == false);
+        }
+        const shape_ref = try rt.shapes.createObjectRootReserved(rt, prototype);
+        var shape_owned = true;
+        errdefer if (shape_owned) rt.shapes.dropUnshared(rt, shape_ref);
+        const shape_headers = [_]runtime_mod.HeaderRootValue{.{ .header = &shape_ref.header }};
+        var shape_roots = runtime_mod.ValueRootFrame{ .headers = &shape_headers };
+        shape_roots.activate(rt);
+        defer shape_roots.deactivate(rt);
+
+        const alloc_size = objectBodyBytes(class_id, 0);
+        const accounted = prospectiveAccountedBodyBytes(alloc_size);
+        collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted);
+        const payload_bytes = classPayloadCellBytes(.iterator);
+        prepareConstructionCharges(rt, accounted, 0, payload_bytes);
+        rt.requestGCForAllocation(payload_bytes);
+        // Bare until installed: nothing that can collect runs before then.
+        const payload = try mintPayloadCell(rt, IteratorPayload);
+        const self = try allocCellConst(rt, class_id, 0);
+        var initialized = false;
+        errdefer if (initialized)
+            destroyFromHeader(rt, self.gcHeader())
+        else
+            freeRawCellConst(rt, self, class_id, 0);
+
+        self.* = .{
+            .class_id = class_id,
+            .flags = .{
+                .class_payload_kind = .iterator,
+                .has_exotic_methods = false,
+            },
+            .shape_ref = shape_ref,
+        };
+        self.prop_values = emptyPropertyStorageBase();
+        self.initArmPayload(@ptrCast(payload));
+        std.debug.assert(self.shape_ref.prop_count == 0);
+        shape_owned = false;
+        initialized = true;
+        try registerObjectWithBytes(rt, self, self.accountedBodyBytesForPhysical(alloc_size));
+        initialized = false;
+        return self;
+    }
+
+    /// A plain object whose property entries trail it in the same GC
+    /// allocation: `capacity` is `inline_capacity_narrow` or
+    /// `inline_capacity_wide`, and the root Shape adopted has exactly that
+    /// capacity. For a caller that knows the object will hold that many
+    /// properties or fewer (a literal the parser counted, a constructor's
+    /// allocation profile). This does not add dormant slots to `{}`: the
+    /// ordinary zero-capacity constructor above keeps its own, smaller cell
+    /// class (`objectBodyBytes(ids.object, 0)`).
+    pub fn createPlainObjectInline(rt: *JSRuntime, prototype: ?*Object, comptime capacity: usize) !*Object {
+        comptime std.debug.assert(capacity == inline_capacity_narrow or capacity == inline_capacity_wide);
         if (builtin.mode == .Debug) {
             const definition = rt.classes.standardPlan(class.ids.object);
             std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
@@ -1325,10 +1706,12 @@ pub const Object = extern struct {
             std.debug.assert(!classHasExoticMethods(class.ids.object, definition.has_exotic));
         }
         const shape_ref = blk: {
-            // The direct-slot Shape capacity is qjs's ordinary root capacity
+            if (comptime capacity != shape.initial_prop_size)
+                break :blk try rt.shapes.createObjectRootWithPropertyCapacityReserved(rt, prototype, capacity);
+            // The narrow capacity is qjs's ordinary root capacity
             // (`initial_prop_size == 2`), so take the same root lookup as `{}`
             // and constructor instances. The old exact-capacity entry point
-            // duplicated that hot walk and dominated the Reserved2 route.
+            // duplicated that hot walk and dominated this route.
             //
             // Capacity remains part of the Object/Shape storage contract: an
             // over-reserved empty root can share this prototype and sit first
@@ -1336,18 +1719,14 @@ pub const Object = extern struct {
             // instead of adopting a Shape that claims more slots than the
             // trailing allocation owns.
             const ordinary_root = try rt.shapes.createObjectRootReserved(rt, prototype);
-            if (ordinary_root.prop_size == trailing_property_capacity) {
+            if (ordinary_root.prop_size == capacity) {
                 @branchHint(.likely);
                 break :blk ordinary_root;
             }
             rt.shapes.dropUnshared(rt, ordinary_root);
-            break :blk try rt.shapes.createObjectRootWithPropertyCapacityReserved(
-                rt,
-                prototype,
-                trailing_property_capacity,
-            );
+            break :blk try rt.shapes.createObjectRootWithPropertyCapacityReserved(rt, prototype, capacity);
         };
-        std.debug.assert(shape_ref.prop_size == trailing_property_capacity);
+        std.debug.assert(shape_ref.prop_size == capacity);
         var shape_owned = true;
         errdefer if (shape_owned) rt.shapes.dropUnshared(rt, shape_ref);
         const shape_headers = [_]runtime_mod.HeaderRootValue{.{ .header = &shape_ref.header }};
@@ -1355,26 +1734,27 @@ pub const Object = extern struct {
         shape_roots.activate(rt);
         defer shape_roots.deactivate(rt);
 
-        const alloc_size = objectBodyBytes(class.ids.object, true);
+        const alloc_size = objectBodyBytes(class.ids.object, capacity);
         const accounted = prospectiveAccountedBodyBytes(alloc_size);
         collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted);
         prepareConstructionCharges(rt, accounted, 0, 0);
-        const self = try allocCellConst(rt, class.ids.object, true);
+        const self = try allocCellConst(rt, class.ids.object, capacity);
         var initialized = false;
         errdefer if (initialized)
             destroyFromHeader(rt, self.gcHeader())
         else
-            freeRawCellConst(rt, self, class.ids.object, true);
+            freeRawCellConst(rt, self, class.ids.object, capacity);
 
         self.* = .{
             // Field order is load-bearing: `trailingPropertyStorageBase` below
-            // asserts `hasSlots2Layout()`, and the result location writes these
+            // asserts `hasInlineSlots()`, and the result location writes these
             // fields into `self.*` in declaration order, so the layout bit is
             // already stored when that assert runs.
             .flags = .{
                 .class_payload_kind = .none,
                 .has_exotic_methods = false,
-                .slots2_layout = true,
+                .inline_slots = true,
+                .inline_slots_wide = capacity == inline_capacity_wide,
             },
             .class_id = class.ids.object,
             .shape_ref = shape_ref,
@@ -1383,6 +1763,47 @@ pub const Object = extern struct {
         std.debug.assert(!self.isWeakReferenceHolderClass());
         std.debug.assert(self.shape_ref.prop_count == 0);
         shape_owned = false;
+        initialized = true;
+        try registerObjectWithBytes(rt, self, self.accountedBodyBytesForPhysical(alloc_size));
+        initialized = false;
+        return self;
+    }
+
+    /// A plain object adopting `shape_ref`, a published, shared two-property
+    /// data shape of the narrow inline capacity, with both cells filled:
+    /// `createPlainObjectInline` without the root lookup and the two
+    /// appends. The values must not need rooting across this call (the caller
+    /// stores a heap value afterwards); `shape_ref` stays alive through its
+    /// cached owner.
+    pub fn createPlainObjectSlots2FromShape(rt: *JSRuntime, shape_ref: *shape.Shape, first: JSValue, second: JSValue) !*Object {
+        std.debug.assert(shape_ref.prop_count == 2 and shape_ref.prop_size == inline_capacity_narrow);
+        std.debug.assert(shape_ref.isShared());
+        std.debug.assert(first.heapReference() == null and second.heapReference() == null);
+        const alloc_size = objectBodyBytes(class.ids.object, inline_capacity_narrow);
+        const accounted = prospectiveAccountedBodyBytes(alloc_size);
+        collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted);
+        prepareConstructionCharges(rt, accounted, 0, 0);
+        const self = try allocCellConst(rt, class.ids.object, inline_capacity_narrow);
+        var initialized = false;
+        errdefer if (initialized)
+            destroyFromHeader(rt, self.gcHeader())
+        else
+            freeRawCellConst(rt, self, class.ids.object, inline_capacity_narrow);
+        self.* = .{
+            // Same load-bearing field order as `createPlainObjectInline`.
+            .flags = .{
+                .class_payload_kind = .none,
+                .has_exotic_methods = false,
+                .inline_slots = true,
+            },
+            .class_id = class.ids.object,
+            .shape_ref = shape_ref,
+            .prop_values = trailingPropertyStorageBase(self),
+        };
+        self.prop_values[0] = .{ .slot = .{ .data = first } };
+        self.prop_values[1] = .{ .slot = .{ .data = second } };
+        self.refreshTraceShapeSummary();
+        std.debug.assert(!self.isWeakReferenceHolderClass());
         initialized = true;
         try registerObjectWithBytes(rt, self, self.accountedBodyBytesForPhysical(alloc_size));
         initialized = false;
@@ -1412,12 +1833,7 @@ pub const Object = extern struct {
         defer roots.deactivate(rt);
         // Construction can move the groups object. Publish initialized empty
         // cells first, then install the updated values without another GC point.
-        const entries = [_]property.Entry{
-            .{ .slot = .{ .data = JSValue.int32(match_index) } },
-            .{ .slot = .{ .data = JSValue.undefinedValue() } },
-            .{ .slot = .{ .data = JSValue.undefinedValue() } },
-        };
-        const object = try createArrayFromShape(rt, shape_ref, &entries);
+        const object = try createArrayWithThreeDataSlots(rt, shape_ref, JSValue.int32(match_index));
         object.propertyEntry(1).slot.data = values[0];
         rt.gc.generationalBarrierValue(object.gcHeader(), values[0]);
         object.propertyEntry(2).slot.data = values[1];
@@ -1478,7 +1894,7 @@ pub const Object = extern struct {
         // cell so an allocation-triggered collection sees no unpublished cell.
         const property_capacity: usize = initial_shape.prop_size;
         std.debug.assert(property_capacity >= entries.len and entries.len != 0);
-        const alloc_size = objectBodyBytes(class_id, false);
+        const alloc_size = objectBodyBytes(class_id, 0);
         const accounted = prospectiveAccountedBodyBytes(alloc_size);
         rt.collectBeforeObjectAllocation(accounted);
         prepareConstructionCharges(rt, accounted, property_capacity, 0);
@@ -1486,12 +1902,12 @@ pub const Object = extern struct {
         // object cell (see the optional-capacity constructors); no errdefer
         // free, an abandoned cell is swept.
         const property_storage = try createPropertyStorageCell(rt, property_capacity);
-        const self = try allocCell(rt, class_id, false);
+        const self = try allocCell(rt, class_id, 0);
         var initialized = false;
         errdefer if (initialized)
             destroyFromHeader(rt, self.gcHeader())
         else
-            freeRawCell(rt, self, class_id, false);
+            freeRawCell(rt, self, class_id, 0);
 
         self.* = .{
             .class_id = class_id,
@@ -1557,19 +1973,19 @@ pub const Object = extern struct {
         // Side storage is the only fallible preparation after retaining the
         // shape. Finish it first, then service the qjs object boundary and take
         // the block cell immediately before initialization/publication.
-        const alloc_size = objectBodyBytes(template.class_id, false);
+        const alloc_size = objectBodyBytes(template.class_id, 0);
         const accounted = prospectiveAccountedBodyBytes(alloc_size);
         rt.collectBeforeObjectAllocation(accounted);
         prepareConstructionCharges(rt, accounted, property_capacity, 0);
         if (property_capacity != 0) {
             property_storage = try createPropertyStorageCell(rt, property_capacity);
         }
-        const self = try allocCell(rt, template.class_id, false);
+        const self = try allocCell(rt, template.class_id, 0);
         var initialized = false;
         errdefer if (initialized)
             destroyFromHeader(rt, self.gcHeader())
         else
-            freeRawCell(rt, self, template.class_id, false);
+            freeRawCell(rt, self, template.class_id, 0);
 
         self.* = .{
             .class_id = template.class_id,
@@ -1628,7 +2044,7 @@ pub const Object = extern struct {
         else
             construction.definition;
         const inline_layout = inlineClassPayloadLayoutForDefinition(definition);
-        const alloc_size = if (inline_layout) |layout| layout.object_size else objectBodyBytes(class_id, false);
+        const alloc_size = if (inline_layout) |layout| layout.object_size else objectBodyBytes(class_id, 0);
         // qjs shape model (faithful): start from the SHARED, transition-cacheable
         // empty root shape (qjs hash-consed shapes) so objects adding the same
         // properties converge on one shared shape via cached transitions, instead
@@ -1706,7 +2122,7 @@ pub const Object = extern struct {
                 deferred_cell_kind = payload_kind;
             } else {
                 class_payload = if (payload_kind == .function)
-                    try allocFunctionPayload(rt)
+                    try allocFunctionPayload(rt, class_id == class.ids.c_function_data)
                 else
                     try allocClassPayload(rt, payload_kind);
                 class_payload_allocated = true;
@@ -1746,7 +2162,7 @@ pub const Object = extern struct {
                 layout.object_size,
             ))))
         else
-            try allocCell(rt, class_id, false);
+            try allocCell(rt, class_id, 0);
         var initialized = false;
         errdefer {
             if (initialized) {
@@ -1754,7 +2170,7 @@ pub const Object = extern struct {
             } else if (inline_layout) |layout| {
                 rt.gc.freeStandaloneObject(self, layout.allocation_size, layout.allocation_alignment, layout.object_offset);
             } else {
-                freeRawCell(rt, self, class_id, false);
+                freeRawCell(rt, self, class_id, 0);
             }
         }
         if (inline_layout) |layout| {
@@ -1870,6 +2286,8 @@ pub const Object = extern struct {
         return switch (payload_kind) {
             .ordinary,
             .promise_reaction_record,
+            .callsite,
+            .error_stack,
             .arguments,
             .object_data,
             .bound_function,
@@ -1879,11 +2297,11 @@ pub const Object = extern struct {
             .disposable_stack,
             .global,
             .regexp,
+            .iterator,
             => true,
             .none,
             .function,
             .generator,
-            .iterator,
             .collection,
             .buffer,
             .typed_array,
@@ -2001,6 +2419,8 @@ pub const Object = extern struct {
         return switch (payload_kind) {
             .ordinary => @ptrCast(try mintPayloadCell(rt, OrdinaryPayload)),
             .promise_reaction_record => @ptrCast(try mintPayloadCell(rt, PromiseReactionRecordPayload)),
+            .callsite => @ptrCast(try mintPayloadCell(rt, CallSitePayload)),
+            .error_stack => @ptrCast(try mintPayloadCell(rt, ErrorStackPayload)),
             .arguments => @ptrCast(try mintPayloadCell(rt, ArgumentsPayload)),
             .object_data => @ptrCast(try mintPayloadCell(rt, ObjectDataPayload)),
             .bound_function => @ptrCast(try mintPayloadCell(rt, BoundFunctionPayload)),
@@ -2010,6 +2430,7 @@ pub const Object = extern struct {
             .disposable_stack => @ptrCast(try mintPayloadCell(rt, DisposableStackPayload)),
             .global => @ptrCast(try mintPayloadCell(rt, GlobalPayload)),
             .regexp => @ptrCast(try mintPayloadCell(rt, RegExpPayload)),
+            .iterator => @ptrCast(try mintPayloadCell(rt, IteratorPayload)),
             else => unreachable,
         };
     }
@@ -2020,6 +2441,8 @@ pub const Object = extern struct {
         return switch (payload_kind) {
             .ordinary => @sizeOf(OrdinaryPayload),
             .promise_reaction_record => @sizeOf(PromiseReactionRecordPayload),
+            .callsite => @sizeOf(CallSitePayload),
+            .error_stack => @sizeOf(ErrorStackPayload),
             .arguments => @sizeOf(ArgumentsPayload),
             .object_data => @sizeOf(ObjectDataPayload),
             .bound_function => @sizeOf(BoundFunctionPayload),
@@ -2028,6 +2451,7 @@ pub const Object = extern struct {
             .promise => @sizeOf(PromisePayload),
             .disposable_stack => @sizeOf(DisposableStackPayload),
             .global => @sizeOf(GlobalPayload),
+            .iterator => @sizeOf(IteratorPayload),
             .regexp => @sizeOf(RegExpPayload),
             else => unreachable,
         };
@@ -2037,7 +2461,17 @@ pub const Object = extern struct {
     /// payload. Keeping it separate from `allocClassPayload` prevents the
     /// function arm from inflating that helper and preserves a compact native
     /// versus bytecode initialization branch.
-    noinline fn allocFunctionPayload(rt: *JSRuntime) !class.Payload {
+    noinline fn allocFunctionPayload(rt: *JSRuntime, with_rare: bool) !class.Payload {
+        if (with_rare) {
+            const combined = if (comptime builtin.is_test or native_alloc.force_gc_on_allocation_enabled)
+                try rt.createNative(object_payloads.FunctionPayloadWithRare)
+            else
+                try rt.createNativeNoTrigger(object_payloads.FunctionPayloadWithRare);
+            combined.* = .{};
+            combined.base.rare = &combined.rare;
+            combined.base.rare_embedded = true;
+            return @ptrCast(&combined.base);
+        }
         // QJS's native/bytecode function union is part of the one JSObject
         // allocation, so it cannot independently request a threshold GC. ZJS
         // still allocates this compact payload out of line, but the next object
@@ -2059,11 +2493,6 @@ pub const Object = extern struct {
     /// `class_payload_allocated` stays false.
     noinline fn allocClassPayload(rt: *JSRuntime, payload_kind: class.PayloadKind) !class.Payload {
         switch (payload_kind) {
-            .iterator => {
-                const payload = try rt.createNative(IteratorPayload);
-                payload.* = .{};
-                return @ptrCast(payload);
-            },
             .collection => {
                 const payload = try rt.createNative(CollectionPayload);
                 payload.* = .{};
@@ -2110,8 +2539,11 @@ pub const Object = extern struct {
             .none,
             .ordinary,
             .promise_reaction_record,
+            .callsite,
+            .error_stack,
             .global,
             .regexp,
+            .iterator,
             .bound_function,
             .proxy,
             .arguments,
@@ -2134,7 +2566,7 @@ pub const Object = extern struct {
     noinline fn freeClassPayloadAllocation(rt: *JSRuntime, payload: class.Payload, payload_kind: class.PayloadKind) void {
         const ptr = payload orelse return;
         switch (payload_kind) {
-            .iterator => rt.destroyNative(IteratorPayload, @ptrCast(@alignCast(ptr))),
+            .iterator => {},
             .collection => rt.destroyNative(CollectionPayload, @ptrCast(@alignCast(ptr))),
             .buffer => rt.destroyNative(BufferPayload, @ptrCast(@alignCast(ptr))),
             .typed_array => rt.destroyNative(TypedArrayPayload, @ptrCast(@alignCast(ptr))),
@@ -2151,11 +2583,11 @@ pub const Object = extern struct {
                 typed.destroy(rt);
                 rt.destroyNative(GeneratorPayload, typed);
             },
-            .function => rt.destroyNative(FunctionPayload, @ptrCast(@alignCast(ptr))),
+            .function => @as(*FunctionPayload, @ptrCast(@alignCast(ptr))).free(rt),
             .finalization_registry => rt.destroyNative(FinalizationRegistryPayload, @ptrCast(@alignCast(ptr))),
             .disposable_stack => {},
             .realm_record => rt.destroyNative(RealmRecordPayload, @ptrCast(@alignCast(ptr))),
-            .none, .ordinary, .promise_reaction_record, .global => {},
+            .none, .ordinary, .promise_reaction_record, .callsite, .error_stack, .global => {},
         }
     }
 
@@ -2232,14 +2664,16 @@ pub const Object = extern struct {
         // `unionArmBytes(class_id)`, and `class_id` cannot change after
         // construction, so the free can never hand the allocator a size the
         // alloc did not request.
-        if (self.hasSlots2Layout()) {
+        if (self.hasInlineSlots()) {
             std.debug.assert(self.class_id == class.ids.object);
-            return rt.gc.destroyConstFam(Object, comptime objectTailBytes(class.ids.object, true), self);
+            if (self.flags.inline_slots_wide)
+                return rt.gc.destroyConstFam(Object, comptime objectTailBytes(class.ids.object, inline_capacity_wide), self);
+            return rt.gc.destroyConstFam(Object, comptime objectTailBytes(class.ids.object, inline_capacity_narrow), self);
         }
         if (self.class_id == class.ids.object) {
-            return rt.gc.destroyConstFam(Object, comptime objectTailBytes(class.ids.object, false), self);
+            return rt.gc.destroyConstFam(Object, comptime objectTailBytes(class.ids.object, 0), self);
         }
-        rt.gc.destroyWithFam(Object, self, objectTailBytes(self.class_id, false));
+        rt.gc.destroyWithFam(Object, self, objectTailBytes(self.class_id, self.inlineCapacity()));
     }
 
     noinline fn freeInlinePayloadObjectAllocation(rt: *JSRuntime, self: *Object, definition: class.Table.DefinitionPlan) void {
@@ -2266,7 +2700,7 @@ pub const Object = extern struct {
         const physical_bytes = if (inlineClassPayloadLayout(rt.classes.recordPtr(self.class_id))) |layout| blk: {
             std.debug.assert(unionArmBytes(self.class_id) == union_arm_min_bytes);
             break :blk layout.object_size;
-        } else @sizeOf(Object) + objectTailBytes(self.class_id, self.hasSlots2Layout());
+        } else @sizeOf(Object) + objectTailBytes(self.class_id, self.inlineCapacity());
         return self.accountedBodyBytesForPhysical(physical_bytes);
     }
 
@@ -2277,6 +2711,15 @@ pub const Object = extern struct {
         const self = try create(rt, class.ids.array, prototype);
         self.flags.fast_array = true;
         return self;
+    }
+
+    /// `createArray` for a caller about to store exactly `elements` elements:
+    /// a short one gets its element slots in the array's own cell.
+    pub fn createArrayForElements(rt: *JSRuntime, prototype: ?*Object, elements: usize) !*Object {
+        if (elements != 0 and elements <= inline_element_capacity) {
+            if (context_registry.initialArrayShape(rt, prototype)) |initial_shape| return createArrayWithInlineElements(rt, initial_shape);
+        }
+        return createArray(rt, prototype);
     }
 
     pub fn createArrayWithOwnPropertyCapacity(rt: *JSRuntime, prototype: ?*Object, capacity: usize) !*Object {
@@ -2325,11 +2768,40 @@ pub const Object = extern struct {
             rt.gc.rememberOwnerForBulkWrite(self.gcHeader());
             return payload;
         }
+        if (self.callSitePayloadConst()) |site| {
+            // Same promotion for a CallSite given an ordinary role later
+            // (`Error.captureStackTrace(site)`).
+            const payload = try createPayloadCell(rt, OrdinaryPayload);
+            payload.* = .{
+                .callsite_file = site.file,
+                .callsite_function = site.function,
+                .callsite_line = site.line,
+                .callsite_column = site.column,
+                .is_callsite = true,
+                .callsite_is_native = site.is_native,
+            };
+            self.payloadSlot().* = @ptrCast(payload);
+            self.flags.class_payload_kind = .ordinary;
+            rt.gc.rememberOwnerForBulkWrite(self.gcHeader());
+            return payload;
+        }
+        if (self.errorStackPayloadConst()) |captured| {
+            const payload = try createPayloadCell(rt, OrdinaryPayload);
+            payload.* = .{
+                .error_stack = captured.stack,
+                .error_stack_sites = captured.sites,
+                .error_stack_site_count = captured.site_count,
+            };
+            self.payloadSlot().* = @ptrCast(payload);
+            self.flags.class_payload_kind = .ordinary;
+            rt.gc.rememberOwnerForBulkWrite(self.gcHeader());
+            return payload;
+        }
         std.debug.assert(self.flags.class_payload_kind == .none);
         // TGC S4-c: a slots2 body's two inline property entries occupy the
         // payload word. Move them out of line FIRST so the arm word is the
         // payload slot for every layout; the side table this replaced is gone.
-        if (self.hasSlots2Layout()) {
+        if (self.hasInlineSlots()) {
             try self.spillInlinePropertyStorageForPayload(rt);
         }
         const payload = try createPayloadCell(rt, OrdinaryPayload);
@@ -2342,7 +2814,7 @@ pub const Object = extern struct {
 
     /// TGC S4-c: free a slots2 Object's arm word for a payload pointer.
     ///
-    /// A slots2 Object has no payload arm: `trailing_property_capacity` inline
+    /// A slots2 Object has no payload arm: `inlineCapacity()` inline
     /// property entries start at exactly `@sizeOf(Object)`. Attaching a class
     /// payload therefore moves the property storage out of line into a
     /// `.property_storage` cell (S4-b) and leaves the arm word free. From here
@@ -2350,7 +2822,7 @@ pub const Object = extern struct {
     /// `Shape.compactProperties` refuses to compact a payload-bearing object
     /// back into the tail.
     fn spillInlinePropertyStorageForPayload(self: *Object, rt: *JSRuntime) !void {
-        std.debug.assert(self.hasSlots2Layout());
+        std.debug.assert(self.hasInlineSlots());
         std.debug.assert(self.class_id == class.ids.object);
         if (!self.propertyStorageIsInline()) return;
         const capacity: usize = self.shape_ref.prop_size;
@@ -2360,7 +2832,7 @@ pub const Object = extern struct {
             self.prop_values = emptyPropertyStorageBase();
             return;
         }
-        std.debug.assert(capacity <= trailing_property_capacity);
+        std.debug.assert(capacity <= self.inlineCapacity());
         const live: usize = self.shape_ref.prop_count;
         // Mint adjacent to the install: only the memcpy separates them, and it
         // cannot collect.
@@ -2579,7 +3051,7 @@ pub const Object = extern struct {
         // non-payload inline/dense arms; trailing-inline payload classes stay
         // eligible because their word 0 really is the payload pointer. A new
         // inline/dense arm must join this exclusion before storing union data.
-        if (self.hasSlots2Layout() or self.isArray() or self.flags.fast_array or self.class_id == class.ids.mapped_arguments or class.isAsyncFunctionResumeClass(self.class_id) or self.flags.class_payload_kind != .none) return null;
+        if (self.hasInlineSlots() or self.isArray() or self.flags.fast_array or self.class_id == class.ids.mapped_arguments or class.isAsyncFunctionResumeClass(self.class_id) or self.flags.class_payload_kind != .none) return null;
         assertOnlyPayloadWordIsLive(self);
         std.debug.assert(self.payloadArm().* == null or @intFromPtr(self.payloadArm().*.?) != @alignOf(JSValue));
         return self.payloadArm().*;
@@ -2587,7 +3059,7 @@ pub const Object = extern struct {
 
     pub fn externalClassPayloadConst(self: *const Object) ?*anyopaque {
         // Keep this exclusion and its Debug proof paired with the mutable arm.
-        if (self.hasSlots2Layout() or self.isArray() or self.flags.fast_array or self.class_id == class.ids.mapped_arguments or class.isAsyncFunctionResumeClass(self.class_id) or self.flags.class_payload_kind != .none) return null;
+        if (self.hasInlineSlots() or self.isArray() or self.flags.fast_array or self.class_id == class.ids.mapped_arguments or class.isAsyncFunctionResumeClass(self.class_id) or self.flags.class_payload_kind != .none) return null;
         assertOnlyPayloadWordIsLive(self);
         std.debug.assert(self.payloadArm().* == null or @intFromPtr(self.payloadArm().*.?) != @alignOf(JSValue));
         return self.payloadArm().*;
@@ -2677,6 +3149,10 @@ pub const Object = extern struct {
     /// sweep, an embedder class finalizer, and the iterator-next side table.
     fn owesFinalizerWork(rt: *JSRuntime, self: *const Object) bool {
         if (payloadKindNeedsFinalizer(self.class_id, self.flags.class_payload_kind)) return true;
+        if (self.payloadOf(.iterator)) |payload| {
+            if (payload.collection_cursor_held) return true;
+            if (payload.atom_keys.len != 0 and !payload.atomKeysAreInline(payload.atom_keys)) return true;
+        }
         if (self.flags.has_weak_id or self.flags.is_borrowed_reference_holder) return true;
         if (self.isWeakReferenceHolderClass()) return true;
         if (self.isGlobal()) return true;
@@ -2780,7 +3256,7 @@ pub const Object = extern struct {
         const alloc_size = if (has_inline_payload)
             inlineClassObjectSize(definition)
         else
-            @sizeOf(Object) + objectTailBytes(destroying_class_id, self.hasSlots2Layout());
+            @sizeOf(Object) + objectTailBytes(destroying_class_id, self.inlineCapacity());
         const accounted_size = self.accountedBodyBytesForPhysical(alloc_size);
         // These intrusive/side-table links borrow storage owned by class
         // payloads, so detach them before that storage is destroyed. Heap-list
@@ -2832,7 +3308,11 @@ pub const Object = extern struct {
         // same predicate that stamped the bit at construction, so this switch
         // and the sweep's cell set are two readings of one classification.
         const payload_kind = self.flags.class_payload_kind;
-        if (payloadKindNeedsFinalizer(destroying_class_id, payload_kind)) {
+        if (payload_kind == .iterator) {
+            // The cell itself is swept; only a stamped iterator reaches here.
+            destroyDetachedClassPayload(rt, self.class_id, payload_kind, self.payloadArm());
+            self.flags.class_payload_kind = .none;
+        } else if (payloadKindNeedsFinalizer(destroying_class_id, payload_kind)) {
             if (payload_kind == .function and class.isBytecodeFunctionClass(self.class_id)) {
                 self.clearBytecodeFunctionArm();
             } else {
@@ -2957,7 +3437,11 @@ pub const Object = extern struct {
                 gc_weak.release(rt, entry.key_identity);
             }
             payload.weak_entries.shrinkRetainingCapacity(write_index);
-            if (write_index != old_len) self.clearCollectionIndex(rt);
+            if (write_index != old_len) {
+                @import("collection.zig").relinkWeakIndexInPlace(self);
+                // Entries shifted down: nothing is known settled any more.
+                payload.weak_settled_len = 0;
+            }
         }
 
         const finalization_payload = self.payloadOf(.finalization_registry) orelse return;
@@ -3087,8 +3571,24 @@ pub const Object = extern struct {
         return (self.payloadOf(.iterator) orelse return null).zip_keys;
     }
 
-    pub fn iteratorAtomKeysSlot(self: *Object) *[]atom.Atom {
-        return &payloadPresent(self.payloadOf(.iterator)).atom_keys;
+    /// Install a for-in key snapshot, freeing the previous one. The snapshot
+    /// is the native allocation that makes this iterator owe a destructor.
+    pub fn setIteratorAtomKeys(self: *Object, rt: *JSRuntime, keys: []atom.Atom) void {
+        const payload = payloadPresent(self.payloadOf(.iterator));
+        const old = payload.atom_keys;
+        if (old.len != 0 and old.ptr != keys.ptr and !payload.atomKeysAreInline(old)) atom.freeAtomList(rt, old);
+        payload.atom_keys = keys;
+        if (keys.len != 0 and !payload.atomKeysAreInline(keys)) self.markNeedsFinalizer(rt);
+    }
+
+    /// Scratch for a short key snapshot; the caller publishes the filled
+    /// prefix with `setIteratorAtomKeys`. Any earlier snapshot must be dead.
+    pub fn iteratorInlineAtomKeys(self: *Object) []atom.Atom {
+        return &payloadPresent(self.payloadOf(.iterator)).inline_atom_keys;
+    }
+
+    pub fn iteratorAtomKeysMut(self: *Object) []atom.Atom {
+        return payloadPresent(self.payloadOf(.iterator)).atom_keys;
     }
 
     pub fn iteratorAtomKeys(self: *const Object) []const atom.Atom {
@@ -3202,7 +3702,7 @@ pub const Object = extern struct {
     /// taken when the iterator settles on a position, not when it is created,
     /// so an iterator that never stepped pins nothing. In zjs this is a
     /// cursor pin, not a refcount.
-    pub fn retainCollectionIteratorCursor(self: *Object) void {
+    pub fn retainCollectionIteratorCursor(self: *Object, rt: *JSRuntime) void {
         const payload = self.payloadOf(.iterator) orelse return;
         if (payload.collection_cursor_held) return;
         if (self.class_id != class.ids.map_iterator and self.class_id != class.ids.set_iterator) return;
@@ -3212,6 +3712,28 @@ pub const Object = extern struct {
         collection.live_cursors += 1;
         collection.iterator_cursors += 1;
         payload.collection_cursor_held = true;
+        self.markNeedsFinalizer(rt);
+    }
+
+    /// The next live entry of a Map/Set iterator whose cursor is already
+    /// parked on its collection (any step after the first), with the
+    /// position advanced past it; `from_set` says which collection it is.
+    /// Null with nothing advanced when the cursor is not parked yet or no
+    /// live entry remains -- the general step parks, or detaches and
+    /// reports done.
+    pub inline fn collectionIteratorParkedEntry(self: *Object) ?struct { entry: *const CollectionEntry, from_set: bool } {
+        const payload = self.payloadOf(.iterator) orelse return null;
+        if (!payload.collection_cursor_held) return null;
+        const target = @import("value_semantics.zig").objectFromValue(payload.target orelse return null) orelse return null;
+        const collection = target.payloadOf(.collection) orelse return null;
+        const entries = collection.entries.items;
+        var index = if (payload.index > collection.entries_base) payload.index - collection.entries_base else 0;
+        while (index < entries.len) : (index += 1) {
+            if (!entries[index].active) continue;
+            payload.index = collection.entries_base + index + 1;
+            return .{ .entry = &entries[index], .from_set = target.class_id == class.ids.set };
+        }
+        return null;
     }
 
     /// Drop a Map/Set iterator's hold on its target collection: releases the
@@ -3566,6 +4088,18 @@ pub const Object = extern struct {
         try self.setRareOptionalValue(rt, "promise_capability_slot", next_value);
     }
 
+    /// One rare-payload fetch for a fresh promise resolving function: its
+    /// callable tag, target promise, shared state and reject flag.
+    pub fn initPromiseResolvingFunction(self: *Object, rt: *JSRuntime, target: JSValue, state: JSValue, reject: bool) !void {
+        const tag: host_function.InternalCallableTag = .promise_resolving;
+        std.debug.assert(self.class_id == if (tag.usesCallerRealm()) class.ids.c_function_data else class.ids.c_function);
+        const payload = try self.ensureFunctionRarePayload(rt);
+        payload.internal_callable_tag = tag;
+        try self.setOptionalValueSlot(rt, &payload.promise_resolving_target, target);
+        try self.setOptionalValueSlot(rt, &payload.promise_resolving_state, state);
+        payload.promise_resolving_reject = reject;
+    }
+
     pub fn setFunctionPromiseResolvingTarget(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
         try self.setRareOptionalValue(rt, "promise_resolving_target", next_value);
     }
@@ -3883,6 +4417,13 @@ pub const Object = extern struct {
 
     fn setRegexpSourceRooted(self: *Object, rt: *JSRuntime, source_value: JSValue) !void {
         if (!source_value.isString() or self.regExpPayload() == null) return error.TypeError;
+        // An already flat source (every literal's) is stored as is: only
+        // flattening a rope allocates, and only that needs the roots.
+        if (string.asFlat(source_value)) |flat| {
+            self.regExpPayload().?.source = flat;
+            rt.gc.generationalBarrierValue(self.gcHeader(), flat.value());
+            return;
+        }
         var roots = runtime_mod.ExactValueRoots(2){};
         try roots.activate(rt);
         defer roots.deactivate();
@@ -4286,7 +4827,9 @@ pub const Object = extern struct {
     /// is what makes the arm readable as `DenseArrayStorage` there.
     pub inline fn denseArmNamesStorageCell(self: *const Object) bool {
         return switch (self.class_id) {
-            class.ids.array, class.ids.mapped_arguments => self.arrayArm().*.capacity != 0,
+            // An Array's own inline element slots are part of its cell.
+            class.ids.array => self.arrayArm().*.capacity != 0 and !self.arrayElementsAreInline(),
+            class.ids.mapped_arguments => self.arrayArm().*.capacity != 0,
             class.ids.arguments => self.flags.class_payload_kind == .none and self.arrayArm().*.capacity != 0,
             else => false,
         };
@@ -4319,6 +4862,17 @@ pub const Object = extern struct {
     /// handing in a `rt.alloc` slice.
     pub fn createArrayStorageCell(rt: *JSRuntime, capacity: usize) ![*]JSValue {
         return createLeafStorageCell(rt, JSValue, gc.representation.array_storage_kind_tag, capacity);
+    }
+
+    /// Uninitialized storage for `count` elements of the empty dense array
+    /// `self`: its own inline slots when they hold that many, else a fresh
+    /// `.array_storage` cell. The caller fills every slot and publishes them
+    /// with `adoptDenseArrayElementsAssumingEmpty` before anything else can
+    /// collect, exactly as with a bare cell.
+    pub fn elementStorageForAdoption(self: *Object, rt: *JSRuntime, count: usize) ![]JSValue {
+        std.debug.assert(self.isArray() and self.arrayArm().*.count == 0);
+        if (count != 0 and count <= inline_element_capacity and self.arrayElementsAreInline()) return self.inlineElementsBase()[0..count];
+        return createArrayStorageSlice(rt, count);
     }
 
     /// Slice form of `createArrayStorageCell` for the adopt callers, which
@@ -4410,10 +4964,14 @@ pub const Object = extern struct {
     pub fn adoptDenseArrayElementsAssumingEmpty(self: *Object, rt: *JSRuntime, elements: []JSValue) void {
         std.debug.assert(self.isArray());
         std.debug.assert(self.arrayArm().*.count == 0);
-        std.debug.assert(self.arrayArm().*.capacity == 0);
-        self.arrayArm().*.values = elements.ptr;
+        // Its own inline slots (`elementStorageForAdoption`) keep their
+        // capacity; a cell replaces whatever the arm named.
+        if (!(self.arrayElementsAreInline() and elements.ptr == self.inlineElementsBase())) {
+            std.debug.assert(self.arrayArm().*.capacity == 0 or self.arrayElementsAreInline());
+            self.arrayArm().*.values = elements.ptr;
+            self.arrayArm().*.capacity = @intCast(elements.len);
+        }
         self.arrayArm().*.count = @intCast(elements.len);
-        self.arrayArm().*.capacity = @intCast(elements.len);
         // Fully-dense adoption: the logical length equals the dense extent.
         self.arrayArm().*.length = @intCast(elements.len);
         self.flags.fast_array = true;
@@ -4463,6 +5021,12 @@ pub const Object = extern struct {
         self.flags.fast_array = false;
     }
 
+    /// Elements (8 MiB of storage) an Array's declared `length` may reserve
+    /// in one growth.
+    const declared_length_reserve_limit: usize = 1 << 20;
+    /// Smallest capacity an element cell regrows to.
+    const min_regrown_array_capacity: usize = 8;
+
     fn ensureArrayBufferCapacity(self: *Object, rt: *JSRuntime, needed_len: usize) !void {
         const old_capacity: usize = @intCast(self.arrayArm().*.capacity);
         if (needed_len <= old_capacity) return;
@@ -4473,11 +5037,24 @@ pub const Object = extern struct {
         // The prior min-16 seed (16d7826e, not a qjs anchor) over-allocated a
         // 3-element literal into 16 slots (256B, 13 wasted). Fall back to
         // exact-fit and keep the 1.5x growth branch (already == qjs size*3/2).
-        var next_capacity = if (old_capacity == 0) needed_len else old_capacity + old_capacity / 2;
+        // Growth past the first allocation goes to at least eight slots:
+        // the 1.5x rule alone regrows a pushed-to array at 1, 2, 3, 4 and 6
+        // elements, a fresh cell and a copy each time, where qjs's
+        // realloc usually extends in place.
+        var next_capacity = if (old_capacity == 0) needed_len else @max(old_capacity + old_capacity / 2, min_regrown_array_capacity);
         if (next_capacity <= old_capacity) next_capacity = old_capacity + 1;
         while (next_capacity < needed_len) {
             const growth = @max(next_capacity / 2, 1);
             next_capacity += growth;
+        }
+        // An Array whose `length` runs past its dense elements (`new
+        // Array(n)`, `a.length = n`) is usually being filled up to it. Growth
+        // here is a fresh cell plus a copy, so size for that length at once
+        // rather than regrowing on the way, up to a bound that keeps a huge
+        // declared length from reserving memory nobody fills.
+        if (self.isArray()) {
+            const declared: usize = self.arrayArm().*.length;
+            if (declared > next_capacity and declared <= declared_length_reserve_limit) next_capacity = declared;
         }
         if (next_capacity > std.math.maxInt(u32)) return error.OutOfMemory;
         // TGC S4-b spec 2.2: the remap arm is gone. A GC cell has a collector
@@ -4862,7 +5439,7 @@ pub const Object = extern struct {
     }
 
     pub fn nativeFunctionId(self: *const Object) i32 {
-        if (class.isBytecodeFunctionClass(self.class_id)) return 0;
+        // `functionPayloadConst` already answers null for bytecode functions.
         if (self.functionPayloadConst()) |payload| return payload.native.native_function_id;
         return 0;
     }
@@ -5014,14 +5591,25 @@ pub const Object = extern struct {
     }
 
     pub fn isArrayIteratorNextFunction(self: *const Object) bool {
-        return self.rareGet("array_iterator_next", false);
+        return self.nativeRareFlag("array_iterator_next");
     }
 
     pub fn isGeneratorNextFunction(self: *const Object) bool {
-        return self.rareGet("generator_next", false);
+        return self.nativeRareFlag("generator_next");
+    }
+
+    /// A rare-payload flag that only plain native functions carry (the
+    /// intrinsic `next` markers): `rareGet` without its bytecode-function arm,
+    /// for the for-of step that asks on every iteration.
+    inline fn nativeRareFlag(self: *const Object, comptime field: []const u8) bool {
+        if (self.class_id != class.ids.c_function or self.flags.class_payload_kind != .function) return false;
+        const payload: *const FunctionPayload = @ptrCast(@alignCast(self.payloadArm().*.?));
+        const rare = payload.rare orelse return false;
+        return @field(rare, field);
     }
 
     pub fn addGeneratorNextFunction(self: *Object, rt: *JSRuntime) !void {
+        std.debug.assert(self.class_id == class.ids.c_function);
         const payload = try self.ensureFunctionRarePayload(rt);
         payload.generator_next = true;
     }
@@ -5037,6 +5625,7 @@ pub const Object = extern struct {
     }
 
     pub fn addArrayIteratorNextFunction(self: *Object, rt: *JSRuntime) !bool {
+        std.debug.assert(self.class_id == class.ids.c_function);
         const payload = try self.ensureFunctionRarePayload(rt);
         payload.array_iterator_next = true;
         return true;
@@ -5229,14 +5818,6 @@ pub const Object = extern struct {
         return self.rareGet("async_function_rejected", false);
     }
 
-    pub fn functionAsyncGeneratorActionSlot(self: *Object, rt: *JSRuntime) !*u8 {
-        return &(try self.ensureFunctionRarePayload(rt)).async_generator_action;
-    }
-
-    pub fn functionAsyncGeneratorAction(self: *const Object) u8 {
-        return self.rareGet("async_generator_action", 0);
-    }
-
     pub fn functionAsyncFromSyncUnwrapDoneSlot(self: *Object, rt: *JSRuntime) !*u8 {
         return &(try self.ensureFunctionRarePayload(rt)).async_from_sync_unwrap_done;
     }
@@ -5371,15 +5952,24 @@ pub const Object = extern struct {
         column: i32,
         is_native: bool,
     ) !void {
-        const payload = try self.ensureOrdinaryPayload(rt);
-        const next_file = file;
-        const next_function = function_name;
-        payload.callsite_file = next_file;
-        payload.callsite_function = next_function;
-        payload.callsite_line = line;
-        payload.callsite_column = column;
-        payload.is_callsite = true;
-        payload.callsite_is_native = is_native;
+        if (self.callSitePayload() == null and self.flags.class_payload_kind != .none) {
+            const payload = try self.ensureOrdinaryPayload(rt);
+            payload.callsite_file = file;
+            payload.callsite_function = function_name;
+            payload.callsite_line = line;
+            payload.callsite_column = column;
+            payload.is_callsite = true;
+            payload.callsite_is_native = is_native;
+        } else {
+            const payload = self.callSitePayload() orelse try self.installSmallPayload(rt, CallSitePayload, .callsite);
+            payload.* = .{
+                .file = file,
+                .function = function_name,
+                .line = line,
+                .column = column,
+                .is_native = is_native,
+            };
+        }
         // `function_name` may be the callee Function object, not just a name
         // string, and the call-site object can already be old by the time its
         // fields are filled (the sites array is built after the Error exists,
@@ -5389,44 +5979,82 @@ pub const Object = extern struct {
         // it is a freshly built filename STRING, and since TGC S2 a string body
         // is a collector carrier, so the old "strings are never condemned"
         // exemption that left it out is gone.
-        rt.gc.generationalBarrier(self.gcHeader(), next_function.cycleMarkHeader());
-        rt.gc.generationalBarrier(self.gcHeader(), next_file.cycleMarkHeader());
+        rt.gc.generationalBarrier(self.gcHeader(), function_name.cycleMarkHeader());
+        rt.gc.generationalBarrier(self.gcHeader(), file.cycleMarkHeader());
+    }
+
+    /// Give a payload-less object one of the small single-role records
+    /// (`CallSitePayload`, `ErrorStackPayload`): `ensureOrdinaryPayload` minus
+    /// the general payload's size.
+    fn installSmallPayload(self: *Object, rt: *JSRuntime, comptime T: type, comptime kind: class.PayloadKind) !*T {
+        std.debug.assert(self.flags.class_payload_kind == .none);
+        if (self.hasInlineSlots()) {
+            try self.spillInlinePropertyStorageForPayload(rt);
+        }
+        const payload = try createPayloadCell(rt, T);
+        self.payloadSlot().* = @ptrCast(payload);
+        self.flags.class_payload_kind = kind;
+        rt.gc.rememberOwnerForBulkWrite(self.gcHeader());
+        return payload;
     }
 
     pub fn isCallSite(self: *const Object) bool {
+        if (self.callSitePayloadConst() != null) return true;
         if (self.ordinaryPayloadConst()) |payload| return payload.is_callsite;
         return false;
     }
 
     pub fn callSiteFile(self: *const Object) ?JSValue {
+        if (self.callSitePayloadConst()) |site| return site.file;
         return (self.ordinaryPayloadConst() orelse return null).callsite_file;
     }
 
     pub fn callSiteFunctionName(self: *const Object) ?JSValue {
+        if (self.callSitePayloadConst()) |site| return site.function;
         return (self.ordinaryPayloadConst() orelse return null).callsite_function;
     }
 
     pub fn callSiteLine(self: *const Object) i32 {
+        if (self.callSitePayloadConst()) |site| return site.line;
         if (self.ordinaryPayloadConst()) |payload| return payload.callsite_line;
         return 1;
     }
 
     pub fn callSiteColumn(self: *const Object) i32 {
+        if (self.callSitePayloadConst()) |site| return site.column;
         if (self.ordinaryPayloadConst()) |payload| return payload.callsite_column;
         return 1;
     }
 
     pub fn callSiteIsNative(self: *const Object) bool {
+        if (self.callSitePayloadConst()) |site| return site.is_native;
         if (self.ordinaryPayloadConst()) |payload| return payload.is_callsite and payload.callsite_is_native;
         return false;
     }
 
-    pub fn setErrorStack(self: *Object, rt: *JSRuntime, stack_value: JSValue) !void {
+    /// The record an Error's stack lives in: its own small cell unless the
+    /// object already carries the general payload (or another role, which
+    /// promotes it to that).
+    const ErrorStackSlots = struct { stack: *?JSValue, sites: *?JSValue, site_count: *usize };
+
+    fn errorStackSlots(self: *Object, rt: *JSRuntime) !ErrorStackSlots {
+        if (self.flags.class_payload_kind == .none) {
+            const payload = try self.installSmallPayload(rt, ErrorStackPayload, .error_stack);
+            return .{ .stack = &payload.stack, .sites = &payload.sites, .site_count = &payload.site_count };
+        }
+        if (self.errorStackPayload()) |payload| {
+            return .{ .stack = &payload.stack, .sites = &payload.sites, .site_count = &payload.site_count };
+        }
         const payload = try self.ensureOrdinaryPayload(rt);
+        return .{ .stack = &payload.error_stack, .sites = &payload.error_stack_sites, .site_count = &payload.error_stack_site_count };
+    }
+
+    pub fn setErrorStack(self: *Object, rt: *JSRuntime, stack_value: JSValue) !void {
+        const slots = try self.errorStackSlots(rt);
         const next_value = stack_value;
-        payload.error_stack = next_value;
-        payload.error_stack_sites = null;
-        payload.error_stack_site_count = 0;
+        slots.stack.* = next_value;
+        slots.sites.* = null;
+        slots.site_count.* = 0;
         // Same old-to-young payload store as `setErrorStackSites`. This used
         // to need no barrier because the value is a string and strings were
         // not registered with the collector; TGC S2 made a string body an
@@ -5438,15 +6066,16 @@ pub const Object = extern struct {
     }
 
     pub fn errorStack(self: *const Object) ?JSValue {
+        if (self.errorStackPayloadConst()) |payload| return payload.stack;
         return (self.ordinaryPayloadConst() orelse return null).error_stack;
     }
 
     pub fn setErrorStackSites(self: *Object, rt: *JSRuntime, sites_value: JSValue) !void {
-        const payload = try self.ensureOrdinaryPayload(rt);
+        const slots = try self.errorStackSlots(rt);
         const next_value = sites_value;
-        payload.error_stack = null;
-        payload.error_stack_sites = next_value;
-        payload.error_stack_site_count = capturedStackSiteCount(sites_value);
+        slots.stack.* = null;
+        slots.sites.* = next_value;
+        slots.site_count.* = capturedStackSiteCount(sites_value);
         // The sites array is built after the Error instance exists, so a minor
         // in between promotes the instance and leaves this an old-to-young
         // payload store with no funnel to catch it.
@@ -5454,10 +6083,12 @@ pub const Object = extern struct {
     }
 
     pub fn errorStackSites(self: *const Object) ?JSValue {
+        if (self.errorStackPayloadConst()) |payload| return payload.sites;
         return (self.ordinaryPayloadConst() orelse return null).error_stack_sites;
     }
 
     pub fn errorStackSiteCount(self: *const Object) usize {
+        if (self.errorStackPayloadConst()) |payload| return payload.site_count;
         if (self.ordinaryPayloadConst()) |payload| return payload.error_stack_site_count;
         return 0;
     }
@@ -5588,13 +6219,11 @@ pub const Object = extern struct {
     }
 
     pub fn promiseAlreadyResolvedSlot(self: *Object, rt: *JSRuntime) !*bool {
-        const payload = try self.ensureOrdinaryPayload(rt);
-        return &payload.promise_already_resolved;
+        return &(try self.ensureFunctionRarePayload(rt)).promise_already_resolved;
     }
 
     pub fn promiseAlreadyResolved(self: *const Object) bool {
-        if (self.ordinaryPayloadConst()) |payload| return payload.promise_already_resolved;
-        return false;
+        return self.rareGet("promise_already_resolved", false);
     }
 
     pub fn promiseCapabilityResolveSlot(self: *Object, rt: *JSRuntime) !*?JSValue {
@@ -5833,6 +6462,26 @@ pub const Object = extern struct {
         return @ptrCast(@alignCast(self.payloadSlot().*.?));
     }
 
+    fn callSitePayload(self: *Object) ?*CallSitePayload {
+        if (self.flags.class_payload_kind != .callsite) return null;
+        return @ptrCast(@alignCast(self.payloadSlot().*.?));
+    }
+
+    fn callSitePayloadConst(self: *const Object) ?*const CallSitePayload {
+        if (self.flags.class_payload_kind != .callsite) return null;
+        return @ptrCast(@alignCast(self.payloadSlot().*.?));
+    }
+
+    fn errorStackPayload(self: *Object) ?*ErrorStackPayload {
+        if (self.flags.class_payload_kind != .error_stack) return null;
+        return @ptrCast(@alignCast(self.payloadSlot().*.?));
+    }
+
+    fn errorStackPayloadConst(self: *const Object) ?*const ErrorStackPayload {
+        if (self.flags.class_payload_kind != .error_stack) return null;
+        return @ptrCast(@alignCast(self.payloadSlot().*.?));
+    }
+
     fn ordinaryPayload(self: *const Object) ?*OrdinaryPayload {
         if (self.flags.class_payload_kind != .ordinary) return null;
         return @ptrCast(@alignCast(self.payloadSlot().*.?));
@@ -5994,7 +6643,7 @@ pub const Object = extern struct {
         // functions keep `u.func` (qjs JSObject.u.func). Neither is a host
         // payload pointer — do not pun the union into markPayload.
         if (self.isArray() or class.isBytecodeFunctionClass(self.class_id)) return false;
-        if (self.hasSlots2Layout()) {
+        if (self.hasInlineSlots()) {
             // A slots2 body's arm word is a payload word only once a payload
             // has been attached (TGC S4-c spill); with no payload it still
             // holds the first inline property entry, so the discriminator --
@@ -6099,6 +6748,12 @@ pub const Object = extern struct {
         }
     }
 
+    inline fn prefetchTraceTarget(entry: *const property.Entry) void {
+        // Raw bits: the slot may hold an accessor pair, whose words a
+        // prefetch reads harmlessly; only a heap-reference pattern is used.
+        gc_visit.prefetchTarget(@bitCast(@as(*const [@sizeOf(JSValue)]u8, @ptrCast(&entry.slot)).*));
+    }
+
     inline fn tracePropertyEntriesFallible(
         self: *Object,
         visitor: anytype,
@@ -6106,7 +6761,11 @@ pub const Object = extern struct {
         comptime from_summary: bool,
         summary: u8,
     ) !void {
-        for (self.propertyStorageEntries(count), 0..) |*entry, index| {
+        const entries = self.propertyStorageEntries(count);
+        const prefetching = entries.len > gc_visit.prefetch_min_len;
+        if (prefetching) for (entries[0..gc_visit.prefetch_distance]) |*entry| prefetchTraceTarget(entry);
+        for (entries, 0..) |*entry, index| {
+            if (prefetching and index + gc_visit.prefetch_distance < entries.len) prefetchTraceTarget(&entries[index + gc_visit.prefetch_distance]);
             const slot_flags = if (comptime from_summary)
                 traceShapeSummaryFlagsAt(summary, index)
             else
@@ -6121,8 +6780,23 @@ pub const Object = extern struct {
     }
 
     inline fn traceDataPropertyEntriesFallible(self: *Object, visitor: anytype, count: usize) !void {
-        for (self.propertyStorageEntries(count)) |*entry|
+        const entries = self.propertyStorageEntries(count);
+        const prefetching = entries.len > gc_visit.prefetch_min_len;
+        if (prefetching) for (entries[0..gc_visit.prefetch_distance]) |*entry| prefetchTraceTarget(entry);
+        for (entries, 0..) |*entry, index| {
+            if (prefetching and index + gc_visit.prefetch_distance < entries.len) prefetchTraceTarget(&entries[index + gc_visit.prefetch_distance]);
             try gc_visit.value(visitor, &entry.slot.data);
+        }
+    }
+
+    /// A value window's trace, prefetching ahead like the property loops.
+    inline fn traceValueSliceFallible(visitor: anytype, values: []JSValue) !void {
+        const prefetching = values.len > gc_visit.prefetch_min_len;
+        if (prefetching) for (values[0..gc_visit.prefetch_distance]) |stored| gc_visit.prefetchTarget(stored);
+        for (values, 0..) |*stored, index| {
+            if (prefetching and index + gc_visit.prefetch_distance < values.len) gc_visit.prefetchTarget(values[index + gc_visit.prefetch_distance]);
+            try gc_visit.value(visitor, stored);
+        }
     }
 
     inline fn tracePropertyEdgesFallible(self: *Object, visitor: anytype) !void {
@@ -6146,7 +6820,7 @@ pub const Object = extern struct {
         // data slots. This is the splay/raytrace dominant form: one byte
         // load + compare, with no per-slot shift/mask or Shape descriptor
         // read. Only unusual/deleted slots decode the upper six bits.
-        if (summary <= trailing_property_capacity) {
+        if (summary <= trace_summary_exact_capacity) {
             @branchHint(.likely);
             return self.traceDataPropertyEntriesFallible(visitor, @intCast(summary));
         }
@@ -6203,11 +6877,13 @@ pub const Object = extern struct {
         // is a freshly-created object that is not yet a cycle member, so skipping
         // it for this trace cannot collect it prematurely.
         try self.tracePropertyEdgesFallible(visitor);
-        if (self.ordinaryPayload()) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.promiseReactionRecordPayload()) |payload| {
-            try payload.traceChildEdges(visitor);
+        // The single-role ordinary-object records, dispatched once.
+        switch (self.flags.class_payload_kind) {
+            .ordinary => try self.ordinaryPayload().?.traceChildEdges(visitor),
+            .promise_reaction_record => try self.promiseReactionRecordPayload().?.traceChildEdges(visitor),
+            .callsite => try self.callSitePayload().?.traceChildEdges(visitor),
+            .error_stack => try self.errorStackPayload().?.traceChildEdges(visitor),
+            else => {},
         }
         // TGC S4-b spec 2.2: the dense element buffer is an `.array_storage`
         // GC cell with no edges of its own. The guard is the arm-derived
@@ -6216,30 +6892,27 @@ pub const Object = extern struct {
         if (self.denseArmNamesStorageCell()) {
             try gc_visit.storageCell(visitor, .{ .slot = @ptrCast(&self.arrayArm().*.values) });
         }
-        for (self.arrayElements()) |*stored| {
-            try gc_visit.value(visitor, stored);
-        }
+        try traceValueSliceFallible(visitor, self.arrayElements());
         // A dense Array's edges are exactly shape + properties + elements + the
         // iterator-next cache visited above; it cannot own any of the
         // mutually-exclusive class payloads below. This function is the only
         // edge authority (driven by `gc_trace_stw.traceHeaderEdges`).
         if (self.isArray() and self.flags.fast_array) return;
-        if (self.payloadOf(.typed_array)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.object_data)) |payload| {
-            try payload.traceChildEdges(visitor);
+        // The class payloads are mutually exclusive by `class_payload_kind`,
+        // and each accessor below answers only for its own kind, so one
+        // dispatch replaces a test per kind (each an out-of-line call in a
+        // safety build, which is what the GC audit and stress gates run).
+        switch (self.flags.class_payload_kind) {
+            .typed_array => if (self.payloadOf(.typed_array)) |payload| try payload.traceChildEdges(visitor),
+            .object_data => if (self.payloadOf(.object_data)) |payload| try payload.traceChildEdges(visitor),
+            .buffer => if (self.payloadOf(.buffer)) |payload| try payload.traceChildEdges(visitor),
+            .regexp => if (self.regExpPayload()) |payload| try payload.traceChildEdges(visitor),
+            else => {},
         }
         if (class.isAsyncFunctionResumeClass(self.class_id)) {
             // qjs js_async_function_resolve_mark. This is a strong object
             // edge; the inline pointer has no separate storage/finalizer.
             try gc_visit.object(visitor, self.asyncResumeArm());
-        }
-        if (self.payloadOf(.buffer)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.regExpPayload()) |payload| {
-            try payload.traceChildEdges(visitor);
         }
         if (class.isBytecodeFunctionClass(self.class_id)) {
             // qjs js_bytecode_function_mark, the class
@@ -6288,32 +6961,22 @@ pub const Object = extern struct {
             }
             return;
         }
-        if (self.functionRarePayload()) |rare| {
-            try rare.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.bound_function)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.collectionPayload()) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.finalization_registry)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.disposable_stack)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.iterator)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.generator)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.arguments)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.var_ref)) |payload| {
-            try payload.traceChildEdges(visitor);
+        // Same single dispatch as above; bytecode functions returned already,
+        // so `.function` is a native function's rare record.
+        switch (self.flags.class_payload_kind) {
+            .function => if (self.functionRarePayload()) |rare| try rare.traceChildEdges(visitor),
+            .bound_function => if (self.payloadOf(.bound_function)) |payload| try payload.traceChildEdges(visitor),
+            .collection => if (self.collectionPayload()) |payload| try payload.traceChildEdges(visitor),
+            .finalization_registry => if (self.payloadOf(.finalization_registry)) |payload| try payload.traceChildEdges(visitor),
+            .disposable_stack => if (self.payloadOf(.disposable_stack)) |payload| try payload.traceChildEdges(visitor),
+            .iterator => if (self.payloadOf(.iterator)) |payload| try payload.traceChildEdges(visitor),
+            .generator => if (self.payloadOf(.generator)) |payload| try payload.traceChildEdges(visitor),
+            .arguments => if (self.payloadOf(.arguments)) |payload| try payload.traceChildEdges(visitor),
+            .var_ref => if (self.payloadOf(.var_ref)) |payload| try payload.traceChildEdges(visitor),
+            .proxy => if (self.payloadOf(.proxy)) |payload| try payload.traceChildEdges(visitor),
+            .promise => if (self.promisePayload()) |payload| try payload.traceChildEdges(visitor),
+            .weak_ref => if (self.payloadOf(.weak_ref)) |payload| try payload.traceChildEdges(visitor),
+            else => {},
         }
         if (self.class_id == class.ids.mapped_arguments) {
             for (self.argumentsVarRefs()) |maybe_cell| {
@@ -6321,15 +6984,6 @@ pub const Object = extern struct {
                 var cell_value = cell.valueRef();
                 try gc_visit.value(visitor, &cell_value);
             }
-        }
-        if (self.payloadOf(.proxy)) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.promisePayload()) |payload| {
-            try payload.traceChildEdges(visitor);
-        }
-        if (self.payloadOf(.weak_ref)) |payload| {
-            try payload.traceChildEdges(visitor);
         }
         const Adaptor = ClassPayloadTraceAdaptor(@TypeOf(visitor));
         var adaptor = Adaptor{ .visitor = visitor };
@@ -6437,6 +7091,87 @@ pub const Object = extern struct {
         self.flags.extensible = false;
     }
 
+    // ===== lazily indexed String wrappers =====
+    //
+    // A String object owns one non-writable, non-configurable, enumerable
+    // data property per code unit (ECMA-262 10.4.3). Creating them eagerly
+    // makes boxing a string O(length) -- and a sloppy-mode method called on a
+    // primitive string boxes its receiver on every call. qjs answers them
+    // from the wrapped string through exotic methods; zjs gets the same
+    // constant-time boxing by deferring the properties instead: reads and
+    // existence tests are served from the string, and the first operation
+    // that has to see them in the shape (key enumeration, define, delete,
+    // an integrity change) creates them and turns the object back into an
+    // ordinary one.
+
+    /// Put a freshly built String wrapper (prototype, `[[StringData]]` and
+    /// `length` in place, no index property yet) into the lazy state.
+    pub fn markLazyStringIndices(self: *Object) void {
+        std.debug.assert(self.class_id == class.ids.string);
+        std.debug.assert(self.objectData() != null and self.objectData().?.isString());
+        self.flags.lazy_string_indices = true;
+        self.flags.has_exotic_methods = true;
+    }
+
+    pub inline fn hasLazyStringIndices(self: *const Object) bool {
+        return self.flags.lazy_string_indices;
+    }
+
+    /// The code unit index `atom_id` names in a lazily indexed String
+    /// wrapper, or null (not such an object, not an index, out of range).
+    /// Every in-range index is a tagged-int atom: the longest string is
+    /// shorter than the tagged range.
+    pub inline fn lazyStringIndex(self: *const Object, atom_id: atom.Atom) ?u32 {
+        if (!self.flags.lazy_string_indices) return null;
+        return self.lazyStringIndexSlow(atom_id);
+    }
+
+    noinline fn lazyStringIndexSlow(self: *const Object, atom_id: atom.Atom) ?u32 {
+        comptime std.debug.assert(string.max_length <= atom.max_int_atom);
+        if (!atom_id.isTaggedInt()) return null;
+        const index = atom_id.toUInt32();
+        const data = self.objectData() orelse return null;
+        if (index >= string.stringValueLenUnchecked(data)) return null;
+        return index;
+    }
+
+    /// The one-code-unit string at `index` of the wrapped string.
+    fn lazyStringUnitValue(self: *const Object, rt: *JSRuntime, index: u32) error{OutOfMemory}!JSValue {
+        const unit = string.stringValueCodeUnitAtUnchecked(self.objectData().?, index);
+        if (unit < 0x100) {
+            return ((rt.singleByteString(@intCast(unit))) catch return error.OutOfMemory).value();
+        }
+        const units: [1]u16 = .{unit};
+        return ((string.String.createUtf16(rt, &units)) catch return error.OutOfMemory).value();
+    }
+
+    /// Create the deferred index properties and leave the lazy state. A
+    /// failure part-way keeps the object lazy -- still answering every index
+    /// from the string -- and a retry skips the properties already made.
+    pub fn materializeLazyStringIndices(self: *Object, rt: *JSRuntime) error{OutOfMemory}!void {
+        if (!self.flags.lazy_string_indices) return;
+        var values = [_]JSValue{ self.value(), JSValue.undefinedValue() };
+        const slots: []JSValue = &values;
+        const slices = [_]runtime_mod.ValueRootSlice{.{ .mutable = &slots }};
+        var roots = runtime_mod.ValueRootFrame{ .slices = &slices };
+        roots.activate(rt);
+        defer roots.deactivate(rt);
+
+        const index_flags = comptime property.Flags.data(.{ .enumerable = true });
+        const length: u32 = @intCast(string.stringValueLenUnchecked(self.objectData().?));
+        var index: u32 = 0;
+        while (index < length) : (index += 1) {
+            const owner = Object.fromHeader(values[0].refHeader().?);
+            const index_atom = atom.Atom.taggedInt(index);
+            if (owner.findProperty(index_atom) != null) continue;
+            values[1] = try owner.lazyStringUnitValue(rt, index);
+            Object.fromHeader(values[0].refHeader().?).appendPreparedPropertyEntry(rt, index_atom, index_flags, .{ .data = values[1] }) catch return error.OutOfMemory;
+        }
+        const owner = Object.fromHeader(values[0].refHeader().?);
+        owner.flags.lazy_string_indices = false;
+        owner.flags.has_exotic_methods = false;
+    }
+
     /// [[PreventExtensions]] for ordinary objects and typed arrays: a typed
     /// array whose length can still change refuses (IsTypedArrayFixedLength).
     pub fn preventExtensionsChecked(self: *Object) bool {
@@ -6462,6 +7197,9 @@ pub const Object = extern struct {
             if (methods.get_own_property) |hook| {
                 if (hook(@constCast(self), atom_id)) |desc| return desc;
             }
+        }
+        if (self.lazyStringIndex(atom_id)) |unit_index| {
+            return descriptor.Descriptor.data(try self.lazyStringUnitValue(rt, unit_index), .{ .enumerable = true });
         }
         if (self.isArray() and atom_id == atom.ids.length) {
             return descriptor.Descriptor.data(arrayLengthValue(self.arrayLength()), .{ .writable = self.flags.length_writable });
@@ -6551,6 +7289,7 @@ pub const Object = extern struct {
         // Module namespace enumerability is carried by its ordinary shape
         // flags; reading that bit does not materialize an AUTOINIT binding.
         if (isTypedArrayObject(self)) return .descriptor;
+        if (self.lazyStringIndex(atom_id) != null) return .enumerable;
 
         if (self.isArray() and atom_id == atom.ids.length) return .not_enumerable;
         if (self.findProperty(atom_id)) |index| {
@@ -6567,7 +7306,8 @@ pub const Object = extern struct {
     pub fn hasOwnProperty(self: *const Object, atom_id: atom.Atom) bool {
         return self.findProperty(atom_id) != null or
             self.denseArrayElement(atom_id) != null or
-            self.mappedArgumentsTaggedBindingIndex(atom_id) != null;
+            self.mappedArgumentsTaggedBindingIndex(atom_id) != null or
+            self.lazyStringIndex(atom_id) != null;
     }
 
     /// Complete existence-only own-property probe -- the desc==NULL mode of
@@ -6607,6 +7347,7 @@ pub const Object = extern struct {
         }
         if (self.denseArrayElement(atom_id) != null) return true;
         if (self.mappedArgumentsBindingIndexFromAtom(rt, atom_id) != null) return true;
+        if (self.lazyStringIndex(atom_id) != null) return true;
         return false;
     }
 
@@ -6631,6 +7372,7 @@ pub const Object = extern struct {
         // under ENUM_ONLY).
         if (self.denseArrayElement(atom_id) != null) return true;
         if (self.mappedArgumentsTaggedBindingIndex(atom_id) != null) return true;
+        if (self.lazyStringIndex(atom_id) != null) return true;
         return null;
     }
 
@@ -6663,6 +7405,11 @@ pub const Object = extern struct {
             };
         }
         if (self.denseArrayElement(atom_id)) |stored| return stored;
+        // This runtime-less read cannot build a lazy String wrapper's
+        // one-unit string. Its callers read named slots of objects they own;
+        // an index read of an arbitrary object goes through `getOwnProperty`.
+        if (std.debug.runtime_safety and self.lazyStringIndex(atom_id) != null)
+            @panic("runtime-less getProperty of a lazy String wrapper index");
         if (self.getPrototype()) |proto| return try proto.getProperty(atom_id);
         return JSValue.undefinedValue();
     }
@@ -6729,7 +7476,7 @@ pub const Object = extern struct {
     }
 
     /// Make the shape private to this object before its flags change in
-    /// place: unhash an unshared shape, clone a shared one. A no-op once done.
+    /// place: clone a shared or hashed one. A no-op once done.
     fn prepareShapeForFlagUpdate(self: *Object, rt: *JSRuntime) !void {
         const before = self.shape_ref;
         try rt.shapes.prepareUpdate(rt, &self.shape_ref);
@@ -6859,6 +7606,11 @@ pub const Object = extern struct {
     }
 
     pub fn getOwnDataPropertyValue(self: *const Object, atom_id: atom.Atom) ?JSValue {
+        // A dense Array element is an own writable data property too; the
+        // shape lookup below only sees elements already made sparse.
+        if (atom_id.isTaggedInt() and self.isArray()) {
+            if (self.fastArrayElement(atom_id.toUInt32())) |element| return element;
+        }
         if (self.getOwnDataPropertyLookup(atom_id)) |lookup| return lookup.value;
         return null;
     }
@@ -6919,6 +7671,9 @@ pub const Object = extern struct {
 
     pub fn defineOwnProperty(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, desc: descriptor.Descriptor) !void {
         try desc.validateStructure();
+        // Redefining a String wrapper's index needs the real property to
+        // validate against; any other key leaves the wrapper lazy.
+        if (self.lazyStringIndex(atom_id) != null) try self.materializeLazyStringIndices(rt);
         // Existing properties may run an AUTOINIT callback before consuming
         // the descriptor. The raw receiver and copied descriptor fields are
         // borrowed for this entire transaction, including failure rollback.
@@ -6969,6 +7724,24 @@ pub const Object = extern struct {
         if (self.isArray()) {
             if (array.arrayIndexFromAtom(rt.atoms, atom_id)) |index| {
                 if (index >= self.arrayLength() and !self.flags.length_writable) return error.ReadOnly;
+                // Dense elements are writable/enumerable/configurable data, so
+                // a descriptor that keeps all three (absent fields keep them on
+                // an existing element) replaces at most the value in place,
+                // and a fully specified one appends at the dense end (qjs
+                // JS_DefineProperty's fast_array arm and add_fast_array_element).
+                if (self.flags.fast_array and actual_desc.kind != .accessor) {
+                    if (index < self.arrayArm().*.count and
+                        actual_desc.writable != false and actual_desc.enumerable != false and actual_desc.configurable != false)
+                    {
+                        if (actual_desc.value_present) self.arrayArm().*.values[index] = actual_desc.value;
+                        return;
+                    }
+                    if (actual_desc.writable == true and actual_desc.enumerable == true and actual_desc.configurable == true and
+                        try self.appendDenseArrayDefineIndex(rt, index, atom_id, actual_desc.value))
+                    {
+                        return;
+                    }
+                }
                 const old_length = self.arrayLength();
                 // An index of 2^31 or more is a fresh atom held by nothing,
                 // and converting the elements allocates before it is stored.
@@ -7085,7 +7858,7 @@ pub const Object = extern struct {
             return;
         }
 
-        try self.addProperty(rt, atom_id, descriptor.Descriptor.data(new_value, .all));
+        try self.addDataPropertyAllFlags(rt, atom_id, new_value);
     }
 
     pub fn reserveOwnPropertyCapacityAssumingPlain(self: *Object, rt: *JSRuntime, needed: usize) !void {
@@ -7404,7 +8177,93 @@ pub const Object = extern struct {
     pub fn canExtendFastArray(self: *const Object) bool {
         if (!self.flags.extensible) return false;
         const proto = self.getPrototype() orelse return true;
-        return proto.flags.is_std_array_prototype;
+        if (proto.flags.is_std_array_prototype) return true;
+        return plainChainReachesCleanArrayPrototype(proto);
+    }
+
+    /// An Array subclass instance (`class M extends Array`) has plain
+    /// prototype objects between it and %Array.prototype%. Extending it is
+    /// unobservable when every such link is an ordinary `object` with no
+    /// exotic methods and no indexed property of its own (the conservative
+    /// `may_have_indexed_properties` summary, set by every array-index shape
+    /// add) and the chain then reaches a standard Array prototype, whose flag
+    /// covers everything above it -- or simply ends. Anything else (a Proxy,
+    /// a typed array, a String wrapper or an Array as prototype) answers
+    /// false, the previous result.
+    noinline fn plainChainReachesCleanArrayPrototype(first: *const Object) bool {
+        var cursor: ?*const Object = first;
+        while (cursor) |link| : (cursor = link.getPrototype()) {
+            if (link.flags.is_std_array_prototype) return true;
+            if (link.class_id != class.ids.object or link.hasExoticMethods() or link.flags.may_have_indexed_properties) return false;
+        }
+        return true;
+    }
+
+    /// Every object from `self` up its prototype chain is an ordinary
+    /// `object` with no exotic methods and no indexed property (the
+    /// conservative `may_have_indexed_properties` summary): a [[Get]] of any
+    /// array index is then undefined without a lookup. Cheap enough to ask
+    /// again after anything that may have run user code.
+    pub fn plainChainLacksIndexedProperties(self: *const Object) bool {
+        var cursor: ?*const Object = self;
+        while (cursor) |link| : (cursor = link.getPrototype()) {
+            if (link.class_id != class.ids.object or link.hasExoticMethods() or link.flags.may_have_indexed_properties) return false;
+        }
+        return true;
+    }
+
+    /// `o[i] = v` on an ordinary object with an array-index atom: an own
+    /// plain writable data slot is written, and a missing key is added when
+    /// the object is extensible and nothing up its chain can hold an index
+    /// (`plainChainLacksIndexedProperties`), the whole [[Set]] answer in
+    /// either case. False with nothing done for everything else.
+    pub fn setPlainObjectIndexFast(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, new_value: JSValue) !bool {
+        std.debug.assert(atom_id.isTaggedInt());
+        if (self.class_id != class.ids.object or self.hasExoticMethods() or self.isGlobal() or self.flags.is_with_environment) return false;
+        if (self.findProperty(atom_id)) |index| {
+            const entry_flags = self.propFlagsAt(index);
+            if (entry_flags.deleted or !entry_flags.writable or entry_flags.kind != .data) return false;
+            const stored = &self.propertyEntry(index).slot.data;
+            if (stored.isTracerOwned() or new_value.isTracerOwned()) return false;
+            stored.* = new_value;
+            rt.gc.generationalBarrier(self.gcHeader(), new_value.cycleMarkHeader());
+            return true;
+        }
+        if (!self.flags.extensible) return false;
+        if (self.getPrototype()) |proto| {
+            if (!proto.plainChainLacksIndexedProperties()) return false;
+        }
+        try self.addDataPropertyAllFlags(rt, atom_id, new_value);
+        return true;
+    }
+
+    /// `setPlainObjectIndexFast` for an Array receiver past its dense run:
+    /// an own plain writable index slot is written; otherwise the dense
+    /// append, or a fresh element through the Array's own define when it can
+    /// be extended unobservably (`canExtendFastArray`) and `length` allows
+    /// it. The caller roots `new_value` (the define may allocate). False with
+    /// nothing done for everything else.
+    pub fn setPlainArrayIndexFast(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, new_value: JSValue) !bool {
+        std.debug.assert(atom_id.isTaggedInt());
+        if (!self.isArray() or self.hasExoticMethods()) return false;
+        const index = atom_id.toUInt32();
+        if (self.isFastArrayIndexInBounds(index)) return false;
+        if (self.shape_ref.prop_count != 0) {
+            if (self.findProperty(atom_id)) |slot_index| {
+                const entry_flags = self.propFlagsAt(slot_index);
+                if (entry_flags.deleted or !entry_flags.writable or entry_flags.kind != .data) return false;
+                const stored = &self.propertyEntry(slot_index).slot.data;
+                if (stored.isTracerOwned() or new_value.isTracerOwned()) return false;
+                stored.* = new_value;
+                rt.gc.generationalBarrier(self.gcHeader(), new_value.cycleMarkHeader());
+                return true;
+            }
+        }
+        if (try self.appendDenseArrayIndex(rt, index, atom_id, new_value)) return true;
+        if (!self.canExtendFastArray()) return false;
+        if (index >= self.arrayLength() and !self.flags.length_writable) return false;
+        try self.defineOwnDataPropertyForSetKnownNoOwn(rt, atom_id, new_value);
+        return true;
     }
 
     pub fn appendDenseArrayIndex(self: *Object, rt: *JSRuntime, index: u32, atom_id: atom.Atom, new_value: JSValue) !bool {
@@ -7438,7 +8297,8 @@ pub const Object = extern struct {
             self.arrayArm().*.values[element_index] = item;
             element_index += 1;
         }
-        for (values) |item| rt.gc.generationalBarrier(self.gcHeader(), item.cycleMarkHeader());
+        // One owner test for the whole block rather than one per value.
+        self.barrierInitializedDenseArrayValues(rt, values);
         self.setFastArrayCountAssumeCapacity(new_len);
         if (new_len > self.arrayArm().*.length) self.arrayArm().*.length = new_len;
         if (added != 0) self.markIndexedProperties(rt);
@@ -7617,9 +8477,27 @@ pub const Object = extern struct {
         self.markIndexedProperties(rt);
     }
 
+    /// `defineDenseArrayDataPropertyUnchecked` for every index of
+    /// `[start, end)` with one value, `start` at or inside the dense extent:
+    /// one capacity check, a slot fill, and one barrier. Filling past `count`
+    /// fills tail holes (and past `.length` appends), as the per-index
+    /// appends would.
+    pub fn fillDenseArrayRangeUnchecked(self: *Object, rt: *JSRuntime, start: u32, end: u32, new_value: JSValue) !void {
+        std.debug.assert(self.canDefineDenseArrayDataPropertiesUnchecked());
+        std.debug.assert(start <= self.arrayArm().*.count and start <= end);
+        if (start == end) return;
+        try self.ensureArrayElementCapacity(rt, end);
+        @memset(self.arrayArm().*.values[start..end], new_value);
+        if (end > self.arrayArm().*.count) self.setFastArrayCountAssumeCapacity(end);
+        if (end > self.arrayArm().*.length) self.arrayArm().*.length = end;
+        rt.gc.generationalBarrier(self.gcHeader(), new_value.cycleMarkHeader());
+        self.markIndexedProperties(rt);
+    }
+
     // ===== set* properties =====
     pub fn setProperty(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, new_value: JSValue) !void {
         if (self.class_id == class.ids.module_ns) return error.ReadOnly;
+        if (self.lazyStringIndex(atom_id) != null) return error.ReadOnly;
         if (self.isArray() and atom_id == atom.ids.length) {
             if (!self.flags.length_writable) return error.ReadOnly;
             // Fast path: fast_array length assignment mirrors qjs set_array_length.
@@ -7696,6 +8574,9 @@ pub const Object = extern struct {
                 if (!proto.flags.length_writable) return error.ReadOnly;
                 break;
             }
+            // An inherited String wrapper index is a non-writable data
+            // property whether or not it has been created yet.
+            if (proto.lazyStringIndex(atom_id) != null) return error.ReadOnly;
             if (proto.findProperty(atom_id)) |index| {
                 const is_accessor = proto.isAccessorOrAccessorPlaceholderAt(index);
                 if (is_accessor) {
@@ -7845,6 +8726,12 @@ pub const Object = extern struct {
                 var key_roots = runtime_mod.rootAtoms(.{&atom_id});
                 key_roots.activate(rt);
                 defer key_roots.deactivate(rt);
+                // The [[Set]] walk is done and found nothing to defer to, so
+                // this defines a fresh own data element: the next dense slot
+                // stays dense. This is what keeps an Array subclass instance
+                // (`this[i] = ...` on a receiver whose prototype is not
+                // %Array.prototype%) a fast array.
+                if (self.flags.fast_array and try self.appendDenseArrayDefineIndex(rt, index, atom_id, new_value)) return;
                 if (self.flags.fast_array) try self.convertDenseArrayElementsToSparseProperties(rt);
                 try self.defineOrdinaryOwnPropertyKnownNoOwn(rt, atom_id, desc);
                 if (index >= old_length) self.setArrayLength(index + 1);
@@ -7869,14 +8756,29 @@ pub const Object = extern struct {
         // out-of-line string-leg probe — an ordinary object's add never asks
         // (qjs add_property, quickjs.c; the index question lives in
         // the fast_array arm's __JS_AtomIsTaggedInt, quickjs.c).
-        if (atom_id.isTaggedInt()) return false;
-        if (classOwnsIndexedElementStorage(self.class_id) and
-            array.arrayIndexFromAtom(rt.atoms, atom_id) != null) return false;
+        // An ordinary receiver adds an index like any other key (addProperty
+        // runs qjs add_property's tagged-int invalidation). An Array adds one
+        // past its dense elements through its own element define, which keeps
+        // `length`; the other element-storage classes keep their own path.
+        const tagged_index = atom_id.isTaggedInt();
+        const array_element = tagged_index and self.isArray();
+        if (array_element) {
+            const index = atom_id.toUInt32();
+            if (self.isFastArrayIndexInBounds(index)) return false;
+            if (index >= self.arrayLength() and !self.flags.length_writable) return false;
+        } else if (classOwnsIndexedElementStorage(self.class_id) and
+            (tagged_index or array.arrayIndexFromAtom(rt.atoms, atom_id) != null)) return false;
 
         var prototype = self.getPrototype();
         while (prototype) |proto| {
             if (proto.hasExoticMethods() or proto.proxyTarget() != null) return false;
             if (isTypedArrayObject(proto)) return false;
+            if (tagged_index and classOwnsIndexedElementStorage(proto.class_id)) {
+                // A dense Array element is writable data: it does not shadow
+                // the create. Arguments and String elements defer.
+                if (!proto.isArray()) return false;
+                if (proto.isFastArrayIndexInBounds(atom_id.toUInt32())) break;
+            }
             // An array's `length` lives outside the shape; the full resolver
             // honors its writability.
             if (atom_id == atom.ids.length and proto.isArray()) return false;
@@ -7903,7 +8805,11 @@ pub const Object = extern struct {
             prototype = proto.getPrototype();
         }
 
-        try self.addProperty(rt, atom_id, descriptor.Descriptor.data(new_value, .all));
+        if (array_element) {
+            try self.defineOwnDataPropertyForSetKnownNoOwn(rt, atom_id, new_value);
+            return true;
+        }
+        try self.addDataPropertyAllFlags(rt, atom_id, new_value);
         return true;
     }
 
@@ -7955,7 +8861,12 @@ pub const Object = extern struct {
         // plus the array/typed-array/dataview/mapped-arguments/module_ns/proxy
         // classes, whose set semantics (length, canonical numeric indices,
         // binding mirrors, traps) all live in the resolver.
-        if (self.needsSlowPropertyAccess()) return .slow;
+        // An Array's own named properties are ordinary: only `length` (header
+        // storage, ArraySetLength) and index keys (rejected below) are exotic.
+        // Array subclasses (`class Matrix extends Array`) add their fields here.
+        if (self.needsSlowPropertyAccess() and
+            !(self.class_id == class.ids.array and !self.flags.has_exotic_methods and atom_id != atom.ids.length))
+            return .slow;
         if (self.proxyTarget() != null) return .slow;
         if (self.flags.is_with_environment) return .slow;
 
@@ -8160,6 +9071,8 @@ pub const Object = extern struct {
         if (self.exoticMethods(rt)) |methods| {
             if (methods.delete_property) |hook| return hook(self, atom_id);
         }
+        // A lazy String wrapper's index properties are non-configurable.
+        if (self.lazyStringIndex(atom_id) != null) return false;
         if (self.isArray() and atom_id == atom.ids.length) return false;
 
         if (self.findProperty(atom_id)) |index| {
@@ -8173,7 +9086,16 @@ pub const Object = extern struct {
 
         if (array.arrayIndexFromAtom(rt.atoms, atom_id)) |array_index| {
             const element_index: usize = @intCast(array_index);
-            if (element_index < self.arrayElements().len) {
+            const dense_count = self.arrayElements().len;
+            // The last dense element of an Array: shrink the dense extent and
+            // leave `.length` alone, so the slot becomes a tail hole and the
+            // array stays fast (qjs delete_property's `idx == count - 1` arm).
+            // shift/pop through a Proxy or generic code deletes this way.
+            if (self.isArray() and self.flags.fast_array and element_index + 1 == dense_count) {
+                self.arrayArm().*.count -= 1;
+                return true;
+            }
+            if (element_index < dense_count) {
                 // T2: delete an in-dense element. We materialize the dense run
                 // to sparse index properties and delete the one index. This is
                 // observationally identical to qjs's tail-delete cheap hole
@@ -8377,7 +9299,7 @@ pub const Object = extern struct {
         for (elements, 0..) |stored, index| {
             const atom_id = atom.Atom.taggedInt(@intCast(index));
             if (self.findProperty(atom_id) != null) continue;
-            try self.addProperty(rt, atom_id, descriptor.Descriptor.data(stored, .all));
+            try self.addDataPropertyAllFlags(rt, atom_id, stored);
         }
         self.arrayArm().*.count = 0;
         self.freeArrayElementBufferAfterMove();
@@ -8434,6 +9356,13 @@ pub const Object = extern struct {
             .var_ref => rt.gc.generationalBarrier(self.gcHeader(), &slot.var_ref.header),
             .auto_init => {},
         }
+    }
+
+    /// `addProperty` for a writable, enumerable, configurable data property,
+    /// without building a Descriptor only to take it apart again.
+    inline fn addDataPropertyAllFlags(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, data: JSValue) !void {
+        const flags = comptime property.Flags.data(.all);
+        try self.appendPreparedPropertyEntry(rt, atom_id, flags, .{ .data = data });
     }
 
     inline fn addProperty(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, desc: descriptor.Descriptor) !void {
@@ -8499,6 +9428,15 @@ pub const Object = extern struct {
 
     inline fn definePlainDataPropertyKnownFastMut(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, data_value: JSValue) !void {
         if (self.findPropertyIndexTrusted(atom_id)) |index| {
+            // The key is already a writable, enumerable, configurable data
+            // slot (`{ ...defaults, key: value }`, a repeated literal key):
+            // the define changes nothing but the value.
+            if (self.propFlagsAt(index).bits() == comptime property.Flags.data(.all).bits()) {
+                const slot: property.Slot = .{ .data = data_value };
+                self.propertyEntry(index).* = .{ .slot = slot };
+                self.barrierPropertySlot(rt, comptime property.Flags.data(.all), slot);
+                return;
+            }
             const desc = descriptor.Descriptor.data(data_value, .all);
             try self.materializeAutoInitEntryForMutation(index);
             if (!isCompatible(self.propFlagsAt(index), self.propertyEntry(index).*.slot, desc)) return error.IncompatibleDescriptor;
@@ -8525,6 +9463,34 @@ pub const Object = extern struct {
         );
     }
 
+    /// Add a private element -- a field or a class brand -- to a plain,
+    /// extensible, non-exotic object: one append when the name is absent.
+    /// Returns false, with the object untouched, when it is already present
+    /// (the caller reports the duplicate).
+    ///
+    /// The caller keeps `atom_id` alive through a rooted holder for the whole
+    /// call: the private-name symbol on the operand stack, or the home object
+    /// that owns the brand. Private names are never index-form.
+    pub noinline fn addAbsentPrivateDataPropertyFast(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, data_value: JSValue) !bool {
+        std.debug.assert(self.class_id == class.ids.object and self.flags.extensible);
+        std.debug.assert(!self.hasExoticMethods() and self.proxyTarget() == null);
+        const values = [_]JSValue{ self.value(), data_value };
+        const slices = [_]runtime_mod.ValueRootSlice{.{ .borrowed = &values }};
+        var roots = runtime_mod.ValueRootFrame{ .slices = &slices };
+        roots.activate(rt);
+        defer roots.deactivate(rt);
+        if (self.findPropertyIndexTrusted(atom_id) != null) return false;
+        try self.appendPreparedPropertyEntryImpl(
+            true,
+            true,
+            rt,
+            atom_id,
+            comptime property.Flags.data(.all),
+            .{ .data = data_value },
+        );
+        return true;
+    }
+
     /// Default entry point: the caller does NOT promise an independent root
     /// for `atom_id`, so the impl declares one across the allocations below.
     pub fn appendPreparedPropertyEntry(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, entry_flags: property.Flags, slot: property.Slot) !void {
@@ -8545,6 +9511,7 @@ pub const Object = extern struct {
     /// matches qjs add_property's probe-free named add
     /// and must not `bl atomIsArrayIndex`.
     inline fn appendPreparedPropertyEntryImpl(self: *Object, comptime caller_holds_atom_ref: bool, comptime named_put_no_index: bool, rt: *JSRuntime, atom_id: atom.Atom, entry_flags: property.Flags, slot: property.Slot) !void {
+        if (self.tryAppendCachedNoAlloc(named_put_no_index, rt, atom_id, entry_flags, slot)) return;
         // TGC S3-c: this is the successor of the rc-era `dup`/`free` pair that
         // used to span this call. A caller that cannot promise an independent
         // root for `atom_id` gets a declared one here, because the shape and
@@ -8561,6 +9528,47 @@ pub const Object = extern struct {
             return appendPreparedPropertyEntryRooted(named_put_no_index, self, rt, rooted_atom_id, entry_flags, slot);
         }
         return appendPreparedPropertyEntryRooted(named_put_no_index, self, rt, atom_id, entry_flags, slot);
+    }
+
+    /// The common constructor/literal add allocates nothing: a named data
+    /// property, room in the current storage, and a transition-cache hit.
+    /// That append cannot collect, so it needs no root frame at all (the
+    /// cached shape already names `atom_id`); it performs exactly the commit
+    /// steps of `appendPreparedPropertyEntryWork`. False with nothing done
+    /// otherwise.
+    inline fn tryAppendCachedNoAlloc(self: *Object, comptime named_put_no_index: bool, rt: *JSRuntime, atom_id: atom.Atom, entry_flags: property.Flags, slot: property.Slot) bool {
+        if (entry_flags.kind != .data or atom_id.isTaggedInt()) return false;
+        if (!named_put_no_index and rt.atoms.atomIsArrayIndex(atom_id)) return false;
+        const old_len: usize = self.shape_ref.prop_count;
+        const capacity = self.propertyStorageCapacity();
+        if (old_len + 1 > capacity) return false;
+        const cached = rt.shapes.cachedTransitionTarget(self.shape_ref, atom_id, entry_flags.bits(), capacity) orelse return false;
+        self.commitCachedAppend(rt, old_len, cached, entry_flags, slot);
+        return true;
+    }
+
+    inline fn commitCachedAppend(self: *Object, rt: *JSRuntime, old_len: usize, cached: *shape.Shape, entry_flags: property.Flags, slot: property.Slot) void {
+        self.propertyEntry(old_len).* = .{ .slot = slot };
+        self.barrierPropertySlot(rt, entry_flags, slot);
+        rt.shapes.commitCachedTransition(rt, &self.shape_ref, cached);
+        rt.gc.generationalBarrier(self.gcHeader(), &self.shape_ref.header);
+        self.commitTraceShapeAppend(old_len, entry_flags);
+    }
+
+    /// `definePlainDataPropertyKnownFast` when the shape registry remembers
+    /// this exact append (`Registry.memoizedTransitionTarget`) and the value
+    /// fits the current storage: the remembered child is this layout plus
+    /// `atom_id`, so the key is known absent and named, and nothing
+    /// allocates. False with nothing done otherwise. Same receiver contract
+    /// as the full define: a plain, extensible, non-exotic object.
+    pub inline fn tryDefinePlainDataPropertyMemoized(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, data_value: JSValue) bool {
+        const entry_flags = comptime property.Flags.data(.all);
+        const old_len: usize = self.shape_ref.prop_count;
+        const capacity = self.propertyStorageCapacity();
+        if (old_len + 1 > capacity) return false;
+        const cached = rt.shapes.memoizedTransitionTarget(self.shape_ref, atom_id, entry_flags.bits(), capacity) orelse return false;
+        self.commitCachedAppend(rt, old_len, cached, entry_flags, .{ .data = data_value });
+        return true;
     }
 
     inline fn appendPreparedPropertyEntryRooted(comptime named_put_no_index: bool, self: *Object, rt: *JSRuntime, atom_id: atom.Atom, entry_flags: property.Flags, slot: property.Slot) !void {
@@ -8679,7 +9687,7 @@ pub const Object = extern struct {
             self.flags.may_have_indexed_properties = old_may_have_indexed_properties;
             if (grew_properties) {
                 const new_properties = self.propertyStorageEntries(current_capacity);
-                if (self.hasSlots2Layout() and old_storage == self.trailingPropertyStorageBase()) {
+                if (self.hasInlineSlots() and old_storage == self.trailingPropertyStorageBase()) {
                     // Installing the spill pointer consumed Entry 0 in the
                     // inline tail. An OOM after that publication must copy the
                     // previously live entries back before clearing the spill
@@ -8729,17 +9737,18 @@ pub const Object = extern struct {
         inserted = false;
     }
 
-    fn shapeNeedsMutationCopy(self: *const Object) bool {
-        return self.shape_ref.isShared();
-    }
-
+    /// Gate in front of an in-place edit of this object's shape (flags, kind,
+    /// a tombstone): qjs `js_shape_prepare_update`. A shared or hashed shape
+    /// is cloned (`Registry.prepareUpdate`): editing a hashed one in place
+    /// would leave it in a bucket whose key it no longer matches, and the
+    /// untouched original keeps serving later objects of that layout.
     fn ensureUniqueShapeForMutation(self: *Object, rt: *JSRuntime) !void {
-        if (!self.shapeNeedsMutationCopy()) return;
-        const next_shape = try rt.shapes.cloneForMutation(rt, self.shape_ref);
-        self.shape_ref = next_shape;
-        // The clone is freshly allocated and therefore young; the owner that
+        const before = self.shape_ref;
+        if (!before.isShared() and !before.isHashed()) return;
+        try rt.shapes.prepareUpdate(rt, &self.shape_ref);
+        // A clone is freshly allocated and therefore young; the owner that
         // adopts it here may be long dead to the minor's sticky marks.
-        rt.gc.generationalBarrier(self.gcHeader(), &next_shape.header);
+        if (self.shape_ref != before) rt.gc.generationalBarrier(self.gcHeader(), &self.shape_ref.header);
     }
 
     fn adoptShapeForNewProperty(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, flags: u6, property_capacity: usize, is_array_index: bool) !void {
@@ -8817,11 +9826,11 @@ pub const Object = extern struct {
 
     /// In slots2 layout the two inline entries begin immediately after the
     /// resident property pointer. There is no class-payload arm in this form.
-    pub const slots2_property_storage_offset: usize = @sizeOf(Object);
+    pub const inline_property_storage_offset: usize = @sizeOf(Object);
 
-    /// NOTE: `createPlainObjectReserved2` calls this while building the head's
+    /// NOTE: `createPlainObjectInline` calls this while building the head's
     /// struct literal. That is legal only because the result location writes
-    /// `flags` (hence `slots2_layout`) before `prop_values`, which is what the
+    /// `flags` (hence `inline_slots`) before `prop_values`, which is what the
     /// assert below reads -- see the field-order comment there. Apart from that
     /// assert this is a pure address computation; the "only `ids.object` owns a
     /// trailing FAM" rule is checked by `verifyObjectPropertyStorageLayouts`.
@@ -8852,8 +9861,8 @@ pub const Object = extern struct {
     }
 
     pub inline fn trailingPropertyStorageBase(self: *const Object) [*]property.Entry {
-        std.debug.assert(self.hasSlots2Layout());
-        return @ptrFromInt(@intFromPtr(self) + slots2_property_storage_offset);
+        std.debug.assert(self.hasInlineSlots());
+        return @ptrFromInt(@intFromPtr(self) + inline_property_storage_offset);
     }
 
     /// TGC S4-b spec 2.2: allocate and publish an external property buffer as
@@ -8881,7 +9890,7 @@ pub const Object = extern struct {
 
     pub inline fn propertyStoragePointerIsExternal(self: *const Object, ptr: [*]property.Entry) bool {
         return ptr != emptyPropertyStorageBase() and
-            (!self.hasSlots2Layout() or ptr != trailingPropertyStorageBase(self));
+            (!self.hasInlineSlots() or ptr != trailingPropertyStorageBase(self));
     }
 
     /// Install an external property buffer by replacing qjs's resident
@@ -8893,12 +9902,12 @@ pub const Object = extern struct {
     }
 
     pub inline fn setPropertyStorageInline(self: *Object) void {
-        std.debug.assert(self.hasSlots2Layout());
+        std.debug.assert(self.hasInlineSlots());
         self.prop_values = self.trailingPropertyStorageBase();
     }
 
     inline fn setPropertyStorageEmptyForDestroy(self: *Object) void {
-        self.prop_values = if (self.hasSlots2Layout())
+        self.prop_values = if (self.hasInlineSlots())
             self.trailingPropertyStorageBase()
         else
             emptyPropertyStorageBase();
@@ -8927,8 +9936,8 @@ pub const Object = extern struct {
     /// an external current buffer. Used only when compaction can move the live
     /// entries back into the allocation's original two-slot tail.
     pub inline fn trailingPropertyStorageEntries(self: *const Object) []property.Entry {
-        std.debug.assert(self.hasSlots2Layout());
-        return self.trailingPropertyStorageBase()[0..trailing_property_capacity];
+        std.debug.assert(self.hasInlineSlots());
+        return self.trailingPropertyStorageBase()[0..self.inlineCapacity()];
     }
 
     /// The live property VALUE entries `prop_values[0..prop_count]`. Count comes
@@ -9356,7 +10365,7 @@ pub const Object = extern struct {
         const index = self.mappedArgumentsBindingIndexFromAtom(rt, atom_id) orelse return;
         if (self.findProperty(atom_id) != null) return;
         const mapped_value = self.mappedArgumentsBindingValue(index) orelse return;
-        try self.addProperty(rt, atom_id, descriptor.Descriptor.data(mapped_value, .all));
+        try self.addDataPropertyAllFlags(rt, atom_id, mapped_value);
     }
 
     fn materializeAllMappedArgumentsProperties(self: *Object, rt: *JSRuntime) !void {
@@ -9777,4 +10786,48 @@ test "finalizing tombstone shape reads as an empty props-first shape" {
 // reference is an import under `builtin.is_test` rather than a new test.
 comptime {
     if (builtin.is_test) _ = @import("object_test.zig");
+}
+
+test "an all-default index define keeps an Array dense and is visible to the data lookup" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var roots = runtime_mod.ExactValueRoots(1){};
+    try roots.activate(rt);
+    defer roots.deactivate();
+    const array_object = try Object.createArray(rt, null);
+    try (try roots.ref(0)).set(rt, array_object.value());
+    const idx = atom.Atom.taggedInt;
+
+    // Appends at the dense end, then rewrites in place with absent attributes.
+    for (0..3) |i| try array_object.defineOwnProperty(rt, idx(@intCast(i)), descriptor.Descriptor.data(JSValue.int32(@intCast(i)), .all));
+    try array_object.defineOwnProperty(rt, idx(1), .{ .kind = .data, .value = JSValue.int32(9), .value_present = true });
+    try std.testing.expect(array_object.flags.fast_array);
+    try std.testing.expectEqual(@as(u32, 3), array_object.arrayLength());
+    try std.testing.expectEqual(@as(?i32, 9), array_object.getOwnDataPropertyValue(idx(1)).?.as(.int));
+
+    // A define that creates with default (false) attributes, or clears one,
+    // still leaves the dense representation.
+    try array_object.defineOwnProperty(rt, idx(3), .{ .kind = .data, .value = JSValue.int32(4), .value_present = true });
+    try std.testing.expect(!array_object.flags.fast_array);
+    try std.testing.expectEqual(@as(?i32, 4), array_object.getOwnDataPropertyValue(idx(3)).?.as(.int));
+    try std.testing.expectEqual(@as(?i32, 9), array_object.getOwnDataPropertyValue(idx(1)).?.as(.int));
+}
+
+test "a dense append under a declared Array length reserves up to the bounded length" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var roots = runtime_mod.ExactValueRoots(2){};
+    try roots.activate(rt);
+    defer roots.deactivate();
+    const small = try Object.createArray(rt, null);
+    try (try roots.ref(0)).set(rt, small.value());
+    small.setArrayLength(1000);
+    try small.appendInitializedFastArrayValue(rt, JSValue.int32(1));
+    try std.testing.expectEqual(@as(u32, 1000), small.fastArrayCapacity());
+
+    const huge = try Object.createArray(rt, null);
+    try (try roots.ref(1)).set(rt, huge.value());
+    huge.setArrayLength(@intCast(Object.declared_length_reserve_limit + 1));
+    try huge.appendInitializedFastArrayValue(rt, JSValue.int32(1));
+    try std.testing.expect(huge.fastArrayCapacity() < 16);
 }

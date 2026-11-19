@@ -761,14 +761,64 @@ fn parseBinaryOperators(s: *State, min_level: u32, max_level: u32, flags: ParseF
             const op_byte = matchBinaryOp(s.peekKind(), level, flags);
             if (op_byte == opcode.op.invalid) break;
             const operator_source = s.currentSourcePosition();
+            const literal_left = if (op_byte == opcode.op.add) trailingStringLiteral(s) else null;
             try s.advance();
             if (s.ctx.in_generator and s.peekKind() == .kw_yield) return s.failUnexpectedToken();
             try parseExprBinary(s, level - 1, flags);
+            if (literal_left) |left| {
+                if (try foldStringLiteralAdd(s, left)) continue;
+            }
             // qjs js_parse_expr_binary pins the selected operator to its token
             // after parsing the RHS.
             try Emitter.opAt(s, op_byte, operator_source.line_num, operator_source.col_num);
         }
     }
+}
+
+const StringLiteralOperand = struct { pos: u32, atom: Atom };
+
+/// The trailing instruction when it is a string literal's lone
+/// `push_atom_value` with nothing emitted or bound after it.
+fn trailingStringLiteral(s: *State) ?StringLiteralOperand {
+    const builder = s.activeBuilder();
+    const pos = builder.last_opcode_pos orelse return null;
+    const offset: usize = pos;
+    if (@as(usize, builder.code_len) != offset + 5 or builder.code[offset] != opcode.op.push_atom_value) return null;
+    const atom = Atom.fromRaw(std.mem.readInt(u32, builder.code[offset + 1 ..][0..4], .little));
+    if (atom.isTaggedInt() or s.atoms.kind(atom) != .string) return null;
+    return .{ .pos = pos, .atom = atom };
+}
+
+/// `"a" + "b"` of two string literals is the literal `"ab"`: neither operand
+/// can run code (no ToPrimitive on a string) and nothing can jump between
+/// them, so the pair and the `add` become one `push_atom_value`. Long string
+/// literals split across lines with `+` are the common source. False, with
+/// nothing changed, when the right operand is not one literal right after
+/// the left one or either side encodes a surrogate half (joining WTF-8
+/// halves would not form the pair the UTF-16 concatenation does).
+fn foldStringLiteralAdd(s: *State, left: StringLiteralOperand) Error!bool {
+    const right = trailingStringLiteral(s) orelse return false;
+    if (right.pos != left.pos + 5) return false;
+    const left_bytes = s.atoms.name(left.atom) orelse return false;
+    const right_bytes = s.atoms.name(right.atom) orelse return false;
+    if (std.mem.indexOfScalar(u8, left_bytes, 0xED) != null or std.mem.indexOfScalar(u8, right_bytes, 0xED) != null) return false;
+    var fallback = std.heap.stackFallback(512, s.allocator);
+    const allocator = fallback.get();
+    const joined = try std.mem.concat(allocator, u8, &.{ left_bytes, right_bytes });
+    defer allocator.free(joined);
+    const builder = s.activeBuilder();
+    const snapshot = builder.snapshot();
+    _ = builder.takeTrailingAtomOpcodeOwned(right.pos, opcode.op.push_atom_value, right.atom) catch {
+        builder.rollback(snapshot);
+        return false;
+    };
+    builder.last_opcode_pos = left.pos;
+    _ = builder.takeTrailingAtomOpcodeOwned(left.pos, opcode.op.push_atom_value, left.atom) catch {
+        builder.rollback(snapshot);
+        return false;
+    };
+    try emitter.emitStringLiteralValue(s, joined);
+    return true;
 }
 
 /// `js_parse_unary`. Covers prefix `+`, `-`, `~`,
@@ -2165,11 +2215,32 @@ fn parseCallArgs(s: *State) Error!CallArgsShape {
         return .{ .direct = argc };
     }
     s.features.insert(.spread_rest);
-    // Spread path mirrors `quickjs.c`. The leading args
-    // become an array, then each remaining arg is appended (via the
-    // iterator protocol for spread, via define_array_el+inc otherwise).
-    try Emitter.opU16(s, opcode.op.array_from, argc);
-    try Emitter.opI32(s, opcode.op.push_i32, @intCast(argc));
+    if (argc == 0) {
+        // A spread that is the whole argument list, `f(...xs)`: the list is
+        // `xs` iterated, which `spread_args` hands to `apply` without the
+        // intermediate array when that iteration is unobservable.
+        try s.advance();
+        try parseAssignExpr2(s, arg_flags);
+        if (s.peekKind() == .comma) try s.advance();
+        if (s.peekKind() == .rparen) {
+            try s.advance();
+            try Emitter.op(s, opcode.op.spread_args);
+            return .applied;
+        }
+        // More arguments follow: put the array and its index under the
+        // iterable already evaluated and carry on as below.
+        try Emitter.opU16(s, opcode.op.array_from, 0);
+        try Emitter.op(s, opcode.op.swap);
+        try Emitter.opI32(s, opcode.op.push_i32, 0);
+        try Emitter.op(s, opcode.op.swap);
+        try Emitter.op(s, opcode.op.append);
+    } else {
+        // Spread path mirrors `quickjs.c`. The leading args
+        // become an array, then each remaining arg is appended (via the
+        // iterator protocol for spread, via define_array_el+inc otherwise).
+        try Emitter.opU16(s, opcode.op.array_from, argc);
+        try Emitter.opI32(s, opcode.op.push_i32, @intCast(argc));
+    }
     while (s.peekKind() != .rparen) {
         if (s.peekKind() == .ellipsis) {
             try s.advance();
@@ -2711,12 +2782,15 @@ fn parseObjectLiteral(s: *State) Error!void {
     }
     try s.expectToken(.rbrace);
     if (capacity_hint.eligible and capacity_hint.unique_count != 0) {
-        s.activeBuilder().code[object_opcode_pos] = opcode.op.object_slots2;
+        s.activeBuilder().code[object_opcode_pos] = if (capacity_hint.unique_count <= 2)
+            opcode.op.object_slots2
+        else
+            opcode.op.object_slots4;
     }
 }
 
 const ObjectLiteralCapacityHint = struct {
-    atoms: [2]Atom = undefined,
+    atoms: [4]Atom = undefined,
     unique_count: u8 = 0,
     eligible: bool = true,
 

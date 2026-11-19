@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const bytecode = @import("../bytecode.zig");
+const core = @import("../core/root.zig");
 const dispatch = @import("tailcall_dispatch.zig");
 const HostError = @import("exception_ops.zig").HostError;
 
@@ -56,6 +57,7 @@ pub const SpecialHandlers = struct {
     op_call_constructor: Handler,
     op_init_ctor: Handler,
     op_for_of_next: Handler,
+    op_get_array_el_cold: Handler,
     op_tail_call: Handler,
     op_tail_call_method: Handler,
     op_eval: Handler,
@@ -128,6 +130,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
 
     // --- arith / compare / unary ---
     inline for ([_]u8{ op.add, op.sub, op.mul, op.div, op.mod, op.pow, op.shl, op.sar, op.shr, op.@"and", op.@"or", op.xor }) |o| t[o] = h_binary;
+    inline for ([_]u8{ op.add, op.sub, op.mul, op.pow }) |o| t[o] = dispatch.op_arith_cold;
     t[op.div] = dispatch.op_div_cold;
     t[op.mod] = dispatch.op_mod_cold;
     // Register-resident cold bitwise/shift (in place on sp[-2], like qjs
@@ -177,7 +180,8 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.get_private_field] = cold(vm_property.getPrivateFieldVm);
     t[op.put_private_field] = cold(vm_property.putPrivateFieldVm);
     t[op.define_private_field] = cold(vm_property.definePrivateFieldVm);
-    inline for ([_]u8{ op.get_array_el, op.get_array_el2, op.get_array_el3 }) |o| t[o] = h_get_array_element;
+    inline for ([_]u8{ op.get_array_el2, op.get_array_el3 }) |o| t[o] = h_get_array_element;
+    t[op.get_array_el] = s.op_get_array_el_cold;
     t[op.put_array_el] = h_put_array_element;
     t[op.get_super] = cold(object_ops.getSuper);
     t[op.get_super_value] = cold(object_ops.getSuperValue);
@@ -185,7 +189,8 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
 
     // --- literals / class ---
     t[op.object] = cold(vm_opcodes.objectLiteral);
-    t[op.object_slots2] = cold(vm_opcodes.objectReserved2);
+    t[op.object_slots2] = cold(vm_opcodes.objectInline(core.Object.inline_capacity_narrow));
+    t[op.object_slots4] = cold(vm_opcodes.objectInline(core.Object.inline_capacity_wide));
     t[op.array_from] = cold(vm_opcodes.arrayFrom);
     t[op.define_field] = cold(vm_opcodes.defineField);
     t[op.set_home_object] = cold(object_ops.setHomeObject);
@@ -195,6 +200,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.define_method] = cold(object_ops.defineMethod);
     t[op.define_method_computed] = cold(object_ops.defineMethodComputed);
     t[op.append] = coldOp(vm_opcodes.appendSpreadValuesVm);
+    t[op.spread_args] = cold(vm_opcodes.spreadArgs);
     t[op.copy_data_properties] = cold(vm_opcodes.copyDataProperties);
     t[op.put_var_init] = coldOp(vm_property.globalDefinition);
     t[op.special_object] = cold(vm_opcodes.specialObject);
@@ -367,6 +373,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.push_false] = dispatch.op_push_false_fast;
     t[op.push_true] = dispatch.op_push_true_fast;
     t[op.push_i32] = dispatch.op_push_i32;
+    t[op.push_bigint_i32] = dispatch.op_push_bigint_i32;
     t[op.push_i16] = dispatch.op_push_i16;
     t[op.push_i8] = dispatch.op_push_i8;
     t[op.push_const] = dispatch.op_push_const;
@@ -394,7 +401,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
         .{ .o = op.set_loc, .h = dispatch.opLoc(.set, .half) },
     }) |e| t[e.o] = e.h;
     // TDZ-checked locals: qjs emits OP_*_loc_check for every lexical var, so these
-    // are the per-iteration ops of `for (let i…)` loops. get_loc_checkthis stays cold.
+    // are the per-iteration ops of `for (let i…)` loops.
     inline for ([_]struct { o: u8, h: Handler }{
         .{ .o = op.get_loc_check, .h = dispatch.opLocCheck(.get) },
         .{ .o = op.put_loc_check, .h = dispatch.opLocCheck(.put) },
@@ -402,6 +409,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     }) |e| t[e.o] = e.h;
     t[op.set_loc_uninitialized] = dispatch.op_set_loc_uninitialized;
     t[op.put_loc_check_init] = dispatch.op_put_loc_check_init;
+    t[op.get_loc_checkthis] = dispatch.op_get_loc_checkthis;
     // qjs OP_fclosure/OP_fclosure8 stay in JS_CallInternal; the resident twins keep
     // the allocating/rooting path but continue with register pc/sp.
     t[op.fclosure] = dispatch.opFclosure;
@@ -418,7 +426,10 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     inline for ([_]u8{ op.put_arg0, op.put_arg1, op.put_arg2, op.put_arg3 }) |o| t[o] = dispatch.opArgStore(.put);
     inline for ([_]u8{ op.set_arg0, op.set_arg1, op.set_arg2, op.set_arg3 }) |o| t[o] = dispatch.opArgStore(.set);
     t[op.push_atom_value] = dispatch.op_push_atom_value;
-    t[op.special_object] = dispatch.op_special_object; // THIS_FUNC direct dup; other subtypes stay cold
+    t[op.rest] = dispatch.op_rest;
+    t[op.get_super] = dispatch.op_get_super;
+    t[op.get_super_value] = dispatch.op_get_super_value;
+    t[op.special_object] = dispatch.op_special_object; // THIS_FUNC / NEW_TARGET / HOME_OBJECT direct; other subtypes stay cold
     t[op.push_this] = dispatch.op_push_this; // objects and (in strict code) any non-uninitialized value push directly; sloppy nullish->global too. Only sloppy ToObject boxing and uninitialized stay cold
     // Per-op binary handlers (qjs has a distinct CASE per op); op.pow keeps the
     // cold h_binary — qjs OP_pow has no fast leg either.
@@ -449,11 +460,21 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.insert2] = dispatch.op_insert2;
     t[op.insert3] = dispatch.op_insert3;
     t[op.perm3] = dispatch.op_perm3;
+    t[op.perm4] = dispatch.op_perm4;
+    t[op.rot3l] = dispatch.op_rot3l;
+    t[op.for_in_next] = dispatch.op_for_in_next;
+    t[op.iterator_close] = dispatch.op_iterator_close;
+    t[op.check_ctor] = dispatch.op_check_ctor;
     t[op.swap] = dispatch.op_swap;
     // Trailing expression-statement drop. qjs OP_drop is a register-resident free+pop;
     // the plain-value fast leg inlines here, a `catch_offset` marker falls to the cold shell.
-    t[op.drop] = dispatch.op_drop_fast; // catch-marker (finally/catch epilogue) → cold s.op_drop
+    t[op.drop] = dispatch.op_drop_fast; // restores the enclosing handler from a catch marker inline
+    t[op.@"catch"] = dispatch.op_catch_fast;
     t[op.goto8] = dispatch.op_goto8;
+    t[op.gosub] = dispatch.op_gosub;
+    t[op.in] = dispatch.op_in;
+    t[op.ret] = dispatch.op_ret;
+    t[op.nip_catch] = dispatch.op_nip_catch;
     // Wide unconditional jumps: same tick + target + cont shape as goto8.
     t[op.goto16] = dispatch.op_goto16;
     t[op.goto] = dispatch.op_goto;
@@ -464,10 +485,17 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     // Long-form conditional branch (qjs OP_if_false): same fast legs as the short
     // form with a 4-byte label; other tags and the cadence-hit poll fall cold.
     t[op.if_false] = dispatch.op_if_false;
+    t[op.if_true] = dispatch.op_if_true;
     // qjs OP_lnot answers int/bool/null/undefined inline with the OP_if_* tag test and
     // takes JS_ToBoolFree's object leg inline; every other tag stays on cold logicalNot.
     t[op.lnot] = dispatch.op_lnot;
     t[op.is_null] = dispatch.op_is_null;
+    t[op.is_undefined_or_null] = dispatch.op_is_undefined_or_null;
+    t[op.typeof] = dispatch.op_typeof;
+    t[op.check_brand] = dispatch.op_check_brand;
+    t[op.push_empty_string] = dispatch.op_push_empty_string;
+    t[op.to_number] = dispatch.op_to_number;
+    t[op.not] = dispatch.op_bit_not;
     t[op.inc_loc] = dispatch.op_update_loc;
     t[op.put_loc8_get_loc8] = dispatch.op_put_loc8_get_loc8;
     t[op.push_this_put_loc0] = dispatch.op_push_this_put_loc0;
@@ -492,13 +520,18 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.get_var_ref0_get_loc8] = dispatch.op_get_var_ref0_get_loc8;
     t[op.push_i8_add] = dispatch.op_push_i8_add;
     t[op.get_loc8_push_i8] = dispatch.op_get_loc8_push_i8;
+    t[op.get_array_el3] = dispatch.op_get_array_el3; // keep-key twin for updates; miss → cold
     t[op.get_array_el2] = dispatch.op_get_array_el2; // keep-receiver twin; miss → cold h_get_array_element
     t[op.put_array_el] = dispatch.op_put_array_el; // dense write fast path; miss → cold h_put_array_element
     t[op.get_length] = dispatch.op_get_length; // inline data read; accessor/Proxy/typed payload → resident action tail
+    t[op.get_private_field] = dispatch.op_get_private_field; // own data slot; method/accessor/brand miss → cold
+    t[op.put_private_field] = dispatch.op_put_private_field; // writable own data slot; everything else → cold
+    t[op.define_private_field] = dispatch.op_define_private_field; // absent name on a plain instance; everything else → cold
     // Object/array-literal ops (qjs register-resident single-`bl` CASEs): fast handler
     // on the plain-data-add / OOM-free path; every exotic case falls to the cold h_* shell.
     t[op.object] = dispatch.op_object; // bare {} create; OOM → cold objectLiteral
-    t[op.object_slots2] = dispatch.op_object_slots2;
+    t[op.object_slots2] = dispatch.opObjectInline(core.Object.inline_capacity_narrow);
+    t[op.object_slots4] = dispatch.opObjectInline(core.Object.inline_capacity_wide);
     t[op.define_field] = dispatch.op_define_field; // plain data add; array/private/proxy/setter → cold defineField
     t[op.array_from] = dispatch.op_array_from; // dense array build; OOM → cold arrayFrom
     t[op.add_loc] = dispatch.op_add_loc;

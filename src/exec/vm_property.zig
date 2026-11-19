@@ -172,6 +172,39 @@ noinline fn fastMappedArgumentsElementValue(value: core.JSValue, key: core.JSVal
 /// A hole / accessor / prototype-only element returns null and falls through to
 /// the full slow path; gating on isArray keeps mapped-arguments (live-cell
 /// overlay) and other exotics on the exact getValueProperty ordering.
+/// `obj[i]` for an int key when every object up the chain is an ordinary
+/// `object` or Array without exotic methods: a dense element or a plain data
+/// slot on the first link that has one, else undefined. A shape is consulted
+/// only on links whose `may_have_indexed_properties` summary is set. A
+/// negative key is answered only when its spelling was never interned (no
+/// object can then own it). Null for anything else (an accessor, a Proxy, a
+/// String wrapper, typed arrays, arguments), which the full [[Get]] decides.
+pub noinline fn plainChainIntElementValue(rt: *core.JSRuntime, object: *core.Object, index: i32) ?core.JSValue {
+    if (index < 0) {
+        var buf: [12]u8 = undefined;
+        const spelling = std.fmt.bufPrint(&buf, "{d}", .{index}) catch return null;
+        if (rt.atoms.lookupAsciiString(spelling) != null) return null;
+        var cursor: ?*core.Object = object;
+        while (cursor) |link| : (cursor = link.getPrototype()) {
+            if ((link.class_id != core.class.ids.object and !link.isArray()) or link.hasExoticMethods()) return null;
+        }
+        return core.JSValue.undefinedValue();
+    }
+    const position: u32 = @intCast(index);
+    const atom_id = core.Atom.taggedInt(position);
+    var cursor: ?*core.Object = object;
+    while (cursor) |link| : (cursor = link.getPrototype()) {
+        if ((link.class_id != core.class.ids.object and !link.isArray()) or link.hasExoticMethods()) return null;
+        if (link.fastArrayElement(position)) |element| return element;
+        if (!link.flags.may_have_indexed_properties) continue;
+        const slot_index = link.findProperty(atom_id) orelse continue;
+        const flags = link.propFlagsAt(slot_index);
+        if (flags.deleted or flags.kind != .data) return null;
+        return link.propertyEntry(slot_index).slot.data;
+    }
+    return core.JSValue.undefinedValue();
+}
+
 pub fn fastArrayOwnIntElementValue(value: core.JSValue, key: core.JSValue) ?core.JSValue {
     const index_i32 = key.as(.int) orelse return null;
     if (index_i32 < 0) return null;
@@ -306,7 +339,47 @@ pub noinline fn setName(
     }
 }
 
+/// `i in obj` for an int key on the chain `plainChainIntElementValue` walks:
+/// whether some link owns the index (an accessor counts). Null for anything
+/// else.
+fn plainChainHasIntElement(rt: *core.JSRuntime, object: *core.Object, index: i32) ?bool {
+    if (index < 0) {
+        var buf: [12]u8 = undefined;
+        const spelling = std.fmt.bufPrint(&buf, "{d}", .{index}) catch return null;
+        if (rt.atoms.lookupAsciiString(spelling) != null) return null;
+        var cursor: ?*core.Object = object;
+        while (cursor) |link| : (cursor = link.getPrototype()) {
+            if ((link.class_id != core.class.ids.object and !link.isArray()) or link.hasExoticMethods()) return null;
+        }
+        return false;
+    }
+    const position: u32 = @intCast(index);
+    const atom_id = core.Atom.taggedInt(position);
+    var cursor: ?*core.Object = object;
+    while (cursor) |link| : (cursor = link.getPrototype()) {
+        if ((link.class_id != core.class.ids.object and !link.isArray()) or link.hasExoticMethods()) return null;
+        if (link.fastArrayElement(position) != null) return true;
+        if (!link.flags.may_have_indexed_properties) continue;
+        const slot_index = link.findProperty(atom_id) orelse continue;
+        if (!link.propFlagsAt(slot_index).deleted) return true;
+    }
+    return false;
+}
+
 pub noinline fn inOrInstanceof(vm: *Vm, opc: u8) HostError!void {
+    if (opc == op.in and vm.stack.len() >= 2) {
+        const live = vm.stack.liveValues();
+        const key = live[live.len - 2];
+        if (key.as(.int)) |index| {
+            if (objectFromValue(live[live.len - 1])) |object| {
+                if (plainChainHasIntElement(vm.ctx.runtime, object, index)) |found| {
+                    vm.stack.setTopPtr(vm.stack.topPtr() - 2);
+                    try vm.stack.pushOwned(core.JSValue.boolean(found));
+                    return;
+                }
+            }
+        }
+    }
     const err = if (opc == op.in)
         call_runtime.inOp(vm.ctx, vm.stack, vm.output, vm.global, vm.function, vm.frame)
     else
@@ -570,6 +643,19 @@ inline fn getFieldFastSlotWithExoticOrder(
     }
 }
 
+/// A DataView has no exotic property behaviour at all, and a typed array's
+/// [[Get]]/[[GetOwnProperty]] differ from ordinary only for canonical numeric
+/// string keys. For any other key (decided once per site, whose atom is
+/// fixed) their own-shape probe is authoritative, as for a plain object.
+fn viewNamedAtomIsOrdinary(rt: *core.JSRuntime, object: *const core.Object, atom_id: core.Atom) bool {
+    if (object.hasExoticMethods()) return false;
+    if (object.class_id == core.class.ids.dataview) return true;
+    if (!core.class.isNumericTypedArrayClass(object.class_id) and
+        object.class_id != core.class.ids.big_int64_array and object.class_id != core.class.ids.big_uint64_array) return false;
+    const canonical = core.typed_array.typedArrayCanonicalNumericIndex(rt, atom_id) catch return false;
+    return canonical == .none;
+}
+
 /// Array / unmapped Arguments / mapped Arguments are exotic only for
 /// canonical numeric indices and `length`. A
 /// named non-index atom cannot be an element or the length slot, so the
@@ -704,6 +790,16 @@ inline fn getFieldFastSlotAfterNonAuthoritativeLink(
         if (object.needsSlowPropertyAccess()) return null;
         object = object.getPrototype() orelse return null;
     }
+}
+
+/// `super[key]` read for a data property: the walk starts at the home
+/// object's prototype `base`, and the receiver only matters for accessors and
+/// Proxies, which this declines (null) along with every other non-data or
+/// exotic link. A miss on an all-ordinary chain is `undefined`.
+pub fn superDataValueFast(rt: *core.JSRuntime, base: core.JSValue, atom_id: core.Atom) ?core.JSValue {
+    var absent = false;
+    if (getFieldFastSlotWithExoticOrder(rt, base, atom_id, false, false, true, &absent)) |slot| return slot.*;
+    return if (absent) core.JSValue.undefinedValue() else null;
 }
 
 inline fn getFieldFast(rt: *core.JSRuntime, receiver: core.JSValue, atom_id: core.Atom) ?core.JSValue {
@@ -877,6 +973,45 @@ noinline fn typedArrayNamedPropertyForFastPath(
     return typedArrayPrototypeNamedPropertyForFastPath(rt, object, atom_id, expected_id);
 }
 
+/// `length` of a TypedArray with no own property, when its two prototypes
+/// are still the layouts `proveTypedArrayLength` examined and the getter in
+/// %TypedArray%.prototype's slot is still the intrinsic one: what that getter
+/// returns, without the two lookups that find it. Null otherwise.
+pub inline fn typedArrayLengthProven(rt: *core.JSRuntime, receiver: *core.Object) ?core.JSValue {
+    const proof = &rt.execution.typed_array_length;
+    if (receiver.shape_ref.prop_count != 0) return null;
+    const concrete = receiver.shape_ref.proto orelse return null;
+    if (concrete.shape_ref.identity != proof.concrete_identity[receiver.class_id - core.class.ids.uint8c_array]) return null;
+    const base = concrete.shape_ref.proto orelse return null;
+    if (base.shape_ref.identity != proof.base_identity) return null;
+    const getter = base.propertyEntry(proof.base_slot).slot.accessor.getter orelse return null;
+    if (@intFromPtr(getter) != proof.base_getter) return null;
+    const length = core.typed_array.typedArrayLength(rt, receiver) catch return null;
+    return array_ops.lengthIndexValue(@intCast(length));
+}
+
+/// Record the proof `typedArrayLengthProven` checks, when `receiver` reads
+/// `length` exactly that way: nothing of its own, a plain prototype without
+/// the key, then a plain prototype whose `length` is the intrinsic accessor.
+pub noinline fn proveTypedArrayLength(rt: *core.JSRuntime, receiver: *core.Object) void {
+    if (receiver.shape_ref.prop_count != 0) return;
+    const concrete = receiver.shape_ref.proto orelse return;
+    const base = concrete.shape_ref.proto orelse return;
+    inline for (.{ concrete, base }) |link| {
+        if (link.class_id != core.class.ids.object or link.hasExoticMethods() or link.isProxy()) return;
+    }
+    if (concrete.findProperty(core.atom.ids.length) != null) return;
+    const index = base.findProperty(core.atom.ids.length) orelse return;
+    if (base.propKindAt(index) != .accessor) return;
+    const getter = base.propertyEntry(index).slot.accessor.getter orelse return;
+    if (!typedArrayNativeAccessorIdMatches(getter.nativeFunctionId(), typedArrayAccessorMethodId(core.atom.ids.length).?)) return;
+    const proof = &rt.execution.typed_array_length;
+    proof.concrete_identity[receiver.class_id - core.class.ids.uint8c_array] = concrete.shape_ref.identity;
+    proof.base_identity = base.shape_ref.identity;
+    proof.base_slot = @intCast(index);
+    proof.base_getter = @intFromPtr(getter);
+}
+
 /// Cheap routing guard used only after the ordinary static-field data lookup
 /// misses. TypedArray instance class ids are a contiguous range; checking that
 /// range avoids probing the out-of-line payload on every ordinary accessor
@@ -953,7 +1088,14 @@ inline fn primitivePrototypePropertyForFastPath(
                 .var_ref, .auto_init => null,
             };
         }
-        object = object.getPrototype() orelse return null;
+        // The end of an ordinary chain: the key is absent (`5..foo`, a
+        // `value.klass` probe on a number). A string's own elements past the
+        // tagged-int atom range are the one own key the prototype chain does
+        // not cover; leave those to the resolver.
+        object = object.getPrototype() orelse {
+            if (receiver.isString() and core.array.arrayIndexFromAtom(rt.atoms, atom_id) != null) return null;
+            return .{ .borrowed = core.JSValue.undefinedValue() };
+        };
     }
 }
 
@@ -969,7 +1111,18 @@ pub inline fn atomPropertyValueForFastPath(
     atom_id: core.Atom,
 ) ?PropertyFastValue {
     if (objectFromValue(receiver)) |object| {
-        if (object.class_id == core.class.ids.object or object.isArray() or object.isGlobal() or object.flags.is_native_object) {
+        // A Proxy receiver takes the same `.proxy` continuation as a Proxy
+        // reached on an ordinary prototype chain: the get trap runs in this
+        // Machine, and anything it cannot express falls back to the full
+        // [[Get]] once, with nothing observed yet.
+        if (object.class_id == core.class.ids.proxy) return .{ .proxy = object };
+        // Ordinary objects with internal slots (Map, Set, Date, Error, the
+        // builtin iterators...) walk the same way: an absent key on them
+        // used to fall to the cold shell.
+        if (object.class_id == core.class.ids.object or object.class_id == core.class.ids.bytecode_function or
+            object.isArray() or object.isGlobal() or object.flags.is_native_object or
+            property_ops.isOrdinaryInternalSlotClass(object.class_id))
+        {
             return switch (property_ops.ordinaryDataPropertyLookup(rt, receiver, atom_id)) {
                 .value => |value| .{ .borrowed = value },
                 .getter => |getter| .{ .getter = getter },
@@ -997,8 +1150,11 @@ pub inline fn existingPropertyKeyValueForFastPath(
     receiver: core.JSValue,
     key: core.JSValue,
 ) ?PropertyFastValue {
-    const atom_id = existingPropertyKeyAtomForFastPath(key) orelse return null;
-    if (key.isString()) {
+    const atom_id = existingPropertyKeyAtomForFastPath(key) orelse
+        return uninternedStringKeyDataValue(rt, global, receiver, key);
+    // `atomIsArrayIndex` rejects an ordinary name on one entry read; only an
+    // index key pays for the parse.
+    if (key.isString() and rt.atoms.atomIsArrayIndex(atom_id)) {
         if (core.array.arrayIndexFromAtom(rt.atoms, atom_id)) |index| {
             if (index <= @as(u32, @intCast(std.math.maxInt(i32)))) {
                 const index_value = core.JSValue.int32(@intCast(index));
@@ -1009,6 +1165,35 @@ pub inline fn existingPropertyKeyValueForFastPath(
         }
     }
     return atomPropertyValueForFastPath(rt, global, receiver, atom_id);
+}
+
+/// A computed string key that was never interned (`o["key" + i]`): look its
+/// spelling up without interning. Only a data answer is used, since that
+/// lookup cannot re-enter; a getter or Proxy result, an index-like or
+/// non-ASCII spelling, or an unknown atom takes the full path, which interns.
+noinline fn uninternedStringKeyDataValue(
+    rt: *core.JSRuntime,
+    global: *core.Object,
+    receiver: core.JSValue,
+    key: core.JSValue,
+) ?PropertyFastValue {
+    const atom_id = uninternedStringKeyAtom(rt, key) orelse return null;
+    const result = atomPropertyValueForFastPath(rt, global, receiver, atom_id) orelse return null;
+    return switch (result) {
+        .borrowed, .owned => result,
+        .getter, .proxy => null,
+    };
+}
+
+/// The existing atom a flat ASCII, non-index string key spells, found
+/// without interning (null otherwise). Not pinned by the key: use it only
+/// across work that cannot re-enter.
+fn uninternedStringKeyAtom(rt: *core.JSRuntime, key: core.JSValue) ?core.Atom {
+    const flat = core.string.asFlat(key) orelse return null;
+    return switch (flat.resolveData()) {
+        .latin1 => |bytes| rt.atoms.lookupAsciiString(bytes),
+        .utf16 => null,
+    };
 }
 
 /// qjs `JS_ValueToAtom` handles an existing symbol before any general
@@ -1109,6 +1294,35 @@ pub fn putArrayElementAfterFastMiss(vm: *Vm) HostError!void {
     // JS_SetPropertyInternal slow-path boundary instead of repeating the same
     // typed/dense probes here.
     const int_object_fast_miss = key.is(.int) and obj.is(.object);
+    // `obj[k] = v` with a string or symbol key that names an existing atom
+    // and an own plain writable data property: the put_field store, without
+    // ToPropertyKey's copy or the full [[Set]]. Index-like strings name a
+    // different canonical key, so they keep the general path.
+    if (!int_object_fast_miss and obj.is(.object)) {
+        // An uninterned flat string key (`o["k" + i] = v`) is interned here
+        // exactly as ToPropertyKey would below -- the string caches its atom
+        // and stays rooted by the caller -- so a new key takes the
+        // single-walk create instead of looking its spelling up twice.
+        const key_atom = existingPropertyKeyAtomForFastPath(key) orelse
+            if (core.string.asFlat(key) != null) try property_ops.propertyKeyAtom(ctx.runtime, key) else null;
+        if (key_atom) |atom_id| {
+            if (!key.isString() or core.array.arrayIndexFromAtom(ctx.runtime.atoms, atom_id) == null) {
+                if (ctx.runtime.atoms.kind(atom_id) != .private) {
+                    if (putFieldFastSlot(ctx.runtime, obj, atom_id)) |slot| {
+                        slot.* = value;
+                        ctx.runtime.gc.generationalBarrierValue(objectFromValue(obj).?.gcHeader(), value);
+                        return;
+                    }
+                    // A new named key: the single-walk create, which itself
+                    // declines every receiver [[Set]] would treat specially
+                    // (exotic, typed array, Array `length`, Proxy, module
+                    // namespace, with-environment, mapped arguments) and any
+                    // prototype holder other than writable data.
+                    if (try objectFromValue(obj).?.setOrDefineOwnDataPropertyForSimpleSet(ctx.runtime, atom_id, value)) return;
+                }
+            }
+        }
+    }
     if (!int_object_fast_miss) {
         switch (try putTypedArrayElementFast(ctx.runtime, obj, key, value)) {
             .handled => return,
@@ -1127,6 +1341,9 @@ pub fn putArrayElementAfterFastMiss(vm: *Vm) HostError!void {
             // key is already a tagged integer atom. No JSValue copy/string
             // conversion or dynamic atom ownership is needed.
             const atom_id = core.Atom.taggedInt(@intCast(index));
+            const receiver = objectFromValue(obj).?;
+            if (try receiver.setPlainObjectIndexFast(ctx.runtime, atom_id, value)) return;
+            if (try receiver.setPlainArrayIndexFast(ctx.runtime, atom_id, value)) return;
             _ = try object_ops.setValueProperty(ctx, output, global, obj, atom_id, value, function, frame);
             return;
         }
@@ -1174,6 +1391,14 @@ pub noinline fn getArrayElement(vm: *Vm, opc: u8) HostError!void {
             if (fastMappedArgumentsElementValue(obj, key)) |value| {
                 try stack.pushOwned(value);
                 return;
+            }
+            if (key.as(.int)) |index| {
+                if (objectFromValue(obj)) |object| {
+                    if (plainChainIntElementValue(ctx.runtime, object, index)) |value| {
+                        try stack.pushOwned(value);
+                        return;
+                    }
+                }
             }
             if (existingPropertyKeyAtomForFastPath(key)) |atom_id| {
                 // A Proxy/getter can re-enter. `get_window` roots the key, and a
@@ -1254,6 +1479,13 @@ noinline fn readTypedArrayIndexFast(
 // Inline typed-array element read for `obj[int]`. Callers that already
 // classified `class_id` should use `readTypedArrayIndexFast` so ARRAY/own-int
 // probes never run on a TA receiver (qjs CASE: class!=ARRAY → GPV jumptable).
+/// A dense Array / unmapped Arguments element or an in-bounds numeric typed
+/// array element for an int key: the read the keep-receiver forms
+/// (`get_array_el2` / `get_array_el3`) answer without the cold helper.
+pub inline fn fastIndexedElementValue(obj: core.JSValue, key: core.JSValue) ?core.JSValue {
+    return fastDenseArrayElementValue(obj, key) orelse fastTypedArrayElementValue(obj, key);
+}
+
 fn fastTypedArrayElementValue(obj: core.JSValue, key: core.JSValue) ?core.JSValue {
     const object = objectFromValue(obj) orelse return null;
     const key_int = key.as(.int) orelse return null;
@@ -1346,21 +1578,40 @@ noinline fn fastPrototypeMethodValue(
     atom_id: core.Atom,
     kind: FastPrototypeMethodKind,
 ) ?core.JSValue {
+    _ = rt;
     const object = objectFromValue(value) orelse return null;
-    const name = rt.atoms.name(atom_id) orelse return null;
+    // Class first, then the key as an atom: every name below is predefined,
+    // so no spelling is fetched or compared on this probe.
+    const atom = struct {
+        fn id(comptime name: []const u8) core.Atom {
+            return comptime core.atom.predefinedId(name, .string).?;
+        }
+    };
+    const RegExpMethod = method_ids.regexp.PrototypeMethod;
+    const CollectionMethod = method_ids.collection.PrototypeMethod;
     const expected_id: u32 = switch (kind) {
         .regexp => blk: {
             if (object.class_id != core.class.ids.regexp) return null;
-            if (std.mem.eql(u8, name, "test"))
-                break :blk @intFromEnum(method_ids.regexp.PrototypeMethod.test_);
-            if (std.mem.eql(u8, name, "exec"))
-                break :blk @intFromEnum(method_ids.regexp.PrototypeMethod.exec);
+            if (atom_id == atom.id("test")) break :blk @intFromEnum(RegExpMethod.test_);
+            if (atom_id == atom.id("exec")) break :blk @intFromEnum(RegExpMethod.exec);
             return null;
         },
-        .collection => core.host_function.builtin_method_id_lookup.collection.fastPrototypeMethodIdForClass(
-            object.class_id,
-            name,
-        ) orelse return null,
+        .collection => blk: {
+            const is_map = switch (object.class_id) {
+                core.class.ids.map, core.class.ids.weakmap => true,
+                core.class.ids.set, core.class.ids.weakset => false,
+                else => return null,
+            };
+            if (atom_id == atom.id("has")) break :blk @intFromEnum(CollectionMethod.has);
+            if (atom_id == atom.id("delete")) break :blk @intFromEnum(CollectionMethod.delete);
+            if (is_map) {
+                if (atom_id == atom.id("get")) break :blk @intFromEnum(CollectionMethod.get);
+                if (atom_id == atom.id("set")) break :blk @intFromEnum(CollectionMethod.set);
+            } else {
+                if (atom_id == atom.id("add")) break :blk @intFromEnum(CollectionMethod.add);
+            }
+            return null;
+        },
     };
     if (object.hasOwnProperty(atom_id)) return null;
     const proto = object.getPrototype() orelse return null;
@@ -1384,7 +1635,7 @@ inline fn fastCollectionPrototypeMethodValue(rt: *core.JSRuntime, value: core.JS
     return fastPrototypeMethodValue(rt, value, atom_id, .collection);
 }
 
-fn fastStringIndexValue(rt: *core.JSRuntime, value: core.JSValue, key: core.JSValue) ?core.JSValue {
+pub fn fastStringIndexValue(rt: *core.JSRuntime, value: core.JSValue, key: core.JSValue) ?core.JSValue {
     if (!value.isString() or !key.is(.int)) return null;
     const index_i32 = key.as(.int).?;
     if (index_i32 < 0) return null;
@@ -1416,7 +1667,9 @@ pub const PropSiteCache = bytecode.PropSiteCache;
 const site_empty: u8 = @intFromEnum(PropSiteCache.State.empty);
 pub const site_own: u8 = @intFromEnum(PropSiteCache.State.own);
 pub const site_proto: u8 = @intFromEnum(PropSiteCache.State.proto);
-const site_native_getter: u8 = @intFromEnum(PropSiteCache.State.native_getter);
+pub const site_proto2: u8 = @intFromEnum(PropSiteCache.State.proto2);
+const site_proto_accessor: u8 = @intFromEnum(PropSiteCache.State.proto_accessor);
+pub const site_own_add: u8 = @intFromEnum(PropSiteCache.State.own_add);
 pub const site_mega: u8 = @intFromEnum(PropSiteCache.State.mega);
 var no_prop_sites: [256]PropSiteCache = [_]PropSiteCache{.{ .state = site_mega }} ** 256;
 pub inline fn noPropSite() *PropSiteCache {
@@ -1445,11 +1698,32 @@ fn retireSite(site: *PropSiteCache) CaptureOutcome {
     return .settled;
 }
 
+/// `PropSiteCache.misses` is two fields: the overwrites charged (low three
+/// bits) and the low bits of the shape registry's release epoch when the
+/// first of them was charged.
+const miss_count_mask: u8 = 0b111;
+
+comptime {
+    std.debug.assert(PropSiteCache.miss_budget < miss_count_mask);
+}
+
+pub inline fn siteMissCount(site: *const PropSiteCache) u8 {
+    return site.misses & miss_count_mask;
+}
+
 /// Charge one overwrite; false once the site has retired.
-fn noteSiteMiss(site: *PropSiteCache) bool {
+///
+/// The layouts of short-lived objects die with them and come back under new
+/// identities, so a miss after any Shape was released may be the same code
+/// path again rather than a second layout. Only misses within one release
+/// epoch count toward retiring the site; a site whose every instance died
+/// at each collection used to retire after four of them.
+fn noteSiteMiss(rt: *core.JSRuntime, site: *PropSiteCache) bool {
     if (site.state == site_mega) return false;
+    const epoch_bits: u8 = @as(u8, @truncate(rt.shapes.release_epoch)) << @bitSizeOf(u3);
+    if (site.misses & ~miss_count_mask != epoch_bits) site.misses = epoch_bits;
     if (site.state != site_empty) {
-        if (site.misses >= PropSiteCache.miss_budget) {
+        if (siteMissCount(site) >= PropSiteCache.miss_budget) {
             _ = retireSite(site);
             return false;
         }
@@ -1500,16 +1774,136 @@ inline fn siteCacheableReceiverClass(object: *const core.Object) bool {
     return !object.needsSlowPropertyAccess();
 }
 
-/// Is `accessor` a native (K3) getter -- the `.native_getter` admission test?
-/// Only the accessor SLOT is cached, never the resolved `NativeEntry`:
-/// `Object.defineProperty` can replace the getter function without changing
-/// any shape flag, so the hit arm re-reads the accessor out of the slot and
-/// re-resolves its entry every time.
-fn isNativeGetterValue(accessor: core.JSValue) bool {
-    const func_obj = object_ops.objectFromValueTrustedExpression(accessor) orelse return false;
-    if (func_obj.class_id != core.class.ids.c_function) return false;
-    const target = func_obj.nativeCallTarget() orelse return false;
-    return target.entry.kind == .getter;
+/// The holder an accessor arm (`.proto_accessor`) names for `object`, whose
+/// own layout the caller has already matched against the site: the receiver
+/// itself, or its prototype while that link's identity still matches. The
+/// class is re-checked because a Shape does not pin it.
+pub inline fn siteAccessorHolder(object: *core.Object, site: *const PropSiteCache) ?*core.Object {
+    if (object.class_id != site.class_id) return null;
+    if (site.proto_key == PropSiteCache.own_holder_key) return object;
+    const holder = object.shape_ref.proto orelse return null;
+    if (site.state == site_proto2) {
+        // The first link must still be the layout that lacked the key (its
+        // identity also changes when its own prototype is replaced).
+        if ((holder.shape_ref.identity | PropSiteCache.proto2_link_tag) != site.secondary_guard_key) return null;
+        const second = holder.shape_ref.proto orelse return null;
+        return if (second.shape_ref.identity == site.proto_key) second else null;
+    }
+    return if (holder.shape_ref.identity == site.proto_key) holder else null;
+}
+
+/// Whether an `.own_add` site still proves its add for `object`, whose own
+/// layout the caller has already matched against the site: the receiver is
+/// an extensible plain object, and every link of its prototype chain is the
+/// layout the capture examined (an identity also changes when that link's
+/// own prototype is replaced, so the chain is the same objects end to end).
+pub inline fn siteOwnAddHolds(object: *const core.Object, site: *const PropSiteCache) bool {
+    if (!plainAddReceiver(object)) return false;
+    const tail = ownAddTail(site);
+    const first = object.shape_ref.proto orelse return tail.links == 0;
+    if (tail.links == 0 or first.shape_ref.identity != site.proto_key) return false;
+    const second = first.shape_ref.proto orelse return tail.links == 1;
+    if (tail.links < 2 or (second.shape_ref.identity | PropSiteCache.proto2_link_tag) != site.guard_key) return false;
+    const third = second.shape_ref.proto orelse return tail.links == 2;
+    if (tail.links != 3 or third.shape_ref.identity != tail.third_identity) return false;
+    return third.shape_ref.proto == null;
+}
+
+/// The chain length of an `.own_add` site and its third link's identity,
+/// packed into the three 16-bit fields the arm has no other use for
+/// (`slot`, `class_id`, `secondary_slot`): two bits of length under 46 bits
+/// of identity. An identity too large for that is simply not captured.
+const OwnAddTail = packed struct(u48) {
+    links: u2,
+    third_identity: u46,
+};
+
+inline fn ownAddTail(site: *const PropSiteCache) OwnAddTail {
+    return @bitCast(@as(u48, site.slot) | @as(u48, site.class_id) << 16 | @as(u48, site.secondary_slot) << 32);
+}
+
+inline fn setOwnAddTail(site: *PropSiteCache, tail: OwnAddTail) void {
+    const bits: u48 = @bitCast(tail);
+    site.slot = @truncate(bits);
+    site.class_id = @truncate(bits >> 16);
+    site.secondary_slot = @truncate(bits >> 32);
+}
+
+/// A [[Set]] of the named key `atom_id` on `object` is an own-property add:
+/// the receiver is an extensible plain object without the key, and no link
+/// of its prototype chain -- plain objects all the way -- can intercept it.
+/// The add leg of `Object.setOrDefineOwnDataPropertyForPutFieldOwned`,
+/// narrowed to plain links. Each link's layout identity goes to `identities`
+/// while there is room; the result is the chain length.
+fn ownAddChainLength(object: *const core.Object, atom_id: core.Atom, identities: []u64) ?usize {
+    if (atom_id.isTaggedInt() or !plainAddReceiver(object) or object.findProperty(atom_id) != null) return null;
+    var links: usize = 0;
+    var cursor = object.shape_ref.proto;
+    while (cursor) |link| : (cursor = link.shape_ref.proto) {
+        if (link.class_id != core.class.ids.object or link.hasExoticMethods() or link.isProxy()) return null;
+        // A link may hold the key only as a live writable data slot, which
+        // an ordinary [[Set]] shadows with an own property.
+        if (link.findProperty(atom_id)) |index| {
+            const flags = link.propFlagsAt(index);
+            if (flags.deleted or flags.kind != .data or !flags.writable) return null;
+        }
+        if (links < identities.len) identities[links] = link.shape_ref.identity;
+        links += 1;
+    }
+    return links;
+}
+
+/// Debug cross-check of an `.own_add` hit: the walk the site stands in for.
+pub fn ownAddIsOrdinaryAppend(object: *const core.Object, atom_id: core.Atom) bool {
+    return ownAddChainLength(object, atom_id, &.{}) != null;
+}
+
+/// The receiver half of `Object.setOrDefineOwnDataPropertyForPutFieldOwned`'s
+/// add leg that a Shape does not pin.
+inline fn plainAddReceiver(object: *const core.Object) bool {
+    return object.class_id == core.class.ids.object and object.flags.extensible and
+        !object.flags.has_exotic_methods and !object.flags.is_with_environment;
+}
+
+/// `put_field` capture of an own-property add (`PropSiteCache.State.own_add`),
+/// for a chain of at most three prototypes -- an instance of a class one
+/// level below its base -- so that their identities fit the entry. False
+/// with the site untouched otherwise.
+fn captureOwnAdd(site: *PropSiteCache, object: *core.Object, atom_id: core.Atom) bool {
+    var identities = [3]u64{ 0, 0, 0 };
+    const links = ownAddChainLength(object, atom_id, &identities) orelse return false;
+    if (links > identities.len) return false;
+    const third = std.math.cast(u46, identities[2]) orelse return false;
+    setOwnAddTail(site, .{ .links = @intCast(links), .third_identity = third });
+    site.proto_key = identities[0];
+    site.guard_key = identities[1] | PropSiteCache.proto2_link_tag;
+    site.secondary_guard_key = object.shape_ref.identity;
+    site.state = site_own_add;
+    return true;
+}
+
+/// Classes whose accessor properties a `put_field` site may call directly:
+/// ordinary objects and ordinary functions (a class's static accessors).
+/// `accessorSlotIndex` keeps a function's legacy `caller`/`arguments` out.
+inline fn isPlainAccessorClass(class_id: core.ClassId) bool {
+    return class_id == core.class.ids.object or class_id == core.class.ids.bytecode_function;
+}
+
+/// A function receiver's `caller`/`arguments` read is not the plain accessor
+/// call: sloppy functions answer `undefined`
+/// (`object_ops.functionCallerArgumentsProperty`), so no accessor arm caches it.
+inline fn legacyFunctionKey(object: *const core.Object, atom_id: core.Atom) bool {
+    return core.class.isFunctionClass(object.class_id) and
+        (atom_id == core.atom.ids.caller or atom_id == core.atom.ids.arguments);
+}
+
+/// The index of `object`'s own live accessor `atom_id`, for an own-accessor
+/// arm: the receiver's shape identity then pins that slot's kind.
+fn accessorSlotIndex(object: *const core.Object, atom_id: core.Atom) ?u16 {
+    if (legacyFunctionKey(object, atom_id)) return null;
+    const index = object.findPropertyIndexTrusted(atom_id) orelse return null;
+    if (object.propKindAt(index) != .accessor) return null;
+    return std.math.cast(u16, index);
 }
 
 /// What the caller must do next. `.settled` is the historical contract --
@@ -1518,8 +1912,8 @@ fn isNativeGetterValue(accessor: core.JSValue) bool {
 /// deliberately left capturable: re-entering would come straight back here,
 /// so the caller must take the ordinary (cold) path exactly once.
 const CaptureOutcome = enum { settled, deferred };
-pub noinline fn captureFieldSite(site: *PropSiteCache, object: *core.Object, atom_id: core.Atom, allow_native_getter: bool) CaptureOutcome {
-    if (!noteSiteMiss(site)) return .settled;
+pub noinline fn captureFieldSite(rt: *core.JSRuntime, site: *PropSiteCache, object: *core.Object, atom_id: core.Atom, allow_proto_accessor: bool) CaptureOutcome {
+    if (!noteSiteMiss(rt, site)) return .settled;
     var slow = false;
     if (object.findOwnDataSlotFast(atom_id, &slow)) |slot| {
         const index = slotIndexOf(object, slot) orelse return retireSite(site);
@@ -1536,8 +1930,28 @@ pub noinline fn captureFieldSite(site: *PropSiteCache, object: *core.Object, ato
         return .settled;
     }
     site.secondary_guard_key = 0;
-    if (slow) return retireSite(site);
-    if (!siteCacheableReceiverClass(object)) return retireSite(site);
+    // An Array / Arguments receiver is exotic only for indices and `length`;
+    // for any other named atom its own probe is as authoritative as a plain
+    // object's -- the same admission the resident walk makes
+    // (`namedAtomUsesOrdinaryWalkOnIndexExotic`). The atom is fixed per site
+    // and every hit re-checks the class, so the cached link stays exact.
+    // `Matrix extends Array` (ARES-6 ML) reads every method this way.
+    if (!siteCacheableReceiverClass(object) and !namedAtomUsesOrdinaryWalkOnIndexExotic(object.class_id, atom_id) and
+        !viewNamedAtomIsOrdinary(rt, object, atom_id))
+        return retireSite(site);
+    if (slow) {
+        if (allow_proto_accessor) {
+            if (accessorSlotIndex(object, atom_id)) |index| {
+                site.slot = index;
+                site.class_id = object.class_id;
+                site.proto_key = PropSiteCache.own_holder_key;
+                site.guard_key = object.shape_ref.identity;
+                site.state = site_proto_accessor;
+                return .settled;
+            }
+        }
+        return retireSite(site);
+    }
     const holder = object.getPrototype() orelse return retireSite(site);
     if (holder.hasExoticMethods()) return retireSite(site);
     var proto_slow = false;
@@ -1556,17 +1970,16 @@ pub noinline fn captureFieldSite(site: *PropSiteCache, object: *core.Object, ato
         // The holder's entry is an accessor / var_ref / auto_init.
         if (holder.findOwnPropertySlotTrusted(atom_id)) |lookup| {
             if (!lookup.flags.deleted) {
-                // Only a native (K3) getter is expressible as a site arm
-                // (design 8.2).
-                if (allow_native_getter and lookup.flags.kind == .accessor and
-                    isNativeGetterValue(lookup.entry.slot.accessor.getterValue()))
-                {
+                // The arm caches the accessor SLOT, never its getter:
+                // `defineProperty` can replace the getter without changing
+                // any shape flag, so every hit re-reads and re-resolves it.
+                if (allow_proto_accessor and lookup.flags.kind == .accessor and !legacyFunctionKey(object, atom_id)) {
                     const index = holder.findPropertyIndexTrusted(atom_id).?;
                     site.slot = std.math.cast(u16, index) orelse return retireSite(site);
                     site.class_id = object.class_id;
                     site.proto_key = holder.shape_ref.identity;
                     site.guard_key = object.shape_ref.identity;
-                    site.state = site_native_getter;
+                    site.state = site_proto_accessor;
                     return .settled;
                 }
                 // A lazily installed builtin is a data property that has not
@@ -1581,10 +1994,36 @@ pub noinline fn captureFieldSite(site: *PropSiteCache, object: *core.Object, ato
                 // once (which materializes), the site stays capturable, and
                 // the next execution captures the `.proto` data slot. The miss
                 // budget still bounds a placeholder that never materializes.
-                if (lookup.flags.kind == .auto_init and site.misses < PropSiteCache.miss_budget) {
+                if (lookup.flags.kind == .auto_init and siteMissCount(site) < PropSiteCache.miss_budget) {
                     site.misses += 1;
                     return .deferred;
                 }
+            }
+        }
+        return retireSite(site);
+    }
+    // Two links up: the first link is ordinary and authoritatively lacks the
+    // key, the second holds it as a plain data slot.
+    if (holder.needsSlowPropertyAccess()) return retireSite(site);
+    const second = holder.shape_ref.proto orelse return retireSite(site);
+    if (second.hasExoticMethods()) return retireSite(site);
+    var second_slow = false;
+    if (second.findOwnDataSlotFast(atom_id, &second_slow)) |slot| {
+        site.slot = slotIndexOf(second, slot) orelse return retireSite(site);
+        site.class_id = object.class_id;
+        site.proto_key = second.shape_ref.identity;
+        site.secondary_guard_key = holder.shape_ref.identity | PropSiteCache.proto2_link_tag;
+        site.guard_key = object.shape_ref.identity;
+        site.state = site_proto2;
+        return .settled;
+    }
+    // A not-yet-materialized builtin two links up (`instance.hasOwnProperty`
+    // through a class prototype): defer once, exactly as one link up.
+    if (second_slow) {
+        if (second.findOwnPropertySlotTrusted(atom_id)) |lookup| {
+            if (!lookup.flags.deleted and lookup.flags.kind == .auto_init and siteMissCount(site) < PropSiteCache.miss_budget) {
+                site.misses += 1;
+                return .deferred;
             }
         }
     }
@@ -1594,28 +2033,71 @@ pub noinline fn captureFieldSite(site: *PropSiteCache, object: *core.Object, ato
 /// `put_field` capture: a writable own data slot only. The writable and
 /// data-kind bits live in the shape flags, so the identity guard alone proves
 /// a later direct slot write is legal.
-pub noinline fn capturePutSite(site: *PropSiteCache, object: *core.Object, atom_id: core.Atom) void {
+pub noinline fn capturePutSite(rt: *core.JSRuntime, site: *PropSiteCache, object: *core.Object, atom_id: core.Atom) CaptureOutcome {
+    // An add to a layout only this object holds: the Shape is mutated in
+    // place by each of its adds, so its identity is gone after this write
+    // and guarding on it would only spend the site's overwrite budget. The
+    // first few objects a constructor builds are all like this, until their
+    // transition chain is shared. The site did not change, so re-entering
+    // the instruction would only come back here: the caller takes the add
+    // tail once.
+    if (!object.shape_ref.isShared() and site.state != site_mega and
+        !atom_id.isTaggedInt() and plainAddReceiver(object) and object.findProperty(atom_id) == null)
+    {
+        // ...unless the write is not an add at all: an accessor one plain
+        // link up (a class `set x(v)`) makes it a setter call, which the
+        // site can remember against this layout. A lone instance whose
+        // layout nothing shares would otherwise take the add tail, and its
+        // whole lookup, on every such store.
+        const setter_holder = if (object.shape_ref.proto) |proto|
+            isPlainAccessorClass(object.class_id) and !object.flags.is_with_environment and !object.hasExoticMethods() and
+                isPlainAccessorClass(proto.class_id) and !proto.hasExoticMethods() and accessorSlotIndex(proto, atom_id) != null
+        else
+            false;
+        if (!setter_holder) return .deferred;
+    }
     site.secondary_guard_key = 0;
-    if (!noteSiteMiss(site)) return;
+    if (!noteSiteMiss(rt, site)) return .settled;
     // Same admission set as the resident `putFieldFastSlot` arm (mapped
     // `arguments` writes must reach the mapping).
-    if (object.class_id == core.class.ids.mapped_arguments) {
-        _ = retireSite(site);
-        return;
-    }
+    if (object.class_id == core.class.ids.mapped_arguments) return retireSite(site);
     var slow = false;
     if (object.findWritableOwnDataSlotFast(atom_id, &slow)) |slot| {
-        site.slot = slotIndexOf(object, slot) orelse {
-            _ = retireSite(site);
-            return;
-        };
+        site.slot = slotIndexOf(object, slot) orelse return retireSite(site);
         site.class_id = object.class_id;
         site.proto_key = 0;
         site.guard_key = object.shape_ref.identity;
         site.state = site_own;
-        return;
+        return .settled;
     }
-    _ = retireSite(site);
+    // An accessor on the receiver or one plain prototype link up: a
+    // `put_field` there is exactly a call of its setter when both links are
+    // plain `object` class with no exotic methods and no `with` environment
+    // (the admission of `object_ops.plainChainAccessorSetter`). The holder's
+    // identity pins the slot's kind; the setter is re-read on every hit.
+    if (isPlainAccessorClass(object.class_id) and !object.flags.is_with_environment and !object.hasExoticMethods()) {
+        const own = if (slow) accessorSlotIndex(object, atom_id) else null;
+        const holder: ?*core.Object = if (own != null) object else if (slow) null else object.shape_ref.proto;
+        if (holder) |h| {
+            if (isPlainAccessorClass(h.class_id) and !h.hasExoticMethods()) {
+                if (own orelse accessorSlotIndex(h, atom_id)) |index| {
+                    // `guard_key` stays 0 so the resident own-store arm can
+                    // never match; the receiver layout guards through the
+                    // otherwise unused secondary key, tested only after that
+                    // arm misses.
+                    site.slot = index;
+                    site.class_id = object.class_id;
+                    site.proto_key = if (h == object) PropSiteCache.own_holder_key else h.shape_ref.identity;
+                    site.guard_key = 0;
+                    site.secondary_guard_key = object.shape_ref.identity;
+                    site.state = site_proto_accessor;
+                    return .settled;
+                }
+            }
+        }
+    }
+    if (captureOwnAdd(site, object, atom_id)) return .settled;
+    return retireSite(site);
 }
 
 // ----- Global variable opcodes -----
@@ -2273,6 +2755,10 @@ fn privateFieldAtom(
     receiver: core.JSValue,
     key: core.JSValue,
 ) !core.Atom {
+    if (receiver.is(.object)) {
+        if (key.asSymbolAtom()) |atom_id| return atom_id;
+    }
+    // The realm is only needed to build the error.
     const error_global = if (object_ops.objectFromValue(frame.current_function)) |function_object|
         object_ops.objectRealmGlobal(function_object) orelse global
     else
@@ -2281,7 +2767,6 @@ fn privateFieldAtom(
         _ = try exception_ops.throwTypeErrorMessage(ctx, error_global, "not an object");
         unreachable;
     }
-    if (key.asSymbolAtom()) |atom_id| return atom_id;
     _ = try exception_ops.throwTypeErrorMessage(ctx, error_global, "not a symbol");
     unreachable;
 }
@@ -2290,6 +2775,16 @@ pub noinline fn getPrivateFieldVm(vm: *Vm) HostError!void {
     const key = try vm.stack.pop();
     const obj = try vm.stack.pop();
     const atom_id = try privateFieldAtom(vm.ctx, vm.global, vm.frame, obj, key);
+    // A private field is an own data slot keyed by the private name: read
+    // it straight off the shape. Methods, accessors and a missing brand
+    // keep the descriptor path, which also builds the TypeError.
+    if (object_ops.objectFromValue(obj)) |object| {
+        var slow = false;
+        if (object.findOwnDataValueFast(atom_id, &slow)) |value| {
+            vm.stack.pushOwnedAssumeCapacity(value);
+            return;
+        }
+    }
     const value = try object_ops.getValueProperty(vm.ctx, vm.output, vm.global, obj, atom_id, vm.function, vm.frame);
     try vm.stack.pushOwned(value);
 }
@@ -2299,6 +2794,11 @@ pub noinline fn putPrivateFieldVm(vm: *Vm) HostError!void {
     const value = try vm.stack.pop();
     const obj = try vm.stack.pop();
     const atom_id = try privateFieldAtom(vm.ctx, vm.global, vm.frame, obj, key);
+    // Writable own data slot (a field): store in place. A method, an
+    // accessor or a missing brand falls through to the checked path.
+    if (object_ops.objectFromValue(obj)) |object| {
+        if (try object.setOwnWritableDataProperty(vm.ctx.runtime, atom_id, value)) return;
+    }
     _ = try object_ops.setValueProperty(vm.ctx, vm.output, vm.global, obj, atom_id, value, vm.function, vm.frame);
 }
 

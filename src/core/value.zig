@@ -478,12 +478,19 @@ pub const JSValue = extern struct {
 
     pub fn same(self: JSValue, other: JSValue) bool {
         if (self.bits == other.bits) return true;
-        const tag = self.tagOf();
-        if (tag != other.tagOf()) return false;
-        return switch (tag) {
+        // A boxed tag owns exactly one prefix and floats compare by bits, so
+        // words whose prefixes differ are never the same value: reject without
+        // decoding either tag. (Constructor calls ask `new_target.same(func)`
+        // with two different functions on every `super(...)`.)
+        if ((self.bits ^ other.bits) >> encoding.payload_bits != 0) return false;
+        // Same prefix, different bits: the payloads differ, which only the
+        // payload-free singletons ignore. Two different heap references (the
+        // common case: two functions) need no tag decode to tell.
+        if (encoding.isHeapReference(self.bits)) return false;
+        return switch (self.tagOf()) {
             Tag.null_value, Tag.undefined_value, Tag.uninitialized, Tag.exception => true,
             Tag.float64 => false,
-            Tag.symbol, Tag.string, Tag.string_rope, Tag.big_int, Tag.module, Tag.function_bytecode, Tag.object, Tag.int, Tag.boolean, Tag.catch_offset, Tag.short_big_int => self.payloadBits() == other.payloadBits(),
+            Tag.symbol, Tag.string, Tag.string_rope, Tag.big_int, Tag.module, Tag.function_bytecode, Tag.object, Tag.int, Tag.boolean, Tag.catch_offset, Tag.short_big_int => false,
             else => unreachable,
         };
     }

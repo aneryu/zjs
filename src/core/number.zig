@@ -9,6 +9,7 @@
 const core = @import("root.zig");
 const dtoa = @import("../libs/number_format.zig");
 const std = @import("std");
+const builtin = @import("builtin");
 
 extern "c" fn pow(x: f64, y: f64) f64;
 extern "c" fn hypot(x: f64, y: f64) f64;
@@ -131,7 +132,26 @@ fn jsWhitespacePrefixLen(bytes: []const u8) ?usize {
     }
 }
 
+/// The Number `%` (ECMA-262 Number::remainder, C fmod). On glibc targets this
+/// is the C library's fmod (`fmodf64`, its fixed-width alias, so it does not
+/// bind to compiler_rt's bit-serial `fmod` linked into the same image); other
+/// targets keep the language remainder.
+pub fn remainder(x: f64, y: f64) f64 {
+    if (comptime use_libc_fmod) return fmodf64(x, y);
+    return @rem(x, y);
+}
+
+const use_libc_fmod = builtin.link_libc and builtin.os.tag == .linux and builtin.abi.isGnu();
+extern "c" fn fmodf64(x: f64, y: f64) f64;
+
 pub fn toInt32(number: f64) i32 {
+    // Below 2^63 the integral part converts to i64 exactly (truncating
+    // toward zero), and its two's-complement low word is that integer
+    // modulo 2^32 read as int32. NaN fails the compare.
+    if (@abs(number) < 0x1p63) {
+        const integer: i64 = @intFromFloat(number);
+        return @bitCast(@as(u32, @truncate(@as(u64, @bitCast(integer)))));
+    }
     if (number == 0 or std.math.isNan(number) or !std.math.isFinite(number)) return 0;
     const two32 = 4294967296.0;
     var int = @mod(@floor(@abs(number)), two32);

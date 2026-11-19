@@ -106,7 +106,7 @@ pub fn objectConstructorValue(ctx: *core.JSContext, args: []const core.JSValue, 
         // The caller returns object arguments before reaching here.
         if (!value.is(.null_value) and !value.is(.undefined_value)) {
             if (value.isString()) {
-                return (try builtin_dispatch.callConstructRecord(ctx, null, null, null, string_construct_ref, try primitivePrototypeFromObjectConstructor(constructor, core.class.ids.string), &.{value}, null, null)) orelse error.TypeError;
+                return (try builtin_dispatch.callConstructRecordComptime(ctx, null, null, null, string_construct_ref, try primitivePrototypeFromObjectConstructor(constructor, core.class.ids.string), &.{value}, null, null)) orelse error.TypeError;
             }
             if (value.isNumber()) {
                 return constructPrimitiveWrapper(rt, core.class.ids.number, try primitivePrototypeFromObjectConstructor(constructor, core.class.ids.number), value);

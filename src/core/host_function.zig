@@ -48,7 +48,8 @@ pub const InternalCallableTag = enum(u8) {
     async_from_sync_iterator_unwrap = 8,
     async_disposable_stack_continuation = 9,
     throw_type_error_intrinsic = 10,
-    async_generator_resolve = 11,
+    // 11 was `async_generator_resolve`: async generator Await handlers are
+    // the payload-free `async_function_resolve`/`_reject` objects now.
     async_from_sync_iterator_close_wrap = 12,
     // Await continuation of the Array.fromAsync state machine (same
     // await-shaped internal reaction model as
@@ -65,7 +66,6 @@ pub const InternalCallableTag = enum(u8) {
             .async_function_resume,
             .async_from_sync_iterator_unwrap,
             .async_disposable_stack_continuation,
-            .async_generator_resolve,
             .async_from_sync_iterator_close_wrap,
             .array_from_async_continuation,
             => true,
@@ -1333,33 +1333,6 @@ pub const builtin_method_id_lookup = struct {
         pub fn prototypeMethodId(name: []const u8) ?u32 {
             return name_id.lookup(name, &prototype_method_ids);
         }
-
-        pub fn fastPrototypeMethodIdForClass(class_id: ClassId, name: []const u8) ?u32 {
-            return switch (class_id) {
-                class.ids.map, class.ids.weakmap => blk: {
-                    const id = prototypeMethodId(name) orelse break :blk null;
-                    break :blk switch (id) {
-                        @intFromEnum(PrototypeMethod.set),
-                        @intFromEnum(PrototypeMethod.get),
-                        @intFromEnum(PrototypeMethod.has),
-                        @intFromEnum(PrototypeMethod.delete),
-                        => id,
-                        else => null,
-                    };
-                },
-                class.ids.set, class.ids.weakset => blk: {
-                    const id = prototypeMethodId(name) orelse break :blk null;
-                    break :blk switch (id) {
-                        @intFromEnum(PrototypeMethod.add),
-                        @intFromEnum(PrototypeMethod.has),
-                        @intFromEnum(PrototypeMethod.delete),
-                        => id,
-                        else => null,
-                    };
-                },
-                else => null,
-            };
-        }
     };
 
     pub const date = struct {
@@ -1597,14 +1570,11 @@ test "builtin method-id helpers preserve load-bearing id values" {
     try testing.expectEqual(@as(?u32, 13), lookup.array.decodePrototypeMethodId(@intFromEnum(builtin_method_ids.array.PrototypeMethod.push)));
     try testing.expectEqual(@as(?u32, null), lookup.array.decodePrototypeMethodId(0));
 
-    // collection: class-keyed fast-path filter. Table walker keeps load-bearing ids.
-    try testing.expectEqual(lookup.collection.prototypeMethodId("get"), lookup.collection.fastPrototypeMethodIdForClass(class.ids.map, "get"));
+    // collection: the table walker keeps load-bearing ids.
     try testing.expectEqual(@as(?u32, 2), lookup.collection.prototypeMethodId("get"));
     try testing.expectEqual(@as(?u32, 14), lookup.collection.prototypeMethodId("get size"));
     try testing.expectEqual(@as(?u32, 21), lookup.collection.prototypeMethodId("union"));
     try testing.expectEqual(@as(?u32, null), lookup.collection.prototypeMethodId("nope"));
-    try testing.expectEqual(@as(?u32, null), lookup.collection.fastPrototypeMethodIdForClass(class.ids.set, "get"));
-    try testing.expectEqual(@as(?u32, null), lookup.collection.fastPrototypeMethodIdForClass(class.ids.regexp, "get"));
 
     // regexp accessors share the same name-id walker.
     try testing.expectEqual(@as(?u32, 201), lookup.regexp.accessorMethodId("source"));

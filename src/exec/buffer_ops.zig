@@ -107,58 +107,58 @@ pub fn dataViewPrototypeMethodId(name: []const u8) ?u32 {
 pub const internal_entries = bufferEntries: {
     const Entry = core.host_function.InternalEntry;
     break :bufferEntries [_]Entry{
-        bufferEntry("isView", 1, @intFromEnum(StaticMethod.is_view), &bufferCall),
+        bufferDirectEntry("isView", 1, @intFromEnum(StaticMethod.is_view)),
         // ArrayBuffer.prototype methods.
-        bufferEntry("slice", 2, @intFromEnum(ArrayBufferPrototypeMethod.slice), &bufferCall),
-        bufferEntry("resize", 1, @intFromEnum(ArrayBufferPrototypeMethod.resize), &bufferCall),
-        bufferEntry("transfer", 0, @intFromEnum(ArrayBufferPrototypeMethod.transfer), &bufferCall),
-        bufferEntry("transferToFixedLength", 0, @intFromEnum(ArrayBufferPrototypeMethod.transfer_to_fixed_length), &bufferCall),
+        bufferDirectEntry("slice", 2, @intFromEnum(ArrayBufferPrototypeMethod.slice)),
+        bufferDirectEntry("resize", 1, @intFromEnum(ArrayBufferPrototypeMethod.resize)),
+        bufferDirectEntry("transfer", 0, @intFromEnum(ArrayBufferPrototypeMethod.transfer)),
+        bufferDirectEntry("transferToFixedLength", 0, @intFromEnum(ArrayBufferPrototypeMethod.transfer_to_fixed_length)),
         // SharedArrayBuffer.prototype methods.
-        bufferEntry("slice", 2, @intFromEnum(SharedArrayBufferPrototypeMethod.slice), &bufferCall),
-        bufferEntry("grow", 1, @intFromEnum(SharedArrayBufferPrototypeMethod.grow), &bufferCall),
+        bufferDirectEntry("slice", 2, @intFromEnum(SharedArrayBufferPrototypeMethod.slice)),
+        bufferDirectEntry("grow", 1, @intFromEnum(SharedArrayBufferPrototypeMethod.grow)),
         // DataView.prototype get methods.
-        bufferEntry("getInt8", 1, @intFromEnum(DataViewGetMethod.int8), &bufferCall),
-        bufferEntry("getUint8", 1, @intFromEnum(DataViewGetMethod.uint8), &bufferCall),
-        bufferEntry("getInt16", 1, @intFromEnum(DataViewGetMethod.int16), &bufferCall),
-        bufferEntry("getUint16", 1, @intFromEnum(DataViewGetMethod.uint16), &bufferCall),
-        bufferEntry("getInt32", 1, @intFromEnum(DataViewGetMethod.int32), &bufferCall),
-        bufferEntry("getUint32", 1, @intFromEnum(DataViewGetMethod.uint32), &bufferCall),
-        bufferEntry("getFloat16", 1, @intFromEnum(DataViewGetMethod.float16), &bufferCall),
-        bufferEntry("getFloat32", 1, @intFromEnum(DataViewGetMethod.float32), &bufferCall),
-        bufferEntry("getFloat64", 1, @intFromEnum(DataViewGetMethod.float64), &bufferCall),
-        bufferEntry("getBigInt64", 1, @intFromEnum(DataViewGetMethod.big_int64), &bufferCall),
-        bufferEntry("getBigUint64", 1, @intFromEnum(DataViewGetMethod.big_uint64), &bufferCall),
+        bufferDirectEntry("getInt8", 1, @intFromEnum(DataViewGetMethod.int8)),
+        bufferDirectEntry("getUint8", 1, @intFromEnum(DataViewGetMethod.uint8)),
+        bufferDirectEntry("getInt16", 1, @intFromEnum(DataViewGetMethod.int16)),
+        bufferDirectEntry("getUint16", 1, @intFromEnum(DataViewGetMethod.uint16)),
+        bufferDirectEntry("getInt32", 1, @intFromEnum(DataViewGetMethod.int32)),
+        bufferDirectEntry("getUint32", 1, @intFromEnum(DataViewGetMethod.uint32)),
+        bufferDirectEntry("getFloat16", 1, @intFromEnum(DataViewGetMethod.float16)),
+        bufferDirectEntry("getFloat32", 1, @intFromEnum(DataViewGetMethod.float32)),
+        bufferDirectEntry("getFloat64", 1, @intFromEnum(DataViewGetMethod.float64)),
+        bufferDirectEntry("getBigInt64", 1, @intFromEnum(DataViewGetMethod.big_int64)),
+        bufferDirectEntry("getBigUint64", 1, @intFromEnum(DataViewGetMethod.big_uint64)),
         // DataView.prototype set methods.
-        bufferEntry("setInt8", 2, @intFromEnum(DataViewSetMethod.int8), &bufferCall),
-        bufferEntry("setUint8", 2, @intFromEnum(DataViewSetMethod.uint8), &bufferCall),
-        bufferEntry("setInt16", 2, @intFromEnum(DataViewSetMethod.int16), &bufferCall),
-        bufferEntry("setUint16", 2, @intFromEnum(DataViewSetMethod.uint16), &bufferCall),
-        bufferEntry("setInt32", 2, @intFromEnum(DataViewSetMethod.int32), &bufferCall),
-        bufferEntry("setUint32", 2, @intFromEnum(DataViewSetMethod.uint32), &bufferCall),
-        bufferEntry("setFloat16", 2, @intFromEnum(DataViewSetMethod.float16), &bufferCall),
-        bufferEntry("setFloat32", 2, @intFromEnum(DataViewSetMethod.float32), &bufferCall),
-        bufferEntry("setFloat64", 2, @intFromEnum(DataViewSetMethod.float64), &bufferCall),
-        bufferEntry("setBigInt64", 2, @intFromEnum(DataViewSetMethod.big_int64), &bufferCall),
-        bufferEntry("setBigUint64", 2, @intFromEnum(DataViewSetMethod.big_uint64), &bufferCall),
+        bufferDirectEntry("setInt8", 2, @intFromEnum(DataViewSetMethod.int8)),
+        bufferDirectEntry("setUint8", 2, @intFromEnum(DataViewSetMethod.uint8)),
+        bufferDirectEntry("setInt16", 2, @intFromEnum(DataViewSetMethod.int16)),
+        bufferDirectEntry("setUint16", 2, @intFromEnum(DataViewSetMethod.uint16)),
+        bufferDirectEntry("setInt32", 2, @intFromEnum(DataViewSetMethod.int32)),
+        bufferDirectEntry("setUint32", 2, @intFromEnum(DataViewSetMethod.uint32)),
+        bufferDirectEntry("setFloat16", 2, @intFromEnum(DataViewSetMethod.float16)),
+        bufferDirectEntry("setFloat32", 2, @intFromEnum(DataViewSetMethod.float32)),
+        bufferDirectEntry("setFloat64", 2, @intFromEnum(DataViewSetMethod.float64)),
+        bufferDirectEntry("setBigInt64", 2, @intFromEnum(DataViewSetMethod.big_int64)),
+        bufferDirectEntry("setBigUint64", 2, @intFromEnum(DataViewSetMethod.big_uint64)),
         // ArrayBuffer.prototype accessors (lazy native getters).
-        bufferEntry("get byteLength", 0, @intFromEnum(ArrayBufferAccessorMethod.byte_length), &bufferCall),
-        bufferEntry("get detached", 0, @intFromEnum(ArrayBufferAccessorMethod.detached), &bufferCall),
-        bufferEntry("get maxByteLength", 0, @intFromEnum(ArrayBufferAccessorMethod.max_byte_length), &bufferCall),
-        bufferEntry("get resizable", 0, @intFromEnum(ArrayBufferAccessorMethod.resizable), &bufferCall),
+        bufferDirectEntry("get byteLength", 0, @intFromEnum(ArrayBufferAccessorMethod.byte_length)),
+        bufferDirectEntry("get detached", 0, @intFromEnum(ArrayBufferAccessorMethod.detached)),
+        bufferDirectEntry("get maxByteLength", 0, @intFromEnum(ArrayBufferAccessorMethod.max_byte_length)),
+        bufferDirectEntry("get resizable", 0, @intFromEnum(ArrayBufferAccessorMethod.resizable)),
         // SharedArrayBuffer.prototype accessors.
-        bufferEntry("get byteLength", 0, @intFromEnum(SharedArrayBufferAccessorMethod.byte_length), &bufferCall),
-        bufferEntry("get maxByteLength", 0, @intFromEnum(SharedArrayBufferAccessorMethod.max_byte_length), &bufferCall),
-        bufferEntry("get growable", 0, @intFromEnum(SharedArrayBufferAccessorMethod.growable), &bufferCall),
+        bufferDirectEntry("get byteLength", 0, @intFromEnum(SharedArrayBufferAccessorMethod.byte_length)),
+        bufferDirectEntry("get maxByteLength", 0, @intFromEnum(SharedArrayBufferAccessorMethod.max_byte_length)),
+        bufferDirectEntry("get growable", 0, @intFromEnum(SharedArrayBufferAccessorMethod.growable)),
         // DataView.prototype accessors.
-        bufferEntry("get buffer", 0, @intFromEnum(DataViewAccessorMethod.buffer), &bufferCall),
-        bufferEntry("get byteLength", 0, @intFromEnum(DataViewAccessorMethod.byte_length), &bufferCall),
-        bufferEntry("get byteOffset", 0, @intFromEnum(DataViewAccessorMethod.byte_offset), &bufferCall),
+        bufferDirectEntry("get buffer", 0, @intFromEnum(DataViewAccessorMethod.buffer)),
+        bufferDirectEntry("get byteLength", 0, @intFromEnum(DataViewAccessorMethod.byte_length)),
+        bufferDirectEntry("get byteOffset", 0, @intFromEnum(DataViewAccessorMethod.byte_offset)),
         // %TypedArray%.prototype accessors.
-        bufferEntry("get buffer", 0, @intFromEnum(TypedArrayAccessorMethod.buffer), &bufferCall),
-        bufferEntry("get byteLength", 0, @intFromEnum(TypedArrayAccessorMethod.byte_length), &bufferCall),
-        bufferEntry("get byteOffset", 0, @intFromEnum(TypedArrayAccessorMethod.byte_offset), &bufferCall),
-        bufferEntry("get length", 0, @intFromEnum(TypedArrayAccessorMethod.length), &bufferCall),
-        bufferEntry("get [Symbol.toStringTag]", 0, @intFromEnum(TypedArrayAccessorMethod.to_string_tag), &bufferCall),
+        bufferDirectEntry("get buffer", 0, @intFromEnum(TypedArrayAccessorMethod.buffer)),
+        bufferDirectEntry("get byteLength", 0, @intFromEnum(TypedArrayAccessorMethod.byte_length)),
+        bufferDirectEntry("get byteOffset", 0, @intFromEnum(TypedArrayAccessorMethod.byte_offset)),
+        bufferDirectEntry("get length", 0, @intFromEnum(TypedArrayAccessorMethod.length)),
+        bufferDirectEntry("get [Symbol.toStringTag]", 0, @intFromEnum(TypedArrayAccessorMethod.to_string_tag)),
         // Uint8Array base64/hex codecs: qjs js_uint8array_funcs
         // and js_uint8array_proto_funcs.
         codecEntry("fromBase64", 1, @intFromEnum(Uint8ArrayStaticMethod.from_base64), &uint8ArrayCodecCall),
@@ -188,6 +188,32 @@ pub const internal_entries = bufferEntries: {
 };
 
 const bufferEntry = builtin_dispatch.entryWithHandler;
+
+/// A `.buffer` method that also carries an environment-free body: the same
+/// `bufferNativeRecord` dispatch `bufferCall` reaches, with the caller's
+/// output read from the VM instead of an environment built for every call.
+fn bufferDirectEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = bufferEntry(name, length, id, &bufferCall);
+    entry.managed = &bufferRecordDirect;
+    return entry;
+}
+
+noinline fn bufferRecordDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    // No function object: a synthetic record call; keep `bufferCall`.
+    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, bufferCall(ctx, this_value, args, entry.magic));
+    const view = builtin_dispatch.vmCallerView(ctx);
+    const result = builtin_glue.bufferNativeRecord(ctx, view.output, this_value, entry.magic, args) catch |err|
+        return builtin_dispatch.hostErrorToValue(ctx, ctx.global, err);
+    return result orelse builtin_dispatch.hostErrorToValue(ctx, ctx.global, error.TypeError);
+}
 
 /// Shared record handler for the `.buffer` domain: forward the record id to
 /// the exec dispatch glue, and surface the corrupt-id case (e.g. an

@@ -2826,7 +2826,7 @@ pub fn run(
     if (product.memory.ptr != function.allocator.ptr or function.atoms != product.atoms)
         return error.InvalidBytecode;
     if (fd) |function_def| {
-        if (product.memory.ptr != function_def.allocator.ptr or function_def.atoms != product.atoms)
+        if (product.memory.ptr != function_def.pipelineAllocator().ptr or function_def.atoms != product.atoms)
             return error.InvalidBytecode;
     }
     try validateProductMetadata(product);

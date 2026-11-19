@@ -111,6 +111,95 @@ pub const AllocationDiagnostics = struct {
     limit: ?usize = null,
 };
 
+/// Free lists of small native blocks, by size class, in front of the C
+/// allocator. A collection releases the payloads of everything it condemned
+/// in one burst and the mutator then asks for the same sizes back one at a
+/// time; glibc's per-thread cache holds seven blocks per size, so both halves
+/// of that cycle ran its consolidating slow paths (a fifth of the cost of
+/// `new Map()`, a quarter of creating a generator).
+///
+/// Only blocks the C allocator itself would have served from `malloc` are
+/// kept (alignment up to 16, at most `max_block_bytes`), and only while the
+/// Runtime's allocator is the C allocator: a block may then be handed back
+/// through any path (`free(3)` does not need the size), and a block that
+/// reached us through another path is admitted by its usable size rather
+/// than by the length its owner states. Accounting and the diagnostic limit
+/// sit above the cache and see requested bytes, exactly as before.
+pub const BlockCache = struct {
+    pub const class_bytes = 16;
+    pub const max_block_bytes = 512;
+    pub const class_count = max_block_bytes / class_bytes;
+    /// Bytes the cache may hold back from the C allocator.
+    pub const max_cached_bytes = 4 << 20;
+    pub const supported = builtin.link_libc and builtin.os.tag == .linux;
+
+    heads: [class_count]?*Node = @splat(null),
+    cached_bytes: usize = 0,
+    enabled: bool = false,
+
+    const Node = struct { next: ?*Node };
+    const block_alignment: std.mem.Alignment = .@"16";
+
+    pub fn init(allocator: std.mem.Allocator) BlockCache {
+        return .{ .enabled = supported and allocator.vtable == std.heap.c_allocator.vtable };
+    }
+
+    inline fn eligible(self: *const BlockCache, byte_count: usize, alignment: std.mem.Alignment) bool {
+        return self.enabled and byte_count -% 1 < max_block_bytes and alignment.compare(.lte, block_alignment);
+    }
+
+    inline fn classOf(byte_count: usize) usize {
+        return (byte_count - 1) / class_bytes;
+    }
+
+    inline fn classBytes(class: usize) usize {
+        return (class + 1) * class_bytes;
+    }
+
+    /// A cached block of `byte_count`'s class, or a fresh one of the class
+    /// size. Null when the request is not one the cache serves.
+    inline fn take(self: *BlockCache, backing: std.mem.Allocator, byte_count: usize, alignment: std.mem.Alignment, return_address: usize) ?error{OutOfMemory}![*]u8 {
+        if (!self.eligible(byte_count, alignment)) return null;
+        const class = classOf(byte_count);
+        if (self.heads[class]) |node| {
+            self.heads[class] = node.next;
+            self.cached_bytes -= classBytes(class);
+            return @as([*]u8, @ptrCast(node));
+        }
+        return backing.rawAlloc(classBytes(class), block_alignment, return_address) orelse error.OutOfMemory;
+    }
+
+    /// Keep `bytes` for the next request of its class. False when the block
+    /// is not one the cache holds (the caller frees it).
+    inline fn give(self: *BlockCache, bytes: []u8, alignment: std.mem.Alignment) bool {
+        if (!self.eligible(bytes.len, alignment)) return false;
+        const class = classOf(bytes.len);
+        const size = classBytes(class);
+        if (self.cached_bytes + size > max_cached_bytes) return false;
+        // The stated length is the owner's request; the class promises the
+        // rounded size, which a block allocated or resized elsewhere may lack.
+        if (std.c.malloc_usable_size(bytes.ptr) < size) return false;
+        const node: *Node = @ptrCast(@alignCast(bytes.ptr));
+        node.next = self.heads[class];
+        self.heads[class] = node;
+        self.cached_bytes += size;
+        return true;
+    }
+
+    /// Return every held block to the C allocator.
+    pub fn flush(self: *BlockCache, backing: std.mem.Allocator) void {
+        for (&self.heads, 0..) |*head, class| {
+            var cursor = head.*;
+            head.* = null;
+            while (cursor) |node| {
+                cursor = node.next;
+                backing.rawFree(@as([*]u8, @ptrCast(node))[0..classBytes(class)], block_alignment, @returnAddress());
+            }
+        }
+        self.cached_bytes = 0;
+    }
+};
+
 /// Production allocations go straight to the host allocator. Debug/test builds
 /// interpose only to record diagnostics and inject failures, never to enforce
 /// a production-wide native-memory quota or to collect during container growth.
@@ -313,8 +402,10 @@ fn allocAlignedBytesInternal(self: *JSRuntime, byte_count: usize, alignment: std
 noinline fn allocRawSlow(self: *JSRuntime, byte_count: usize, alignment: std.mem.Alignment, comptime trigger_gc: bool, comptime kind: NativeAccounting) ![*]u8 {
     try checkAllocation(self, byte_count);
     if (comptime trigger_gc) self.gc.noteAllocationProbe(byte_count);
-    const ptr = self.allocator.rawAlloc(byte_count, alignment, @returnAddress()) orelse
-        return error.OutOfMemory;
+    const ptr = if (self.block_cache.take(self.allocator, byte_count, alignment, @returnAddress())) |block|
+        try block
+    else
+        self.allocator.rawAlloc(byte_count, alignment, @returnAddress()) orelse return error.OutOfMemory;
     creditAlloc(self, byte_count);
     noteAllocDiagnostics(self, kind);
     return ptr;
@@ -324,6 +415,7 @@ pub noinline fn freeAlignedBytes(self: *JSRuntime, bytes: []u8, alignment: std.m
     if (bytes.len == 0) return;
     noteFreeDiagnostics(self, .alloc);
     debitAlloc(self, bytes.len);
+    if (self.block_cache.give(bytes, alignment)) return;
     self.allocator.rawFree(bytes, alignment, @returnAddress());
 }
 
@@ -436,5 +528,69 @@ pub inline fn destroy(self: *JSRuntime, comptime T: type, ptr: *T) void {
 noinline fn destroySlow(self: *JSRuntime, bytes: []u8, alignment: std.mem.Alignment) void {
     debitAlloc(self, bytes.len);
     noteFreeDiagnostics(self, .create);
+    if (self.block_cache.give(bytes, alignment)) return;
     self.allocator.rawFree(bytes, alignment, @returnAddress());
+}
+
+test "BlockCache hands a freed small block back to the next request of its class and refuses what it cannot vouch for" {
+    if (!BlockCache.supported) return error.SkipZigTest;
+    const rt = try JSRuntime.create(std.heap.c_allocator, .{});
+    defer rt.destroy();
+    try std.testing.expect(rt.block_cache.enabled);
+    rt.block_cache.flush(rt.allocator);
+
+    // Same class (33..48 bytes): the block comes back, and the cache is empty again.
+    const first = try allocAlignedBytes(rt, 40, .@"8");
+    @memset(first, 0xa5);
+    freeAlignedBytes(rt, first, .@"8");
+    try std.testing.expectEqual(@as(usize, 48), rt.block_cache.cached_bytes);
+    const second = try allocAlignedBytes(rt, 33, .@"16");
+    try std.testing.expectEqual(first.ptr, second.ptr);
+    try std.testing.expectEqual(@as(usize, 0), rt.block_cache.cached_bytes);
+    freeAlignedBytes(rt, second, .@"16");
+
+    // Another class does not see it; `create`/`destroy` share the lists.
+    const Pair = struct { a: u64, b: u64, c: u64 };
+    const pair = try create(rt, Pair);
+    try std.testing.expect(@intFromPtr(pair) != @intFromPtr(first.ptr));
+    destroy(rt, Pair, pair);
+    try std.testing.expectEqual(@as(usize, 48 + 32), rt.block_cache.cached_bytes);
+
+    // Too large, over-aligned, or empty: straight to the allocator.
+    const large = try allocAlignedBytes(rt, BlockCache.max_block_bytes + 1, .@"8");
+    freeAlignedBytes(rt, large, .@"8");
+    const aligned = try allocAlignedBytes(rt, 64, .@"64");
+    freeAlignedBytes(rt, aligned, .@"64");
+    try std.testing.expectEqual(@as(usize, 48 + 32), rt.block_cache.cached_bytes);
+
+    // A block whose stated length outgrew its storage is not filed under the
+    // larger class: the owner states 100 bytes of a 24-byte usable block.
+    const small = std.heap.c_allocator.rawAlloc(24, .@"16", @returnAddress()).?;
+    const usable = std.c.malloc_usable_size(small);
+    try std.testing.expect(usable < 112);
+    creditAlloc(rt, 100);
+    noteAllocDiagnostics(rt, .alloc);
+    freeAlignedBytes(rt, small[0..100], .@"16");
+    try std.testing.expectEqual(@as(usize, 48 + 32), rt.block_cache.cached_bytes);
+
+    // The cap bounds what is held back.
+    var blocks: [64][]u8 = undefined;
+    for (&blocks) |*block| block.* = try allocAlignedBytes(rt, 512, .@"16");
+    const before = rt.block_cache.cached_bytes;
+    for (blocks) |block| freeAlignedBytes(rt, block, .@"16");
+    try std.testing.expectEqual(before + 64 * 512, rt.block_cache.cached_bytes);
+    try std.testing.expect(rt.block_cache.cached_bytes <= BlockCache.max_cached_bytes);
+
+    rt.block_cache.flush(rt.allocator);
+    try std.testing.expectEqual(@as(usize, 0), rt.block_cache.cached_bytes);
+    for (rt.block_cache.heads) |head| try std.testing.expect(head == null);
+}
+
+test "BlockCache stays off for an allocator that is not the C allocator" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    try std.testing.expect(!rt.block_cache.enabled);
+    const bytes = try allocAlignedBytes(rt, 40, .@"8");
+    freeAlignedBytes(rt, bytes, .@"8");
+    try std.testing.expectEqual(@as(usize, 0), rt.block_cache.cached_bytes);
 }

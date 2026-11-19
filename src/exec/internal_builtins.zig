@@ -238,7 +238,9 @@ test "Promise.resolve has an internal record handler" {
     const resolve_id = @intFromEnum(core.host_function.builtin_method_ids.promise.LegacyStaticMethod.resolve);
     const record = records.get(resolve_id) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(core.native_entry.Kind.managed, record.kind);
-    try testing.expect(record.flags.needs_env);
+    // Ordinary calls run the environment-free body; a call without a
+    // function object still reaches the record handler through it.
+    try testing.expect(!record.flags.needs_env);
 }
 
 test "Object constructor has a constructor-or-function internal record handler" {

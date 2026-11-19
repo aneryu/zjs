@@ -183,20 +183,20 @@ test "block Object accounting uses physical cell body capacity" {
     const objects = [_]*Object{
         try Object.create(rt, class.ids.object, null),
         try Object.createArray(rt, null),
-        try Object.createPlainObjectReserved2(rt, null),
+        try Object.createPlainObjectInline(rt, null, Object.inline_capacity_narrow),
     };
 
     const calculated = comptime [_]usize{
         block_heap.accountedBodyBytesForRequest(
-            gc.metadata_prefix_size + Object.objectBodyBytes(class.ids.object, false),
+            gc.metadata_prefix_size + Object.objectBodyBytes(class.ids.object, 0),
             gc.metadata_prefix_size,
         ).?,
         block_heap.accountedBodyBytesForRequest(
-            gc.metadata_prefix_size + Object.objectBodyBytes(class.ids.array, false),
+            gc.metadata_prefix_size + Object.objectBodyBytes(class.ids.array, 0),
             gc.metadata_prefix_size,
         ).?,
         block_heap.accountedBodyBytesForRequest(
-            gc.metadata_prefix_size + Object.objectBodyBytes(class.ids.object, true),
+            gc.metadata_prefix_size + Object.objectBodyBytes(class.ids.object, Object.inline_capacity_narrow),
             gc.metadata_prefix_size,
         ).?,
     };
@@ -224,21 +224,21 @@ test "shape-sized trailing property storage grows externally and compacts in pla
     // Shape; adopting it would make Shape.prop_size exceed the two-slot tail.
     _ = try rt.shapes.createObjectRootWithPropertyCapacity(rt, null, 4);
 
-    const object = try Object.createPlainObjectReserved2(rt, null);
+    const object = try Object.createPlainObjectInline(rt, null, Object.inline_capacity_narrow);
     const object_address = @intFromPtr(object);
-    try std.testing.expectEqual(@as(u32, Object.trailing_property_capacity), object.shape_ref.prop_size);
+    try std.testing.expectEqual(@as(u32, Object.inline_capacity_narrow), object.shape_ref.prop_size);
     try std.testing.expect(object.propertyStorageIsInline());
-    try std.testing.expect(object.hasSlots2Layout());
+    try std.testing.expect(object.hasInlineSlots());
     // TGC S4-e: the layout bit moved out of the retired `weakref_count` word
     // into the flags word; nothing else in the flags may disturb it.
     try std.testing.expect(object.flags.extensible);
     try std.testing.expectEqual(class.PayloadKind.none, object.flags.class_payload_kind);
     try std.testing.expectEqual(
-        object_address + Object.slots2_property_storage_offset,
+        object_address + Object.inline_property_storage_offset,
         @intFromPtr(object.propertyStorageBase()),
     );
     try std.testing.expectEqual(
-        Object.objectBodyBytes(class.ids.object, true),
+        Object.objectBodyBytes(class.ids.object, Object.inline_capacity_narrow),
         object.allocationSize(rt),
     );
 
@@ -258,9 +258,9 @@ test "shape-sized trailing property storage grows externally and compacts in pla
         try std.testing.expectEqual(object_address, @intFromPtr(object));
     }
     try std.testing.expect(!object.propertyStorageIsInline());
-    try std.testing.expect(object.hasSlots2Layout());
+    try std.testing.expect(object.hasInlineSlots());
     try std.testing.expectEqual(
-        Object.objectBodyBytes(class.ids.object, true),
+        Object.objectBodyBytes(class.ids.object, Object.inline_capacity_narrow),
         object.allocationSize(rt),
     );
 
@@ -270,7 +270,7 @@ test "shape-sized trailing property storage grows externally and compacts in pla
     for (atoms[0..8]) |name| try std.testing.expect(try object.deleteProperty(rt, name));
     try std.testing.expectEqual(object_address, @intFromPtr(object));
     try std.testing.expect(object.propertyStorageIsInline());
-    try std.testing.expect(object.hasSlots2Layout());
+    try std.testing.expect(object.hasInlineSlots());
     try std.testing.expectEqual(@as(u32, 2), object.shape_ref.prop_count);
     try std.testing.expectEqual(@as(u32, 2), object.shape_ref.prop_size);
     try std.testing.expectEqual(@as(?i32, 8), (try object.getProperty(atoms[8])).as(.int));
@@ -281,7 +281,7 @@ test "shape-sized trailing property storage grows externally and compacts in pla
 test "slots2 spill OOM rollback restores inline representation" {
     const rt = try JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
-    const object = try Object.createPlainObjectReserved2(rt, null);
+    const object = try Object.createPlainObjectInline(rt, null, Object.inline_capacity_narrow);
     const names = [_][]const u8{ "m_oom_0", "m_oom_1", "m_oom_2" };
     var atoms: [names.len]atom.Atom = undefined;
     for (names, 0..) |name, index| atoms[index] = try rt.internAtom(name);
@@ -333,7 +333,7 @@ test "plain objects do not allocate class payload storage" {
 
     try std.testing.expectEqual(null, object.payloadArm().*);
     try std.testing.expectEqual(class.PayloadKind.none, object.flags.class_payload_kind);
-    try std.testing.expect(Object.objectBodyBytes(class.ids.object, false) <= Object.post_a_object_size_baseline / 2);
+    try std.testing.expect(Object.objectBodyBytes(class.ids.object, 0) <= Object.post_a_object_size_baseline / 2);
 }
 test "iterator classes store iterator state in class payload" {
     const rt = try JSRuntime.create(std.testing.allocator, .{});

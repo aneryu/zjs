@@ -86,8 +86,8 @@ const default_has_instance_target = builtin_dispatch.entryFromInternal(functionH
 pub const internal_entries = [_]core.host_function.InternalEntry{
     functionCallEntry(),
     functionApplyEntry(),
-    functionEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
-    functionEntry("bind", 1, @intFromEnum(PrototypeMethod.bind)),
+    functionRecordDirectEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
+    functionRecordDirectEntry("bind", 1, @intFromEnum(PrototypeMethod.bind)),
     // qjs:41395 `JS_CFUNC_DEF("[Symbol.hasInstance]", 1, js_function_hasInstance)`.
     // Every `instanceof` whose RHS does not override `Symbol.hasInstance` lands
     // here.
@@ -172,6 +172,33 @@ fn functionEntry(comptime name: []const u8, comptime length: u8, comptime id: u3
         .cproto = .generic_magic,
         .native_function = builtin_dispatch.genericMagicFunction(&functionCall),
     };
+}
+
+/// `toString` / `bind` with an environment-free body for ordinary calls.
+fn functionRecordDirectEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = functionEntry(name, length, id);
+    entry.managed = &functionRecordDirect;
+    return entry;
+}
+
+noinline fn functionRecordDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    // No function object: synthetic record reuse, which publishes the
+    // environment `functionCall` reads.
+    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, functionCall(ctx, this_value, args, entry.magic));
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    return builtin_dispatch.hostResultToValue(ctx, switch (entry.magic) {
+        @intFromEnum(PrototypeMethod.to_string) => call.functionToStringValue(ctx.runtime, this_value),
+        @intFromEnum(PrototypeMethod.bind) => call.functionBindCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, this_value, args),
+        else => error.TypeError,
+    });
 }
 
 fn functionCallEntry() core.host_function.InternalEntry {

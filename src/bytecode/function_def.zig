@@ -290,15 +290,25 @@ pub const FunctionDefImpl = struct {
         };
     }
 
+    /// The Builder, resolution product and lowered carrier of this
+    /// function. They are released when the function is lowered, so they
+    /// stay on the native account even when `allocator` is a compile arena
+    /// that would hold every function's code buffers until the compile ends.
+    pub inline fn pipelineAllocator(self: *const FunctionDefImpl) std.mem.Allocator {
+        return self.artifacts;
+    }
+
     pub fn replaceSourceText(self: *FunctionDefImpl, source: []const u8) !void {
         const allocation_len = std.math.add(usize, source.len, 1) catch return error.OutOfMemory;
-        const allocation = try self.allocator.alloc(u8, allocation_len);
+        // The finished FunctionBytecode adopts this buffer and frees it
+        // natively, so it comes from the artifact account, not `allocator`.
+        const allocation = try self.artifacts.alloc(u8, allocation_len);
         @memcpy(allocation[0..source.len], source);
         allocation[source.len] = 0;
         const owned: [:0]const u8 = allocation[0..source.len :0];
         const old = self.source_text;
         self.source_text = owned;
-        if (old) |existing| self.allocator.free(@constCast(existing.ptr[0 .. existing.len + 1]));
+        if (old) |existing| self.artifacts.free(@constCast(existing.ptr[0 .. existing.len + 1]));
     }
 
     pub fn deinitInitFailure(self: *FunctionDefImpl) void {
@@ -311,8 +321,7 @@ pub const FunctionDefImpl = struct {
         // FunctionDef does. Release it on the same terms as `deinit`.
         if (self.builder) |v2b| {
             self.builder = null;
-            v2b.deinit();
-            self.allocator.destroy(v2b);
+            v2b.destroy(self.pipelineAllocator());
         }
         freeGrowableSlice(VarScope, self.allocator, &self.scopes, &self.scopes_capacity);
         self.scope_count = 0;
@@ -1079,8 +1088,7 @@ pub const FunctionDefImpl = struct {
         // releases the builder at its consumption point.
         if (self.builder) |v2b| {
             self.builder = null;
-            v2b.deinit();
-            self.allocator.destroy(v2b);
+            v2b.destroy(self.pipelineAllocator());
         }
 
         freeGrowableSlice(VarDef, self.allocator, &self.vars, &self.vars_capacity);
@@ -1115,7 +1123,7 @@ pub const FunctionDefImpl = struct {
 
         freeGrowableSlice(ClosureVar, self.allocator, &self.closure_var, &self.closure_var_capacity);
 
-        if (self.source_text) |source| self.allocator.free(@constCast(source.ptr[0 .. source.len + 1]));
+        if (self.source_text) |source| self.artifacts.free(@constCast(source.ptr[0 .. source.len + 1]));
 
         const old_child_list = self.child_list;
         const old_child_list_capacity = self.child_list_capacity;

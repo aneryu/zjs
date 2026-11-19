@@ -379,9 +379,15 @@ inline fn gcAllocInfoByte(ptr: *const anyopaque) u8 {
 /// Prefix writer for a bump-allocated young cell. Unlike a block cell
 /// there is no cell index to preserve -- the nursery has no bitmap -- so
 /// the whole prefix is written here.
-inline fn initGcPrefixNursery(comptime T: type, meta: [*]u8) void {
+/// `body_bytes` goes where a block cell keeps its index: a nursery cell has
+/// none, and the page walks (corpse finalization, the conservative scan's
+/// object-start search, evacuation) need every cell's size without deriving
+/// it from an object that may already be dead. Forwarding stores the same
+/// figure in the same field (`gc.setForwarding`).
+inline fn initGcPrefixNursery(comptime T: type, meta: [*]u8, comptime body_bytes: usize) void {
     comptime std.debug.assert(T.gc_kind_tag <= gc_representation.kind_mask);
-    @as(*align(8) u32, @ptrCast(@alignCast(meta))).* = 0;
+    comptime std.debug.assert(body_bytes != 0 and body_bytes <= std.math.maxInt(u16));
+    std.mem.writeInt(u16, meta[0..2], @intCast(body_bytes), .little);
     std.mem.writeInt(u16, meta[2..4], @as(u16, alloc_info_nursery_cell) | (@as(u16, T.gc_kind_tag) << 8), .little);
     @as(*align(4) u32, @ptrCast(@alignCast(meta + 4))).* = 0;
 }
@@ -468,7 +474,7 @@ fn createInternal(
                 if (youngNursery(self)) |nursery| {
                     if (nursery.serving()) {
                         if (nursery.alloc(nursery.page_allocator, gc_prefix_size + bytes)) |cell| {
-                            initGcPrefixNursery(T, cell);
+                            initGcPrefixNursery(T, cell, payload_size);
                             return @ptrFromInt(@intFromPtr(cell) + gc_prefix_size);
                         }
                     }
@@ -833,19 +839,29 @@ pub fn destroyWithFam(self: *Registry, comptime T: type, ptr: *T, fam_bytes: usi
 /// write is still one store: `string_kind_tag` / `rope_kind_tag` or a
 /// storage tag from `createStorageCell`.
 pub fn createStringCell(self: *Registry, kind_tag: u8, total_bytes: usize) !?[*]u8 {
-    return createCarrierCell(self, kind_tag, total_bytes, true);
+    var accounted: usize = undefined;
+    return createCarrierCell(self, kind_tag, total_bytes, true, &accounted);
 }
 
-fn createCarrierCell(self: *Registry, kind_tag: u8, total_bytes: usize, allow_retry: bool) !?[*]u8 {
+/// `createStringCell` that also reports the body bytes it charged -- the
+/// size the caller publishes with -- so the size class is derived once.
+pub fn createStringCellAccounted(self: *Registry, kind_tag: u8, total_bytes: usize, accounted_out: *usize) !?[*]u8 {
+    return createCarrierCell(self, kind_tag, total_bytes, true, accounted_out);
+}
+
+fn createCarrierCell(self: *Registry, kind_tag: u8, total_bytes: usize, allow_retry: bool, accounted_out: *usize) !?[*]u8 {
     std.debug.assert(kind_tag <= gc_representation.kind_mask);
     if (comptime oom_coverage_enabled) oom_coverage.record(@returnAddress());
-    if (!gc_block_heap.canAllocCellSize(total_bytes)) return null;
+    // Classify the request once: the class index gives both the accounted
+    // size and the allocation call, which each used to re-derive it.
+    const class = gc_block_heap.cellClassForRequest(total_bytes) orelse return null;
     const heap = objectCellHeap(self) orelse return null;
-    const accounted = gc_block_heap.accountedBodyBytesForRequest(total_bytes, gc_prefix_size).?;
+    const accounted = @as(usize, class.size) - gc_prefix_size;
+    accounted_out.* = accounted;
     try admitHeapCharge(self, accounted, allow_retry);
     try native_alloc.checkAllocation(self.runtime.?, accounted);
     if (comptime carrier_audit_enabled) try prepareGcRawAudit(self);
-    const cell = (try heap.allocCell(total_bytes)) orelse return null;
+    const cell = try heap.allocSmallCell(class.idx, class.size);
     std.mem.writeInt(u16, cell[2..4], @as(u16, alloc_info_block_cell) | (@as(u16, kind_tag) << 8), .little);
     @as(*align(4) u32, @ptrCast(@alignCast(cell + 4))).* = 0;
     creditAlloc(self, accounted, null);
@@ -959,10 +975,11 @@ pub fn createStorageCell(self: *Registry, kind_tag: u8, total_bytes: usize) !Sto
     // Storage callers prepare the charge while they can still name every
     // live cell. The mint itself must not collect: the returned body is
     // unpublished until the caller installs it.
-    if (try createCarrierCell(self, kind_tag, total_bytes, false)) |base| {
+    var accounted: usize = undefined;
+    if (try createCarrierCell(self, kind_tag, total_bytes, false, &accounted)) |base| {
         return .{
             .base = base,
-            .accounted_bytes = gc_block_heap.accountedBodyBytesForRequest(total_bytes, gc_prefix_size).?,
+            .accounted_bytes = accounted,
             .is_block_cell = true,
         };
     }

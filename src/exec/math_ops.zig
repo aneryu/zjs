@@ -6,6 +6,7 @@
 const core = @import("../core/root.zig");
 const iterator_ops = @import("iterator_ops.zig");
 const std = @import("std");
+const builtin = @import("builtin");
 const bignum = @import("../libs/bigint.zig");
 const builtin_dispatch = @import("builtin_dispatch.zig");
 const exception_ops = @import("exception_ops.zig");
@@ -61,17 +62,105 @@ pub const internal_entries = [_]core.host_function.InternalEntry{
     mathUnaryEntry("log2", 32),
     mathUnaryEntry("log10", 33),
     mathUnaryEntry("cbrt", 23),
-    mathOpEntry("hypot", 2, 29),
-    mathOpEntry("random", 0, 9),
+    mathHypotEntry(),
+    mathRandomEntry(),
     mathUnaryEntry("f16round", 27),
     mathUnaryEntry("fround", 28),
-    mathOpEntry("imul", 2, 30),
-    mathOpEntry("clz32", 1, 24),
+    mathIntEntry("imul", 2, 30),
+    mathIntEntry("clz32", 1, 24),
     mathEntryWithHandler("sumPrecise", 1, sum_precise_method_id, &mathSumPreciseCall),
 };
 
 fn mathOpEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
     return mathEntryWithHandler(name, length, id, &mathOpCall);
+}
+
+/// `Math.imul` / `Math.clz32`: integer functions, which the float leaf
+/// signatures do not fit. The exec_direct arm takes int32 arguments as they
+/// are; anything else (a double, an object with valueOf) is the unchanged
+/// `preparedOpCall` path, so conversions keep their order.
+fn mathIntEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = mathOpEntry(name, length, id);
+    entry.managed = &mathIntDirect;
+    return entry;
+}
+
+/// `Math.hypot` over Number arguments only on its exec_direct arm (ToNumber
+/// of a Number runs no code); anything else takes `preparedOpCall`.
+fn mathHypotEntry() core.host_function.InternalEntry {
+    var entry = mathOpEntry("hypot", 2, 29);
+    entry.managed = &mathHypotDirect;
+    return entry;
+}
+
+noinline fn mathHypotDirect(
+    ctx: *core.JSContext,
+    _: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    _: *const core.NativeEntry,
+    _: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    for (args) |arg| {
+        if (!arg.is(.int) and !arg.is(.float64)) {
+            const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+            return builtin_dispatch.hostResultToValue(ctx, preparedOpCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, 29, args));
+        }
+    }
+    // Every argument is an int32 or float64, which `numberValue` accepts.
+    return value_ops.numberToValue(mathHypotPrimitive(args) catch unreachable);
+}
+
+fn mathRandomEntry() core.host_function.InternalEntry {
+    var entry = mathOpEntry("random", 0, 9);
+    entry.managed = &mathRandomDirect;
+    return entry;
+}
+
+noinline fn mathRandomDirect(
+    ctx: *core.JSContext,
+    _: core.JSValue,
+    _: [*]const core.JSValue,
+    _: u32,
+    _: *const core.NativeEntry,
+    _: ?*core.Object,
+) callconv(.c) core.JSValue {
+    return core.JSValue.float64(mathRandom(ctx));
+}
+
+/// ToInt32 of a Number argument, which runs no code; null for anything that
+/// needs the general conversion.
+inline fn numberInt32(value: core.JSValue) ?i32 {
+    if (value.as(.int)) |int| return int;
+    if (value.as(.float64)) |number| return core.number.toInt32(number);
+    return null;
+}
+
+noinline fn mathIntDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    _: ?*core.Object,
+) callconv(.c) core.JSValue {
+    _ = this_value;
+    const args = argv[0..argc];
+    const id: u32 = entry.magic;
+    fast: {
+        if (id == 30) {
+            if (args.len < 2) break :fast;
+            const a = numberInt32(args[0]) orelse break :fast;
+            const b = numberInt32(args[1]) orelse break :fast;
+            return core.JSValue.int32(a *% b);
+        }
+        if (args.len < 1) break :fast;
+        const x = numberInt32(args[0]) orelse break :fast;
+        return core.JSValue.int32(@clz(@as(u32, @bitCast(x))));
+    }
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    return builtin_dispatch.hostResultToValue(ctx, preparedOpCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, id, args));
 }
 
 /// `Math.min` / `Math.max`: the shared `mathOpCall` record plus an exec_direct
@@ -199,25 +288,25 @@ noinline fn mathUnaryInvoke(id: u32, value: f64) f64 {
         4 => mathRound(value),
         5 => @sqrt(value),
         10 => exp(value),
-        11 => @sin(value),
-        12 => @cos(value),
-        13 => @tan(value),
+        11 => libm.sin(value),
+        12 => libm.cos(value),
+        13 => libm.tan(value),
         14 => std.math.acos(value),
         15 => std.math.asin(value),
-        16 => std.math.atan(value),
+        16 => libm.atan(value),
         18 => mathAcosh(value),
         19 => std.math.asinh(value),
         20 => std.math.atanh(value),
-        21 => @log(value),
+        21 => libm.log(value),
         22 => @trunc(value),
-        23 => std.math.cbrt(value),
-        25 => std.math.cosh(value),
-        26 => std.math.expm1(value),
+        23 => libm.cbrt(value),
+        25 => libm.cosh(value),
+        26 => libm.expm1(value),
         27 => @as(f64, @floatCast(@as(f16, @floatCast(value)))),
         28 => @as(f64, @floatCast(@as(f32, @floatCast(value)))),
-        31 => std.math.log1p(value),
+        31 => libm.log1p(value),
         32 => log2(value),
-        33 => @log10(value),
+        33 => libm.log10(value),
         34 => mathSign(value),
         35 => std.math.sinh(value),
         36 => std.math.tanh(value),
@@ -630,6 +719,62 @@ pub fn call(id: u32, args: []const core.JSValue) !f64 {
 
 /// Math.acosh (§21.3.2.3): NaN below 1. std.math.acosh picks its formula by
 /// |x| and returns finite values for many negative inputs.
+/// glibc's libm on linux-gnu targets linked with libc, through the
+/// fixed-width `*f64` aliases: the plain names bind to compiler_rt's
+/// portable copies linked into the same image. Other targets keep the
+/// language builtins. The C library is also what QuickJS calls.
+const libm = struct {
+    const use_libc = builtin.link_libc and builtin.os.tag == .linux and builtin.abi.isGnu();
+    extern "c" fn expf64(x: f64) f64;
+    extern "c" fn logf64(x: f64) f64;
+    extern "c" fn sinf64(x: f64) f64;
+    extern "c" fn cosf64(x: f64) f64;
+    extern "c" fn tanf64(x: f64) f64;
+    inline fn exp(x: f64) f64 {
+        return if (comptime use_libc) expf64(x) else @exp(x);
+    }
+    inline fn log(x: f64) f64 {
+        return if (comptime use_libc) logf64(x) else @log(x);
+    }
+    inline fn sin(x: f64) f64 {
+        return if (comptime use_libc) sinf64(x) else @sin(x);
+    }
+    inline fn cos(x: f64) f64 {
+        return if (comptime use_libc) cosf64(x) else @cos(x);
+    }
+    inline fn tan(x: f64) f64 {
+        return if (comptime use_libc) tanf64(x) else @tan(x);
+    }
+    extern "c" fn atanf64(x: f64) f64;
+    extern "c" fn cbrtf64(x: f64) f64;
+    extern "c" fn coshf64(x: f64) f64;
+    extern "c" fn expm1f64(x: f64) f64;
+    extern "c" fn log1pf64(x: f64) f64;
+    extern "c" fn log2f64(x: f64) f64;
+    extern "c" fn log10f64(x: f64) f64;
+    inline fn atan(x: f64) f64 {
+        return if (comptime use_libc) atanf64(x) else std.math.atan(x);
+    }
+    inline fn cbrt(x: f64) f64 {
+        return if (comptime use_libc) cbrtf64(x) else std.math.cbrt(x);
+    }
+    inline fn cosh(x: f64) f64 {
+        return if (comptime use_libc) coshf64(x) else std.math.cosh(x);
+    }
+    inline fn expm1(x: f64) f64 {
+        return if (comptime use_libc) expm1f64(x) else std.math.expm1(x);
+    }
+    inline fn log1p(x: f64) f64 {
+        return if (comptime use_libc) log1pf64(x) else std.math.log1p(x);
+    }
+    inline fn log2(x: f64) f64 {
+        return if (comptime use_libc) log2f64(x) else @log2(x);
+    }
+    inline fn log10(x: f64) f64 {
+        return if (comptime use_libc) log10f64(x) else @log10(x);
+    }
+};
+
 fn mathAcosh(value: f64) f64 {
     if (!(value >= 1)) return std.math.nan(f64);
     return std.math.acosh(value);
@@ -638,12 +783,12 @@ fn mathAcosh(value: f64) f64 {
 pub fn exp(value: f64) f64 {
     if (value == 1) return E;
     if (value == -1) return 1.0 / E;
-    return @exp(value);
+    return libm.exp(value);
 }
 
 pub fn log2(value: f64) f64 {
     if (exactPowerOfTwoExponent(value)) |exponent| return @floatFromInt(exponent);
-    return @log2(value);
+    return libm.log2(value);
 }
 
 fn mathHypotPrimitive(args: []const core.JSValue) !f64 {

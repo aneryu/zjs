@@ -179,7 +179,7 @@ pub fn verifyObjectPropertyStorageLayouts(self: *const Registry, rt: *JSRuntime)
         // array, deterministically in one code layout, 2026-09-05.)
         if (ownerCondemned(header)) continue;
         const owner = object.Object.fromHeaderConst(header);
-        const slots2 = owner.hasSlots2Layout();
+        const slots2 = owner.hasInlineSlots();
         const storage = owner.prop_values;
         if (@intFromPtr(storage) & (@alignOf(property.Entry) - 1) != 0)
             return error.MisalignedPropertyStorage;
@@ -193,7 +193,7 @@ pub fn verifyObjectPropertyStorageLayouts(self: *const Registry, rt: *JSRuntime)
                 return error.InvalidTrailingPropertyLayout;
             if (owner.propertyStorageIsInline() and
                 (owner.shape_ref.prop_size == 0 or
-                    owner.shape_ref.prop_size > object.Object.trailing_property_capacity))
+                    owner.shape_ref.prop_size > owner.inlineCapacity()))
             {
                 return error.InvalidTrailingPropertyCapacity;
             }
@@ -360,6 +360,9 @@ pub fn failMajor(self: *Registry, err: CollectionError) void {
     self.requestGC(.collection_failed, .soon);
 }
 
+/// Live bytes from which a major's next threshold grows by 2.5x instead of 2x.
+pub const large_heap_growth_min_live_bytes: usize = 32 * 1024 * 1024;
+
 pub fn resetGrowthThreshold(self: *Registry) void {
     // qjs's rule (js_trigger_gc after JS_RunGC, quickjs.c) is
     // threshold = malloc_size + (malloc_size >> 1). The tracer uses 2x, and
@@ -378,8 +381,19 @@ pub fn resetGrowthThreshold(self: *Registry) void {
     // geomean 0.9867, peak RSS +10-13%).
     // Steady-state cycle peak/live equals this factor by construction,
     // so the constant and the §1.3 cap must move together.
+    // Large heaps grow by 2.5x (owner decision 2026-11-16, splay/GC pacing
+    // proposal): a whole-heap trace of a large live set is the expensive
+    // part, and measured peak RSS of the large-heap case (splay) did not move
+    // with the factor, while small heaps paid +11% (earley-boyer) for no
+    // time win. JSC likewise tiers its growth factor by heap size. Below the
+    // tier the §1.3 2.0 cap and factor stand unchanged; above it the cap is
+    // 2.5 (measured +22% peak RSS on splay and json-parse-inspector for
+    // -6.5% / -8.6% time). docs/gc-invariants.md "Major pacing".
     const live_now = self.heap_budget.bytes;
-    const grown = std.math.add(usize, live_now, live_now) catch std.math.maxInt(usize);
+    const grown = if (live_now >= large_heap_growth_min_live_bytes)
+        std.math.add(usize, live_now, live_now + live_now / 2) catch std.math.maxInt(usize)
+    else
+        std.math.add(usize, live_now, live_now) catch std.math.maxInt(usize);
     // ...plus room for one nursery. Half of a small live set is less than
     // a nursery, and since the threshold is tested before a minor is
     // offered, such a threshold would be crossed first every time and
@@ -519,8 +533,10 @@ fn verifyAuxiliaryIntrusiveLists(self: *Registry) InvariantError!void {
 /// initialized, or wrong-class header as the BlockHeap publication
 /// exception.
 pub fn verifyConstructionRoots(self: *const Registry) InvariantError!void {
-    for (self.pins.headers(), self.pins.pinCounts()) |header, pin_count| {
-        if (pin_count != construction_pin_count) continue;
+    for (self.pins.pinCounts()) |pin_count| {
+        if (pin_count == construction_pin_count) return error.ConstructionRootStateMismatch;
+    }
+    for (self.pins.constructionRoots()) |header| {
         if (!self.pins.isConstructionRoot(header)) {
             return error.ConstructionRootStateMismatch;
         }
@@ -663,9 +679,15 @@ pub fn verifyMajorRetirementCommit(self: *Registry) InvariantError!void {
     if (self.generation.major_retirement != .clean or
         self.lists.young_head != null or
         self.lists.young_predecessor != null or
-        self.generation.stats.young_count != 0 or
-        self.generation.remembered.count() != 0)
+        self.generation.stats.young_count != 0)
     {
+        return error.RetirementStateMismatch;
+    }
+    // The remembered set is empty too, except for the holders of objects a
+    // pin kept in the nursery: those objects are still young, in no census,
+    // and their old holders were remembered again after the commit
+    // (`Collector.rememberHoldersOfRetained`).
+    if (self.generation.remembered.count() != 0 and self.nursery.liveBytes() == 0) {
         return error.RetirementStateMismatch;
     }
     if (self.block_heap.young_blocks != null) return error.RetirementStateMismatch;
@@ -747,20 +769,20 @@ pub fn verifyHeapAccounting(self: *const Registry, rt: *JSRuntime) InvariantErro
 
     for (self.pins.headers(), self.pins.pinCounts()) |header, pin_count| {
         if (pin_count == 0) return error.EmptyPinEntry;
-        if (pin_count == construction_pin_count) {
-            if (!self.pins.isConstructionRoot(header)) {
-                return error.ConstructionRootStateMismatch;
-            }
-        } else if (!self.containsHeader(header)) return error.PinEntryNotLive;
+        // A construction root lives in its own stack, never in `counts`.
+        if (pin_count == construction_pin_count) return error.ConstructionRootStateMismatch;
+        if (!self.containsHeader(header)) return error.PinEntryNotLive;
+    }
+    for (self.pins.constructionRoots()) |header| {
+        if (!self.pins.isConstructionRoot(header)) return error.ConstructionRootStateMismatch;
     }
 
     var external_token_bytes: usize = 0;
-    for (self.external.entries.items, 0..) |entry, index| {
-        if (entry.id == 0 or entry.bytes == 0) return error.EmptyExternalMemoryToken;
-        for (self.external.entries.items[0..index]) |previous| {
-            if (previous.id == entry.id) return error.DuplicateExternalMemoryToken;
-        }
-        external_token_bytes = std.math.add(usize, external_token_bytes, entry.bytes) catch std.math.maxInt(usize);
+    // An id names one slot, so a duplicate cannot exist.
+    var live_tokens = self.external.liveEntries();
+    while (live_tokens.next()) |token| {
+        if (token.id == 0 or token.bytes == 0) return error.EmptyExternalMemoryToken;
+        external_token_bytes = std.math.add(usize, external_token_bytes, token.bytes) catch std.math.maxInt(usize);
     }
 
     // The expected value is lifecycle-maintained, not another instance of
@@ -851,4 +873,23 @@ pub fn liveCountKind(self: *const Registry, kind: GcKind) usize {
         if (header.metaConst().flags.kind == kind) count += 1;
     }
     return count;
+}
+
+test "major threshold grows 2x below the large-heap tier and 2.5x from it" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const saved_bytes = rt.gc.heap_budget.bytes;
+    const saved_threshold = rt.gc.heap_budget.gc_threshold;
+    defer {
+        rt.gc.heap_budget.bytes = saved_bytes;
+        rt.gc.heap_budget.gc_threshold = saved_threshold;
+    }
+    const tier = large_heap_growth_min_live_bytes;
+    // Large enough that the nursery-headroom floor never wins.
+    rt.gc.heap_budget.bytes = tier - 8;
+    rt.gc.resetGrowthThreshold();
+    try std.testing.expectEqual(2 * (tier - 8), rt.gc.heap_budget.gc_threshold);
+    rt.gc.heap_budget.bytes = tier;
+    rt.gc.resetGrowthThreshold();
+    try std.testing.expectEqual(tier * 5 / 2, rt.gc.heap_budget.gc_threshold);
 }

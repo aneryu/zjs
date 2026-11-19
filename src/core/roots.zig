@@ -106,7 +106,10 @@ pub const RootedValueRef = struct {
 
     fn slot(self: @This(), rt: *JSRuntime) RootReferenceError!*JSValue {
         if (self.runtime != rt) return error.WrongRuntime;
-        rt.assertOwnerThread();
+        // The owning scope checked the thread in every build when it was
+        // activated, and it is still active or the walk below fails; a
+        // per-access thread-id read is a safety-build cross-check only.
+        rt.debugAssertOwnerThread();
         var current = rt.roots.active_exact_roots;
         while (current) |frame| : (current = frame.previous) {
             if (frame != self.owner) continue;

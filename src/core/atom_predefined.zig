@@ -726,6 +726,13 @@ const predefined_spec = [_]PredefinedSpec{
     .{ .name = "main" },
     .{ .name = "read" },
     .{ .name = "written" },
+    // Object.prototype.toString results for the commonest builtin tags: the
+    // atom table caches one string body each (`string_ops.objectTagString`).
+    .{ .name = "[object Object]" },
+    .{ .name = "[object Array]" },
+    .{ .name = "[object Function]" },
+    .{ .name = "[object Undefined]" },
+    .{ .name = "[object Null]" },
 };
 
 pub const predefined_atoms = blk: {
@@ -850,7 +857,7 @@ comptime {
     std.debug.assert(null_atom.raw() == 0);
     std.debug.assert(tagged_int_bit == @as(u32, 1) << 31);
     std.debug.assert(max_int_atom == tagged_int_bit - 1);
-    std.debug.assert(predefined_count == 692);
+    std.debug.assert(predefined_count == 697);
     std.debug.assert(ids.null_.raw() == 1);
     std.debug.assert(ids.await.raw() == 46);
     std.debug.assert(ids.yield.raw() == 45);

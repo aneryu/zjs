@@ -121,7 +121,7 @@ pub fn pollGC(self: *JSRuntime, mode: PollMode) gc.CollectionError!gc.Collection
                 // behind. Still over means the garbage the threshold
                 // is complaining about was not young, so fall through
                 // to the major with the crossing intact.
-                over_threshold = self.gc.heap_budget.bytes > self.gc.heap_budget.gc_threshold;
+                over_threshold = crossingMinorLeftTooLittleRoom(self);
                 if (!over_threshold) {
                     // The crossing WAS young churn and is now paid.
                     // The threshold condition is level-triggered, so
@@ -152,6 +152,26 @@ pub fn pollGC(self: *JSRuntime, mode: PollMode) gc.CollectionError!gc.Collection
     else
         gc.RequestReason.manual;
     return collectMajor(self, reason, mode.rootScan());
+}
+
+/// The second verdict of a crossing: is the account still too close to the
+/// whole-heap threshold after the minor?
+///
+/// Over the threshold is the obvious "yes". A minor that only gets back under
+/// it by a sliver is the same answer paid in installments: the major threshold
+/// is reset only by a major, so once promoted garbage has eaten the headroom,
+/// every following crossing arrives after that sliver of allocation and is
+/// answered by another minor whose root and conservative scans cost the same
+/// as a full-sized one. A rest-arguments loop with an 0.9 MB live set ran
+/// 1380 such minors (4.3k young objects each, 9 us of conservative scan
+/// apiece) behind a single startup major. Requiring a quarter of the
+/// small-heap headroom sends that heap to the major, which frees the promoted
+/// garbage and re-derives the threshold from the live set it finds.
+pub fn crossingMinorLeftTooLittleRoom(self: *JSRuntime) bool {
+    const bytes = self.gc.heap_budget.bytes;
+    const threshold = self.gc.heap_budget.gc_threshold;
+    if (bytes > threshold) return true;
+    return threshold - bytes < gc.small_heap_major_headroom_bytes / 4;
 }
 
 /// Stop-the-world full collection for an engine-internal trigger: the

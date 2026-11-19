@@ -30,6 +30,11 @@ pub const RootVisitor = struct {
     /// Atom ids are bare `u32`s, so roots holding them have no value or header
     /// to report; this callback is optional for visitors without atom tracing.
     visit_atom: ?*const fn (context: *anyopaque, id: atom.Atom) RootTraceError!void = null,
+    /// Set only by a non-moving minor's root seeding. Such a minor marks young
+    /// objects only, so a provider may skip slots it can prove hold nothing
+    /// young: slots unchanged since before a `Registry.young_set_retirements`
+    /// bump (that collection traced them and promoted their referents).
+    minor_old_skip: bool = false,
 
     pub fn value(self: *RootVisitor, slot: *JSValue) RootTraceError!void {
         try self.visit_value(self.context, slot);

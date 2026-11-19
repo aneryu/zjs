@@ -79,7 +79,7 @@ test "nursery evacuation moves self-referencing owners with inline and external 
         var frame = core.runtime.ValueRootFrame{ .slices = &slices };
         frame.activate(rt);
         defer frame.deactivate(rt);
-        const owner = try core.Object.createPlainObjectReserved2(rt, null);
+        const owner = try core.Object.createPlainObjectInline(rt, null, core.Object.inline_capacity_narrow);
         values[0] = owner.value();
         const self_key = try rt.internAtom("self");
         try owner.defineOwnProperty(rt, self_key, core.Descriptor.data(owner.value(), .all));
@@ -87,7 +87,7 @@ test "nursery evacuation moves self-referencing owners with inline and external 
         // external property storage cell, which does not move with the body.
         const extra: usize = if (external) 12 else 0;
         for (0..extra) |i| try owner.defineOwnProperty(rt, core.Atom.taggedInt(@intCast(i)), core.Descriptor.data(owner.value(), .all));
-        try std.testing.expectEqual(!external, owner.hasSlots2Layout() and owner.prop_values == owner.trailingPropertyStorageBase());
+        try std.testing.expectEqual(!external, owner.hasInlineSlots() and owner.prop_values == owner.trailingPropertyStorageBase());
         const before = values[0].bits;
         _ = try core.gc_trace_stw.collectMinor(rt, .declared_only);
         try std.testing.expect(values[0].bits != before);
@@ -396,4 +396,27 @@ test "production embedding native stack budget stays inside a small thread stack
     const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Run.run, .{&result});
     thread.join();
     if (result) |err| return err;
+}
+
+test "an atom's string body built from the atom outlives the minors until it is promoted" {
+    for ([_]bool{ false, true }) |nursery| {
+        const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+        defer rt.destroy();
+        rt.gc.nursery.enabled = nursery;
+        const id = try rt.internAtom("zjsYoungAtomBodyRoot");
+        try std.testing.expect(rt.atoms.cachedString(id) == null);
+        // Built from the atom (a for-in key, an Object.keys element): no
+        // holder but the atom's cache.
+        _ = try rt.atoms.toStringValue(rt, id);
+        try std.testing.expect(rt.atoms.cachedString(id) != null);
+        _ = try core.gc_trace_stw.collectMinor(rt, .declared_only);
+        const kept = rt.atoms.cachedString(id) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(rt.gc.containsHeader(kept.header()));
+        try std.testing.expectEqualStrings("zjsYoungAtomBodyRoot", kept.resolveData().latin1);
+        // Promoted now: the next minor does not need the root, and the atom
+        // keeps converting to that same body.
+        _ = try core.gc_trace_stw.collectMinor(rt, .declared_only);
+        const again = try rt.atoms.toStringValue(rt, id);
+        try std.testing.expectEqual(kept.header(), again.cycleMarkHeader().?);
+    }
 }

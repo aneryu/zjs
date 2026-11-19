@@ -328,7 +328,8 @@ pub fn call(ctx: *core.JSContext, global: ?*core.Object, mode: u32, input: core.
             var out = std.ArrayList(u8).empty;
             defer out.deinit(rt.nativeAllocator());
             try encodeStringValue(ctx, global, &out, string_value, component);
-            const str = try core.string.String.createUtf8(rt, out.items);
+            // Percent-encoding emits ASCII only: no UTF-8 decode pass.
+            const str = try core.string.String.createAscii(rt, out.items);
             return str.value();
         }
     }
@@ -355,7 +356,8 @@ pub fn call(ctx: *core.JSContext, global: ?*core.Object, mode: u32, input: core.
         .decode_uri, .decode_uri_component => return error.TypeError,
     }
 
-    const str = try core.string.String.createUtf8(rt, out.items);
+    // Percent-encoding emits ASCII only: no UTF-8 decode pass.
+    const str = try core.string.String.createAscii(rt, out.items);
     return str.value();
 }
 
@@ -405,6 +407,11 @@ fn decodeAsciiBytes(ctx: *core.JSContext, global: ?*core.Object, bytes: []const 
     }
     var out = std.ArrayList(u8).empty;
     defer out.deinit(rt.nativeAllocator());
+    if (try decodeBytesAs(.latin1, ctx, global, &out, bytes, component)) {
+        const str = try core.string.String.createLatin1(rt, out.items);
+        return str.value();
+    }
+    out.clearRetainingCapacity();
     try decodeBytes(ctx, global, &out, bytes, component);
     const str = try core.string.String.createUtf8(rt, out.items);
     return str.value();
@@ -437,7 +444,8 @@ pub fn escape(rt: *core.JSRuntime, input: core.JSValue) !core.JSValue {
             try out.appendSlice(rt.nativeAllocator(), &encoded);
         }
     }
-    const str = try core.string.String.createUtf8(rt, out.items);
+    // Percent-encoding emits ASCII only: no UTF-8 decode pass.
+    const str = try core.string.String.createAscii(rt, out.items);
     return str.value();
 }
 
@@ -504,6 +512,15 @@ fn encodeStringValue(ctx: *core.JSContext, global: ?*core.Object, out: *std.Arra
         var iterator = core.string.StringValueIterator.init(value);
         var high: ?u16 = null;
         while (iterator.next()) |chunk| {
+            // Latin-1 holds no surrogate: unless one is pending, a whole run
+            // of characters that stay as they are is one append.
+            if (high == null) switch (chunk) {
+                .latin1 => |bytes| {
+                    try encodeLatin1(rt, out, bytes, component);
+                    continue;
+                },
+                .utf16 => {},
+            };
             for (0..chunk.len()) |index| {
                 try rt.interrupt.pollNativeWork();
                 const unit: u16 = switch (chunk) {
@@ -529,6 +546,39 @@ fn encodeStringValue(ctx: *core.JSContext, global: ?*core.Object, out: *std.Arra
     // Constructing the named error may collect. No leaf slice or iterator
     // remains in use once this exits the no-GC read window.
     if (invalid) |message| return throwUriErrorMessage(ctx, global, message);
+}
+
+fn encodeLatin1(rt: *core.JSRuntime, out: *std.ArrayList(u8), bytes: []const u8, component: bool) !void {
+    const slice_len = 4096;
+    var start: usize = 0;
+    while (start < bytes.len) {
+        const slice = bytes[start..@min(bytes.len, start + slice_len)];
+        // One interrupt unit per character, as the per-unit loop polls.
+        try rt.interrupt.pollNativeBulkWork(slice.len * core.interrupt.native_bulk_bytes_per_unit);
+        // A character grows to at most two escapes (six bytes).
+        try out.ensureUnusedCapacity(rt.nativeAllocator(), slice.len * 6);
+        var index: usize = 0;
+        while (index < slice.len) {
+            var end = index;
+            while (end < slice.len and keepsUnescaped(slice[end], component)) end += 1;
+            out.appendSliceAssumeCapacity(slice[index..end]);
+            if (end == slice.len) break;
+            const byte = slice[end];
+            if (byte < 0x80) {
+                out.appendSliceAssumeCapacity(&percentEncodedByte(byte));
+            } else {
+                // U+0080..U+00FF: two UTF-8 bytes.
+                out.appendSliceAssumeCapacity(&percentEncodedByte(0xc0 | (byte >> 6)));
+                out.appendSliceAssumeCapacity(&percentEncodedByte(0x80 | (byte & 0x3f)));
+            }
+            index = end + 1;
+        }
+        start += slice.len;
+    }
+}
+
+inline fn keepsUnescaped(ch: u8, component: bool) bool {
+    return ch < 0x80 and (isUnescaped(ch) or (!component and isReserved(ch)));
 }
 
 fn encodeCodepoint(rt: *core.JSRuntime, out: *std.ArrayList(u8), codepoint: u21, component: bool) !void {
@@ -591,13 +641,38 @@ fn percentEncodedUnit(unit: u16) [6]u8 {
 }
 
 fn decodeBytes(ctx: *core.JSContext, global: ?*core.Object, out: *std.ArrayList(u8), bytes: []const u8, component: bool) HostError!void {
+    _ = try decodeBytesAs(.utf8, ctx, global, out, bytes, component);
+}
+
+/// What `decodeBytesAs` writes: UTF-8, or one byte per code unit when every
+/// decoded code point is Latin-1 (the string's own representation, so no
+/// transcoding pass follows).
+const DecodeOutput = enum { utf8, latin1 };
+
+/// `decodeBytes` into `out` as `output`. Latin-1 output returns false, having
+/// thrown nothing, at the first code point past U+00FF; `out` is then
+/// partial and the caller decodes again as UTF-8. Both outputs validate in
+/// the same order, so an error raised here is the error UTF-8 would raise.
+fn decodeBytesAs(comptime output: DecodeOutput, ctx: *core.JSContext, global: ?*core.Object, out: *std.ArrayList(u8), bytes: []const u8, component: bool) HostError!bool {
     const rt = ctx.runtime;
+    // Decoding never lengthens the text, in either output.
+    try out.ensureTotalCapacity(rt.nativeAllocator(), bytes.len);
     var index: usize = 0;
     while (index < bytes.len) {
         try ctx.runtime.interrupt.pollNativeWork();
         if (bytes[index] != '%') {
-            try out.append(rt.nativeAllocator(), bytes[index]);
-            index += 1;
+            // The run up to the next escape copies as is. Short runs (the
+            // usual case between escapes) are scanned in place.
+            var run_end = index + 1;
+            while (run_end < bytes.len and run_end - index < 16 and bytes[run_end] != '%') run_end += 1;
+            if (run_end < bytes.len and bytes[run_end] != '%') {
+                run_end = std.mem.indexOfScalarPos(u8, bytes, run_end, '%') orelse bytes.len;
+            }
+            const end = @min(run_end, index + 4096);
+            // One interrupt unit per byte, as the per-byte loop polls.
+            try ctx.runtime.interrupt.pollNativeBulkWork((end - index) * core.interrupt.native_bulk_bytes_per_unit);
+            out.appendSliceAssumeCapacity(bytes[index..end]);
+            index = end;
             continue;
         }
         // hex_decode: missing hex digits -> "expecting hex digit".
@@ -607,56 +682,72 @@ fn decodeBytes(ctx: *core.JSContext, global: ?*core.Object, out: *std.ArrayList(
         const decoded = fastHexPair(bytes[index + 1], bytes[index + 2]) orelse return throwUriErrorMessage(ctx, global, "expecting hex digit");
         index += 3;
         if (!component and isReserved(decoded)) {
-            try out.append(rt.nativeAllocator(), '%');
-            try out.append(rt.nativeAllocator(), bytes[index - 2]);
-            try out.append(rt.nativeAllocator(), bytes[index - 1]);
+            out.appendSliceAssumeCapacity(bytes[index - 3 .. index]);
         } else if (decoded < 0x80) {
-            try out.append(rt.nativeAllocator(), decoded);
+            out.appendAssumeCapacity(decoded);
         } else {
-            const DecodedUtf8 = struct {
-                count: u3,
-                min: u21,
-                codepoint: u21,
-            };
-            var decoded_utf8: DecodedUtf8 = if (decoded >= 0xc0 and decoded <= 0xdf)
-                .{ .count = 1, .min = 0x80, .codepoint = decoded & 0x1f }
-            else if (decoded >= 0xe0 and decoded <= 0xef)
-                .{ .count = 2, .min = 0x800, .codepoint = decoded & 0x0f }
-            else if (decoded >= 0xf0 and decoded <= 0xf7)
-                .{ .count = 3, .min = 0x10000, .codepoint = decoded & 0x07 }
-            else
-                .{ .count = 0, .min = 1, .codepoint = 0 };
-
-            var remaining = decoded_utf8.count;
-            while (remaining > 0) : (remaining -= 1) {
-                // hex_decode on a continuation byte: a
-                // non-'%' byte -> "expecting %"; missing hex -> "expecting hex digit".
-                if (index >= bytes.len or bytes[index] != '%') {
-                    return throwUriErrorMessage(ctx, global, "expecting %");
-                }
-                if (index + 2 >= bytes.len) {
-                    return throwUriErrorMessage(ctx, global, "expecting hex digit");
-                }
-                const continuation = fastHexPair(bytes[index + 1], bytes[index + 2]) orelse return throwUriErrorMessage(ctx, global, "expecting hex digit");
-                index += 3;
-                // js_global_decodeURI: a non-continuation byte
-                // resets the code point to 0, which fails the range check below.
-                if ((continuation & 0xc0) != 0x80) {
-                    decoded_utf8.codepoint = 0;
-                    break;
-                }
-                decoded_utf8.codepoint = (decoded_utf8.codepoint << 6) | (continuation & 0x3f);
+            const codepoint = try decodeEscapedUtf8Sequence(ctx, global, bytes, &index, decoded);
+            switch (output) {
+                .latin1 => {
+                    if (codepoint > 0xff) return false;
+                    out.appendAssumeCapacity(@intCast(codepoint));
+                },
+                .utf8 => {
+                    var encoded: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(codepoint, &encoded) catch return throwUriErrorMessage(ctx, global, "malformed UTF-8");
+                    // A sequence of n escapes (3n input bytes) encodes to n bytes.
+                    out.appendSliceAssumeCapacity(encoded[0..len]);
+                },
             }
-            // js_global_decodeURI: overlong / out-of-range /
-            // surrogate -> "malformed UTF-8".
-            if (decoded_utf8.codepoint < decoded_utf8.min or decoded_utf8.codepoint > 0x10ffff or isSurrogate(decoded_utf8.codepoint)) {
-                return throwUriErrorMessage(ctx, global, "malformed UTF-8");
-            }
-            var encoded: [4]u8 = undefined;
-            const len = std.unicode.utf8Encode(decoded_utf8.codepoint, &encoded) catch return throwUriErrorMessage(ctx, global, "malformed UTF-8");
-            try out.appendSlice(rt.nativeAllocator(), encoded[0..len]);
         }
     }
+    return true;
+}
+
+/// The code point of the UTF-8 sequence whose lead byte `lead` (>= 0x80)
+/// was just decoded from an escape, reading its continuation escapes from
+/// `bytes[index.*..]`. qjs js_global_decodeURI's checks, in its order.
+fn decodeEscapedUtf8Sequence(ctx: *core.JSContext, global: ?*core.Object, bytes: []const u8, index: *usize, lead: u8) HostError!u21 {
+    const DecodedUtf8 = struct {
+        count: u3,
+        min: u21,
+        codepoint: u21,
+    };
+    var decoded_utf8: DecodedUtf8 = if (lead >= 0xc0 and lead <= 0xdf)
+        .{ .count = 1, .min = 0x80, .codepoint = lead & 0x1f }
+    else if (lead >= 0xe0 and lead <= 0xef)
+        .{ .count = 2, .min = 0x800, .codepoint = lead & 0x0f }
+    else if (lead >= 0xf0 and lead <= 0xf7)
+        .{ .count = 3, .min = 0x10000, .codepoint = lead & 0x07 }
+    else
+        .{ .count = 0, .min = 1, .codepoint = 0 };
+
+    var remaining = decoded_utf8.count;
+    while (remaining > 0) : (remaining -= 1) {
+        // hex_decode on a continuation byte: a
+        // non-'%' byte -> "expecting %"; missing hex -> "expecting hex digit".
+        if (index.* >= bytes.len or bytes[index.*] != '%') {
+            return throwUriErrorMessage(ctx, global, "expecting %");
+        }
+        if (index.* + 2 >= bytes.len) {
+            return throwUriErrorMessage(ctx, global, "expecting hex digit");
+        }
+        const continuation = fastHexPair(bytes[index.* + 1], bytes[index.* + 2]) orelse return throwUriErrorMessage(ctx, global, "expecting hex digit");
+        index.* += 3;
+        // js_global_decodeURI: a non-continuation byte
+        // resets the code point to 0, which fails the range check below.
+        if ((continuation & 0xc0) != 0x80) {
+            decoded_utf8.codepoint = 0;
+            break;
+        }
+        decoded_utf8.codepoint = (decoded_utf8.codepoint << 6) | (continuation & 0x3f);
+    }
+    // js_global_decodeURI: overlong / out-of-range /
+    // surrogate -> "malformed UTF-8".
+    if (decoded_utf8.codepoint < decoded_utf8.min or decoded_utf8.codepoint > 0x10ffff or isSurrogate(decoded_utf8.codepoint)) {
+        return throwUriErrorMessage(ctx, global, "malformed UTF-8");
+    }
+    return decoded_utf8.codepoint;
 }
 
 /// Same logic as `decodeBytes`, but the destination is a caller-provided

@@ -45,9 +45,9 @@ const StaticMethod = core.host_function.builtin_method_ids.json.StaticMethod;
 /// Declaration table: one entry per `JSON.*` method.
 pub const internal_entries = [_]core.host_function.InternalEntry{
     jsonEntry("isRawJSON", 1, @intFromEnum(StaticMethod.is_raw_json), &jsonIsRawJsonCall),
-    jsonEntry("parse", 2, @intFromEnum(StaticMethod.parse), &jsonParseRecordCall),
+    jsonDirectEntry("parse", 2, @intFromEnum(StaticMethod.parse), &jsonParseRecordCall, builtin_dispatch.realmMagicMethodManaged(jsonParseCall, &jsonParseRecordCall)),
     jsonEntry("rawJSON", 1, @intFromEnum(StaticMethod.raw_json), &jsonRawJsonCall),
-    jsonEntry("stringify", 3, @intFromEnum(StaticMethod.stringify), builtin_dispatch.realmMagicMethod(jsonStringifyCall)),
+    jsonDirectEntry("stringify", 3, @intFromEnum(StaticMethod.stringify), builtin_dispatch.realmMagicMethod(jsonStringifyCall), builtin_dispatch.realmMagicMethodManaged(jsonStringifyCall, builtin_dispatch.realmMagicMethod(jsonStringifyCall))),
 };
 
 fn jsonEntry(
@@ -63,6 +63,18 @@ fn jsonEntry(
         .cproto = .generic_magic,
         .native_function = builtin_dispatch.genericMagicFunction(handler),
     };
+}
+
+fn jsonDirectEntry(
+    comptime name: []const u8,
+    comptime length: u8,
+    comptime id: u32,
+    comptime handler: anytype,
+    comptime direct: core.native_entry.ManagedFn,
+) core.host_function.InternalEntry {
+    var entry = jsonEntry(name, length, id, handler);
+    entry.managed = direct;
+    return entry;
 }
 
 fn jsonIsRawJsonCall(
@@ -122,18 +134,27 @@ fn jsonParseRecordCall(
 }
 
 pub fn parse(rt: *core.JSRuntime, global: ?*core.Object, value: core.JSValue) !core.JSValue {
-    var globals = [_]core.JSValue{if (global) |object| object.value() else core.JSValue.nullValue()};
+    var globals = [_]core.JSValue{ if (global) |object| object.value() else core.JSValue.nullValue(), value };
     const live: []core.JSValue = &globals;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
     var root_frame = core.runtime.ValueRootFrame{ .slices = &slices };
     root_frame.activate(rt);
     defer root_frame.deactivate(rt);
 
+    // A flat ASCII input is already its own UTF-8 spelling. It stays rooted
+    // above and string carriers never move, so the simple parser can read
+    // its bytes in place instead of a native copy.
+    if (core.string.asFlat(value)) |flat| {
+        if (!flat.isWide() and core.string.isAsciiBytes(flat.latin1())) {
+            if (try parseSimpleJsonValue(rt, object_ops.objectFromValue(globals[0]), flat.latin1())) |parsed| return parsed;
+        }
+    }
+
     var bytes = std.ArrayList(u8).empty;
     defer bytes.deinit(rt.nativeAllocator());
-    // Consume the input before any parsing allocation. A failed fast parse
-    // may collect it; the fallback reads this native snapshot exclusively.
-    try appendJsonInputString(rt, &bytes, value);
+    // Consume the input before any parsing allocation; the fallback reads
+    // this native snapshot exclusively.
+    try appendJsonInputString(rt, &bytes, globals[1]);
 
     if (try parseSimpleJsonValue(rt, object_ops.objectFromValue(globals[0]), bytes.items)) |parsed| return parsed;
     return jsonParseFullFromBytes(rt, object_ops.objectFromValue(globals[0]), bytes.items);
@@ -168,10 +189,19 @@ test "json boundary parser reads rope sources without materialization" {
 const JsonParseWithRecord = struct {
     value: core.JSValue,
     record: JsonParseRecord,
+    /// The parsed code units, which primitive records' source spans index.
+    units: []u16,
 
     fn deinit(self: *JsonParseWithRecord, rt: *core.JSRuntime) void {
         self.record.deinit(rt);
+        rt.nativeAllocator().free(self.units);
+        self.units = &.{};
         self.value = core.JSValue.undefinedValue();
+    }
+
+    fn primitiveSource(self: *const JsonParseWithRecord, record: *const JsonParseRecord) []const u16 {
+        const p = record.primitive;
+        return self.units[p.source_start..][0..p.source_len];
     }
 };
 
@@ -193,7 +223,7 @@ test "json boundary parser preserves WTF16 source and propagates snapshot OOM" {
         } else try parse(rt, null, try input.get(rt));
         try std.testing.expectEqual(@as(usize, 5), core.string.stringValueLenUnchecked(result));
         for (units[1..6], 0..) |unit, index| try std.testing.expectEqual(unit, core.string.stringValueCodeUnitAtUnchecked(result, index));
-        if (record) |parsed| try std.testing.expectEqualStrings("\"\xc3\xa9\xc4\x80\xf0\x9f\x98\x80\xed\xa0\x80\"", parsed.record.primitive.source);
+        if (record) |*parsed| try std.testing.expectEqualSlices(u16, &units, parsed.primitiveSource(&parsed.record));
     }
     const before = rt.active_value_roots;
     rt.setNativeBytesLimitForTest(rt.allocation_diagnostics.allocated_bytes);
@@ -266,12 +296,16 @@ test "json boundary parser roots recursive construction during allocation GC" {
 /// The caller owns the native record tree; deinit releases that storage only.
 /// Root the returned value and record edges before the next potential GC.
 fn parseWithRecord(rt: *core.JSRuntime, global: ?*core.Object, value: core.JSValue) !JsonParseWithRecord {
-    var bytes = std.ArrayList(u8).empty;
-    defer bytes.deinit(rt.nativeAllocator());
-    try appendJsonInputString(rt, &bytes, value);
-    const units = try jsonUnitsFromBytes(rt, bytes.items);
-    defer rt.nativeAllocator().free(units);
-    return jsonParseFullWithRecord(rt, global, units);
+    const units = if (value.isString()) try jsonStringUnits(rt, value) else blk: {
+        var bytes = std.ArrayList(u8).empty;
+        defer bytes.deinit(rt.nativeAllocator());
+        try appendJsonInputString(rt, &bytes, value);
+        break :blk try jsonUnitsFromBytes(rt, bytes.items);
+    };
+    errdefer rt.nativeAllocator().free(units);
+    var parsed = try jsonParseFullWithRecord(rt, global, units);
+    parsed.units = units;
+    return parsed;
 }
 
 fn jsonParseFullWithRecord(rt: *core.JSRuntime, global: ?*core.Object, units: []const u16) !JsonParseWithRecord {
@@ -291,7 +325,7 @@ fn jsonParseFullWithRecord(rt: *core.JSRuntime, global: ?*core.Object, units: []
     }
     parser.skipWhitespace();
     if (parser.index != parser.units.len) return error.SyntaxError;
-    return .{ .value = value, .record = record };
+    return .{ .value = value, .record = record, .units = &.{} };
 }
 
 /// Decode the owned WTF-8 snapshot without allocating a GC string. Code units
@@ -300,6 +334,29 @@ fn jsonParseFullFromBytes(rt: *core.JSRuntime, global: ?*core.Object, bytes: []c
     const units = try jsonUnitsFromBytes(rt, bytes);
     defer rt.nativeAllocator().free(units);
     return jsonParseFull(rt, global, units);
+}
+
+/// A string input's code units, copied straight from its chunks (the WTF-8
+/// round trip through `appendJsonInputString` is for non-string inputs).
+fn jsonStringUnits(rt: *core.JSRuntime, value: core.JSValue) ![]u16 {
+    var borrow = core.runtime.NoGcScope{};
+    borrow.activate(rt);
+    defer borrow.deactivate();
+    const units = try rt.nativeAllocator().alloc(u16, core.string.stringValueLen(value));
+    errdefer rt.nativeAllocator().free(units);
+    var iterator = core.string.StringValueIterator.init(value);
+    var offset: usize = 0;
+    while (iterator.next()) |chunk| {
+        switch (chunk) {
+            .latin1 => |bytes| for (bytes, units[offset..][0..bytes.len]) |byte, *unit| {
+                unit.* = byte;
+            },
+            .utf16 => |chunk_units| @memcpy(units[offset..][0..chunk_units.len], chunk_units),
+        }
+        offset += chunk.len();
+    }
+    std.debug.assert(offset == units.len);
+    return units;
 }
 
 fn jsonUnitsFromBytes(rt: *core.JSRuntime, bytes: []const u8) ![]u16 {
@@ -367,7 +424,10 @@ const JsonParseRecord = union(enum) {
     /// Non-object leaf (string / number / boolean / null). `source` holds the
     /// WTF-8 bytes of the original source span (qjs stores source_pos/source_len
     /// into text_str; quickjs.c).
-    primitive: struct { value: core.JSValue, source: []u8 },
+    /// Non-object leaf (string / number / boolean / null). The source span
+    /// indexes the parse's code units, which the parse result keeps alive for
+    /// the whole reviver walk (qjs stores source_pos/source_len into text_str).
+    primitive: struct { value: core.JSValue, source_start: usize, source_len: usize },
     array: struct { value: core.JSValue, elements: []JsonParseRecord },
     object: struct { value: core.JSValue, entries: []JsonParseRecordEntry },
 
@@ -445,9 +505,7 @@ const JsonParseRecord = union(enum) {
     /// / `JsonPendingRecordRoots` and reclaimed by the collector.
     fn deinit(self: *JsonParseRecord, rt: *core.JSRuntime) void {
         switch (self.*) {
-            .primitive => |*p| {
-                if (p.source.len != 0) rt.nativeAllocator().free(p.source);
-            },
+            .primitive => {},
             .array => |*a| {
                 for (a.elements) |*element| element.deinit(rt);
                 rt.nativeAllocator().free(a.elements);
@@ -484,6 +542,12 @@ const JsonRecordRoots = struct {
     /// collection point -- happens with the tree already covered.
     record: ?*JsonParseRecord = null,
     registered: bool = false,
+    /// `young_set_retirements` when `record` was handed over. The tree is
+    /// immutable from then on, so once a retirement has followed, every
+    /// value and atom it names is old and a minor can skip the whole walk --
+    /// which otherwise costs the size of the document on every minor of the
+    /// reviver walk.
+    frozen_at: u64 = 0,
 
     fn traceRecord(record: *JsonParseRecord, visitor: *core.runtime.RootVisitor) core.runtime.RootTraceError!void {
         switch (record.*) {
@@ -505,6 +569,7 @@ const JsonRecordRoots = struct {
     fn traceRoots(context: *anyopaque, visitor: *core.runtime.RootVisitor) core.runtime.RootTraceError!void {
         const self: *JsonRecordRoots = @ptrCast(@alignCast(context));
         const record = self.record orelse return;
+        if (visitor.minor_old_skip and self.runtime.gc.young_set_retirements != self.frozen_at) return;
         try traceRecord(record, visitor);
     }
 
@@ -659,17 +724,9 @@ const JsonUnitParser = struct {
         // the code units [start, index); for strings this includes the
         // enclosing quotes, matching qjs's s->token.ptr..s->buf_ptr.
         if (record) |slot| {
-            const source = try self.recordSourceSpan(start, self.index);
-            slot.* = .{ .primitive = .{ .value = value, .source = source } };
+            slot.* = .{ .primitive = .{ .value = value, .source_start = start, .source_len = self.index - start } };
         }
         return value;
-    }
-
-    fn recordSourceSpan(self: *Self, start: usize, end: usize) ![]u8 {
-        var bytes = std.ArrayList(u8).empty;
-        errdefer bytes.deinit(self.rt.nativeAllocator());
-        try unicode.appendUtf16UnitsAsUtf8(self.rt.nativeAllocator(), &bytes, self.units[start..end]);
-        return bytes.toOwnedSlice(self.rt.nativeAllocator());
     }
 
     fn parseObject(self: *Self, record: ?*JsonParseRecord) JsonParseError!core.JSValue {
@@ -993,11 +1050,31 @@ fn createSimpleJsonAsciiStringValue(rt: *core.JSRuntime, bytes: []const u8) !cor
     return (try core.string.String.createAscii(rt, bytes)).value();
 }
 
+/// Record-less JSON.parse over the WTF-8 input snapshot. It accepts the whole
+/// JSON grammar; `error.UnsupportedSimpleJson` means "not well-formed as far as
+/// this parser can tell" and hands the document to `JsonUnitParser`, which
+/// owns every SyntaxError decision. A valid document is therefore parsed
+/// exactly once, with no code-unit copy of the source.
 const SimpleJsonParser = struct {
     rt: *core.JSRuntime,
     global: core.JSValue,
     bytes: []const u8,
     index: usize = 0,
+    /// Decoded code units of the one string literal being read, when it holds
+    /// an escape or a non-ASCII byte. Never live across a nested parse.
+    string_units: std.ArrayList(u16) = .empty,
+    /// UTF-8 spelling of such a literal used as a property key.
+    key_bytes: std.ArrayList(u8) = .empty,
+    /// The atoms of recent ASCII keys, direct-mapped by a cheap hash of the
+    /// spelling: the records of an array repeat their keys, and comparing a
+    /// key against a remembered atom's name is far cheaper than interning it
+    /// again. Entries are not held; `stringAtomSpells` checks each use.
+    recent_keys: [64]core.Atom = @splat(core.atom.null_atom),
+
+    fn deinit(self: *SimpleJsonParser) void {
+        self.string_units.deinit(self.rt.nativeAllocator());
+        self.key_bytes.deinit(self.rt.nativeAllocator());
+    }
 
     fn parse(self: *SimpleJsonParser) !?core.JSValue {
         const value = self.parseValue() catch |err| switch (err) {
@@ -1019,13 +1096,13 @@ const SimpleJsonParser = struct {
             '{' => self.parseObject(),
             '[' => self.parseArray(),
             '"' => blk: {
-                const text = try self.parseSimpleStringBytes();
-                break :blk try createSimpleJsonAsciiStringValue(self.rt, text);
+                if (try self.parseStringLiteral()) |text| break :blk try createSimpleJsonAsciiStringValue(self.rt, text);
+                break :blk (try core.string.String.createUtf16(self.rt, self.string_units.items)).value();
             },
             't' => if (self.consumeLiteral("true")) core.JSValue.boolean(true) else error.UnsupportedSimpleJson,
             'f' => if (self.consumeLiteral("false")) core.JSValue.boolean(false) else error.UnsupportedSimpleJson,
             'n' => if (self.consumeLiteral("null")) core.JSValue.nullValue() else error.UnsupportedSimpleJson,
-            '-', '0'...'9' => self.parseInt32Number(),
+            '-', '0'...'9' => self.parseNumber(),
             else => error.UnsupportedSimpleJson,
         };
     }
@@ -1054,8 +1131,13 @@ const SimpleJsonParser = struct {
             try self.rt.interrupt.pollNativeWork();
             self.skipWhitespace();
             if (self.peek() != '"') return error.UnsupportedSimpleJson;
-            const key_text = try self.parseSimpleStringBytes();
-            const key = try self.rt.internAtom(key_text);
+            const key = if (try self.parseStringLiteral()) |key_text|
+                try self.internKey(key_text)
+            else blk: {
+                self.key_bytes.clearRetainingCapacity();
+                try unicode.appendUtf16UnitsAsUtf8(self.rt.nativeAllocator(), &self.key_bytes, self.string_units.items);
+                break :blk try self.rt.internAtom(self.key_bytes.items);
+            };
             // TGC S3 §4 class B.
             var key_roots = core.runtime.rootAtoms(.{&key});
             key_roots.activate(self.rt);
@@ -1067,43 +1149,96 @@ const SimpleJsonParser = struct {
             const item_live: []core.JSValue = @as(*[1]core.JSValue, &root_item);
             const item_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &item_live }};
             var item_root_frame = core.runtime.ValueRootFrame{ .slices = &item_slices };
-            item_root_frame.activate(self.rt);
-            defer item_root_frame.deactivate(self.rt);
-            try core.Object.fromHeader(object_value.refHeaderAssumeObject()).defineJsonParseDataProperty(self.rt, key, root_item);
+            // Only a heap value can be lost to a collection the store runs.
+            const item_rooted = item_value.heapReference() != null;
+            if (item_rooted) item_root_frame.activate(self.rt);
+            defer if (item_rooted) item_root_frame.deactivate(self.rt);
+            // A record like the ones before it appends along transitions the
+            // shape registry remembers: no probe for the key, nothing to grow.
+            const target = core.Object.fromHeader(object_value.refHeaderAssumeObject());
+            if (!target.tryDefinePlainDataPropertyMemoized(self.rt, key, root_item))
+                try target.defineJsonParseDataProperty(self.rt, key, root_item);
             self.skipWhitespace();
             if (self.consumeByte('}')) return object_value;
             try self.expectByte(',');
         }
     }
 
+    fn internKey(self: *SimpleJsonParser, key_text: []const u8) !core.Atom {
+        if (key_text.len == 0) return self.rt.internAtom(key_text);
+        const mixed = key_text.len *% 31 +% key_text[0] *% 7 +% key_text[key_text.len - 1] *% 13 +% key_text[key_text.len / 2];
+        const slot = &self.recent_keys[mixed % self.recent_keys.len];
+        if (self.rt.atoms.stringAtomSpells(slot.*, key_text)) return slot.*;
+        const interned = try self.rt.internAtom(key_text);
+        slot.* = interned;
+        return interned;
+    }
+
     fn parseArray(self: *SimpleJsonParser) SimpleJsonError!core.JSValue {
         try self.expectByte('[');
-        const object = try core.Object.createArray(self.rt, arrayPrototypeFromGlobal(self.rt, object_ops.objectFromValue(self.global)));
-        var object_value = object.value();
-        const live: []core.JSValue = @as(*[1]core.JSValue, &object_value);
-        const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
-        var root_frame = core.runtime.ValueRootFrame{ .slices = &slices };
-        root_frame.activate(self.rt);
-        defer root_frame.deactivate(self.rt);
+        const rt = self.rt;
+        const prototype = arrayPrototypeFromGlobal(rt, object_ops.objectFromValue(self.global));
         self.skipWhitespace();
-        if (self.consumeByte(']')) return object_value;
+        if (self.consumeByte(']')) return (try core.Object.createArray(rt, prototype)).value();
+
+        // The first few elements are gathered here: an array that ends within
+        // them (a pair, a point, a short list) is then built in one piece,
+        // elements in its own cell, instead of growing a buffer one by one.
+        var head: [core.Object.inline_element_capacity]core.JSValue = @splat(core.JSValue.undefinedValue());
+        var object_value = core.JSValue.undefinedValue();
+        var head_live: []core.JSValue = head[0..0];
+        const object_live: []core.JSValue = @as(*[1]core.JSValue, &object_value);
+        const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &head_live }, .{ .mutable = &object_live } };
+        var root_frame = core.runtime.ValueRootFrame{ .slices = &slices };
+        root_frame.activate(rt);
+        defer root_frame.deactivate(rt);
 
         var index: u32 = 0;
         while (true) {
-            try self.rt.interrupt.pollNativeWork();
+            try rt.interrupt.pollNativeWork();
             const item_value = try self.parseValue();
+            if (index < head.len) {
+                head[index] = item_value;
+                head_live = head[0 .. index + 1];
+                index += 1;
+                self.skipWhitespace();
+                const ended = self.consumeByte(']');
+                if (!ended) {
+                    try self.expectByte(',');
+                    if (index < head.len) continue;
+                }
+                // Short: one cell holding the elements. Longer: move the head
+                // into a growable array and carry on appending.
+                const array = if (ended)
+                    try core.Object.createArrayForElements(rt, prototype, head_live.len)
+                else
+                    try core.Object.createArray(rt, prototype);
+                object_value = array.value();
+                if (!ended) try array.reserveDenseArrayElements(rt, 2 * head.len);
+                for (head_live, 0..) |element, position| {
+                    const current = core.Object.fromHeader(object_value.refHeaderAssumeObject());
+                    // A fresh dense array takes every index; the general
+                    // parser is the answer if that ever stops being true.
+                    if (!(try current.appendDenseArrayLiteralIndex(rt, @intCast(position), element))) return error.UnsupportedSimpleJson;
+                }
+                if (ended) return object_value;
+                head_live = head[0..0];
+                continue;
+            }
             var root_item = item_value;
             const item_live: []core.JSValue = @as(*[1]core.JSValue, &root_item);
             const item_slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &item_live }};
             var item_root_frame = core.runtime.ValueRootFrame{ .slices = &item_slices };
-            item_root_frame.activate(self.rt);
-            defer item_root_frame.deactivate(self.rt);
+            // Only a heap value can be lost to a collection the store runs.
+            const item_rooted = item_value.heapReference() != null;
+            if (item_rooted) item_root_frame.activate(rt);
+            defer if (item_rooted) item_root_frame.deactivate(rt);
             const current = core.Object.fromHeader(object_value.refHeaderAssumeObject());
-            if (!(try current.appendDenseArrayLiteralIndex(self.rt, index, root_item))) {
+            if (!(try current.appendDenseArrayLiteralIndex(rt, index, root_item))) {
                 // The parser owns this fresh array, so this fallback cannot
                 // encounter an AUTOINIT property whose builder widens the
                 // generic define error set.
-                current.defineOwnProperty(self.rt, core.Atom.taggedInt(index), core.Descriptor.data(root_item, .all)) catch |err| return @errorCast(err);
+                current.defineOwnProperty(rt, core.Atom.taggedInt(index), core.Descriptor.data(root_item, .all)) catch |err| return @errorCast(err);
             }
             index += 1;
             self.skipWhitespace();
@@ -1112,40 +1247,138 @@ const SimpleJsonParser = struct {
         }
     }
 
-    fn parseSimpleStringBytes(self: *SimpleJsonParser) ![]const u8 {
+    /// Read one string literal. A literal made only of printable ASCII with no
+    /// escape is returned as a borrowed slice of the source; any other literal
+    /// is decoded into `string_units` and reported as null.
+    fn parseStringLiteral(self: *SimpleJsonParser) !?[]const u8 {
         try self.expectByte('"');
         const start = self.index;
-        while (self.index < self.bytes.len) : (self.index += 1) {
+        // The literal's plain part ends at exactly the bytes a JSON writer
+        // would have to escape.
+        self.index += core.json.jsonVerbatimPrefix(self.bytes[start..]);
+        if (self.index < self.bytes.len) {
             const byte = self.bytes[self.index];
             if (byte == '"') {
                 const out = self.bytes[start..self.index];
                 self.index += 1;
                 return out;
             }
-            if (byte == '\\' or byte < 0x20 or byte >= 0x80) return error.UnsupportedSimpleJson;
+            if (byte < 0x20) return error.UnsupportedSimpleJson;
         }
-        return error.UnsupportedSimpleJson;
+        try self.decodeStringUnits(start);
+        return null;
     }
 
-    fn parseInt32Number(self: *SimpleJsonParser) !core.JSValue {
-        const start = self.index;
-        _ = self.consumeByte('-');
-        if (self.consumeByte('0')) {
-            if (self.peek()) |byte| if (unicode.isAsciiDigitByte(byte)) return error.UnsupportedSimpleJson;
-        } else {
-            const first = self.peek() orelse return error.UnsupportedSimpleJson;
-            if (!unicode.isAsciiDigitByte(first)) return error.UnsupportedSimpleJson;
-            while (self.peek()) |byte| {
-                if (!unicode.isAsciiDigitByte(byte)) break;
+    /// qjs js_parse_string JSON mode over WTF-8: source code units pass
+    /// through (a 3-byte surrogate encoding stays the lone surrogate it
+    /// spells), `\uXXXX` decodes to one bare unit.
+    fn decodeStringUnits(self: *SimpleJsonParser, start: usize) !void {
+        const allocator = self.rt.nativeAllocator();
+        const out = &self.string_units;
+        out.clearRetainingCapacity();
+        // Every source byte yields at most one unit.
+        try out.ensureTotalCapacity(allocator, self.index - start);
+        for (self.bytes[start..self.index]) |byte| out.appendAssumeCapacity(byte);
+        while (true) {
+            if (self.index >= self.bytes.len) return error.UnsupportedSimpleJson;
+            const byte = self.bytes[self.index];
+            if (byte == '"') {
                 self.index += 1;
+                return;
+            }
+            if (byte < 0x20) return error.UnsupportedSimpleJson;
+            if (byte < 0x80 and byte != '\\') {
+                self.index += 1;
+                try out.append(allocator, byte);
+                continue;
+            }
+            if (byte == '\\') {
+                if (self.index + 1 >= self.bytes.len) return error.UnsupportedSimpleJson;
+                const escape = self.bytes[self.index + 1];
+                self.index += 2;
+                const unit: u16 = switch (escape) {
+                    '"', '\\', '/' => escape,
+                    'b' => 0x08,
+                    'f' => 0x0c,
+                    'n' => 0x0a,
+                    'r' => 0x0d,
+                    't' => 0x09,
+                    'u' => blk: {
+                        if (self.index + 4 > self.bytes.len) return error.UnsupportedSimpleJson;
+                        var code: u16 = 0;
+                        inline for (0..4) |_| {
+                            const digit = unicode.asciiHexDigitValueByte(self.bytes[self.index]) orelse return error.UnsupportedSimpleJson;
+                            code = (code << 4) | digit;
+                            self.index += 1;
+                        }
+                        break :blk code;
+                    },
+                    else => return error.UnsupportedSimpleJson,
+                };
+                try out.append(allocator, unit);
+                continue;
+            }
+            const len = std.unicode.utf8ByteSequenceLength(byte) catch return error.UnsupportedSimpleJson;
+            if (self.index + len > self.bytes.len) return error.UnsupportedSimpleJson;
+            const cp = std.unicode.wtf8Decode(self.bytes[self.index..][0..len]) catch return error.UnsupportedSimpleJson;
+            self.index += len;
+            if (cp <= 0xffff) {
+                try out.append(allocator, @intCast(cp));
+            } else {
+                const offset = cp - 0x10000;
+                try out.appendSlice(allocator, &.{ @as(u16, @intCast(0xd800 + (offset >> 10))), @as(u16, @intCast(0xdc00 + (offset & 0x3ff))) });
             }
         }
-        if (self.peek()) |byte| {
-            if (byte == '.' or byte == 'e' or byte == 'E') return error.UnsupportedSimpleJson;
+    }
+
+    /// JSON number grammar: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+    fn parseNumber(self: *SimpleJsonParser) !core.JSValue {
+        const start = self.index;
+        _ = self.consumeByte('-');
+        if (!self.consumeByte('0')) {
+            const first = self.peek() orelse return error.UnsupportedSimpleJson;
+            if (first < '1' or first > '9') return error.UnsupportedSimpleJson;
+            _ = self.skipDigits();
         }
-        if (std.mem.eql(u8, self.bytes[start..self.index], "-0")) return core.JSValue.float64(-0.0);
-        const parsed = core.value_format.parseAsciiInt(i32, self.bytes[start..self.index], 10) catch return error.UnsupportedSimpleJson;
-        return core.JSValue.int32(parsed);
+        var integral = true;
+        if (self.consumeByte('.')) {
+            integral = false;
+            if (self.skipDigits() == 0) return error.UnsupportedSimpleJson;
+        }
+        if (self.peek() == 'e' or self.peek() == 'E') {
+            integral = false;
+            self.index += 1;
+            if (self.peek() == '+' or self.peek() == '-') self.index += 1;
+            if (self.skipDigits() == 0) return error.UnsupportedSimpleJson;
+        }
+        const text = self.bytes[start..self.index];
+        if (integral) {
+            // Up to nine digits always fit an i32: accumulate them directly.
+            const negative = text[0] == '-';
+            const digits = text[@intFromBool(negative)..];
+            if (digits.len <= 9) {
+                var magnitude: i32 = 0;
+                for (digits) |digit| magnitude = magnitude * 10 + (digit - '0');
+                if (magnitude == 0 and negative) return core.JSValue.float64(-0.0);
+                return core.JSValue.int32(if (negative) -magnitude else magnitude);
+            }
+            if (core.value_format.parseAsciiInt(i64, text, 10)) |int_value| {
+                // `-0` parses to the integer 0; keep its sign.
+                if (int_value == 0 and text[0] == '-') return core.JSValue.float64(-0.0);
+                if (int_value >= std.math.minInt(i32) and int_value <= std.math.maxInt(i32)) {
+                    return core.JSValue.int32(@intCast(int_value));
+                }
+                return core.JSValue.float64(@floatFromInt(int_value));
+            } else |_| {}
+        }
+        const float_value = number_format.parseNumberExact(text, 10, .{}) orelse return error.UnsupportedSimpleJson;
+        return core.JSValue.float64(float_value);
+    }
+
+    fn skipDigits(self: *SimpleJsonParser) usize {
+        const start = self.index;
+        while (self.index < self.bytes.len and unicode.isAsciiDigitByte(self.bytes[self.index])) self.index += 1;
+        return self.index - start;
     }
 
     fn skipWhitespace(self: *SimpleJsonParser) void {
@@ -1182,6 +1415,7 @@ const SimpleJsonParser = struct {
 
 fn parseSimpleJsonValue(rt: *core.JSRuntime, global: ?*core.Object, bytes: []const u8) !?core.JSValue {
     var parser = SimpleJsonParser{ .rt = rt, .global = if (global) |object| object.value() else core.JSValue.nullValue(), .bytes = bytes };
+    defer parser.deinit();
     const live: []core.JSValue = @as(*[1]core.JSValue, &parser.global);
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
@@ -1201,7 +1435,37 @@ test "simple JSON parser uses shared ASCII digit classification for integers" {
     try std.testing.expectEqual(@as(?i32, 0), zero_value.as(.int));
 
     try std.testing.expect((try parseSimpleJsonValue(rt, null, "01")) == null);
-    try std.testing.expect((try parseSimpleJsonValue(rt, null, "1.5")) == null);
+    try std.testing.expectEqual(@as(?f64, 1.5), (try parseSimpleJsonValue(rt, null, "1.5")).?.as(.float64));
+}
+
+test "byte JSON parser covers the whole grammar and defers every malformed input" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+
+    const numbers = [_]struct { []const u8, f64 }{
+        .{ "-0", -0.0 },      .{ "0.25", 0.25 },             .{ "-1e3", -1000 },              .{ "1E+2", 100 },
+        .{ "12.5e-1", 1.25 }, .{ "2147483648", 2147483648 }, .{ "-2147483649", -2147483649 }, .{ "123456789012345678901234567890", 123456789012345678901234567890.0 },
+    };
+    for (numbers) |case| {
+        const value = (try parseSimpleJsonValue(rt, null, case[0])).?;
+        const number: f64 = if (value.as(.int)) |int| @floatFromInt(int) else value.as(.float64).?;
+        try std.testing.expectEqual(case[1], number);
+        try std.testing.expectEqual(std.math.signbit(case[1]), std.math.signbit(number));
+    }
+
+    // Escapes, raw non-ASCII, an escaped pair, a raw astral scalar and lone
+    // surrogates (escaped, and as the 3-byte WTF-8 a JS string snapshot holds).
+    const text = (try parseSimpleJsonValue(rt, null, "\"a\\n\\\"\\/\\u00e9\xc3\xa9\\ud83d\\ude00\xf0\x9f\x98\x80\\ud800\xed\xa0\x80z\"")).?;
+    const expected = [_]u16{ 'a', '\n', '"', '/', 0xe9, 0xe9, 0xd83d, 0xde00, 0xd83d, 0xde00, 0xd800, 0xd800, 'z' };
+    try std.testing.expectEqual(expected.len, core.string.stringValueLenUnchecked(text));
+    for (expected, 0..) |unit, index| try std.testing.expectEqual(unit, core.string.stringValueCodeUnitAtUnchecked(text, index));
+
+    const malformed = [_][]const u8{
+        "",        "1.",         ".5",        "1e",          "+1",     "-",        "1 2",      "tru",
+        "\"a",     "\"\\x\"",    "\"\\u12\"", "\"\\u12g4\"", "\"\t\"", "\"\xff\"", "\"\xc3\"", "[1,]",
+        "{\"a\"}", "{\"a\":1,}", "{a:1}",     "[1 2]",
+    };
+    for (malformed) |source| try std.testing.expect((try parseSimpleJsonValue(rt, null, source)) == null);
 }
 
 fn objectPrototypeFromGlobal(rt: *core.JSRuntime, global: ?*core.Object) ?*core.Object {
@@ -1322,12 +1586,13 @@ pub fn jsonParseCall(
     defer record_roots.deactivate();
 
     var parse_result = try parseWithRecord(ctx.runtime, object_ops.objectFromValue(values[0]).?, values[3]);
+    record_roots.frozen_at = ctx.runtime.gc.young_set_retirements;
     record_roots.record = &parse_result.record;
     // The record tree is freed only after the walk returns, and the provider
     // stops naming it in the same statement that frees it.
     defer {
         record_roots.record = null;
-        parse_result.record.deinit(ctx.runtime);
+        parse_result.deinit(ctx.runtime);
     }
     values[4] = parse_result.value;
     parse_result.value = core.JSValue.undefinedValue();
@@ -1349,7 +1614,7 @@ pub fn jsonParseCall(
     );
     reviver_call.activateRoots();
     defer reviver_call.deinit();
-    return try jsonInternalizeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[5], root_key, values[2], &reviver_call, &parse_result.record, caller_function, caller_frame);
+    return try jsonInternalizeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[5], root_key, values[2], &reviver_call, &parse_result.record, parse_result.units, caller_function, caller_frame);
 }
 
 test "JSON.parse roots direct function bytecode input while coercing to string" {
@@ -1394,6 +1659,7 @@ fn jsonInternalizeProperty(
     reviver: core.JSValue,
     reviver_call: *CallSite,
     record: ?*const JsonParseRecord,
+    units: []const u16,
     caller_function: ?*const Bytecode,
     caller_frame: ?*Frame,
 ) HostError!core.JSValue {
@@ -1425,7 +1691,7 @@ fn jsonInternalizeProperty(
                 const child_key = try object_ops.propertyAtomFromLengthIndex(ctx.runtime, index);
                 defer child_key.deinit(ctx.runtime);
                 const child_record: ?*const JsonParseRecord = if (active_record) |rec| rec.arrayElement(index) else null;
-                try jsonInternalizeChild(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], child_key.atom, values[2], reviver_call, child_record, caller_function, caller_frame);
+                try jsonInternalizeChild(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], child_key.atom, values[2], reviver_call, child_record, units, caller_function, caller_frame);
             }
         } else {
             // qjs snapshots own enumerable STRING property names ONCE via
@@ -1457,7 +1723,7 @@ fn jsonInternalizeProperty(
             defer entry_index.deinit(ctx.runtime.nativeAllocator());
             for (enumerable_keys.items) |child_key| {
                 const child_record = entry_index.find(active_record, child_key);
-                try jsonInternalizeChild(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], child_key, values[2], reviver_call, child_record, caller_function, caller_frame);
+                try jsonInternalizeChild(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], child_key, values[2], reviver_call, child_record, units, caller_function, caller_frame);
             }
         }
     }
@@ -1466,7 +1732,7 @@ fn jsonInternalizeProperty(
     // context.source only for primitives with a surviving record
     // (quickjs.c: the source branch is in the `else` of JS_IsObject(val)).
     const primitive_record: ?*const JsonParseRecord = if (object_ops.objectFromValue(values[3]) == null) active_record else null;
-    values[5] = try jsonReviverContext(ctx.runtime, object_ops.objectFromValue(values[0]).?, primitive_record);
+    values[5] = try jsonReviverContext(ctx.runtime, object_ops.objectFromValue(values[0]).?, primitive_record, units);
     const result = try reviver_call.callWithThis(values[1], &.{ values[4], values[3], values[5] });
     return result;
 }
@@ -1483,6 +1749,7 @@ fn jsonInternalizeChild(
     reviver: core.JSValue,
     reviver_call: *CallSite,
     record: ?*const JsonParseRecord,
+    units: []const u16,
     caller_function: ?*const Bytecode,
     caller_frame: ?*Frame,
 ) HostError!void {
@@ -1494,7 +1761,7 @@ fn jsonInternalizeChild(
     root_frame.activate(ctx.runtime);
     defer root_frame.deactivate(ctx.runtime);
 
-    values[3] = try jsonInternalizeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], key, values[2], reviver_call, record, caller_function, caller_frame);
+    values[3] = try jsonInternalizeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], key, values[2], reviver_call, record, units, caller_function, caller_frame);
     if (values[3].is(.undefined_value)) {
         _ = try object_ops.deleteValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[1]).?, key, caller_function, caller_frame);
     } else {
@@ -1506,7 +1773,7 @@ fn jsonInternalizeChild(
 /// the primitive source branch). `record` is non-null only for a
 /// primitive value whose parse-time value survived the same-value guard; in
 /// that case `context.source` is created from the recorded source span.
-fn jsonReviverContext(rt: *core.JSRuntime, global: *core.Object, record: ?*const JsonParseRecord) !core.JSValue {
+fn jsonReviverContext(rt: *core.JSRuntime, global: *core.Object, record: ?*const JsonParseRecord, units: []const u16) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
@@ -1514,13 +1781,16 @@ fn jsonReviverContext(rt: *core.JSRuntime, global: *core.Object, record: ?*const
     root_frame.activate(rt);
     defer root_frame.deactivate(rt);
 
-    const object = try core.Object.create(rt, core.class.ids.object, object_ops.objectPrototypeFromGlobal(rt, object_ops.objectFromValue(values[0]).?));
+    // A fresh ordinary object, and `source` -- when there is one -- is the
+    // C_W_E data property an object literal `{ source }` gets: one cached
+    // transition rather than the generic descriptor definition.
+    const object = try core.Object.createPlainObjectInline(rt, object_ops.objectPrototypeFromGlobal(rt, object_ops.objectFromValue(values[0]).?), core.Object.inline_capacity_narrow);
     values[1] = object.value();
     if (record) |rec| {
         switch (rec.*) {
             .primitive => |p| {
-                values[2] = try value_ops.createStringValue(rt, p.source);
-                try object_ops.objectFromValue(values[1]).?.defineOwnProperty(rt, core.atom.ids.source, core.Descriptor.data(values[2], .all));
+                values[2] = (try core.string.String.createUtf16(rt, units[p.source_start..][0..p.source_len])).value();
+                try object_ops.objectFromValue(values[1]).?.definePlainDataPropertyKnownFast(rt, core.atom.ids.source, values[2]);
             },
             else => {},
         }
@@ -1548,6 +1818,24 @@ fn jsonCreateDataProperty(
     // Re-derive the holder from the rooted value.
     const live_holder = object_ops.objectFromValue(values[1]) orelse return;
 
+    // The reviver usually hands the value back: CreateDataProperty of the
+    // same value onto an own C_W_E data property of an ordinary object
+    // changes nothing and runs no code.
+    if (key.isTaggedInt() and live_holder.class_id == core.class.ids.array and live_holder.canDefineDenseArrayDataPropertiesUnchecked()) {
+        const elements = live_holder.arrayElements();
+        const index = key.toUInt32();
+        if (index < elements.len and elements[index].bits == values[2].bits) return;
+    }
+    if (live_holder.class_id == core.class.ids.object and live_holder.proxyTarget() == null and !live_holder.hasExoticMethods()) {
+        if (live_holder.findPropertyIndexTrusted(key)) |index| {
+            const flags = live_holder.propFlagsAt(index);
+            if (flags.kind == .data and flags.writable and flags.enumerable and flags.configurable) {
+                if (live_holder.asDataAt(index)) |current| {
+                    if (current.bits == values[2].bits) return;
+                }
+            }
+        }
+    }
     // `? CreateDataProperty`: a false result is ignored, but a proxy trap's
     // or a typed array conversion's abrupt completion propagates.
     const desc = core.Descriptor.data(values[2], .all);
@@ -1836,11 +2124,16 @@ fn jsonAppendSimpleObject(
     for (object.shapeProps(), 0..) |prop, property_index| {
         const prop_flags = core.property.Flags.fromBits(prop.flags);
         if (prop_flags.deleted or !prop_flags.enumerable) continue;
-        if (rt.atoms.isPublicSymbol(prop.atom_id)) continue;
-        if (rt.atoms.kind(prop.atom_id) == .private) continue;
-        if (core.array.arrayIndexFromAtom(rt.atoms, prop.atom_id) != null) {
-            buffer.shrinkRetainingCapacity(start);
-            return .fallback;
+        // One entry read settles the ordinary key; only the others are sorted
+        // into symbols and private names (skipped) and index keys (which
+        // enumerate first: the general walk).
+        if (!rt.atoms.isNamedStringAtom(prop.atom_id)) {
+            if (rt.atoms.isPublicSymbol(prop.atom_id)) continue;
+            if (rt.atoms.kind(prop.atom_id) == .private) continue;
+            if (core.array.arrayIndexFromAtom(rt.atoms, prop.atom_id) != null) {
+                buffer.shrinkRetainingCapacity(start);
+                return .fallback;
+            }
         }
         if (prop_flags.isAccessor()) {
             buffer.shrinkRetainingCapacity(start);
@@ -2330,7 +2623,7 @@ test "TGC S3-d: a duplicate JSON key's shadowed record value survives majors tak
         return err;
     };
     probe.active = false;
-    defer parse_result.record.deinit(rt);
+    defer parse_result.deinit(rt);
 
     var parsed = parse_result.value;
     var parsed_roots = core.runtime.rootValues(.{&parsed});
@@ -2361,4 +2654,54 @@ test "TGC S3-d: a duplicate JSON key's shadowed record value survives majors tak
     defer bytes.deinit(rt.nativeAllocator());
     try core.string.appendValueUtf8(rt, &bytes, try shadowed_object.getProperty(inner));
     try std.testing.expectEqualStrings("zjsS3DupPayload", bytes.items);
+}
+
+test "a reviver record's sole-held value survives the minors that skip the frozen record" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var text = (try core.string.String.createAscii(rt, "{\"zjsFrozenA\":{\"zjsFrozenInner\":\"zjsFrozenPayload\"},\"zjsFrozenB\":2}")).value();
+    var text_roots = core.runtime.rootValues(.{&text});
+    text_roots.activate(rt);
+    defer text_roots.deactivate(rt);
+
+    var record_roots = JsonRecordRoots{ .runtime = rt };
+    try record_roots.activate();
+    defer record_roots.deactivate();
+    var parse_result = try parseWithRecord(rt, null, text);
+    record_roots.frozen_at = rt.gc.young_set_retirements;
+    record_roots.record = &parse_result.record;
+    defer {
+        record_roots.record = null;
+        parse_result.deinit(rt);
+    }
+    var parsed = parse_result.value;
+    var parsed_roots = core.runtime.rootValues(.{&parsed});
+    parsed_roots.activate(rt);
+    defer parsed_roots.deactivate(rt);
+
+    var key = try rt.internAtom("zjsFrozenA");
+    var inner = try rt.internAtom("zjsFrozenInner");
+    var key_roots = core.runtime.rootAtoms(.{ &key, &inner });
+    key_roots.activate(rt);
+    defer key_roots.deactivate(rt);
+    // From here the record is the object's only holder, and it is still young.
+    try std.testing.expect(try object_ops.objectFromValue(parsed).?.deleteProperty(rt, key));
+
+    // The first minor still walks the record (no retirement since the
+    // freeze) and promotes the object; the later ones skip the walk.
+    _ = try core.gc_trace_stw.collectMinor(rt, .declared_only);
+    try std.testing.expect(rt.gc.young_set_retirements != record_roots.frozen_at);
+    for (0..3) |_| {
+        for (0..64) |_| _ = try core.Object.create(rt, core.class.ids.object, null);
+        _ = try core.gc_trace_stw.collectMinor(rt, .declared_only);
+    }
+    _ = try rt.collectFull();
+    _ = try core.gc_trace_stw.collectMinor(rt, .declared_only);
+
+    const held = object_ops.objectFromValue(parse_result.record.object.entries[0].record.recordValue()) orelse
+        return error.TestUnexpectedResult;
+    var bytes = std.ArrayList(u8).empty;
+    defer bytes.deinit(rt.nativeAllocator());
+    try core.string.appendValueUtf8(rt, &bytes, try held.getProperty(inner));
+    try std.testing.expectEqualStrings("zjsFrozenPayload", bytes.items);
 }

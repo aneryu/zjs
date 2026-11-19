@@ -16,19 +16,23 @@ const disposable_ops = @import("disposable_ops.zig");
 const eval_ops = @import("eval_entry.zig");
 const exception_ops = @import("exception_ops.zig");
 const frame_mod = @import("frame.zig");
+const function_ops = @import("function_ops.zig");
 const inline_calls = @import("inline_calls.zig");
 const internal_builtins = @import("internal_builtins.zig");
 const iterator_ops = @import("iterator_ops.zig");
 const module_graph = @import("module.zig");
 const object_ops = @import("object_ops.zig");
+const date_ops = @import("date_ops.zig");
 const promise_ops = @import("promise_ops.zig");
 const property_ops = @import("property_ops.zig");
 const stack_mod = @import("stack.zig");
 const string_ops = @import("string_ops.zig");
 const value_ops = @import("value_ops.zig");
 const vm_property = @import("vm_property.zig");
+const reflect_ops = @import("reflect_ops.zig");
 
 const dispatch = @import("tailcall_dispatch.zig");
+const zjs_vm = @import("zjs_vm.zig");
 const Vm = dispatch.Vm;
 const catchVmError = object_ops.catchVmError;
 const HostError = exception_ops.HostError;
@@ -59,6 +63,18 @@ pub fn binary(
             }
         }
     }
+    // A Boolean beside an int32 or another Boolean: ToPrimitive is the
+    // identity and ToNumber is 0/1, so the int arm applies (`n += a === b`).
+    if (lhs.is(.boolean) or rhs.is(.boolean)) {
+        const lhs_int: ?i32 = if (lhs.as(.boolean)) |b| @intFromBool(b) else lhs.as(.int);
+        const rhs_int: ?i32 = if (rhs.as(.boolean)) |b| @intFromBool(b) else rhs.as(.int);
+        if (lhs_int != null and rhs_int != null) {
+            if (fastBinaryInt32(binop, lhs_int.?, rhs_int.?)) |fast| {
+                stack.pushOwnedAssumeCapacity(fast);
+                return;
+            }
+        }
+    }
     if (lhs.as(.short_big_int)) |lhs_bigint| {
         if (rhs.as(.short_big_int)) |rhs_bigint| {
             if (value_ops.shortBigIntBinary(binop, lhs_bigint, rhs_bigint)) |fast| {
@@ -66,6 +82,14 @@ pub fn binary(
                 return;
             }
         }
+    }
+    // Two BigInts (either one heap): ToPrimitive is the identity on both and
+    // neither the string nor the symbol arm can match, so the coercing tail
+    // below would only reach `binaryBigInt` through checks that all fail.
+    if (lhs.isBigInt() and rhs.isBigInt()) {
+        const result = try value_ops.binaryBigInt(ctx.runtime, binop, lhs, rhs);
+        stack.pushOwnedAssumeCapacity(result);
+        return;
     }
     if (binop == op.add and ((lhs.isString() and !rhs.is(.object)) or (rhs.isString() and !lhs.is(.object)))) {
         const result = try value_ops.binary(ctx.runtime, binop, lhs, rhs);
@@ -197,6 +221,22 @@ pub fn compareAt(
             }
         }
     }
+    // Two BigInts of any width: no ToPrimitive and no allocation, every
+    // comparison is the numeric order of the two values (`r >= 0n`).
+    if (lhs.isBigInt() and rhs.isBigInt()) {
+        if (core.value.compareBigIntValues(lhs, rhs)) |order| {
+            const out: ?bool = switch (cmp) {
+                op.lt => order == .lt,
+                op.lte => order != .gt,
+                op.gt => order == .gt,
+                op.gte => order != .lt,
+                op.eq, op.strict_eq => order == .eq,
+                op.neq, op.strict_neq => order != .eq,
+                else => null,
+            };
+            if (out) |value| return core.JSValue.boolean(value);
+        }
+    }
     return switch (cmp) {
         op.eq => core.JSValue.boolean(try looseEqualOp(ctx, output, global, lhs, rhs, 0)),
         op.neq => core.JSValue.boolean(!try looseEqualOp(ctx, output, global, lhs, rhs, 0)),
@@ -267,6 +307,15 @@ pub fn bitNot(
     global: *core.Object,
 ) !void {
     const value = try stack.pop();
+    // A double (`~~x` truncation) or Boolean: ~ToInt32(x) runs no code.
+    if (value.as(.float64)) |number| {
+        stack.pushOwnedAssumeCapacity(core.JSValue.int32(~core.number.toInt32(number)));
+        return;
+    }
+    if (value.as(.boolean)) |flag| {
+        stack.pushOwnedAssumeCapacity(core.JSValue.int32(~@as(i32, @intFromBool(flag))));
+        return;
+    }
     const primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, value);
     const result = try value_ops.unary(ctx.runtime, op.not, primitive);
     try stack.pushOwned(result);
@@ -609,7 +658,13 @@ noinline fn addLocalStringAt(
     // qjs:19766-19767 OP_add_loc string arm requires BOTH `*pv` and `op2`
     // already JS_TAG_STRING; object operands go to js_add_slow (qjs:19778).
     if (rhs.isString()) {
-        const updated = try value_ops.binary(ctx.runtime, op.add, lhs, rhs);
+        // `s += "..."` with both sides strings is a concatenation and
+        // nothing else: straight to it, past the operator and operand-kind
+        // dispatch that would only rediscover that.
+        const updated = if (lhs.isString())
+            try value_ops.concatShortFlatLatin1(ctx.runtime, lhs, rhs) orelse try value_ops.stringAddStringsOwned(ctx.runtime, lhs, rhs)
+        else
+            try value_ops.binary(ctx.runtime, op.add, lhs, rhs);
         slot.* = updated;
         return;
     }
@@ -1204,6 +1259,13 @@ pub noinline fn callMethod(
             }
         }
     }
+    {
+        const total = @as(usize, argc) + 2;
+        if (stack.len() >= total) {
+            const region_base = stack.len() - total;
+            if (call_runtime.inlineBoundCallRegion(stack, global, region_base, argc, stack.values[region_base + 1], .method, req_out)) return .inline_call;
+        }
+    }
     // Zero-copy method-call sequence (mirrors execCall + qjs OP_call_method):
     // borrow `obj | func | args...` directly from the caller-owned operand stack
     // instead of popping them into a duplicated staging buffer. The region stays
@@ -1231,7 +1293,12 @@ pub noinline fn callMethod(
         stack.pushOwnedAssumeCapacity(value);
         return .done;
     }
-    const result = call_runtime.callValueOrBytecodeRootPreRootedAfterInterruptPoll(ctx, output, global, obj, func, args, function, frame) catch |err| {
+    const direct = call_runtime.callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, output, global, obj, func, args) catch |err| {
+        call_runtime.popOwnedStackRegion(stack, region_base);
+        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+        return err;
+    };
+    const result = direct orelse call_runtime.callValueOrBytecodeRootPreRootedAfterInterruptPoll(ctx, output, global, obj, func, args, function, frame) catch |err| {
         call_runtime.popOwnedStackRegion(stack, region_base);
         if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
@@ -1454,37 +1521,103 @@ pub noinline fn constructor(
 ) !Step {
     const argc = readInt(u16, function.byteCode()[frame.pc..][0..2]);
     frame.pc += 2;
-    var inline_args: [4]core.JSValue = undefined;
-    const args_buf: []core.JSValue = if (argc <= inline_args.len)
-        inline_args[0..argc]
+    // call_constructor operands: func, new.target, args. They are read where
+    // they sit: the operand stack is traced, so the region roots them across
+    // whatever the construction runs, and nothing pushes on this stack until
+    // the result replaces the region.
+    const total = @as(usize, argc) + 2;
+    if (stack.len() < total) return error.StackUnderflow;
+    const region_base = stack.len() - total;
+    const region = stack.liveValues()[region_base..];
+    const func = region[0];
+    const new_target = region[1];
+    const args = region[2..];
+    const constructed: HostError!core.JSValue = if (intrinsicDateConstructFast(ctx, global, func, new_target, args)) |date|
+        date
+    else if (intrinsicNativeConstruct(ctx, output, global, func, new_target, args, function, frame)) |direct|
+        direct
     else
-        try ctx.runtime.nativeAllocator().alloc(core.JSValue, argc);
-    defer if (argc > inline_args.len) ctx.runtime.nativeAllocator().free(args_buf);
-    var remaining: usize = argc;
-    while (remaining > 0) {
-        remaining -= 1;
-        args_buf[remaining] = try stack.pop();
-    }
-    // call_constructor operands: func, new.target, args (pop_base 2).
-    const new_target = try stack.pop();
-    const func = try stack.pop();
-    // Popped operands are off the traced stack, and past four arguments the
-    // buffer is native heap the stack scan cannot see. The construct path
-    // polls for interrupts (and so may collect) before anything below roots
-    // them.
-    var operands = [_]core.JSValue{ func, new_target };
-    var args_root: []core.JSValue = args_buf;
-    const operand_slice: []core.JSValue = &operands;
-    const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &args_root }, .{ .mutable = &operand_slice } };
-    var roots = core.runtime.ValueRootFrame{ .slices = &slices };
-    roots.activate(ctx.runtime);
-    defer roots.deactivate(ctx.runtime);
-    const result = call_runtime.constructValueOrBytecodeWithNewTargetInternal(ctx, output, global, operands[0], args_root, function, frame, operands[1]) catch |err| {
+        call_runtime.constructValueOrBytecodeWithNewTargetInternal(ctx, output, global, func, args, function, frame, new_target);
+    const result = constructed catch |err| {
+        stack.setLen(region_base);
         if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
     };
-    try stack.pushOwned(result);
+    stack.setLen(region_base);
+    stack.pushOwnedAssumeCapacity(result);
     return .done;
+}
+
+/// `new F(...)` on a native constructor F of the running realm, with no other
+/// new.target: the general [[Construct]] walk (proxy and bound forwarding,
+/// the constructibility test, the switch to the callee's realm) would arrive
+/// at `constructBuiltin` with these same operands, so it is entered directly.
+/// Null (nothing observed) for any other callee, for the kinds the general
+/// walk answers before `constructBuiltin` (Object, ArrayBuffer and
+/// SharedArrayBuffer), and on an interrupt-poll cadence hit so the general
+/// path polls.
+inline fn intrinsicNativeConstruct(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    func: core.JSValue,
+    new_target: core.JSValue,
+    args: []const core.JSValue,
+    function: *const bytecode.FunctionBytecode,
+    frame: *frame_mod.Frame,
+) ?HostError!core.JSValue {
+    if (!func.same(new_target)) return null;
+    const object = object_ops.objectFromValue(func) orelse return null;
+    if (object.class_id != core.class.ids.c_function) return null;
+    if (object.flags.is_html_dda or object.isHostEntryFunction()) return null;
+    const kind = object.nativeConstructorKind();
+    switch (kind) {
+        .none, .object, .array_buffer, .shared_array_buffer => return null,
+        else => {},
+    }
+    const realm = object.nativeFunctionRealm() orelse return null;
+    if (realm != ctx or realm.global != global) return null;
+    if (ctx.pollInterruptTick()) return null;
+    return intrinsicNativeConstructKind(ctx, output, global, object, kind, args, function, frame, new_target);
+}
+
+noinline fn intrinsicNativeConstructKind(
+    ctx: *core.JSContext,
+    output: ?*std.Io.Writer,
+    global: *core.Object,
+    constructor_object: *core.Object,
+    kind: core.host_function.NativeConstructorKind,
+    args: []const core.JSValue,
+    function: *const bytecode.FunctionBytecode,
+    frame: *frame_mod.Frame,
+    new_target: core.JSValue,
+) HostError!core.JSValue {
+    const constructed = function_ops.constructBuiltin(ctx, output, global, constructor_object, kind, args, function, frame, new_target) catch |err| {
+        try builtin_dispatch.materializeRuntimeError(ctx, global, err);
+        return err;
+    };
+    // Every kind but `.none` constructs or throws.
+    return constructed orelse error.TypeError;
+}
+
+/// `new Date(...)` on this realm's own %Date% with no other new.target and
+/// Number arguments only: ToNumber runs no code, and %Date%'s `prototype` is
+/// a non-writable, non-configurable data property, so the construction is the
+/// record body's creation over the same values. Null (nothing observed) for
+/// anything else, and on an interrupt-poll cadence hit so the general path
+/// polls.
+fn intrinsicDateConstructFast(ctx: *core.JSContext, global: *core.Object, func: core.JSValue, new_target: core.JSValue, args: []const core.JSValue) ?HostError!core.JSValue {
+    if (!func.same(new_target)) return null;
+    const object = object_ops.objectFromValue(func) orelse return null;
+    const date_construct = comptime core.function.nativeBuiltinId(.date, @intFromEnum(core.host_function.builtin_method_ids.date.ConstructorMethod.construct));
+    if (object.nativeFunctionId() != date_construct) return null;
+    if (object_ops.objectRealmGlobal(object) != global) return null;
+    if (args.len > 7) return null;
+    for (args) |arg| if (!arg.is(.int) and !arg.is(.float64)) return null;
+    const prototype_value = object.getOwnDataPropertyValue(core.atom.ids.prototype) orelse return null;
+    const prototype = object_ops.objectFromValue(prototype_value) orelse return null;
+    if (ctx.pollInterruptTick()) return null;
+    return date_ops.constructWithPrototype(ctx.runtime, args, prototype);
 }
 
 fn throwCtorTypeError(ctx: *core.JSContext, global: *core.Object, message: []const u8) !void {
@@ -1813,7 +1946,7 @@ pub fn ret(vm: *Vm) HostError!void {
     vm.frame.pc = pc;
 }
 
-fn relativePc(operand_pc: usize, diff: anytype) usize {
+pub fn relativePc(operand_pc: usize, diff: anytype) usize {
     return @intCast(@as(i64, @intCast(operand_pc)) + @as(i64, diff));
 }
 
@@ -1952,7 +2085,7 @@ fn residentFrameViewsMatch(state: *const core.object.SuspendedExecutionState, fr
         sameSlice(?*core.VarRef, parked.open_var_refs, frame.open_var_refs);
 }
 
-fn clearLiveExecutionViews(stack: *stack_mod.Stack, frame: *frame_mod.Frame) void {
+pub fn clearLiveExecutionViews(stack: *stack_mod.Stack, frame: *frame_mod.Frame) void {
     stack.clearBacking();
     stack.setBackingOwnership(.owned);
     frame.storage_values = &.{};
@@ -1972,6 +2105,37 @@ fn clearLiveExecutionViews(stack: *stack_mod.Stack, frame: *frame_mod.Frame) voi
 /// that case publish the live descriptors once and return to the legacy
 /// transfer model. Normal compiled generator frames are sized exactly and stay
 /// on the descriptor-free resident path after their first suspension.
+/// Whether parking this frame stores a young or unpublished reference into
+/// the generator: every slot `GeneratorPayload.traceChildEdges` visits, plus
+/// the cells themselves. Same young test as `generationalBarrierSlow`.
+fn parkedFrameHoldsYoung(rt: *core.JSRuntime, stack: *stack_mod.Stack, frame: *frame_mod.Frame) bool {
+    _ = rt;
+    const young = struct {
+        inline fn header(h: *core.gc.Header) bool {
+            const info = h.metaConst();
+            return info.flags.young or !info.alloc_info.heap_accounted;
+        }
+        inline fn value(v: core.JSValue) bool {
+            const h = v.cycleMarkHeader() orelse return false;
+            return header(h);
+        }
+    };
+    for (stack.liveValues()) |v| if (young.value(v)) return true;
+    for (frame.storage_values) |v| if (young.value(v)) return true;
+    for (frame.locals) |v| if (young.value(v)) return true;
+    for (frame.args) |v| if (young.value(v)) return true;
+    // The payload traces each cell's value (`GeneratorPayload.traceChildEdges`).
+    for (frame.var_refs) |cell| {
+        if (young.header(&cell.header) or young.value(cell.valueRef())) return true;
+    }
+    for (frame.open_var_refs) |maybe| if (maybe) |cell| {
+        if (young.header(&cell.header) or young.value(cell.valueRef())) return true;
+    };
+    if (young.value(frame.this_value)) return true;
+    if (young.value(frame.current_function)) return true;
+    return false;
+}
+
 fn parkGeneratorExecutionState(
     rt: *core.JSRuntime,
     stack: *stack_mod.Stack,
@@ -1988,7 +2152,11 @@ fn parkGeneratorExecutionState(
     // be kept in step with the frame layout; remembering the owner once is the
     // same guarantee, and is what the dense-array append choke point does for
     // the same reason.
-    rt.gc.rememberOwnerForBulkWrite(generator.gcHeader());
+    // Only an old, unremembered owner can need the bit, and only when this
+    // park stores a young or unpublished reference into it.
+    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameHoldsYoung(rt, stack, frame)) {
+        rt.gc.rememberOwnerForBulkWrite(generator.gcHeader());
+    }
     // An open cell borrows pvalue from this frame. Once a published generator
     // is parked, retain that storage owner exactly once in the cell, matching
     // QuickJS's attached JSVarRef -> JSAsyncFunctionState edge. Initial
@@ -2189,8 +2357,10 @@ noinline fn resumeExecutionStateRaw(
     // the callee from the continuation itself. Null-tolerant by design: module
     // continuations carry no current_function, and an internal self-referential
     // fixture resolves to none.
-    if (generator.generatorFunctionBytecode()) |retained| {
-        std.debug.assert(call_runtime.functionBytecodeFromValue(retained) == function);
+    if (comptime std.debug.runtime_safety) {
+        if (generator.generatorFunctionBytecode()) |retained| {
+            std.debug.assert(call_runtime.functionBytecodeFromValue(retained) == function);
+        }
     }
 
     const resume_pc = state.pc;
@@ -2260,6 +2430,69 @@ noinline fn resumeExecutionStateRaw(
     return .{ .catch_target = catch_target };
 }
 
+/// `resumeExecutionState` + `completeResumeState` for the steady-state step
+/// of a sync generator whose parked record owns its storage: started,
+/// resumed with `next` (after a plain `yield` or a `yield*` step), and with
+/// operand room already in the parked backing. Returns null without touching anything otherwise.
+/// The installed views and pushes are exactly the general path's for that
+/// case (`resumeExecutionStateRaw` with `completion == .next`).
+pub inline fn resumeResidentGeneratorNext(
+    stack: *stack_mod.Stack,
+    function: *const bytecode.FunctionBytecode,
+    frame: *frame_mod.Frame,
+    generator: *core.Object,
+    resume_value: core.JSValue,
+) ?u32 {
+    const payload = generator.generatorPayloadPtr();
+    const execution = payload.execution orelse return null;
+    const state = &execution.suspended;
+    if (!state.has_frame or !state.resident_storage_owner or state.running_aliases) return null;
+    if (payload.resume_completion != .next) return null;
+    // A generator parked at its initial_yield takes no resume value (the
+    // general path's zero-push start); every later one pushes it.
+    const started = payload.started;
+    const yield_star = started and payload.yield_star_suspended;
+    const suspended = &state.storage;
+    if (suspended.frame.open_var_refs.len != @as(usize, function.openVarRefCount())) return null;
+    const code = function.byteCode();
+    const resume_pc = state.pc;
+    const resume_needs_branch_false = started and resume_pc > 0 and
+        resume_pc < code.len and
+        code[resume_pc - 1] == bytecode.opcode.op.yield and
+        (code[resume_pc] == bytecode.opcode.op.if_false or code[resume_pc] == bytecode.opcode.op.if_false8);
+    const push_count: usize = if (!started) 0 else @as(usize, if (yield_star) 2 else 1) + @intFromBool(resume_needs_branch_false);
+    const parked = suspended.stack;
+    if (parked.values.len > parked.capacity or push_count > parked.capacity - parked.values.len or
+        parked.values.len > stack.stackLimit() or push_count > stack.stackLimit() - parked.values.len) return null;
+    std.debug.assert(!stack.isFrameWindow());
+    std.debug.assert(frame.storage_values.len == 0 and frame.locals.len == 0 and frame.args.len == 0);
+    std.debug.assert(frame.var_refs.len == 0 and frame.open_var_refs.len == 0);
+
+    payload.just_yielded = false;
+    payload.yield_star_suspended = false;
+    frame.pc = resume_pc;
+    frame.storage_values = suspended.frame.storage;
+    frame.ownership.storage = .borrowed;
+    frame.locals = suspended.frame.locals;
+    frame.args = suspended.frame.args;
+    frame.var_refs = suspended.frame.var_refs;
+    frame.ownership.var_refs = .owned;
+    frame.open_var_refs = suspended.frame.open_var_refs;
+    stack.installBacking(parked.values, parked.capacity);
+    stack.setBackingOwnership(.resident_window);
+    state.beginRunningAliases();
+    if (started) stack.pushAssumeCapacity(resume_value);
+    // `yield*` resumes with `[resume_value, completion]` (completion is NEXT).
+    if (yield_star) stack.pushOwnedAssumeCapacity(core.JSValue.int32(@intFromEnum(core.generator_state.ResumeCompletion.next)));
+    if (resume_needs_branch_false) stack.pushOwnedAssumeCapacity(core.JSValue.boolean(false));
+    // The raw parked catch pc (`no_suspended_catch_target` for none): the
+    // caller writes its own `?usize`. Returned as an optional struct, the
+    // value was assembled on the stack, padding included, and the copy into
+    // the caller's slot reloaded it across the stores (a forwarding stall on
+    // every resume).
+    return state.catch_target_pc;
+}
+
 pub fn completeResumeState(
     ctx: *core.JSContext,
     output: ?*std.Io.Writer,
@@ -2317,7 +2550,67 @@ pub inline fn stopBeforePcVm(vm: *Vm, stop_before_pc: ?usize) !?core.JSValue {
     return stopBeforePc(vm.ctx, vm.stack, vm.frame, vm.machine.l0.generator_state, vm.catch_target.*, stop_before_pc);
 }
 
-fn parkGeneratorStartBoundary(
+/// The first park of a fresh sync generator whose frame and operand stack
+/// sit in its execution record's combined storage: the whole
+/// resume -> `initial_yield` -> park round trip of
+/// `zjs_vm.parkFreshSyncGeneratorAtInitialYield`, written directly. Nothing
+/// has started, nothing is pushed, the stack window stays empty, and the
+/// parked views are the frame's own. Returns false, having changed nothing,
+/// when the record is not in that shape; the caller then takes the general
+/// round trip.
+pub fn parkFreshGeneratorAtInitialYieldDirect(
+    rt: *core.JSRuntime,
+    stack: *stack_mod.Stack,
+    frame: *frame_mod.Frame,
+    generator: *core.Object,
+    /// The pc just past `initial_yield`.
+    park_pc: usize,
+) !bool {
+    const payload = generator.generatorPayloadPtr();
+    const execution = payload.execution orelse return false;
+    const state = &execution.suspended;
+    if (state.has_frame or state.running_aliases or state.resident_storage_owner or payload.started) return false;
+    if (stack.capacity != 0 or frame.cold != null) return false;
+    if (!execution.stackUsesCombinedStorage() or state.storage.stack.values.len != 0) return false;
+    if (execution.combinedFrameStorage().len != 0) {
+        const combined = execution.combinedFrameStorage();
+        if (frame.storage_values.len == 0 or frame.storage_values.ptr != combined.ptr) return false;
+    } else if (frame.storage_values.len != 0) return false;
+    if (frame.open_var_refs.len != @as(usize, frame.function.openVarRefCount())) return false;
+
+    // As `parkGeneratorStartBoundary` at OP_initial_yield.
+    try frame.closeParameterEnvironmentVarRefs(rt);
+    // As `parkGeneratorExecutionState`: the remembered-owner barrier and
+    // the open-cell owner edges.
+    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameHoldsYoung(rt, stack, frame)) {
+        rt.gc.rememberOwnerForBulkWrite(generator.gcHeader());
+    }
+    if (generator.gcHeader().metaConst().alloc_info.heap_accounted) {
+        const generator_value = generator.value();
+        for (frame.open_var_refs) |maybe_cell| {
+            const cell = maybe_cell orelse continue;
+            cell.attachOpenOwner(rt, generator_value);
+        }
+    }
+    payload.just_yielded = false;
+    state.storage.frame = .{
+        .storage = frame.storage_values,
+        .locals = frame.locals,
+        .args = frame.args,
+        .var_refs = frame.var_refs,
+        .open_var_refs = frame.open_var_refs,
+    };
+    // The dispatcher publishes the pc past the executed `initial_yield`.
+    state.pc = park_pc;
+    state.catch_target_pc = std.math.maxInt(u32);
+    state.has_frame = true;
+    state.resident_storage_owner = true;
+    clearLiveExecutionViews(stack, frame);
+    payload.suspend_kind = @intFromEnum(core.object.GeneratorSuspendKind.none);
+    return true;
+}
+
+pub fn parkGeneratorStartBoundary(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
     frame: *frame_mod.Frame,
@@ -2348,13 +2641,232 @@ pub fn initialYield(vm: *Vm) !Result {
     return .none;
 }
 
+/// `saveGeneratorExecutionState` for the steady state of a record that owns
+/// its storage: the run's views are still the parked ones and the operand
+/// stack has not grown, so parking is the barrier, the open-cell owner
+/// edges, and the scalar stores of `parkGeneratorExecutionState`'s
+/// matching-views arm. Returns false, having changed nothing, otherwise.
+inline fn parkResidentGeneratorYield(
+    rt: *core.JSRuntime,
+    stack: *stack_mod.Stack,
+    frame: *frame_mod.Frame,
+    generator: *core.Object,
+    pc: usize,
+    catch_target: ?usize,
+    keep_views: bool,
+) bool {
+    const execution = generator.generatorPayloadPtr().execution orelse return false;
+    const state = &execution.suspended;
+    if (!state.running_aliases or !state.resident_storage_owner) return false;
+    if (frame.open_var_refs.len != @as(usize, frame.function.openVarRefCount())) return false;
+    const catch_target_pc: u32 = if (catch_target) |target|
+        std.math.cast(u32, target) orelse return false
+    else
+        std.math.maxInt(u32);
+    const parked_stack = state.storage.stack;
+    if (stack.values != parked_stack.values.ptr or stack.capacity != parked_stack.capacity) return false;
+    if (!residentFrameViewsMatch(state, frame)) return false;
+
+    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameHoldsYoung(rt, stack, frame)) {
+        rt.gc.rememberOwnerForBulkWrite(generator.gcHeader());
+    }
+    if (generator.gcHeader().metaConst().alloc_info.heap_accounted) {
+        const generator_value = generator.value();
+        for (frame.open_var_refs) |maybe_cell| {
+            const cell = maybe_cell orelse continue;
+            cell.attachOpenOwner(rt, generator_value);
+        }
+    }
+    state.storage.stack.values = stack.liveValues();
+    state.pc = pc;
+    state.catch_target_pc = catch_target_pc;
+    state.has_frame = true;
+    state.running_aliases = false;
+    // Resident run shells keep their views: they alias exactly the storage
+    // just published, and the next resume reuses them (see
+    // `ResidentGeneratorRun.views_live`).
+    if (!keep_views) clearLiveExecutionViews(stack, frame);
+    return true;
+}
+
+/// The suspension half of a generator step taken in the caller's loop
+/// (`zjs_vm.linkGeneratorStep`), for a plain `yield` whose operand the
+/// caller has already popped: `parkResidentGeneratorYield` with views kept,
+/// plus the three payload stores `yieldValue` makes. The frame's windows
+/// cannot have changed during a run on resident shells, so only the operand
+/// stack (which can be regrown) and the storage base are confirmed. The old
+/// generator is remembered outright rather than after scanning its frame for
+/// a young value: one remembered-set entry per minor instead of a scan per
+/// yield. Null, with nothing changed, when the shape is not that one;
+/// otherwise whether the `next` resume also pushes the completion-magic
+/// `false` the parser tests after a `yield` (`resumeGeneratorStepNext`).
+pub inline fn parkGeneratorStepYield(
+    rt: *core.JSRuntime,
+    stack: *stack_mod.Stack,
+    frame: *frame_mod.Frame,
+    generator: *core.Object,
+    pc: usize,
+    catch_target: ?usize,
+) ?bool {
+    return parkGeneratorStepYieldImpl(false, rt, stack, frame, generator, pc, catch_target);
+}
+
+/// `parkGeneratorStepYield` with no call on any leg, for a handler that
+/// must not call: a generator the collector still has to be told about, or
+/// one whose open cells need their owner attached, is a miss here.
+pub inline fn parkGeneratorStepYieldCallFree(
+    rt: *core.JSRuntime,
+    stack: *stack_mod.Stack,
+    frame: *frame_mod.Frame,
+    generator: *core.Object,
+    pc: usize,
+    catch_target: ?usize,
+) ?bool {
+    return parkGeneratorStepYieldImpl(true, rt, stack, frame, generator, pc, catch_target);
+}
+
+inline fn parkGeneratorStepYieldImpl(
+    comptime call_free: bool,
+    rt: *core.JSRuntime,
+    stack: *stack_mod.Stack,
+    frame: *frame_mod.Frame,
+    generator: *core.Object,
+    pc: usize,
+    catch_target: ?usize,
+) ?bool {
+    const payload = generator.generatorPayloadPtr();
+    const execution = payload.execution orelse return null;
+    const state = &execution.suspended;
+    if (!state.running_aliases or !state.resident_storage_owner) return null;
+    const parked = state.storage.stack;
+    if (stack.values != parked.values.ptr or stack.capacity != parked.capacity) return null;
+    if (frame.storage_values.ptr != state.storage.frame.storage.ptr or frame.cold != null) return null;
+    if (frame.open_var_refs.len != @as(usize, frame.function.openVarRefCount())) return null;
+    const catch_target_pc: u32 = if (catch_target) |target|
+        std.math.cast(u32, target) orelse return null
+    else
+        std.math.maxInt(u32);
+    std.debug.assert(residentFrameViewsMatch(state, frame));
+    const code: []const u8 = if (call_free) code: {
+        if (!rt.gc.barrierOwnerSkips(generator.gcHeader())) return null;
+        if (frame.open_var_refs.len != 0 and generator.gcHeader().metaConst().alloc_info.heap_accounted) return null;
+        const ptr = frame.function.byte_code orelse return null;
+        break :code ptr[0..@intCast(frame.function.byte_code_len)];
+    } else code: {
+        rt.gc.rememberOwnerForBulkWrite(generator.gcHeader());
+        if (frame.open_var_refs.len != 0 and generator.gcHeader().metaConst().alloc_info.heap_accounted) {
+            const generator_value = generator.value();
+            for (frame.open_var_refs) |maybe_cell| {
+                const cell = maybe_cell orelse continue;
+                cell.attachOpenOwner(rt, generator_value);
+            }
+        }
+        break :code frame.function.byteCode();
+    };
+    state.storage.stack.values = stack.liveValues();
+    state.pc = pc;
+    state.catch_target_pc = catch_target_pc;
+    state.has_frame = true;
+    state.running_aliases = false;
+    payload.suspend_kind = @intFromEnum(core.object.GeneratorSuspendKind.yield);
+    payload.started = true;
+    payload.just_yielded = true;
+    // `yield` followed by the completion-magic test resumes with two pushes
+    // (`resumeExecutionStateRaw`'s `resume_needs_branch_false`).
+    return pc < code.len and (code[pc] == bytecode.opcode.op.if_false or code[pc] == bytecode.opcode.op.if_false8);
+}
+
+/// The resume half for a generator `parkGeneratorStepYield` parked and
+/// nothing has touched since: started, at a plain `yield`, `next`
+/// completion, views in place. Installs the parked stack and pushes the
+/// (undefined) resume value, then the magic `false` when that park asked for
+/// it. Null, with nothing changed, when the parked stack has no room.
+pub const GeneratorStepResume = struct {
+    catch_target_pc: u32,
+    /// The resumed frame's pc offset and stack top, as computed here: the
+    /// stepping handler enters the body on these instead of reading back
+    /// the `frame.pc` and `stack.top_ptr` this function has just stored.
+    pc: usize,
+    sp: [*]core.JSValue,
+};
+
+pub inline fn resumeGeneratorStepNext(stack: *stack_mod.Stack, frame: *frame_mod.Frame, generator: *core.Object, push_false: bool) ?GeneratorStepResume {
+    const payload = generator.generatorPayloadPtr();
+    const state = &payload.execution.?.suspended;
+    std.debug.assert(state.has_frame and state.resident_storage_owner and !state.running_aliases);
+    std.debug.assert(payload.started and payload.resume_completion == .next and !payload.yield_star_suspended);
+    const parked = state.storage.stack;
+    std.debug.assert(stack.values == parked.values.ptr and stack.capacity == parked.capacity);
+    const push_count: usize = 1 + @as(usize, @intFromBool(push_false));
+    if (parked.capacity - parked.values.len < push_count or parked.values.len + push_count > stack.stackLimit()) return null;
+    payload.just_yielded = false;
+    const resume_pc = state.pc;
+    frame.pc = resume_pc;
+    const base = parked.values.ptr + parked.values.len;
+    stack.installBacking(parked.values, parked.capacity);
+    state.beginRunningAliases();
+    base[0] = core.JSValue.undefinedValue();
+    if (push_false) base[1] = core.JSValue.boolean(false);
+    const top = base + push_count;
+    stack.setTopPtr(top);
+    return .{ .catch_target_pc = state.catch_target_pc, .pc = resume_pc, .sp = top };
+}
+
+/// `resumeResidentGeneratorNext` for run shells whose Frame and Stack still
+/// hold the views a resident park left in place: the same checks and pushes,
+/// with the views confirmed instead of installed. Null, having touched
+/// nothing, when any check fails.
+pub inline fn resumeResidentGeneratorNextLive(
+    stack: *stack_mod.Stack,
+    function: *const bytecode.FunctionBytecode,
+    frame: *frame_mod.Frame,
+    generator: *core.Object,
+    resume_value: core.JSValue,
+) ?u32 {
+    const payload = generator.generatorPayloadPtr();
+    const execution = payload.execution orelse return null;
+    const state = &execution.suspended;
+    if (!state.has_frame or !state.resident_storage_owner or state.running_aliases) return null;
+    if (!payload.started or payload.resume_completion != .next) return null;
+    const parked = state.storage.stack;
+    // Nothing republishes a parked generator's storage without resuming it
+    // through these shells, so the views are the parked ones; confirm the
+    // cheap half and assert the rest.
+    if (stack.values != parked.values.ptr or stack.capacity != parked.capacity) return null;
+    if (frame.storage_values.ptr != state.storage.frame.storage.ptr) return null;
+    std.debug.assert(residentFrameViewsMatch(state, frame));
+    const yield_star = payload.yield_star_suspended;
+    const code = function.byteCode();
+    const resume_pc = state.pc;
+    const resume_needs_branch_false = resume_pc > 0 and
+        resume_pc < code.len and
+        code[resume_pc - 1] == bytecode.opcode.op.yield and
+        (code[resume_pc] == bytecode.opcode.op.if_false or code[resume_pc] == bytecode.opcode.op.if_false8);
+    const push_count: usize = @as(usize, if (yield_star) 2 else 1) + @intFromBool(resume_needs_branch_false);
+    if (parked.values.len > parked.capacity or push_count > parked.capacity - parked.values.len or
+        parked.values.len > stack.stackLimit() or push_count > stack.stackLimit() - parked.values.len) return null;
+
+    payload.just_yielded = false;
+    payload.yield_star_suspended = false;
+    frame.pc = resume_pc;
+    stack.installBacking(parked.values, parked.capacity);
+    state.beginRunningAliases();
+    stack.pushAssumeCapacity(resume_value);
+    if (yield_star) stack.pushOwnedAssumeCapacity(core.JSValue.int32(@intFromEnum(core.generator_state.ResumeCompletion.next)));
+    if (resume_needs_branch_false) stack.pushOwnedAssumeCapacity(core.JSValue.boolean(false));
+    return state.catch_target_pc;
+}
+
 pub noinline fn yieldValue(vm: *Vm) !Result {
     const stack = vm.stack;
     const value = try stack.pop();
     if (dispatch.stopOnYield(vm)) {
         if (dispatch.generatorState(vm)) |generator_object| {
             const frame = vm.frame;
-            try saveGeneratorExecutionState(vm.ctx, stack, frame, generator_object, frame.pc, vm.catch_target.*);
+            const views_flag = zjs_vm.residentRunViewsFlag(generator_object, frame);
+            if (parkResidentGeneratorYield(vm.ctx.runtime, stack, frame, generator_object, frame.pc, vm.catch_target.*, views_flag != null)) {
+                if (views_flag) |flag| flag.* = true;
+            } else try saveGeneratorExecutionState(vm.ctx, stack, frame, generator_object, frame.pc, vm.catch_target.*);
             const payload = generator_object.generatorPayloadPtr();
             payload.suspend_kind = @intFromEnum(core.object.GeneratorSuspendKind.yield);
             payload.started = true;
@@ -2445,7 +2957,14 @@ fn awaitValueRaw(
     if (!suspends or !(suspend_on_module_await or (stop_on_yield and function.isAsync()))) return error.InvalidBytecode;
     const generator_object = generator orelse return error.InvalidBytecode;
     const awaited = try stack.pop();
-    try saveGeneratorExecutionState(ctx, stack, frame, generator_object, frame.pc, catch_target);
+    // On resident run shells the parked storage is still what the run's
+    // views alias, as at a generator's `yield`. The views stay in place only
+    // for shells that stay with this body (`zjs_vm.residentRunKeepsViews`).
+    const views_flag = zjs_vm.residentRunViewsFlag(generator_object, frame);
+    const keep_views = views_flag != null and zjs_vm.residentRunKeepsViews(generator_object, function);
+    if (views_flag != null and parkResidentGeneratorYield(ctx.runtime, stack, frame, generator_object, frame.pc, catch_target, keep_views)) {
+        if (keep_views) views_flag.?.* = true;
+    } else try saveGeneratorExecutionState(ctx, stack, frame, generator_object, frame.pc, catch_target);
     generator_object.generatorSuspendKindSlot().* = @intFromEnum(core.object.GeneratorSuspendKind.await_op);
     generator_object.generatorStartedSlot().* = true;
     generator_object.generatorJustYieldedSlot().* = true;
@@ -2489,13 +3008,13 @@ pub noinline fn objectLiteral(vm: *Vm) HostError!void {
     try vm.stack.pushOwned(value);
 }
 
-pub noinline fn objectReserved2(vm: *Vm) HostError!void {
-    const created = try core.Object.createPlainObjectReserved2(
-        vm.ctx.runtime,
-        object_ops.objectPrototypeFromGlobal(vm.ctx.runtime, vm.global),
-    );
-    const value = created.value();
-    try vm.stack.pushOwned(value);
+/// Cold shell of `object_slots2` / `object_slots4`.
+pub fn objectInline(comptime capacity: usize) fn (*Vm) HostError!void {
+    return struct {
+        noinline fn handler(vm: *Vm) HostError!void {
+            try vm.stack.pushOwned(try newPlainObjectInlineValue(vm.ctx, vm.global, capacity));
+        }
+    }.handler;
 }
 
 /// Frameless OP_object fast path (qjs CASE(OP_object): `*sp++ = JS_NewObject(ctx)`,
@@ -2509,10 +3028,11 @@ pub inline fn newPlainObjectValue(ctx: *core.JSContext, global: *core.Object) !c
     return created.value();
 }
 
-pub inline fn newPlainObjectReserved2Value(ctx: *core.JSContext, global: *core.Object) !core.JSValue {
-    const created = try core.Object.createPlainObjectReserved2(
+pub inline fn newPlainObjectInlineValue(ctx: *core.JSContext, global: *core.Object, comptime capacity: usize) !core.JSValue {
+    const created = try core.Object.createPlainObjectInline(
         ctx.runtime,
         object_ops.objectPrototypeFromGlobal(ctx.runtime, global),
+        capacity,
     );
     return created.value();
 }
@@ -2557,6 +3077,7 @@ pub inline fn defineFieldFast(rt: *core.JSRuntime, obj: core.JSValue, atom_id: c
     if (target.proxyTarget() != null) return false;
     if (target.isArray()) return false;
     if (!target.flags.extensible) return false;
+    if (target.tryDefinePlainDataPropertyMemoized(rt, atom_id, value)) return true;
     target.definePlainDataPropertyKnownFast(rt, atom_id, value) catch return false;
     return true;
 }
@@ -2669,7 +3190,18 @@ pub noinline fn defineArrayEl(vm: *Vm) HostError!void {
 
     const object_value = try property_ops.expectObject(rooted_array);
     const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, rooted_index, vm.function, frame);
-    try object_ops.createDataPropertyOrThrow(ctx, output, global, object_value, atom_id, rooted_value, vm.function, frame);
+    // `{[key]: value}` on the literal under construction: a new key on a
+    // plain extensible object is one append (CreateDataProperty of an absent
+    // key). The append roots the possibly fresh atom itself.
+    if (object_value.class_id == core.class.ids.object and object_value.flags.extensible and
+        !object_value.hasExoticMethods() and object_value.proxyTarget() == null and
+        !atom_id.isTaggedInt() and ctx.runtime.atoms.kind(atom_id) != .private and
+        object_value.findPropertyIndexTrusted(atom_id) == null)
+    {
+        try object_value.appendPreparedPropertyEntry(ctx.runtime, atom_id, comptime core.property.Flags.data(.all), .{ .data = rooted_value });
+    } else {
+        try object_ops.createDataPropertyOrThrow(ctx, output, global, object_value, atom_id, rooted_value, vm.function, frame);
+    }
     try stack.push(rooted_index);
 }
 
@@ -2692,6 +3224,31 @@ pub fn appendSpreadValues(
     // silently ignored a user-patched src[Symbol.iterator] / %ArrayIteratorPrototype%.next.
     const out_index = try call_runtime.appendSpreadValuesEnumerate(ctx, output, global, array, iterable, start_index);
     try stack.pushOwned(core.JSValue.int32(out_index));
+}
+
+/// `spread_args`: `[iterable] -> [argument array]`. An Array whose iteration
+/// runs no code and yields exactly its current elements is its own argument
+/// list -- `apply` follows immediately and only reads it. Anything else is
+/// iterated into a fresh array, as `array_from 0` + `append` would.
+pub noinline fn spreadArgs(vm: *Vm) HostError!void {
+    const ctx = vm.ctx;
+    const stack = vm.stack;
+    const iterable = stack.peek() orelse return error.StackUnderflow;
+    if (iterator_ops.pristineArrayIterationSource(ctx, iterable)) |source| {
+        if (source.flags.fast_array and @as(usize, source.arrayLength()) == source.arrayElements().len) {
+            // The iteration this stands in for polls once per element.
+            return ctx.runtime.interrupt.pollNativeItems(source.arrayLength()) catch |err| {
+                exception_ops.raiseBareInterrupt(ctx, vm.global, err);
+                return err;
+            };
+        }
+    }
+    // The iterable stays rooted on the stack under the array being filled.
+    const array = try core.array.constructLiteralWithPrototype(ctx.runtime, &.{}, array_ops.arrayPrototypeFromGlobal(ctx.runtime, vm.global));
+    try stack.pushOwned(array);
+    _ = try call_runtime.appendSpreadValuesEnumerate(ctx, vm.output, vm.global, try property_ops.expectObject(stack.peek().?), stack.values[stack.len() - 2], 0);
+    const filled = try stack.pop();
+    stack.values[stack.len() - 1] = filled;
 }
 
 pub noinline fn appendSpreadValuesVm(vm: *Vm, opc: u8) HostError!void {
@@ -2736,6 +3293,12 @@ pub noinline fn copyDataProperties(vm: *Vm) HostError!void {
         null
     else
         try property_ops.expectObject(rooted_exclusion_value);
+    const copied_plain = object_ops.copyPlainDataProperties(rt, &rooted_target_value, &rooted_source_value, exclusion) catch |err| {
+        // The per-key poll reports a stop request as a bare error.
+        exception_ops.raiseBareInterrupt(ctx, global, err);
+        return err;
+    };
+    if (copied_plain) return;
     const keys = try object_ops.objectRestOwnKeys(ctx, output, global, source);
     defer core.Object.freeKeys(rt, keys);
     // A Proxy ownKeys result lives only in this native list across the
@@ -2846,6 +3409,17 @@ pub noinline fn rest(vm: *Vm) HostError!void {
     const frame = vm.frame;
     const first_arg_idx = readInt(u16, vm.function.byteCode()[frame.pc..][0..2]);
     frame.pc += 2;
+    if (vm.ctx.array_shape) |initial_shape| {
+        // The realm's initial array shape already names its Array.prototype,
+        // as for `array_from`. Arguments are copied, which is what the owned
+        // fill does: values carry no reference counts.
+        const end = @min(frame.actual_arg_count, frame.args.len);
+        const start = @min(@as(usize, first_arg_idx), end);
+        try vm.stack.reserveAdditional(1);
+        const array_value = try core.array.constructLiteralOwnedDenseFromShape(vm.ctx.runtime, frame.args[start..end], initial_shape);
+        vm.stack.pushOwnedAssumeCapacity(array_value);
+        return;
+    }
     // qjs OP_rest uses js_create_array → JS_NewArray (quickjs.c,
     // 5841-5844), whose shape proto is the realm Array.prototype. Rest arrays
     // must walk that real chain; the deleted class-name Get fallback is gone.
@@ -2872,8 +3446,13 @@ pub noinline fn rest(vm: *Vm) HostError!void {
 //
 // Per D7 there is no interrupt tick here: qjs `js_call_c_function` does not
 // poll either; JS loops poll at their back-edges and function entries.
-pub const Shape = enum { plain, method };
+/// `bound`: a bound function's target laid out as a method call
+/// (`[boundThis, target, ...args]`) from a plain call, whose pc the call
+/// opcode already advanced.
+pub const Shape = enum { plain, method, bound };
 pub const Outcome = enum { hit, caught, miss };
+const string_function_call_id = core.function.nativeBuiltinId(.string, @intFromEnum(core.host_function.builtin_method_ids.string.ConstructorMethod.call));
+
 pub noinline fn dispatchNativeCall(
     vm: *Vm,
     func_obj: *core.Object,
@@ -2883,10 +3462,25 @@ pub noinline fn dispatchNativeCall(
     const ctx = vm.ctx;
     const stack = vm.stack;
     const frame = vm.frame;
-    const window_head: usize = if (shape == .method) 2 else 1;
+    const window_head: usize = if (shape == .plain) 1 else 2;
     const total: usize = @as(usize, argc) + window_head;
-    if (shape == .method and stack.len() < total) return error.StackUnderflow;
+    if (shape != .plain and stack.len() < total) return error.StackUnderflow;
     const region_base = stack.len() - total;
+    if (argc == 1 and func_obj.nativeConstructorKind() == .bigint) {
+        // `BigInt(n)` for an int32 `n`: ToPrimitive is the identity and the
+        // value is always a short BigInt, so nothing runs or allocates and
+        // the result does not depend on the function's realm. %BigInt% has
+        // no native record, so this precedes the record resolution.
+        if (stack.values[region_base + window_head].as(.int)) |int_value| {
+            comptime std.debug.assert(core.JSValue.shortBigIntFits(std.math.minInt(i32)) and core.JSValue.shortBigIntFits(std.math.maxInt(i32)));
+            if (shape == .method) frame.pc += 2; // argc
+            const value = core.JSValue.shortBigInt(int_value);
+            stack.setLen(region_base);
+            if (dropUnusedCallResult(ctx, vm.function, frame, value)) return .hit;
+            stack.pushOwnedAssumeCapacity(value);
+            return .hit;
+        }
+    }
     const target = resolvedNativeCallTargetAssumeCFunction(func_obj) orelse return .miss;
     const entry = target.entry;
     const args: []const core.JSValue = stack.values[region_base + window_head ..][0..argc];
@@ -2899,11 +3493,29 @@ pub noinline fn dispatchNativeCall(
             handled = true;
         }
     } else {
-        if (entry.flags.forwards_call) return .miss;
+        // Reflect.get forwards only from the method-call arm; elsewhere its
+        // record body runs as any other.
+        if (entry.flags.forwards_call and entry.target != reflect_ops.reflect_get_entry_target) return .miss;
         if (shape == .method) frame.pc += 2; // argc
     }
+    if (!handled and argc == 1 and func_obj.nativeConstructorKind() == .boolean) {
+        // `Boolean(x)` is ToBoolean, which runs no code for any value.
+        result = core.JSValue.boolean(value_ops.isTruthy(args[0]));
+        handled = true;
+    }
+    if (!handled and argc == 1 and func_obj.nativeFunctionId() == string_function_call_id) {
+        // `String(x)` for a Number, String or Boolean: ToString runs no code,
+        // and the result does not depend on the function's realm.
+        const arg = args[0];
+        if (arg.isNumber() or arg.isString() or arg.is(.boolean)) {
+            if (value_ops.toStringValue(ctx.runtime, arg)) |value| {
+                result = value;
+                handled = true;
+            } else |_| {}
+        }
+    }
     if (!handled) {
-        const this_value = if (shape == .method) stack.values[region_base] else core.JSValue.undefinedValue();
+        const this_value = if (shape != .plain) stack.values[region_base] else core.JSValue.undefinedValue();
         result = builtin_dispatch.nativeFromBits(builtin_dispatch.callRecordFromVmInRealm(
             ctx,
             vm.output,
@@ -2934,7 +3546,7 @@ pub inline fn managedInlineEligible(rt: *const core.JSRuntime, entry: *const cor
     return !rt.stack.checkNativeOverflow(@as(usize, entry.arity) * @sizeOf(core.JSValue));
 }
 
-/// Same preflight for the W1 `.native_getter` arm: an untyped managed
+/// Same preflight for the W1 `.proto_accessor` arm: an untyped managed
 /// getter without an environment is one `bl` from the field tail.
 pub inline fn getterInlineEligible(rt: *const core.JSRuntime, entry: *const core.NativeEntry) bool {
     if (entry.kind != .getter or entry.sig != .none or entry.flags.needs_env) return false;
@@ -3696,6 +4308,16 @@ pub noinline fn execVm(vm: *Vm) HostError!void {
             try object_ops.putSuperValue(vm);
         },
         bytecode.opcode.ext0_sub.to_object => {
+            // An object pattern emits `dup; to_object; drop`: only the
+            // RequireObjectCoercible check is observable there, so a
+            // primitive is not boxed just to be dropped (a String wrapper
+            // costs one property per code unit). Null and undefined still
+            // take the throwing conversion below.
+            if (frame.pc < code.len and code[frame.pc] == bytecode.opcode.op.drop) {
+                if (stack.peek()) |top| {
+                    if (!top.is(.null_value) and !top.is(.undefined_value)) return;
+                }
+            }
             try toObjectVm(vm);
         },
         bytecode.opcode.ext0_sub.iterator_step => {

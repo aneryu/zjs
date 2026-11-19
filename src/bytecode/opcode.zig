@@ -216,6 +216,9 @@ pub const op = struct {
     pub const set_home_object: u8 = 77;
     pub const define_array_el: u8 = 78;
     pub const append: u8 = 79;
+    /// `f(...xs)`: the spread that is a call's whole argument list becomes
+    /// the array `apply` reads (see `logical.LogicalOpcode.spread_args`).
+    pub const spread_args: u8 = 116;
     pub const copy_data_properties: u8 = 80;
     pub const define_method: u8 = 81;
     pub const define_method_computed: u8 = 82;
@@ -419,6 +422,9 @@ pub const op = struct {
     /// Emit-time fusion: `push_this` + `put_loc0`. Size/stack match
     /// `push_this`; the following `put_loc0` stays in the stream.
     pub const push_this_put_loc0: u8 = 252;
+    /// `object_slots2` for three or four unique static keys: a four-entry
+    /// trailing allocation.
+    pub const object_slots4: u8 = 253;
     /// zjs-only object-literal capacity hint. The parser emits this only
     /// when all keys are static and the final unique named-property count
     /// is one or two, allowing a Shape-sized two-entry trailing allocation.
@@ -2310,7 +2316,7 @@ test "logical forms and physical rows are one instruction set" {
     // 2026-08-30 rebase found these pins at the test tier, one full
     // 2.5-minute test cycle later than necessary.
     comptime {
-        if (counts.final != 243) @compileError(std.fmt.comptimePrint("final form count drifted: expected 243, found {d}", .{counts.final}));
+        if (counts.final != 245) @compileError(std.fmt.comptimePrint("final form count drifted: expected 245, found {d}", .{counts.final}));
         if (counts.temp != 19) @compileError(std.fmt.comptimePrint("temp form count drifted: expected 19, found {d}", .{counts.temp}));
     }
     // The `using` carrier's residents: three of its own operations, the
@@ -2324,7 +2330,7 @@ test "logical forms and physical rows are one instruction set" {
     try std.testing.expect(logical.planeOf(.using_set_proto) == .sub);
     try std.testing.expect(logical.planeOf(.get_loc0) == .main);
     comptime {
-        if (physical.ledger.claimed != 243) @compileError(std.fmt.comptimePrint("ledger.claimed drifted: expected 243, found {d}", .{physical.ledger.claimed}));
+        if (physical.ledger.claimed != 245) @compileError(std.fmt.comptimePrint("ledger.claimed drifted: expected 245, found {d}", .{physical.ledger.claimed}));
     }
 
     // Family is a rollup, never an identity: the width variants of one
@@ -2385,7 +2391,7 @@ test "C0 closed: late-encoding end state, reclaimed id and decode fingerprint" {
     // 10.7 pin: reassigning the quarantined id, moving a resident or
     // changing any slot state must consciously update this number in
     // the same commit that earns it.
-    try std.testing.expectEqual(@as(u64, 0x1ecb5b83ebecb4e0), decode.fingerprint);
+    try std.testing.expectEqual(@as(u64, 0x6c0bffe604a8c74b), decode.fingerprint);
 }
 
 test "physical ledger is derived, not asserted by hand" {
@@ -2395,10 +2401,10 @@ test "physical ledger is derived, not asserted by hand" {
     // Comptime for the same reason as the count pins above: `zig build
     // check` is the cheapest tier that can see a ledger drift.
     comptime {
-        if (physical.ledger.claimed != 243) @compileError(std.fmt.comptimePrint("ledger.claimed drifted: expected 243, found {d}", .{physical.ledger.claimed}));
-        if (physical.ledger.reclaimed != 12) @compileError(std.fmt.comptimePrint("ledger.reclaimed drifted: expected 12, found {d}", .{physical.ledger.reclaimed}));
+        if (physical.ledger.claimed != 245) @compileError(std.fmt.comptimePrint("ledger.claimed drifted: expected 245, found {d}", .{physical.ledger.claimed}));
+        if (physical.ledger.reclaimed != 10) @compileError(std.fmt.comptimePrint("ledger.reclaimed drifted: expected 10, found {d}", .{physical.ledger.reclaimed}));
         if (physical.ledger.no_row != 1) @compileError(std.fmt.comptimePrint("ledger.no_row drifted: expected 1, found {d}", .{physical.ledger.no_row}));
-        if (physical.ledger.free() != 13) @compileError(std.fmt.comptimePrint("ledger.free drifted: expected 13, found {d}", .{physical.ledger.free()}));
+        if (physical.ledger.free() != 11) @compileError(std.fmt.comptimePrint("ledger.free drifted: expected 11, found {d}", .{physical.ledger.free()}));
         if (physical.ledger.total() != 256) @compileError(std.fmt.comptimePrint("ledger.total drifted: expected 256, found {d}", .{physical.ledger.total()}));
     }
 

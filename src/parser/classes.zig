@@ -887,12 +887,39 @@ fn parseClassBodyAfterOpen(s: *State, outer_lex_strict: bool) Error!void {
     try s.expectToken(.rbrace);
 }
 
-/// Pre-scan of a class body (at its `{`): registers the private names it
-/// declares and collects the TypeScript parameter properties of its
-/// constructor, which tsc defines as fields ahead of the declared ones.
 fn prescanClassBody(s: *State, bound_start: usize, parameter_properties: *std.ArrayList(Atom)) Error!void {
     if (s.peekKind() != .lbrace) return;
+    // Outside TypeScript the scan collects only private-name declarations,
+    // which matter once a private name is met: defer it until then. Most
+    // bodies have none and never pay for a second lexing pass.
+    if (!s.typescript) {
+        s.class.pending_private_scan = .{
+            .cursor = lookahead.takeLexerCursorSnapshot(s),
+            .bound_start = bound_start,
+        };
+        return;
+    }
+    try scanClassBodyDeclarations(s, bound_start, parameter_properties);
+}
 
+/// Run the current class's deferred declaration scan, if any. Called before
+/// a private name token is consumed, and before a nested class starts while
+/// a later `#` can still name one of this class's declarations.
+pub fn resolvePendingPrivateScan(s: *State) Error!void {
+    const pending = s.class.pending_private_scan orelse return;
+    s.class.pending_private_scan = null;
+    const resume_cursor = lookahead.takeLexerCursorSnapshot(s);
+    defer lookahead.restoreLexerCursorSnapshot(s, resume_cursor);
+    lookahead.restoreLexerCursorSnapshot(s, pending.cursor);
+    var no_parameter_properties: std.ArrayList(Atom) = .empty;
+    defer no_parameter_properties.deinit(s.scratch);
+    try scanClassBodyDeclarations(s, pending.bound_start, &no_parameter_properties);
+}
+
+/// The token scan of a class body that starts at the lexer cursor (right
+/// after `{`): private-name declarations and, in TypeScript, constructor
+/// parameter properties. The cursor is restored afterwards.
+fn scanClassBodyDeclarations(s: *State, bound_start: usize, parameter_properties: *std.ArrayList(Atom)) Error!void {
     const saved_cursor = lookahead.takeLexerCursorSnapshot(s);
     defer lookahead.restoreLexerCursorSnapshot(s, saved_cursor);
 
@@ -910,6 +937,22 @@ fn prescanClassBody(s: *State, bound_start: usize, parameter_properties: *std.Ar
     // inside an initializer.
     var pending_private: ?Atom = null;
     var ctor: ParameterPropertyScan = .{};
+    // One flag per open `(` / `[` / `{`: whether a `/` right after its closer
+    // starts a regexp. The `)` of an if/while/for/with head and the `}` of a
+    // block are followed by a statement (`if (a) {b} /re/.test(c)`); after
+    // any other closer a slash divides. Same rule as
+    // `lookahead.scanBalancedAfterOpening`.
+    var fallback_flags = std.heap.stackFallback(256, s.scratch);
+    const flags_allocator = fallback_flags.get();
+    var regexp_after_close: std.ArrayList(bool) = .empty;
+    defer regexp_after_close.deinit(flags_allocator);
+    var slash_after_statement_closer = false;
+    // This scan needs identifier atoms only for the constructor's parameter
+    // list (parameter properties are collected by name); everywhere else an
+    // identifier is just a token kind, so the lexer is told not to intern.
+    const saved_skim = s.lex.skim_identifiers;
+    defer s.lex.skim_identifiers = saved_skim;
+    s.lex.skim_identifiers = true;
     while (brace_depth > 0) {
         var scan_token = s.lex.next() catch |err| return lookahead.mapLookaheadLexerError(s, err);
         defer s.lex.freeToken(&scan_token);
@@ -922,6 +965,7 @@ fn prescanClassBody(s: *State, bound_start: usize, parameter_properties: *std.Ar
 
         const at_member_level = brace_depth == 1 and paren_depth == 0 and bracket_depth == 0;
         try ctor.step(s, &scan_token, at_member_level, paren_depth, prev_kind, prev_is_static, parameter_properties);
+        s.lex.skim_identifiers = ctor.state == .none;
         prev_is_static = at_member_level and k == .kw_static;
 
         // Only a `#x` that starts an element declares it; one inside a field
@@ -942,24 +986,41 @@ fn prescanClassBody(s: *State, bound_start: usize, parameter_properties: *std.Ar
         }
         prev_line = scan_token.line_num;
 
-        if (try lookahead.skipOpaqueLiteral(s, scan_token, prev_kind)) |skipped| {
+        const closed_statement_part = slash_after_statement_closer;
+        slash_after_statement_closer = false;
+        if (try lookahead.skipOpaqueLiteral(s, scan_token, if (closed_statement_part) .semicolon else prev_kind)) |skipped| {
             before_previous = prev_kind;
             prev_kind = skipped;
             continue;
         }
         switch (k) {
-            .lbrace => brace_depth += 1,
+            .lbrace => {
+                brace_depth += 1;
+                try regexp_after_close.append(flags_allocator, switch (prev_kind) {
+                    .rparen, .lbrace, .rbrace, .semicolon, .arrow, .kw_else, .kw_do, .kw_try, .kw_finally => true,
+                    else => false,
+                });
+            },
             .rbrace => {
                 brace_depth -= 1;
+                slash_after_statement_closer = regexp_after_close.pop() orelse false;
                 if (brace_depth == 0) break;
             },
-            .lparen => paren_depth += 1,
+            .lparen => {
+                paren_depth += 1;
+                try regexp_after_close.append(flags_allocator, prev_kind == .kw_if or prev_kind == .kw_while or prev_kind == .kw_for or prev_kind == .kw_with);
+            },
             .rparen => {
                 if (paren_depth > 0) paren_depth -= 1;
+                slash_after_statement_closer = regexp_after_close.pop() orelse false;
             },
-            .lbracket => bracket_depth += 1,
+            .lbracket => {
+                bracket_depth += 1;
+                try regexp_after_close.append(flags_allocator, false);
+            },
             .rbracket => {
                 if (bracket_depth > 0) bracket_depth -= 1;
+                _ = regexp_after_close.pop();
             },
             else => {},
         }
@@ -1175,6 +1236,14 @@ const ParsedClass = struct {
 /// restores the enclosing one; emits nothing into the parent stream except
 /// the constructor's placeholder (its closure is rolled back).
 fn parseClassTail(s: *State, is_decl: bool, class_name: ?Atom, class_source_start: usize, class_position: SourcePosition) Error!ParsedClass {
+    // A nested class appends its own bound names above the enclosing one's.
+    // If the enclosing scan is still deferred and a `#` follows, run it now
+    // so its declarations keep their place below this class's.
+    if (s.class.pending_private_scan != null and
+        std.mem.indexOfScalarPos(u8, s.lex.source, s.lex.pos, '#') != null)
+    {
+        try resolvePendingPrivateScan(s);
+    }
     // Parse heritage (extends clause)
     const outer_class = s.class;
     const saved_is_strict = s.is_strict;

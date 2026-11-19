@@ -18,40 +18,85 @@
 const std = @import("std");
 const gc = @import("gc.zig");
 
-const ExternalTokenEntry = gc.ExternalTokenEntry;
 const Header = gc.Header;
 
 pub const Tokens = struct {
-    entries: std.ArrayListUnmanaged(ExternalTokenEntry) = .empty,
-    /// Ids are never reused while an entry is live and never zero: zero is
-    /// the "no token" spelling of `ExternalMemoryToken`.
-    next_id: u64 = 1,
+    /// One slot per live token, reused through a free list. An id names its
+    /// slot and the slot's generation, so lookup and removal are an index:
+    /// release order is whatever the sweep or the host produces, and every
+    /// typed array's backing store holds a token (a list made a minor that
+    /// freed n of them O(n^2); a hash map still hashed and moved entries on
+    /// every buffer allocation and free).
+    slots: std.ArrayListUnmanaged(Slot) = .empty,
+    free_head: u32 = no_slot,
+    live_count: usize = 0,
+    live_bytes: usize = 0,
+
+    const no_slot = std.math.maxInt(u32);
+
+    const Slot = struct {
+        bytes: usize = 0,
+        /// Bumped at every release, so a stale or duplicated id stops
+        /// matching. Ids are never zero (the slot part is index + 1): zero is
+        /// the "no token" spelling of `ExternalMemoryToken`.
+        generation: u32 = 0,
+        next_free: u32 = no_slot,
+        live: bool = false,
+    };
 
     /// Idempotent: a Registry rolled back halfway through construction can
     /// reach this twice.
     pub fn deinit(self: *Tokens, account: *@import("../runtime.zig").JSRuntime) void {
-        self.entries.deinit(account.nativeAllocator());
-        self.entries = .empty;
+        self.slots.deinit(account.nativeAllocator());
+        self.* = .{};
     }
 
     pub fn count(self: Tokens) usize {
-        return self.entries.items.len;
+        return self.live_count;
     }
 
     pub fn totalBytes(self: Tokens) usize {
-        var total: usize = 0;
-        for (self.entries.items) |entry| {
-            total = std.math.add(usize, total, entry.bytes) catch std.math.maxInt(usize);
+        return self.live_bytes;
+    }
+
+    /// The live entries, for the heap verifier.
+    pub const LiveIterator = struct {
+        tokens: *const Tokens,
+        index: usize = 0,
+
+        pub fn next(self: *LiveIterator) ?struct { id: u64, bytes: usize } {
+            while (self.index < self.tokens.slots.items.len) {
+                const index = self.index;
+                self.index += 1;
+                const slot = self.tokens.slots.items[index];
+                if (slot.live) return .{ .id = encodeId(@intCast(index), slot.generation), .bytes = slot.bytes };
+            }
+            return null;
         }
-        return total;
+    };
+
+    pub fn liveEntries(self: *const Tokens) LiveIterator {
+        return .{ .tokens = self };
     }
 
     /// Record `bytes` and return the id that discharges them.
     pub fn add(self: *Tokens, account: *@import("../runtime.zig").JSRuntime, bytes: usize) !u64 {
-        try self.entries.ensureUnusedCapacity(account.nativeAllocator(), 1);
-        const id = self.takeId();
-        self.entries.appendAssumeCapacity(.{ .id = id, .bytes = bytes });
-        return id;
+        const index: u32 = if (self.free_head != no_slot) reuse: {
+            const index = self.free_head;
+            self.free_head = self.slots.items[index].next_free;
+            break :reuse index;
+        } else fresh: {
+            if (self.slots.items.len >= no_slot) return error.OutOfMemory;
+            try self.slots.append(account.nativeAllocator(), .{});
+            break :fresh @intCast(self.slots.items.len - 1);
+        };
+        const slot = &self.slots.items[index];
+        slot.bytes = bytes;
+        slot.live = true;
+        slot.next_free = no_slot;
+        self.live_count += 1;
+        self.live_bytes = std.math.add(usize, self.live_bytes, bytes) catch std.math.maxInt(usize);
+        return encodeId(index, slot.generation);
     }
 
     /// Every way a release can be wrong, named. The Registry counts all three
@@ -71,25 +116,24 @@ pub const Tokens = struct {
             // A zero token discharging zero bytes is the no-op token.
             return .{ .released = 0 };
         }
-        const index = self.indexOf(id) orelse return .unknown_id;
-        const entry = self.entries.items[index];
-        if (entry.bytes != bytes) return .byte_mismatch;
-        _ = self.entries.orderedRemove(index);
-        return .{ .released = entry.bytes };
+        const slot_part: u32 = @truncate(id);
+        if (slot_part == 0 or slot_part > self.slots.items.len) return .unknown_id;
+        const index = slot_part - 1;
+        const slot = &self.slots.items[index];
+        if (!slot.live or slot.generation != @as(u32, @truncate(id >> 32))) return .unknown_id;
+        if (slot.bytes != bytes) return .byte_mismatch;
+        slot.live = false;
+        slot.bytes = 0;
+        slot.generation +%= 1;
+        slot.next_free = self.free_head;
+        self.free_head = index;
+        self.live_count -= 1;
+        self.live_bytes -|= bytes;
+        return .{ .released = bytes };
     }
 
-    fn indexOf(self: Tokens, id: u64) ?usize {
-        for (self.entries.items, 0..) |entry, index| {
-            if (entry.id == id) return index;
-        }
-        return null;
-    }
-
-    fn takeId(self: *Tokens) u64 {
-        const id = self.next_id;
-        self.next_id +%= 1;
-        if (self.next_id == 0) self.next_id = 1;
-        return id;
+    fn encodeId(index: u32, generation: u32) u64 {
+        return (@as(u64, generation) << 32) | (@as(u64, index) + 1);
     }
 };
 
@@ -150,3 +194,40 @@ pub const NonBlockObjectAuthority = struct {
         self.* = .{};
     }
 };
+
+test "external token ids name one live slot each and stop matching once released" {
+    const runtime_mod = @import("../runtime.zig");
+    const rt = try runtime_mod.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var tokens: Tokens = .{};
+    defer tokens.deinit(rt);
+
+    const a = try tokens.add(rt, 100);
+    const b = try tokens.add(rt, 200);
+    try std.testing.expect(a != 0 and b != 0 and a != b);
+    try std.testing.expectEqual(@as(usize, 2), tokens.count());
+    try std.testing.expectEqual(@as(usize, 300), tokens.totalBytes());
+
+    try std.testing.expectEqual(Tokens.Release.byte_mismatch, tokens.release(a, 99));
+    try std.testing.expectEqual(Tokens.Release{ .released = 100 }, tokens.release(a, 100));
+    // A stale or repeated id no longer matches, even after its slot is reused.
+    try std.testing.expectEqual(Tokens.Release.unknown_id, tokens.release(a, 100));
+    const c = try tokens.add(rt, 100);
+    try std.testing.expect(c != a);
+    try std.testing.expectEqual(Tokens.Release.unknown_id, tokens.release(a, 100));
+    try std.testing.expectEqual(Tokens.Release.unknown_id, tokens.release(0xffff_0000_0000, 1));
+    try std.testing.expectEqual(Tokens.Release.malformed, tokens.release(0, 5));
+    try std.testing.expectEqual(Tokens.Release{ .released = 0 }, tokens.release(0, 0));
+
+    var live = tokens.liveEntries();
+    var seen: usize = 0;
+    while (live.next()) |token| {
+        try std.testing.expect(token.id == b or token.id == c);
+        seen += token.bytes;
+    }
+    try std.testing.expectEqual(@as(usize, 300), seen);
+    try std.testing.expectEqual(Tokens.Release{ .released = 200 }, tokens.release(b, 200));
+    try std.testing.expectEqual(Tokens.Release{ .released = 100 }, tokens.release(c, 100));
+    try std.testing.expectEqual(@as(usize, 0), tokens.count());
+    try std.testing.expectEqual(@as(usize, 0), tokens.totalBytes());
+}

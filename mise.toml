@@ -69,10 +69,27 @@ ZJS_GC_STRESS=1 ./zig-out/bin/run-test262 -c test262.conf -d test262/test 0 1000
 description = "Full test262 under GC stress + fatal minor audit, default and nursery mode"
 # The default collector runs only the dense cadence locally: its safepoints
 # cover the 64-tick ones. Nightly CI still runs all three sweeps.
+# The two sweeps share only the read-only runner binary and run concurrently,
+# one thread per core and each on its own core set: the slower nursery sweep
+# on the big cores, the default sweep on the little ones. Twenty threads per
+# runner on 20 shared cores time-sliced the minutes-long dst-offset-caching
+# tests, which bound the wall time. Each log prints after both finish, and
+# the task fails if either sweep fails.
 run = """
 zig build run-test262 -Doptimize=ReleaseSafe --prefix zig-out/gc-audit
-ZJS_GC_STRESS=16 ZJS_GC_AUDIT=fatal ./zig-out/gc-audit/bin/run-test262 -c test262.conf -d test262/test -R reports/test262-gc-audit/default-16 "$@"
-ZJS_GC_NURSERY=1 ZJS_GC_STRESS=64 ZJS_GC_AUDIT=fatal ./zig-out/gc-audit/bin/run-test262 -c test262.conf -d test262/test -R reports/test262-gc-audit/nursery "$@"
+mkdir -p .zig-cache/tmp
+default_log=.zig-cache/tmp/gc-audit-default.log
+nursery_log=.zig-cache/tmp/gc-audit-nursery.log
+ZJS_GC_STRESS=16 ZJS_GC_AUDIT=fatal taskset -c 0-4,10-14 ./zig-out/gc-audit/bin/run-test262 -c test262.conf -d test262/test -t 10 -R reports/test262-gc-audit/default-16 "$@" > "$default_log" 2>&1 &
+default_pid=$!
+ZJS_GC_NURSERY=1 ZJS_GC_STRESS=64 ZJS_GC_AUDIT=fatal taskset -c 5-9,15-19 ./zig-out/gc-audit/bin/run-test262 -c test262.conf -d test262/test -t 10 -R reports/test262-gc-audit/nursery "$@" > "$nursery_log" 2>&1 &
+nursery_pid=$!
+default_status=0; wait "$default_pid" || default_status=$?
+nursery_status=0; wait "$nursery_pid" || nursery_status=$?
+echo "[gc-audit] default (STRESS=16):"; cat "$default_log"
+echo "[gc-audit] nursery (STRESS=64):"; cat "$nursery_log"
+echo "[gc-audit] default exit $default_status, nursery exit $nursery_status"
+[ "$default_status" -eq 0 ] && [ "$nursery_status" -eq 0 ]
 """
 
 # Local one-shot of the same steps CI linux-arm64 already runs: Debug

@@ -8,7 +8,7 @@ const std = @import("std");
 
 pub fn constructWithPrototype(realm: *core.RealmContext, prototype: ?*core.Object) !core.JSValue {
     const rt = realm.runtime;
-    const object = try core.Object.create(rt, core.class.ids.promise, prototype);
+    const object = try core.Object.createPromiseShell(rt, prototype);
     errdefer core.Object.destroyFromHeader(rt, object.gcHeader());
     if (prototype == null) {
         const then_value = try core.function.defineNativeMethod(realm, object, "then", 2);

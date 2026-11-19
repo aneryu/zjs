@@ -840,18 +840,25 @@ fn writeWordDigits(buf: []u8, n: Word, radix: i32, len: i32) void {
     }
 }
 
+fn decimalDigitCount(n: u32) usize {
+    if (n < 10) return 1;
+    if (n < 100) return 2;
+    if (n < 1000) return 3;
+    if (n < 10000) return 4;
+    if (n < 100000) return 5;
+    if (n < 1000000) return 6;
+    if (n < 10000000) return 7;
+    if (n < 100000000) return 8;
+    if (n < 1000000000) return 9;
+    return 10;
+}
+
+/// Digits written in place from the end: the length is known up front, so
+/// there is no staging buffer and no variable-length copy (which went
+/// through the out-of-line memcpy on every short integer).
 fn writeU32(buf: []u8, n: u32) usize {
-    var buf1: [10]u8 = undefined;
-    var pos: usize = 10;
-    var n2 = n;
-    while (true) {
-        pos -= 1;
-        buf1[pos] = @as(u8, @intCast(n2 % 10)) + '0';
-        n2 /= 10;
-        if (n2 == 0) break;
-    }
-    const len = 10 - pos;
-    @memcpy(buf[0..len], buf1[pos..]);
+    const len = decimalDigitCount(n);
+    writeU32Padded(buf, n, len);
     return len;
 }
 
@@ -2301,4 +2308,22 @@ test "shortest decimal is Ryu-exact and round-trips" {
         const text = try formatNumber(&buf, v);
         try std.testing.expectEqual(v, parseNumberExact(text, 10, .{}).?);
     }
+}
+
+test "writeU32 matches std.fmt at every digit-count boundary" {
+    var expected: [16]u8 = undefined;
+    var actual: [16]u8 = undefined;
+    var power: u64 = 1;
+    while (power <= std.math.maxInt(u32)) : (power *= 10) {
+        for ([_]i64{ -1, 0, 1 }) |delta| {
+            const candidate = @as(i64, @intCast(power)) + delta;
+            if (candidate < 0 or candidate > std.math.maxInt(u32)) continue;
+            const n: u32 = @intCast(candidate);
+            const want = try std.fmt.bufPrint(&expected, "{d}", .{n});
+            const len = writeU32(&actual, n);
+            try std.testing.expectEqualStrings(want, actual[0..len]);
+        }
+    }
+    const max_len = writeU32(&actual, std.math.maxInt(u32));
+    try std.testing.expectEqualStrings("4294967295", actual[0..max_len]);
 }

@@ -1198,18 +1198,44 @@ pub fn appendUtf8CodePoint(allocator: std.mem.Allocator, buffer: *std.ArrayList(
 }
 
 pub fn appendUtf16UnitsAsUtf8(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), units: []const u16) std.mem.Allocator.Error!void {
+    // Each unit encodes to at most three bytes (a surrogate pair's two units
+    // to four), so reserving per 4096-unit stretch lets the loop write
+    // without capacity checks while a huge string never reserves 3x at once.
+    // A pair straddling a stretch end takes its second unit early: three
+    // bytes for the first unit's slot plus three spare cover its four.
     var index: usize = 0;
+    var reserved_end: usize = 0;
     while (index < units.len) : (index += 1) {
+        if (index >= reserved_end) {
+            reserved_end = @min(units.len, index + 4096);
+            try buffer.ensureUnusedCapacity(allocator, (reserved_end - index) * 3 + 3);
+        }
         const unit = units[index];
+        if (unit <= 0x7f) {
+            buffer.appendAssumeCapacity(@intCast(unit));
+            continue;
+        }
+        var cp: u32 = unit;
         if (isHighSurrogateUnit(unit) and index + 1 < units.len) {
             const next = units[index + 1];
             if (isLowSurrogateUnit(next)) {
-                try appendUtf8CodePoint(allocator, buffer, codePointFromSurrogatePair(unit, next));
+                cp = codePointFromSurrogatePair(unit, next);
                 index += 1;
-                continue;
             }
         }
-        try appendUtf8CodePoint(allocator, buffer, unit);
+        appendUtf8CodePointAssumeCapacity(buffer, cp);
+    }
+}
+
+fn appendUtf8CodePointAssumeCapacity(buffer: *std.ArrayList(u8), cp: u32) void {
+    if (cp <= 0x7f) {
+        buffer.appendAssumeCapacity(@intCast(cp));
+    } else if (cp <= 0x7ff) {
+        buffer.appendSliceAssumeCapacity(&.{ @intCast(0xc0 | (cp >> 6)), @intCast(0x80 | (cp & 0x3f)) });
+    } else if (cp <= 0xffff) {
+        buffer.appendSliceAssumeCapacity(&.{ @intCast(0xe0 | (cp >> 12)), @intCast(0x80 | ((cp >> 6) & 0x3f)), @intCast(0x80 | (cp & 0x3f)) });
+    } else {
+        buffer.appendSliceAssumeCapacity(&.{ @intCast(0xf0 | (cp >> 18)), @intCast(0x80 | ((cp >> 12) & 0x3f)), @intCast(0x80 | ((cp >> 6) & 0x3f)), @intCast(0x80 | (cp & 0x3f)) });
     }
 }
 

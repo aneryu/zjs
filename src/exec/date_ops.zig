@@ -202,32 +202,32 @@ pub const PrototypeMethod = core.host_function.builtin_method_ids.date.Prototype
 pub const internal_entries = dateEntries: {
     const Entry = core.host_function.InternalEntry;
     break :dateEntries [_]Entry{
-        dateEntry("UTC", 7, @intFromEnum(StaticMethod.utc)),
+        dateStaticDirectEntry("UTC", 7, @intFromEnum(StaticMethod.utc)),
         dateEntry("parse", 1, @intFromEnum(StaticMethod.parse)),
-        dateEntry("now", 0, @intFromEnum(StaticMethod.now)),
+        dateStaticDirectEntry("now", 0, @intFromEnum(StaticMethod.now)),
         dateConstructorEntry("Date", 7, @intFromEnum(ConstructorMethod.construct)),
-        dateEntry("getTime", 0, @intFromEnum(PrototypeMethod.get_time)),
-        dateEntry("valueOf", 0, @intFromEnum(PrototypeMethod.value_of)),
-        dateEntry("getFullYear", 0, @intFromEnum(PrototypeMethod.get_full_year)),
-        dateEntry("getMonth", 0, @intFromEnum(PrototypeMethod.get_month)),
-        dateEntry("getDate", 0, @intFromEnum(PrototypeMethod.get_date)),
-        dateEntry("getHours", 0, @intFromEnum(PrototypeMethod.get_hours)),
-        dateEntry("getMinutes", 0, @intFromEnum(PrototypeMethod.get_minutes)),
-        dateEntry("getSeconds", 0, @intFromEnum(PrototypeMethod.get_seconds)),
-        dateEntry("getMilliseconds", 0, @intFromEnum(PrototypeMethod.get_milliseconds)),
+        dateGetterEntry("getTime", @intFromEnum(PrototypeMethod.get_time)),
+        dateGetterEntry("valueOf", @intFromEnum(PrototypeMethod.value_of)),
+        dateGetterEntry("getFullYear", @intFromEnum(PrototypeMethod.get_full_year)),
+        dateGetterEntry("getMonth", @intFromEnum(PrototypeMethod.get_month)),
+        dateGetterEntry("getDate", @intFromEnum(PrototypeMethod.get_date)),
+        dateGetterEntry("getHours", @intFromEnum(PrototypeMethod.get_hours)),
+        dateGetterEntry("getMinutes", @intFromEnum(PrototypeMethod.get_minutes)),
+        dateGetterEntry("getSeconds", @intFromEnum(PrototypeMethod.get_seconds)),
+        dateGetterEntry("getMilliseconds", @intFromEnum(PrototypeMethod.get_milliseconds)),
         dateEntry("toISOString", 0, @intFromEnum(PrototypeMethod.to_iso_string)),
         dateEntry("toJSON", 1, @intFromEnum(PrototypeMethod.to_json)),
-        dateEntry("getUTCFullYear", 0, @intFromEnum(PrototypeMethod.get_utc_full_year)),
-        dateEntry("getUTCMonth", 0, @intFromEnum(PrototypeMethod.get_utc_month)),
-        dateEntry("getUTCDate", 0, @intFromEnum(PrototypeMethod.get_utc_date)),
-        dateEntry("getUTCHours", 0, @intFromEnum(PrototypeMethod.get_utc_hours)),
-        dateEntry("getUTCMinutes", 0, @intFromEnum(PrototypeMethod.get_utc_minutes)),
-        dateEntry("getUTCSeconds", 0, @intFromEnum(PrototypeMethod.get_utc_seconds)),
-        dateEntry("getUTCMilliseconds", 0, @intFromEnum(PrototypeMethod.get_utc_milliseconds)),
-        dateEntry("getDay", 0, @intFromEnum(PrototypeMethod.get_day)),
+        dateGetterEntry("getUTCFullYear", @intFromEnum(PrototypeMethod.get_utc_full_year)),
+        dateGetterEntry("getUTCMonth", @intFromEnum(PrototypeMethod.get_utc_month)),
+        dateGetterEntry("getUTCDate", @intFromEnum(PrototypeMethod.get_utc_date)),
+        dateGetterEntry("getUTCHours", @intFromEnum(PrototypeMethod.get_utc_hours)),
+        dateGetterEntry("getUTCMinutes", @intFromEnum(PrototypeMethod.get_utc_minutes)),
+        dateGetterEntry("getUTCSeconds", @intFromEnum(PrototypeMethod.get_utc_seconds)),
+        dateGetterEntry("getUTCMilliseconds", @intFromEnum(PrototypeMethod.get_utc_milliseconds)),
+        dateGetterEntry("getDay", @intFromEnum(PrototypeMethod.get_day)),
         dateEntry("toString", 0, @intFromEnum(PrototypeMethod.to_string)),
         dateEntry("toUTCString", 0, @intFromEnum(PrototypeMethod.to_utc_string)),
-        dateEntry("getYear", 0, @intFromEnum(PrototypeMethod.get_year)),
+        dateGetterEntry("getYear", @intFromEnum(PrototypeMethod.get_year)),
         dateEntry("setYear", 1, @intFromEnum(PrototypeMethod.set_year)),
         dateEntry("setTime", 1, @intFromEnum(PrototypeMethod.set_time)),
         dateEntry("setMilliseconds", 1, @intFromEnum(PrototypeMethod.set_milliseconds)),
@@ -237,7 +237,7 @@ pub const internal_entries = dateEntries: {
         dateEntry("setDate", 1, @intFromEnum(PrototypeMethod.set_date)),
         dateEntry("setMonth", 2, @intFromEnum(PrototypeMethod.set_month)),
         dateEntry("setFullYear", 3, @intFromEnum(PrototypeMethod.set_full_year)),
-        dateEntry("getTimezoneOffset", 0, @intFromEnum(PrototypeMethod.get_timezone_offset)),
+        dateGetterEntry("getTimezoneOffset", @intFromEnum(PrototypeMethod.get_timezone_offset)),
         dateEntry("toDateString", 0, @intFromEnum(PrototypeMethod.to_date_string)),
         dateEntry("toTimeString", 0, @intFromEnum(PrototypeMethod.to_time_string)),
         dateEntry("[Symbol.toPrimitive]", 1, @intFromEnum(PrototypeMethod.to_primitive)),
@@ -256,6 +256,68 @@ pub const internal_entries = dateEntries: {
         dateEntry("toLocaleTimeString", 0, @intFromEnum(PrototypeMethod.to_locale_time_string)),
     };
 };
+
+/// A zero-argument Date getter: the record plus a managed body that runs the
+/// pure getter on a Date receiver (no coercion, no code run); any other
+/// receiver, or a body error, takes the record's coercing path unchanged.
+fn dateGetterEntry(comptime name: []const u8, comptime id: u32) core.host_function.InternalEntry {
+    comptime std.debug.assert(!isBuiltinsLocalMethod(@enumFromInt(id)));
+    var entry = dateEntry(name, 0, id);
+    entry.managed = &dateGetterDirect;
+    return entry;
+}
+
+noinline fn dateGetterDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    _: ?*core.Object,
+) callconv(.c) core.JSValue {
+    _ = argv;
+    _ = argc;
+    const method: PrototypeMethod = @enumFromInt(entry.magic);
+    // The record body itself (the internal record dispatch reaches this
+    // managed arm too, so the fallback must not re-enter it); its errors
+    // carry the messages `object_ops.datePrototypeMethod` attaches.
+    if (methodCallArgs(ctx.runtime, this_value, method, &.{})) |value| return value else |err| {
+        const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+        return builtin_dispatch.hostResultToValue(ctx, switch (err) {
+            error.TypeError => exception_ops.throwTypeErrorMessage(ctx, global, "not a Date object"),
+            else => @as(HostError, @errorCast(err)),
+        });
+    }
+}
+
+/// `Date.UTC` / `Date.now` with a managed body: `now` reads the clock, and
+/// `UTC` over Number arguments (whose ToNumber runs no code) computes the
+/// record body directly; other `UTC` arguments take the ordered coercion.
+fn dateStaticDirectEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
+    var entry = dateEntry(name, length, id);
+    entry.managed = &dateStaticDirect;
+    return entry;
+}
+
+noinline fn dateStaticDirect(
+    ctx: *core.JSContext,
+    _: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    _: ?*core.Object,
+) callconv(.c) core.JSValue {
+    if (entry.magic == @intFromEnum(StaticMethod.now)) return core.JSValue.float64(currentTimeMs());
+    const args = argv[0..argc];
+    const fields = args[0..@min(args.len, 7)];
+    numbers: {
+        for (fields) |arg| if (!arg.is(.int) and !arg.is(.float64)) break :numbers;
+        // Number fields are exactly what `dateFieldsFromArgs` accepts.
+        return utc(fields) catch unreachable;
+    }
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    return builtin_dispatch.hostResultToValue(ctx, dateUtcCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, args));
+}
 
 fn dateEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
     return .{
@@ -753,11 +815,56 @@ extern "c" fn gmtime(timer: *const HostTimeT) ?*WindowsTm;
 extern "c" fn localtime(timer: *const HostTimeT) ?*WindowsTm;
 extern "c" fn mktime(timeptr: *WindowsTm) HostTimeT;
 
+/// An interval of UTC seconds over which the host offset was observed
+/// constant at both ends. glibc's localtime_r re-parses the zone's POSIX
+/// rule string on every call past the tzfile's last transition (all of
+/// 1992+ for Asia/Shanghai), and `localToUtc` asks up to four times per
+/// date. The interval only grows by a step of at most a week between two
+/// equal observations, which covers an instant only if no transition PAIR
+/// (an offset change and its reversal) falls inside one week -- real zones
+/// keep paired transitions weeks or months apart (V8's date cache assumes
+/// 19 days). `localToUtc`'s own day-either-side sampling is a step of two.
+const OffsetCache = struct {
+    start: i64 = 1,
+    end: i64 = 0,
+    offset_ms: i64 = 0,
+
+    const max_step_seconds: i64 = 7 * 86400;
+
+    fn lookup(self: *const OffsetCache, seconds: i64) ?i64 {
+        return if (seconds >= self.start and seconds <= self.end) self.offset_ms else null;
+    }
+
+    fn record(self: *OffsetCache, seconds: i64, offset_ms: i64) void {
+        if (self.start <= self.end and offset_ms == self.offset_ms) {
+            if (seconds > self.end and seconds - self.end <= max_step_seconds) {
+                self.end = seconds;
+                return;
+            }
+            if (seconds < self.start and self.start - seconds <= max_step_seconds) {
+                self.start = seconds;
+                return;
+            }
+        }
+        self.* = .{ .start = seconds, .end = seconds, .offset_ms = offset_ms };
+    }
+};
+
+threadlocal var offset_cache: OffsetCache = .{};
+
 /// LocalTZA(t, true) (§21.4.1.20): local time minus UTC, in ms, at UTC
 /// instant `time_ms`. Whole seconds: historical local-mean-time offsets
 /// (New York before 1883 is -4:56:02) keep their seconds.
 fn localOffsetMs(time_ms: i64) i64 {
-    var time = @divFloor(time_ms, 1000);
+    const seconds = @divFloor(time_ms, 1000);
+    if (offset_cache.lookup(seconds)) |cached| return cached;
+    const offset_ms = hostLocalOffsetMs(seconds);
+    offset_cache.record(seconds, offset_ms);
+    return offset_ms;
+}
+
+fn hostLocalOffsetMs(seconds: i64) i64 {
+    var time = seconds;
     if (comptime builtin.os.tag == .windows) {
         // Reinterpret the same instant once as UTC and once as local time
         // through the Windows CRT, then compare the two mktime results.
@@ -912,8 +1019,11 @@ fn makeTimeValue(fields: *const DateFieldValues, zone: TimeZone) f64 {
     const y = fields.get(.year);
     const m = fields.get(.month);
     const dt = fields.get(.day);
-    const ym = y + @floor(m / 12);
-    var mn = @rem(m, 12);
+    // An in-range integral month (every parsed or field-built date) needs no
+    // floating remainder, which is a libm-class call.
+    const month_in_range = m >= 0 and m < 12 and @floor(m) == m;
+    const ym = if (month_in_range) y else y + @floor(m / 12);
+    var mn = if (month_in_range) m else @rem(m, 12);
     if (mn < 0) mn += 12;
     if (ym < -271821 or ym > 275760) return std.math.nan(f64);
 

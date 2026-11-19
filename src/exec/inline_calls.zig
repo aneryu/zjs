@@ -148,6 +148,17 @@ pub inline fn resolveInlineFunction(global: *core.Object, func: core.JSValue) ?R
 /// resolver (bytecode_function) or the native c_function fast arm — avoiding
 /// a redundant `objectFromValue` for the ~85% native-method case.
 pub inline fn resolveInlineFunctionFromObject(global: *core.Object, function_object: *core.Object) ?ResolvedInlineFunction {
+    return resolveInlineFunctionImpl(false, global, function_object);
+}
+
+/// `resolveInlineFunctionFromObject` for a handler that must not call: a
+/// function whose realm is not in the bytecode header is a miss here, and the
+/// handler's general body resolves it.
+pub inline fn resolveInlineFunctionCallFree(global: *core.Object, function_object: *core.Object) ?ResolvedInlineFunction {
+    return resolveInlineFunctionImpl(true, global, function_object);
+}
+
+inline fn resolveInlineFunctionImpl(comptime call_free: bool, global: *core.Object, function_object: *core.Object) ?ResolvedInlineFunction {
     const function_data = function_object.bytecodeFunctionStoragePtr();
     const fb = function_data.function_bytecode orelse return null;
     // Raw one-word capture-array load, deferring the empty-sentinel/len
@@ -180,7 +191,7 @@ pub inline fn resolveInlineFunctionFromObject(global: *core.Object, function_obj
     // Realm gate: qjs reads `ctx = b->realm` from the shared FB. With FB now
     // resident directly in Object.u.func this is one dependent load, without a
     // per-closure realm cache or borrowed-holder registration.
-    const function_realm = fb.realmContext() orelse return null;
+    const function_realm = (if (call_free) fb.realm.borrow() else fb.realmContext()) orelse return null;
     const function_global = function_realm.global orelse return null;
     if (function_global != global) return null;
     return .{
@@ -300,11 +311,22 @@ pub inline fn resolveInlineTargetInto(
 pub const ReturnAction = enum(u8) {
     next,
     proxy_get,
+    /// A Proxy `set` trap entered from put_field: ToBoolean, the strict-mode
+    /// failure and the invariant check run when it returns. Payload: the
+    /// owned key atom, as for `.proxy_get`.
+    proxy_set,
+    /// A Proxy `has` trap entered from `in`: ToBoolean and the false-result
+    /// invariant check run when it returns. Payload: the key atom, as for
+    /// `.proxy_get`.
+    proxy_has,
     for_of_next,
     /// Apply ToBoolean to an internal call result before resuming the caller.
     /// This names the completion semantics rather than the opcode that asked
     /// for them, so any specification operation can reuse the same call seam.
     to_boolean,
+    /// Drop the result: the caller's instruction (an accessor store) leaves
+    /// nothing on its operand stack.
+    discard,
     constructor,
     /// Return to the still-running native builtin that synchronously entered
     /// this bytecode frame. The result must not reach the suspended outer
@@ -312,6 +334,15 @@ pub const ReturnAction = enum(u8) {
     native_boundary,
     // Preserve the ordinary zero tag and the existing continuation encodings.
     async_complete,
+    /// A sync generator body running as a frame of the Machine whose for-of
+    /// is stepping it (`zjs_vm.linkGeneratorStep`): the Entry is the
+    /// generator's own resident one, not a chunk slot. A `yield` parks the
+    /// frame and resumes the caller with `(value, false)`; a `return`
+    /// completes the generator and resumes it with `(undefined, true)`.
+    /// Payload: the for-of bytecode depth operand, as for `.for_of_next`, so
+    /// an abrupt completion abandons the caller's iterator record the same
+    /// way.
+    generator_step,
 };
 
 pub const ReturnContinuation = struct {
@@ -329,7 +360,7 @@ pub const ReturnContinuation = struct {
 
     /// Move the owned atom into the caller's continuation slot.
     pub fn takeAtom(self: *ReturnContinuation) core.Atom {
-        std.debug.assert(self.action == .proxy_get);
+        std.debug.assert(self.action == .proxy_get or self.action == .proxy_set or self.action == .proxy_has);
         std.debug.assert(self.payload != core.atom.null_atom.raw());
         const atom_id: core.Atom = core.Atom.fromRaw(@intCast(self.payload));
         self.payload = 0;
@@ -337,7 +368,7 @@ pub const ReturnContinuation = struct {
     }
 
     pub fn takeForOfDepth(self: *ReturnContinuation) u8 {
-        std.debug.assert(self.action == .for_of_next);
+        std.debug.assert(self.action == .for_of_next or self.action == .generator_step);
         const depth: u8 = @intCast(self.payload);
         self.payload = 0;
         return depth;
@@ -1080,6 +1111,33 @@ pub const NativeBoundaryScope = struct {
         };
     }
 
+    /// `init` + `push`, writing the scope where it lives. Built as a value
+    /// and then copied, the scope's fields were stored one by one and read
+    /// straight back as overlapping 16-byte blocks the stores could not
+    /// forward to -- a stall on every callback a builtin makes.
+    pub inline fn begin(self: *NativeBoundaryScope, invocation: *ActiveInvocation) void {
+        const machine = invocation.machine;
+        self.invocation = invocation;
+        self.outer_view = invocation.current_backtrace_view;
+        self.rt = machine.vm.rt;
+        self.view = MachineBacktraceView.segment(machine, machine.top);
+        self.fence_depth = machine.depth;
+        self.vm_entry = machine.vm.saveEntryState();
+        self.pending_call_region = machine.pending_call_region;
+        self.validation = if (comptime builtin.mode == .Debug or builtin.mode == .ReleaseSafe) blk: {
+            const stack = machine.currentLevel().stack;
+            break :blk .{
+                .stack_top = stack.topPtr(),
+                .stack_len = stack.len(),
+                .arena_mark = machine.ctx.runtime.vm_stack.mark(),
+                .call_depth = machine.ctx.runtime.stack.call_depth,
+                .native_call_depth = machine.ctx.runtime.stack.native_call_depth,
+                .stack_bytes = machine.ctx.runtime.stack.bytecode_bytes,
+            };
+        } else .{};
+        self.push();
+    }
+
     pub fn push(self: *NativeBoundaryScope) void {
         self.outer_view.freeze(self.view.bottom_exclusive);
         self.frame = .{
@@ -1137,6 +1195,35 @@ pub const NativeBoundaryScope = struct {
         self.popBacktrace();
     }
 
+    /// Between two callbacks of a session (`call_runtime.BoundarySession`):
+    /// the callback popped to the fence, and the outer site's pending window
+    /// is the one thing a collection reads before the next call.
+    pub inline fn settle(self: *NativeBoundaryScope) void {
+        const machine = self.invocation.machine;
+        std.debug.assert(machine.depth == self.fence_depth);
+        std.debug.assert(machine.top == self.view.bottom_exclusive);
+        machine.pending_call_region = self.pending_call_region;
+    }
+
+    /// This scope's segment is `invocation`'s innermost one: no fence was
+    /// opened above it and left open.
+    pub inline fn isInnermostOf(self: *const NativeBoundaryScope, invocation: *const ActiveInvocation) bool {
+        return invocation.current_backtrace_view == &self.view;
+    }
+
+    pub inline fn isInnermost(self: *const NativeBoundaryScope) bool {
+        return self.isInnermostOf(self.invocation);
+    }
+
+    /// No session is idle directly beneath the caller. An idle session is
+    /// the only way a segment other than the root stays innermost with no
+    /// frame in it; a second session opened on top of one could be closed
+    /// after it, out of order.
+    pub inline fn sessionAdmissible(invocation: *const ActiveInvocation) bool {
+        const view = invocation.current_backtrace_view;
+        return view.include_l0 or view.bottom_exclusive != invocation.machine.top;
+    }
+
     /// The two facts the bounded-unwind driver needs from a scope
     /// (`zjs_vm.runActiveInvocationAfterNativeBoundaryError`), so the driver
     /// takes two scalars instead of a pointer to the whole transaction.
@@ -1184,6 +1271,12 @@ pub const IdleBoundaryScope = struct {
         std.debug.assert(invocation.current_backtrace_view.live and
             invocation.current_backtrace_view.bottom_exclusive == null);
         return .{ .invocation = invocation };
+    }
+
+    /// `NativeBoundaryScope.begin`'s counterpart: `init` + `push` in place.
+    pub inline fn begin(self: *IdleBoundaryScope, invocation: *ActiveInvocation) void {
+        self.* = init(invocation);
+        self.push();
     }
 
     pub inline fn fenceDepth(_: *const IdleBoundaryScope) usize {
@@ -1377,6 +1470,14 @@ pub const Machine = struct {
     pub fn deinitStorage(self: *Machine, rt: *core.JSRuntime) void {
         std.debug.assert(self.depth == 0);
         self.async_completions.deinit(rt);
+        if (self.chunk_count != 0 and rt.execution.spare_frame_storage == null) {
+            // Hand the table and its first chunk to the next Machine.
+            for (self.chunks[1..self.chunk_count]) |chunk| rt.nativeAllocator().destroy(chunk);
+            rt.execution.spare_frame_storage = .{ .ptr = @ptrCast(self.chunks.ptr), .retire = retireSpareFrameStorage };
+            self.chunk_count = 0;
+            self.chunks = &.{};
+            return;
+        }
         for (self.chunks[0..self.chunk_count]) |chunk| {
             rt.nativeAllocator().destroy(chunk);
         }
@@ -1387,9 +1488,28 @@ pub const Machine = struct {
         }
     }
 
+    /// The spare is a full chunk table whose slot 0 holds one chunk.
+    fn retireSpareFrameStorage(rt: *core.JSRuntime, ptr: *anyopaque) void {
+        const table: [*]*[entries_per_chunk]Entry = @ptrCast(@alignCast(ptr));
+        rt.nativeAllocator().destroy(table[0]);
+        const slots: []*[entries_per_chunk]Entry = table[0..max_chunks];
+        rt.nativeAllocator().free(slots);
+    }
+
     /// Drains any leftover inline frames (error propagation out of the
     /// dispatch loop without a catch handler) and releases chunk storage.
-    pub fn deinit(self: *Machine) void {
+    pub inline fn deinit(self: *Machine) void {
+        // A Machine that never pushed an inline frame, grew chunk storage or
+        // began an async completion owns nothing: most generator resumes and
+        // leaf host->JS calls end here.
+        if (self.depth == 0 and self.chunk_count == 0 and self.chunks.len == 0 and self.async_completions.chunks == null) {
+            std.debug.assert(self.async_completions.count == 0);
+            return;
+        }
+        self.deinitSlow();
+    }
+
+    noinline fn deinitSlow(self: *Machine) void {
         while (self.depth > 0) {
             var continuation = self.popFrame();
             if (continuation.action == .async_complete) self.async_completions.release(continuation.payload);
@@ -1459,7 +1579,19 @@ pub const Machine = struct {
             return error.StackOverflow;
         }
         if (self.chunks.len == 0) {
-            self.chunks = try self.ctx.runtime.nativeAllocator().alloc(*[entries_per_chunk]Entry, max_chunks);
+            if (self.ctx.runtime.execution.spare_frame_storage) |spare| {
+                // Adopt what the last Machine left: its table and one chunk.
+                // The slots hold stale frames, exactly like slots this
+                // Machine has already popped.
+                self.ctx.runtime.execution.spare_frame_storage = null;
+                const table: [*]*[entries_per_chunk]Entry = @ptrCast(@alignCast(spare.ptr));
+                self.chunks = table[0..max_chunks];
+                self.chunk_count = 1;
+                // Still one chunk acquired by this Machine, whoever paid for it.
+                if (comptime builtin.is_test) TestMetricStorage.metrics.entry_chunk_allocations += 1;
+            } else {
+                self.chunks = try self.ctx.runtime.nativeAllocator().alloc(*[entries_per_chunk]Entry, max_chunks);
+            }
         }
         // `depth` also counts lean entries, which live in their CallSite
         // rather than a slot, so a run of them can move `index` past chunks
@@ -2198,6 +2330,94 @@ pub const Machine = struct {
         source: ArgsSource,
         caller_fp: usize,
     ) align(32) ?*Entry {
+        var fresh: FreshRegs = undefined;
+        return self.pushExactSimpleFrameBody(shape, global, target, source, caller_fp, &fresh);
+    }
+
+    /// A plain `f(args)` whose callee takes the exact-simple frame, pushed
+    /// with no call on any leg: the body `pushExactSimpleFrame` outlines,
+    /// expanded into a handler that has no frame of its own to protect.
+    /// Null is a pure miss; `pushPlainCall` decides again from scratch.
+    /// `native_sp` is any address at the handler's native depth.
+    pub inline fn tryPushPlainExactSimpleCallFree(
+        self: *Machine,
+        global: *core.Object,
+        caller_stack: *stack_mod.Stack,
+        target: *const InlineTarget,
+        region_start: [*]core.JSValue,
+        argc: u16,
+        native_sp: usize,
+        fresh: *FreshRegs,
+    ) ?*Entry {
+        std.debug.assert(caller_stack.topPtr() == region_start);
+        const source = ArgsSource.initStack(region_start, argc, false);
+        if (isSimpleInlineFrame(target, source)) return self.pushExactSimpleFrameBody(.{}, global, target, source, native_sp, fresh);
+        if (isStrictSimpleInlineFrame(false, target, source)) return self.pushExactSimpleFrameBody(.{ .strict_this = true }, global, target, source, native_sp, fresh);
+        return null;
+    }
+
+    /// Method twin of `tryPushPlainExactSimpleCallFree`: `recv.m(args)` whose
+    /// callee takes the exact-simple frame with the receiver as its raw
+    /// `this`, under the same gate `pushMethodCall` applies.
+    pub inline fn tryPushMethodExactSimpleCallFree(
+        self: *Machine,
+        global: *core.Object,
+        caller_stack: *stack_mod.Stack,
+        target: *const InlineTarget,
+        region_start: [*]core.JSValue,
+        argc: u16,
+        native_sp: usize,
+        fresh: *FreshRegs,
+    ) ?*Entry {
+        std.debug.assert(caller_stack.topPtr() == region_start);
+        const execution = target.call_facts.execution;
+        if (argc < target.fb.arg_count) return null;
+        if (!execution.simple_inline_eligible and !execution.strict_simple_inline_eligible) return null;
+        const source = ArgsSource.initStack(region_start, argc, true);
+        return self.pushExactSimpleFrameBody(.{ .method_receiver = true }, global, target, source, native_sp, fresh);
+    }
+
+    /// `pushConstructorCall` for the frame most constructors take: the
+    /// exact-simple frame over the method-shaped region
+    /// `[instance, callable, args...]`, built in place, then the three
+    /// constructor facts that function publishes after its setup -- the
+    /// completion kind, the fallback instance, and `new.target` aliasing the
+    /// callee. Null is a pure miss and `pushConstructorCall` decides again.
+    pub inline fn tryPushConstructorExactSimple(
+        self: *Machine,
+        global: *core.Object,
+        caller_stack: *stack_mod.Stack,
+        target: *const InlineTarget,
+        region_start: [*]core.JSValue,
+        argc: u16,
+        native_sp: usize,
+        fresh: *FreshRegs,
+    ) ?*Entry {
+        std.debug.assert(caller_stack.topPtr() == region_start);
+        std.debug.assert(target.this_value.is(.object));
+        const execution = target.call_facts.execution;
+        if (argc < target.fb.arg_count) return null;
+        if (!execution.simple_inline_eligible and !execution.strict_simple_inline_eligible) return null;
+        const source = ArgsSource.initStack(region_start, argc, true);
+        const entry = self.pushExactSimpleFrameBody(.{ .method_receiver = true }, global, target, source, native_sp, fresh) orelse return null;
+        // Nothing allocates between the link above and these stores, so no
+        // collection sees the frame without them.
+        entry.return_action = .constructor;
+        entry.native_caller = entry.frame.this_value;
+        entry.teardown.constructor_completion = true;
+        entry.frame.ownership.new_target = .aliases_function;
+        return entry;
+    }
+
+    inline fn pushExactSimpleFrameBody(
+        self: *Machine,
+        comptime shape: FrameShape,
+        global: *core.Object,
+        target: *const InlineTarget,
+        source: ArgsSource,
+        caller_fp: usize,
+        fresh: *FreshRegs,
+    ) ?*Entry {
         comptime std.debug.assert(!shape.method_receiver or !shape.strict_this);
         if (comptime shape.snapshot_args) return null;
 
@@ -2315,6 +2535,7 @@ pub const Machine = struct {
             .storage = rt.stack.frame_storage,
         };
         self.linkEntry(entry);
+        fresh.* = .{ .sp = stack_window.ptr, .var_buf = locals.ptr };
         return entry;
     }
 
@@ -2841,6 +3062,16 @@ pub const Machine = struct {
         return entry;
     }
 
+    /// The stack and locals pointers of a frame a fast constructor has just
+    /// built, handed to the entering handler in registers. `enterEntry`
+    /// used to read them back out of the Entry; the stores it read were a
+    /// few instructions old, so both the callee's sp and its var_buf waited
+    /// on a store-to-load forward at the head of every call.
+    pub const FreshRegs = struct {
+        sp: [*]core.JSValue = undefined,
+        var_buf: [*]core.JSValue = undefined,
+    };
+
     /// Link `entry` as the new top. The test-only depth high-water mark lives
     /// in `linkEntryCounted` so this body stays the three stores.
     inline fn linkEntry(self: *Machine, entry: *Entry) void {
@@ -2861,22 +3092,27 @@ pub const Machine = struct {
     /// value words. A miss retreats that commit and leaves depth, the arena,
     /// and Machine links unchanged. `inline` keeps the entry/carve pair in
     /// the caller's registers.
+    const WarmAdmission = struct { entry: *Entry, carve: core.VmStackArena.ActiveCarve };
+
     inline fn admitWarmEntry(
         self: *Machine,
         rt: *core.JSRuntime,
         planned_stack_bytes: usize,
         total: usize,
-    ) ?struct { entry: *Entry, carve: core.VmStackArena.ActiveCarve } {
+    ) ?WarmAdmission {
         if (!vm_opcodes.tryCommitInlineCallDepthBytesRt(rt, planned_stack_bytes)) return null;
         const index = self.depth;
         const chunk_index = index / entries_per_chunk;
+        // A missed commit is undone in place: an outlined unwind would be the
+        // one call in every warm constructor, and a handler built on one
+        // would save a register file to make room for it.
         if (chunk_index >= self.chunk_count) {
-            vm_opcodes.retreatInlineCallDepthBytesMiss(rt, planned_stack_bytes);
+            vm_opcodes.leaveInlineCallDepthBytesRt(rt, planned_stack_bytes);
             return null;
         }
         const entry = self.entryAt(index);
         const carve = rt.vm_stack.carveActiveMarked(total) orelse {
-            vm_opcodes.retreatInlineCallDepthBytesMiss(rt, planned_stack_bytes);
+            vm_opcodes.leaveInlineCallDepthBytesRt(rt, planned_stack_bytes);
             return null;
         };
         return .{ .entry = entry, .carve = carve };
@@ -2910,6 +3146,7 @@ pub const Machine = struct {
         call_facts: bytecode.CallFacts,
         region_start: [*]core.JSValue,
         resume_pc: [*]const u8,
+        fresh: *FreshRegs,
     ) ?*Entry {
         std.debug.assert(caller_stack.topPtr() == region_start);
         assertLeafEligible(leaf_this, function, call_facts);
@@ -2929,6 +3166,7 @@ pub const Machine = struct {
         entry.continuation_payload = 0;
         entry.catch_target = null;
         entry.arena_mark = carve.mark;
+        fresh.* = .{ .sp = carve.window.ptr, .var_buf = @as([]core.JSValue, &.{}).ptr };
         return self.finishEmptyLeafFrame(leaf_this, rt, entry, global, function, region_start, carve.window, false, planned_stack_bytes, resume_pc);
     }
 
@@ -2952,6 +3190,7 @@ pub const Machine = struct {
         region_start: [*]core.JSValue,
         argc: u16,
         resume_pc: [*]const u8,
+        fresh: *FreshRegs,
     ) ?*Entry {
         std.debug.assert(caller_stack.topPtr() == region_start);
         assertExactArgsLeafEligible(leaf_this, function, call_facts);
@@ -2969,6 +3208,7 @@ pub const Machine = struct {
         entry.continuation_payload = 0;
         entry.catch_target = null;
         entry.arena_mark = carve.mark;
+        fresh.* = .{ .sp = carve.window.ptr, .var_buf = @as([]core.JSValue, &.{}).ptr };
         return self.finishExactArgsLeafFrame(leaf_this, false, rt, entry, global, function, captures, region_start, argc, carve.window, false, planned_stack_bytes, resume_pc, core.JSValue.undefinedValue());
     }
 
@@ -3029,6 +3269,7 @@ pub const Machine = struct {
         captures: []*core.VarRef,
         region_start: [*]core.JSValue,
         resume_pc: [*]const u8,
+        fresh: *FreshRegs,
     ) ?*Entry {
         std.debug.assert(caller_stack.topPtr() == region_start);
         assertCaptureLeafEligible(leaf_this, function, call_facts);
@@ -3048,6 +3289,7 @@ pub const Machine = struct {
         entry.continuation_payload = 0;
         entry.catch_target = null;
         entry.arena_mark = carve.mark;
+        fresh.* = .{ .sp = carve.window.ptr, .var_buf = @as([]core.JSValue, &.{}).ptr };
         return self.finishCaptureLeafFrame(leaf_this, rt, entry, global, function, captures, region_start, carve.window, false, planned_stack_bytes, resume_pc);
     }
 
@@ -3466,7 +3708,10 @@ pub const Machine = struct {
         // fail one comparison and branch straight to the generic selector
         // instead of walking every eligibility byte on their way out.
         if (argc >= function.arg_count) {
-            if (execution.simple_inline_eligible) {
+            // The receiver transfers verbatim for strict and sloppy callees
+            // alike (sloppy substitution happens at push_this), so a strict
+            // method without an arguments object takes the same exact frame.
+            if (execution.simple_inline_eligible or execution.strict_simple_inline_eligible) {
                 return self.pushExactSimpleOrSlow(.{ .method_receiver = true }, global, target, source);
             }
             if (execution.strict_simple_snapshot_inline_eligible) {
@@ -3558,7 +3803,7 @@ pub const Machine = struct {
         // heap-allocating a cold box on every `new`.
         entry.frame.ownership.new_target = .aliases_function;
         if (owned_new_target) |value| {
-            try entry.frame.takeConstructorNewTarget(self.ctx.runtime.nativeAllocator(), value);
+            try entry.frame.takeConstructorNewTarget(self.ctx.runtime, value);
         }
         entry.frame.planned_stack_bytes = @intCast(planned_stack_bytes);
 
@@ -3600,12 +3845,30 @@ pub const Machine = struct {
         };
         entry.return_action = .constructor;
         entry.continuation_payload = 0;
-        try setupInlineEntry(self.ctx, global, entry, target, source);
+        // The base constructor's simple frame, with the uninitialized `this`
+        // as its receiver: super() completion writes the frame's this binding,
+        // which the simple layout has like the general one. Only an arguments
+        // snapshot (strict code materializing `arguments`) needs the general
+        // setup. The execution flags have no spare bit for a derived
+        // simple-inline classification, so the per-call check reads the two
+        // facts it rests on.
+        const execution = target.call_facts.execution;
+        if (target.fb.functionKind() == .normal and !execution.snapshots_original_args and
+            target.this_value.same(source.values[0]))
+        {
+            if (source.argCount() < target.fb.arg_count) {
+                try setupSimpleInlineEntryDispatch(comptime MethodSimpleInlineMode.stack_padded.constructorShape(), self.ctx, global, entry, target, source);
+            } else {
+                try setupSimpleInlineEntryDispatch(comptime MethodSimpleInlineMode.stack_exact.constructorShape(), self.ctx, global, entry, target, source);
+            }
+        } else {
+            try setupInlineEntry(self.ctx, global, entry, target, source);
+        }
         errdefer entry.deinit(self.ctx);
 
         entry.frame.ownership.new_target = .aliases_function;
         if (owned_new_target) |value| {
-            try entry.frame.takeConstructorNewTarget(self.ctx.runtime.nativeAllocator(), value);
+            try entry.frame.takeConstructorNewTarget(self.ctx.runtime, value);
         }
         std.debug.assert(entry.frame.this_value.is(.uninitialized));
         entry.native_caller = core.JSValue.undefinedValue();
@@ -3774,15 +4037,10 @@ pub const Machine = struct {
                 moved_args,
             );
         }
-        // NB2-C: the moved general shape (e.g. RayTrace's `initialize` via
-        // Function.apply — materializes arguments, var_count > 0) has a warm
-        // twin too. Copied callers keep the authoritative path: the copied
-        // variant is inlined at three call sites with zero measured events,
-        // and widening a shared hot body has regressed layout before.
-        if (comptime move_args) {
-            return self.tryPushNativeBoundarySimpleGeneralFast(rt, target, moved_args);
-        }
-        return null;
+        // NB2-C: the general shape (locals or arguments; RayTrace's
+        // `initialize` via Function.apply, or an array callback with locals)
+        // has a warm twin for moved and copied arguments alike.
+        return self.tryPushNativeBoundarySimpleGeneralFast(move_args, rt, target, args, moved_args);
     }
 
     inline fn tryPushNativeBoundaryEmptyFast(
@@ -3931,13 +4189,15 @@ pub const Machine = struct {
     /// miss with every budget and watermark unchanged.
     inline fn tryPushNativeBoundarySimpleGeneralFast(
         self: *Machine,
+        comptime move_args: bool,
         rt: *core.JSRuntime,
         target: *const InlineTarget,
+        args: []const core.JSValue,
         moved_args: []core.JSValue,
     ) ?*Entry {
         const function = target.fb;
         std.debug.assert(nativeBoundarySimpleEligible(target));
-        const actual_arg_count = moved_args.len;
+        const actual_arg_count = if (move_args) moved_args.len else args.len;
         // Snapshot-carrying shapes (strict / derived ctor / non-simple
         // parameter lists with argc > 0) allocate a FrameCold box; they keep
         // the authoritative path.
@@ -3974,8 +4234,12 @@ pub const Machine = struct {
 
         @memset(locals, core.JSValue.undefinedValue());
         if (open_var_refs.len != 0) @memset(open_var_refs, null);
-        for (moved_args, 0..) |*arg, arg_index| copyValueSlotPinned(&frame_args[arg_index], arg);
-        @memset(moved_args, core.JSValue.undefinedValue());
+        if (move_args) {
+            for (moved_args, 0..) |*arg, arg_index| copyValueSlotPinned(&frame_args[arg_index], arg);
+            @memset(moved_args, core.JSValue.undefinedValue());
+        } else {
+            for (args, 0..) |*arg, arg_index| copyValueSlotPinned(&frame_args[arg_index], arg);
+        }
         @memset(frame_args[actual_arg_count..], core.JSValue.undefinedValue());
 
         const captures = target.captureSlice();
@@ -4334,6 +4598,105 @@ pub const Machine = struct {
         );
     }
 
+    /// `pushMovedCall(.method)` for the frame a Proxy trap almost always
+    /// takes: a simple callee given at least its declared arguments, with the
+    /// Entry storage warm and room in the active arena chunk. Same frame,
+    /// same accounting (`copy_argv` pricing, arguments moved into the slab),
+    /// reached without `pushFrame`'s setup-path dispatch and fallible depth
+    /// entry. Null is a pure miss: nothing committed, nothing moved.
+    pub inline fn tryPushMovedMethodExactSimple(
+        self: *Machine,
+        global: *core.Object,
+        target: *const InlineTarget,
+        moved_values: []core.JSValue,
+        return_action: ReturnAction,
+        continuation_payload: u32,
+        fresh: *FreshRegs,
+    ) ?*Entry {
+        std.debug.assert(return_action == .proxy_get or return_action == .proxy_set or return_action == .proxy_has);
+        const source = ArgsSource.initMoved(moved_values, true);
+        const mode = methodSimpleInlineMode(target, source) orelse return null;
+        if (mode != .moved_exact) return null;
+        const entry = self.pushWarmSimpleFrame(comptime MethodSimpleInlineMode.moved_exact.shape(), true, global, target, source, fresh) orelse return null;
+        entry.return_action = return_action;
+        entry.continuation_payload = continuation_payload;
+        return entry;
+    }
+
+    /// A plain or method call that passes fewer arguments than its simple
+    /// callee declares (`mod(a)` for `function mod(a, b = P)`): the padded
+    /// frame `pushFrame` reaches through `setupFallbackInlineEntry`, built
+    /// from a warm Entry and the active arena chunk instead. Null is a pure
+    /// miss; `pushPlainCall` / `pushMethodCall` decide again from scratch.
+    pub inline fn tryPushPaddedSimple(
+        self: *Machine,
+        comptime layout: RegionLayout,
+        global: *core.Object,
+        caller_stack: *stack_mod.Stack,
+        target: *const InlineTarget,
+        region_start: [*]core.JSValue,
+        argc: u16,
+        fresh: *FreshRegs,
+    ) ?*Entry {
+        std.debug.assert(caller_stack.topPtr() == region_start);
+        if (argc >= target.fb.arg_count) return null;
+        const source = ArgsSource.initStack(region_start, argc, layout == .method);
+        const entry = if (layout == .method) method: {
+            const mode = methodSimpleInlineMode(target, source) orelse return null;
+            if (mode != .stack_padded) return null;
+            break :method self.pushWarmSimpleFrame(comptime MethodSimpleInlineMode.stack_padded.shape(), false, global, target, source, fresh) orelse return null;
+        } else plain: {
+            const mode = paddedSimpleInlineMode(target, source) orelse return null;
+            break :plain switch (mode) {
+                inline .sloppy, .strict => |padded| self.pushWarmSimpleFrame(comptime padded.shape(), false, global, target, source, fresh) orelse return null,
+                .strict_snapshot => return null,
+            };
+        };
+        entry.return_action = .next;
+        entry.continuation_payload = 0;
+        return entry;
+    }
+
+    /// The warm half of `pushFrame` for a simple frame of a known shape:
+    /// commit the budget, claim the next Entry, carve the slab and run the
+    /// same setup, with `pushFrame`'s `copy_argv` pricing. The caller
+    /// publishes the continuation. Null with nothing committed when the
+    /// Entry storage or the arena chunk is not warm.
+    inline fn pushWarmSimpleFrame(
+        self: *Machine,
+        comptime shape: FrameShape,
+        comptime copy_argv: bool,
+        global: *core.Object,
+        target: *const InlineTarget,
+        source: ArgsSource,
+        fresh: *FreshRegs,
+    ) ?*Entry {
+        comptime std.debug.assert(!shape.snapshot_args);
+        const function = target.fb;
+        const argc = source.argCount();
+        const rt = self.ctx.runtime;
+        const planned_stack_bytes = vm_opcodes.bytecodeFrameAllocaSize(function, argc, copy_argv);
+        const total = simpleInlineSlabTotal(shape, function, argc);
+        const admitted = self.admitWarmEntry(rt, planned_stack_bytes, total) orelse return null;
+        const entry = admitted.entry;
+        setupSimpleInlineEntryWarm(shape, self.ctx, global, entry, target, source, admitted.carve);
+        entry.teardown.copy_argv = copy_argv;
+        entry.frame.planned_stack_bytes = @intCast(planned_stack_bytes);
+        self.linkEntryCounted(entry);
+        fresh.* = .{ .sp = entry.stack.topPtr(), .var_buf = entry.frame.locals.ptr };
+        return entry;
+    }
+
+    /// A Proxy trap's frame that `popCallFree` can retire: simple, in its
+    /// arena shape, nothing to close. Its continuation still has work to do
+    /// on the caller's level, which the returning handler runs itself.
+    pub inline fn trapFrameRetiresCallFree(dying: *const Entry) bool {
+        const flags = dying.teardown;
+        if (!flags.simple or flags.tail_chain or flags.special_return or flags.has_native_caller or flags.constructor_completion) return false;
+        if (!dying.stack.isFrameWindow()) return false;
+        return ordinaryFrameRetiresCallFree(dying);
+    }
+
     /// Push a call whose owned receiver/callable/arguments already live in a
     /// temporary moved region. The frame setup consumes entries by replacing
     /// them with undefined; the caller remains responsible for freeing any
@@ -4358,11 +4721,12 @@ pub const Machine = struct {
         }
         entry.continuation_payload = switch (return_action) {
             .next => 0,
-            .proxy_get => @intCast(continuation_payload),
+            .proxy_get, .proxy_set, .proxy_has => @intCast(continuation_payload),
             .for_of_next => continuation_payload,
             .to_boolean => 0,
+            .discard => 0,
             .native_boundary => 0,
-            .constructor, .async_complete => unreachable,
+            .constructor, .async_complete, .generator_step => unreachable,
         };
         std.debug.assert(return_action != .native_boundary or
             (!entry.isEmptyLeaf() and !entry.isExactArgsLeaf() and !entry.isForwardedLeaf()));
@@ -4616,14 +4980,27 @@ pub const Machine = struct {
         const has_receiver = layout == .method;
         const rt = self.ctx.runtime;
 
-        const total = @as(usize, argc) + 1 + @as(usize, @intFromBool(has_receiver));
+        const region_count = @as(usize, argc) + 1 + @as(usize, @intFromBool(has_receiver));
+        // A plain tail call to a simple-frame callee is staged in method shape
+        // with the frame `this` a plain call gives it -- the realm global for
+        // a sloppy callee, undefined for a strict one -- as the receiver, so it
+        // takes the moved simple frame instead of the general setup.
+        const add_receiver = !has_receiver and nativeBoundarySimpleEligible(target);
+        var plain_target = target.*;
+        if (add_receiver) {
+            std.debug.assert(target.this_value.is(.undefined_value));
+            if (target.call_facts.execution.simple_inline_eligible) plain_target.this_value = global.value();
+        }
+        const frame_target: *const InlineTarget = if (add_receiver) &plain_target else target;
+        const total = region_count + @intFromBool(add_receiver);
         var inline_buf: [10]core.JSValue = undefined;
         const moved: []core.JSValue = if (total <= inline_buf.len)
             inline_buf[0..total]
         else
             try rt.nativeAllocator().alloc(core.JSValue, total);
         defer if (total > inline_buf.len) rt.nativeAllocator().free(moved);
-        @memcpy(moved, caller_stack.values[region_base..][0..total]);
+        if (add_receiver) moved[0] = plain_target.this_value;
+        @memcpy(moved[@intFromBool(add_receiver)..], caller_stack.values[region_base..][0..region_count]);
         caller_stack.setLen(region_base);
         // `moved` now owns the call region (the receiver and callable plus any
         // args not yet transferred into the new frame). It is off the traced
@@ -4660,8 +5037,8 @@ pub const Machine = struct {
             true,
             false,
             global,
-            target,
-            ArgsSource.initMoved(moved, has_receiver),
+            frame_target,
+            ArgsSource.initMoved(moved, has_receiver or add_receiver),
         );
         // From here through publication there are no fallible operations.
         // Fold the caller's continuation and arena watermark into the target
@@ -4731,6 +5108,10 @@ pub const Machine = struct {
         // tested here is in the same `teardown` byte deinitReturned already
         // loads for its own flags.
         if (dying.teardown.tail_chain) return self.popTailChainFrameMode(returned);
+        // A generator's resident Entry borrows its frame and stack from the
+        // generator: it is retired by the generator's own completion, never
+        // by the frame teardown below.
+        if (dying.return_action == .generator_step) return self.popGeneratorStepAbrupt();
         // Committed charge persisted at construction; the recompute is the
         // Debug lockstep guard against any constructor missing the store.
         const dying_stack_bytes: usize = dying.frame.planned_stack_bytes;
@@ -4751,6 +5132,31 @@ pub const Machine = struct {
         self.top = dying.prev;
         self.endPendingCallRegion();
         return continuation;
+    }
+
+    /// An abrupt completion reached a generator stepped in this Machine: the
+    /// generator is finished, as when its resume throws through the native
+    /// driver, and the continuation tells the unwinder which for-of record
+    /// to abandon.
+    noinline fn popGeneratorStepAbrupt(self: *Machine) ReturnContinuation {
+        const dying = self.topEntry();
+        const continuation = dying.takeContinuation();
+        @import("zjs_vm.zig").unlinkGeneratorStepFinished(self, dying);
+        return continuation;
+    }
+
+    /// Make a resident Entry (one that lives outside the chunks, with its
+    /// frame and stack already in place) the running frame.
+    pub inline fn linkResidentEntry(self: *Machine, entry: *Entry) void {
+        self.linkEntryCounted(entry);
+    }
+
+    /// Take a resident Entry off the top without touching its frame or stack.
+    pub inline fn unlinkResidentEntry(self: *Machine, entry: *Entry) void {
+        std.debug.assert(entry == self.topEntry());
+        self.depth -= 1;
+        self.top = entry.prev;
+        self.endPendingCallRegion();
     }
 
     /// `popFrameMode` for a frame that inherited the logical depth and planned
@@ -4809,6 +5215,101 @@ pub const Machine = struct {
         self.depth -= 1;
         // Unlink — qjs `rt->current_stack_frame = sf->prev_frame;` at the
         // done: epilogue.
+        self.top = dying.prev;
+        self.endPendingCallRegion();
+    }
+
+    const call_free_open_window_max: usize = 4;
+
+    /// Whether `popCallFree` may retire `dying`: a plain completion (ordinary
+    /// frame, or an exact-args or empty leaf whose operand window is empty)
+    /// that still has its arena shape, has no cell to close, and returns to
+    /// a frame that can be resumed in place. Everything it reads is decided by the time the body
+    /// returns, so the return handlers ask it before choosing a body.
+    pub const CallFreeReturn = enum { no, plain, discard, constructor };
+
+    pub inline fn returnsCallFree(self: *const Machine, comptime valueless: bool, dying: *const Entry, window_empty: bool) CallFreeReturn {
+        // Below the first Entry is the driver's own frame (the body of a
+        // generator resumed natively, a callback's caller): resumable in
+        // place unless it is stopped at a boundary or runs unmaterialized
+        // fixture bytecode.
+        if (dying.prev == null) {
+            if (self.l0.stop_before_pc != null or self.l0.level.frame.function.byte_code == null) return .no;
+        }
+        if (!dying.stack.isFrameWindow()) return .no;
+        if (dying.isOrdinaryReturn()) return if (ordinaryFrameRetiresCallFree(dying)) .plain else .no;
+        // An accessor store's setter is the same frame with its result
+        // dropped. Asked only by `return_undef`, how a setter body ends, so
+        // that the value-returning handler carries no arm for it.
+        if (valueless and dying.return_action == .discard and dying.teardown.simple and
+            @as(u8, @bitCast(dying.teardown)) & @as(u8, @bitCast(Entry.extended_completion_flags)) == 0)
+            return if (ordinaryFrameRetiresCallFree(dying)) .discard else .no;
+        if (dying.teardown.constructor_completion) return if (constructorReturnsCallFree(dying)) .constructor else .no;
+        if (dying.return_action != .next or dying.teardown.special_return or dying.teardown.tail_chain) return .no;
+        // A leaf may return over live operands (a trailing expression
+        // statement's value is not dropped before `return`). They are dead
+        // with the frame: its window lies above the watermark this restores
+        // and nothing traces it once the Entry is unlinked.
+        _ = window_empty;
+        return if (dying.isEmptyLeaf() or dying.isExactArgsLeaf()) .plain else .no;
+    }
+
+    /// An ordinary frame still in its arena shape with nothing to close.
+    inline fn ordinaryFrameRetiresCallFree(dying: *const Entry) bool {
+        if (dying.frame.cold != null or dying.frame.ownership.storage != .borrowed) return false;
+        // A function that can open cells publishes a window for them; an
+        // activation that opened none leaves it all null, and then there
+        // is nothing to close. Only a short window is worth the look.
+        const open_n: usize = dying.frame.function.openVarRefCount();
+        if (open_n == 0) return true;
+        if (open_n > call_free_open_window_max) return false;
+        const window = dying.frame.open_var_refs.ptr;
+        var any: usize = 0;
+        for (0..open_n) |index| any |= @intFromPtr(window[index]);
+        return any == 0;
+    }
+
+    /// The constructor arm of `returnsCallFree`: a base constructor's simple
+    /// frame, still in its arena shape with no cell opened, whose allocation
+    /// profile already covers the instance it built. That is every `new` of
+    /// a settled constructor; the profile's first observations, a derived
+    /// constructor and a frame that left the simple shape take
+    /// `popConstructorReturn`.
+    inline fn constructorReturnsCallFree(dying: *const Entry) bool {
+        std.debug.assert(dying.return_action == .constructor and !dying.teardown.tail_chain);
+        if (!dying.teardown.simple or dying.teardown.special_return or dying.teardown.has_native_caller) return false;
+        if (dying.frame.cold != null or dying.frame.ownership.storage != .borrowed) return false;
+        const function = dying.frame.function;
+        if (function.openVarRefCount() != 0) return false;
+        const instance = core.value_semantics.objectFromValue(dying.native_caller) orelse return false;
+        // `noteConstructorAllocation` with nothing to record.
+        const hot = function.hotExtensionCanonical() orelse return false;
+        return switch (hot.ctor_alloc.state) {
+            .inert => true,
+            .live => instance.shape_ref.prop_count <= hot.ctor_alloc.capacity,
+            else => false,
+        };
+    }
+
+    /// The return epilogue for a frame `returnsCallFree` admitted: restore the
+    /// arena watermark, release the logical unit, unlink. It is the common
+    /// tail of `popOrdinaryFrame` and the two leaf pops with every branch
+    /// that could reach a call already ruled out, so a return handler built
+    /// on it needs no frame of its own.
+    pub inline fn popCallFree(self: *Machine, rt: *core.JSRuntime, dying: *Entry) void {
+        std.debug.assert(rt == self.ctx.runtime);
+        std.debug.assert(dying == self.topEntry());
+        std.debug.assert(dying.continuation_payload == 0);
+        std.debug.assert(dying.teardown.simple);
+        std.debug.assert(!dying.teardown.constructor_completion or dying.frame.locals.ptr + dying.frame.locals.len == dying.stack.values);
+        if (comptime builtin.mode == .Debug) {
+            if (!dying.teardown.constructor_completion and !dying.isEmptyLeaf() and !dying.isExactArgsLeaf())
+                for (dying.frame.open_var_refs) |cell| std.debug.assert(cell == null);
+        }
+        const dying_stack_bytes: usize = dying.frame.planned_stack_bytes;
+        rt.vm_stack.restore(dying.arena_mark);
+        vm_opcodes.leaveInlineCallDepthBytesRt(rt, dying_stack_bytes);
+        self.depth -= 1;
         self.top = dying.prev;
         self.endPendingCallRegion();
     }
@@ -4932,7 +5433,7 @@ pub const Machine = struct {
         std.debug.assert(rt == self.ctx.runtime);
         std.debug.assert(dying.isExactArgsLeaf());
         std.debug.assert(!dying.teardown.tail_chain);
-        std.debug.assert(dying.return_action == .next or dying.return_action == .to_boolean);
+        std.debug.assert(dying.return_action == .next or dying.return_action == .to_boolean or dying.return_action == .discard);
         std.debug.assert(dying.continuation_payload == 0);
         // This bit also covers the capture (argc==0) family. The epilogue does
         // not walk args; only the copy_argv pricing select is statically
@@ -5047,6 +5548,11 @@ pub const Machine = struct {
         const fallback = dying.native_caller;
         if (!fallback.is(.undefined_value)) {
             call_runtime.noteConstructorAllocation(dying.frame.function, fallback);
+        } else if (dying.frame.function.isDerivedClassConstructor()) {
+            // No eager instance: `this` came from `super()`. What the
+            // constructor returns is the finished object, and its field
+            // count is what the next `super()` chain should allocate.
+            call_runtime.noteConstructorAllocation(dying.frame.function, result);
         }
         // Committed charge persisted at construction; the recompute is the
         // Debug lockstep guard against any constructor missing the store.
@@ -5098,7 +5604,7 @@ pub const Machine = struct {
         while (self.depth > fence_depth) {
             if (try self.catchAsyncBoundary(err)) return true;
             var continuation = self.popFrame();
-            const iterator_next_depth: ?u8 = if (continuation.action == .for_of_next)
+            const iterator_next_depth: ?u8 = if (continuation.action == .for_of_next or continuation.action == .generator_step)
                 continuation.takeForOfDepth()
             else
                 null;
@@ -5129,7 +5635,7 @@ pub const Machine = struct {
         while (self.depth > 0) {
             if (try self.catchAsyncBoundary(err)) return true;
             var continuation = self.popFrame();
-            const iterator_next_depth: ?u8 = if (continuation.action == .for_of_next)
+            const iterator_next_depth: ?u8 = if (continuation.action == .for_of_next or continuation.action == .generator_step)
                 continuation.takeForOfDepth()
             else
                 null;
@@ -5351,7 +5857,7 @@ fn traceEntryExtras(entry: *Entry, visitor: *RootVisitor) RootTraceError!void {
     // property key as a bare owned atom id in `continuation_payload`, which
     // outlives the whole nested trap call. Other actions tag the same word as
     // a for-of depth or zero, so the action is the discriminator.
-    if (entry.return_action == .proxy_get and entry.continuation_payload != core.atom.null_atom.raw()) {
+    if ((entry.return_action == .proxy_get or entry.return_action == .proxy_set or entry.return_action == .proxy_has) and entry.continuation_payload != core.atom.null_atom.raw()) {
         try visitor.atomRoot(core.Atom.fromRaw(entry.continuation_payload));
     }
 }

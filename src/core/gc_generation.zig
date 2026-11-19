@@ -388,12 +388,17 @@ pub const State = struct {
     /// earley-boyer loses 3% the same way.
     ///
     /// So the policy stops asserting the hypothesis and measures it instead.
-    /// After `low_yield_limit` consecutive minors reclaim less than a tenth of
-    /// the young set, minors stop being offered; the next major clears the
+    /// After `low_yield_limit` consecutive minors reclaim less than
+    /// `low_yield_reclaim_percent` of the young set, minors stop being
+    /// offered. The bar was a tenth, which splay now clears: it reclaims 21%,
+    /// so it kept paying for 1192 minors that promoted the other 79% (0.45 s
+    /// of a 2.4 s run of setup / 50 runs / teardown cycles) where 8 more
+    /// majors cost less than half of that. At 30% that run is 2.04 s,
+    /// level with QuickJS, and no other measured workload moves; the next major clears the
     /// count, because a major changes the old generation and with it the
     /// survival rate the next minor would see.
     pub const low_yield_limit: usize = 3;
-    const low_yield_reclaim_percent: usize = 10;
+    const low_yield_reclaim_percent: usize = 30;
 
     /// How many majors to let pass before probing a suspended minor again.
     /// Doubles on each probe that confirms the workload still keeps its young

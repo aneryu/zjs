@@ -81,7 +81,7 @@ pub fn strongSize(object: *core.Object) usize {
 
 pub fn strongEntryHash(value: core.JSValue) u64 {
     return switch (value.tagOf()) {
-        core.Tag.int => hashNumber(@floatFromInt(value.as(.int).?)),
+        core.Tag.int => hashInt32(value.as(.int).?),
         core.Tag.float64 => hashNumber(value.as(.float64).?),
         core.Tag.boolean => mix64(if (value.as(.boolean).?) 0x8d53_0d8d_f34a_2d55 else 0x2eac_9a17_54d3_1c11),
         core.Tag.null_value => mix64(0x6c8e_9cf5_7093_c241),
@@ -97,9 +97,25 @@ pub fn strongEntryHash(value: core.JSValue) u64 {
 
 fn hashNumber(number: f64) u64 {
     if (std.math.isNan(number)) return mix64(0x7ff8_0000_0000_0000);
-    if (number == 0) return mix64(0);
+    // SameValueZero: an integral double in the int32 range is the same key
+    // as the int (and -0 as +0), so it takes the int hash.
+    if (number >= -2147483648.0 and number <= 2147483647.0) {
+        const integer: i32 = @intFromFloat(number);
+        if (@as(f64, @floatFromInt(integer)) == number) return hashInt32(integer);
+    }
     const bits: u64 = @bitCast(number);
     return mix64(bits);
+}
+
+/// Integer keys keep their low bits, so consecutive keys fill neighbouring
+/// buckets (a dense-id Map walks its bucket array in order instead of at
+/// random: 300k sequential set/delete ran 1.3-1.5x qjs with a full mix and
+/// ahead of it with this). Folding in three right shifts moves the varying
+/// bits of any power-of-two stride down into the bucket index, so strided
+/// keys do not pile into one chain under the power-of-two mask.
+inline fn hashInt32(integer: i32) u64 {
+    const bits: u64 = @bitCast(@as(i64, integer));
+    return bits ^ (bits >> 7) ^ (bits >> 17) ^ (bits >> 29);
 }
 
 fn hashStringValue(value: core.JSValue) u64 {
@@ -159,12 +175,21 @@ fn hashBigIntValue(value: core.JSValue) u64 {
 
 fn hashRefPointer(value: core.JSValue) u64 {
     const header = value.refHeader() orelse return mix64(tagHashBits(value.tagOf()));
-    return mix64(@as(u64, @intCast(@intFromPtr(header))));
+    return hashHeaderAddress(@intFromPtr(header));
 }
 
 fn hashObjectPointer(value: core.JSValue) u64 {
     const header = value.functionBytecodeHeader() orelse return mix64(tagHashBits(value.tagOf()));
-    return mix64(@as(u64, @intCast(@intFromPtr(header))));
+    return hashHeaderAddress(@intFromPtr(header));
+}
+
+/// Objects allocated together sit together, and map keys are usually
+/// inserted and looked up in allocation order: keeping the address's low
+/// bits (alignment shifted out, strides folded as in `hashInt32`) walks the
+/// bucket heads in order instead of missing the cache once per operation.
+fn hashHeaderAddress(address: usize) u64 {
+    const bits: u64 = @as(u64, @intCast(address)) >> 3;
+    return bits ^ (bits >> 7) ^ (bits >> 17) ^ (bits >> 29);
 }
 
 fn mix64(input: u64) u64 {
@@ -205,8 +230,15 @@ pub fn findWeakEntry(object: *core.Object, key_identity: usize) ?usize {
     return null;
 }
 
+/// Object ids are handed out in registration order, which is usually the
+/// order keys are created, inserted and looked up in. Keeping the id's low
+/// bits (the shift folds keep regular strides from piling into one chain, as
+/// in `hashInt32`) makes such a walk touch the bucket heads in order instead
+/// of one cache miss per operation. A symbol identity's tag bit is dropped;
+/// a collision with the object of the same number is resolved by the chain.
 fn weakEntryHash(key_identity: usize) u64 {
-    return mix64(@as(u64, @intCast(key_identity)));
+    const bits: u64 = @as(u64, @intCast(key_identity)) >> 1;
+    return bits ^ (bits >> 7) ^ (bits >> 17) ^ (bits >> 29);
 }
 
 // === Strong-entry append / index growth ===
@@ -257,7 +289,9 @@ fn rebuildStrongIndex(rt: *core.JSRuntime, object: *core.Object, bucket_count: u
     for (object.collectionEntriesSlot().items, 0..) |*entry, index| {
         entry.hash_next = collection_no_entry;
         if (!entry.active) continue;
-        entry.hash = strongEntryHash(entry.key);
+        // A key held by reference may hash by address, which a moving
+        // collection can change; an immediate key's stored hash still holds.
+        if (entry.key.heapReference() != null) entry.hash = strongEntryHash(entry.key);
         const bucket = bucketIndex(entry.hash, next.len);
         entry.hash_next = next[bucket];
         next[bucket] = index;
@@ -342,6 +376,7 @@ pub fn appendWeakEntry(rt: *core.JSRuntime, object: *core.Object, entry: core.ob
     refreshed_entries.items = refreshed_entries.items.ptr[0 .. index + 1];
     errdefer refreshed_entries.items = refreshed_entries.items[0..index];
     refreshed_entries.items[index] = stored;
+    // Past `weak_settled_len`: unsettled until the next minor sweeps it.
     linkWeakEntry(object, index);
     // No second `property_state.registerHolder` here: the registration above
     // is idempotent and already covered by `errdefer`, whereas a repeat call on
@@ -376,6 +411,21 @@ fn rebuildWeakIndex(rt: *core.JSRuntime, object: *core.Object, bucket_count: usi
     const heads = object.collectionBucketHeadsSlot();
     if (heads.*.len != 0) rt.freeNative(usize, heads.*);
     heads.* = next;
+}
+
+/// Rebuild the weak index into its existing bucket array after entries were
+/// compacted, without allocating (the sweep cannot). Dropping the index
+/// instead would leave every later lookup a linear scan until the next
+/// insertion rebuilt it -- and a read-mostly WeakMap may never insert again.
+pub fn relinkWeakIndexInPlace(object: *core.Object) void {
+    const heads = object.collectionBucketHeadsSlot().*;
+    if (heads.len == 0) return;
+    @memset(heads, collection_no_entry);
+    for (object.weakCollectionEntriesSlot().items, 0..) |*entry, index| {
+        const bucket = bucketIndex(entry.hash, heads.len);
+        entry.hash_next = heads[bucket];
+        heads[bucket] = index;
+    }
 }
 
 fn linkWeakEntry(object: *core.Object, index: usize) void {
@@ -567,8 +617,16 @@ pub fn removeWeakEntry(rt: *core.JSRuntime, object: *core.Object, index: usize) 
     } else {
         entries_slot.items = entries_slot.items.ptr[0..last];
     }
+    // The entry moved into the hole may be unsettled.
+    if (object.collectionPayload()) |payload| unsettleWeakEntriesFrom(payload, index);
     entry.destroy(rt);
     object.pruneBorrowedReferenceHolderIfEmpty(rt);
+}
+
+/// Lower the settled prefix so that `index` and everything after it is
+/// walked by the next minor (`CollectionPayload.weak_settled_len`).
+pub fn unsettleWeakEntriesFrom(payload: *core.object.CollectionPayload, index: usize) void {
+    if (index < payload.weak_settled_len) payload.weak_settled_len = @intCast(index);
 }
 
 /// Mirrors js_map_clear: wipe the hash table first,
@@ -670,9 +728,10 @@ pub fn weakKeyIdentityPeek(rt: *core.JSRuntime, value: core.JSValue) ?usize {
 pub fn setWeakMapEntryByIdentityChecked(rt: *core.JSRuntime, object: *core.Object, key_identity: usize, value: core.JSValue) !void {
     if (findWeakEntry(object, key_identity)) |index| {
         const entry = &object.weakCollectionEntriesSlot().items[index];
-        // No barrier: a minor's ephemeron pass visits every marked (so every
-        // old) weak holder.
+        // No barrier: the holder is flagged instead, and a minor's
+        // ephemeron pass visits every flagged weak holder.
         entry.value = value;
+        if (object.collectionPayload()) |payload| unsettleWeakEntriesFrom(payload, index);
         return;
     }
 

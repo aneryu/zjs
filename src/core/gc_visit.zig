@@ -65,6 +65,24 @@ pub inline fn value(vis: anytype, slot: *JSValue) !void {
     return call(vis, "visitValue", slot);
 }
 
+/// Start loading the metadata a visit of `word` will read. Long value
+/// windows (dictionary-sized property buffers, dense arrays, collection
+/// entries) mostly name old, cold targets; issuing these a few slots ahead
+/// lets the misses overlap instead of queueing behind each visit. Raw bits,
+/// no decode: a prefetch neither faults nor needs a validated address.
+pub inline fn prefetchTarget(word: JSValue) void {
+    if (!word.isHeapReference()) return;
+    const address: usize = @truncate(@import("value_encoding.zig").payload(word.bits));
+    const prefix = @import("gc.zig").metadata_prefix_size;
+    if (address < prefix) return;
+    @prefetch(@as([*]const u8, @ptrFromInt(address - prefix)), .{});
+}
+
+/// How far ahead the long-window traces prefetch, and the shortest window
+/// worth it.
+pub const prefetch_distance = 16;
+pub const prefetch_min_len = 4 * prefetch_distance;
+
 pub inline fn optionalValue(vis: anytype, slot: *?JSValue) !void {
     if (slot.*) |*stored| try value(vis, stored);
 }

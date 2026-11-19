@@ -21,6 +21,7 @@ const runner_config = @import("run_test262_config.zig");
 const runner_known_errors = @import("run_test262_known_errors.zig");
 const runner_source = @import("run_test262_source.zig");
 const runner_host = @import("run_test262_host.zig");
+const runner_schedule = @import("run_test262_schedule.zig");
 
 pub const Config = runner_options.Config;
 pub const FeatureOverrideKind = runner_options.FeatureOverrideKind;
@@ -187,6 +188,12 @@ const WorkerShared = struct {
     skipped_features: NameList,
     /// Shared atomic counter used by all workers to claim the next test index.
     next_index: *std.atomic.Value(usize),
+    /// Claim `k` runs test `run_order[k]` (`runner_schedule.longestFirstOrder`);
+    /// null runs the selection order.
+    run_order: ?[]const usize = null,
+    /// Milliseconds per test index, written once by the worker that claimed
+    /// the index (`runner_schedule.writeDurations`).
+    durations_ms: []u32,
     verbose: u8,
     timeout_ms: ?u32,
     global_module: bool,
@@ -243,6 +250,11 @@ fn runSelectedTestsWithReporterMode(
     // `summary` takes the path strings; the reset leaves `prepared.summary`
     // empty, so this defer frees only the name lists.
     defer prepared.deinit(allocator);
+    const run_order = try runner_schedule.longestFirstOrder(allocator, io, config.reports_dir, prepared.tests.items);
+    defer allocator.free(run_order);
+    const durations_ms = try allocator.alloc(u32, prepared.tests.items.len);
+    defer allocator.free(durations_ms);
+    @memset(durations_ms, 0);
 
     var known_errors = try loadKnownErrors(allocator, io, prepared.summary.errorfile);
     defer known_errors.deinit();
@@ -287,6 +299,8 @@ fn runSelectedTestsWithReporterMode(
         .known_errors = known_errors,
         .skipped_features = prepared.skipped_features,
         .next_index = &next_index,
+        .run_order = run_order,
+        .durations_ms = durations_ms,
         .verbose = config.verbose,
         .timeout_ms = config.timeout_ms,
         .global_module = config.module,
@@ -301,6 +315,8 @@ fn runSelectedTestsWithReporterMode(
         &summary,
         &current_failures,
     );
+
+    try runner_schedule.writeDurations(allocator, io, config.reports_dir, prepared.tests.items, durations_ms);
 
     if (config.update_errors and summary.selection.errorfile != null) {
         var merged_failures = try mergeKnownErrorsForUpdate(allocator, known_errors, prepared.tests, current_failures);
@@ -383,11 +399,12 @@ fn runWorkerLoop(
     defer arena.deinit();
 
     while (true) {
-        const index = shared.next_index.fetchAdd(1, .monotonic);
-        if (index >= shared.tests.len) break;
-        if (shared.show_progress and index > 0 and index % 1000 == 0) {
+        const claim = shared.next_index.fetchAdd(1, .monotonic);
+        if (claim >= shared.tests.len) break;
+        const index = if (shared.run_order) |order| order[claim] else claim;
+        if (shared.show_progress and claim > 0 and claim % 1000 == 0) {
             reportLine(shared.reporter, shared.io, "Progress: {d}/{d} tests ({d}%)\n", .{
-                index, shared.tests.len, index * 100 / shared.tests.len,
+                claim, shared.tests.len, claim * 100 / shared.tests.len,
             }) catch {};
         }
         const test_path = shared.tests[index];
@@ -604,6 +621,7 @@ fn runOneTest(shared: *const WorkerShared, one: OneTest) !TestRunResult {
     else
         try runEmbeddedEngine(one.allocator, shared.io, source, one.test_path, run_as_module, can_block, is_async, one.stderr_storage, &stderr);
     const elapsed_ms: i64 = started.durationTo(std.Io.Clock.Timestamp.now(shared.io, .awake)).raw.toMilliseconds();
+    shared.durations_ms[one.test_index] = std.math.cast(u32, @max(elapsed_ms, 0)) orelse std.math.maxInt(u32);
     const passed = if (metadata.negative) |negative|
         negativeResultMatches(negative, exited_zero, stderr)
     else
@@ -1354,6 +1372,7 @@ test "selected known failure that now passes is counted as fixed" {
     defer current.deinit();
 
     var next_index: std.atomic.Value(usize) = .init(0);
+    var durations_ms = [_]u32{0};
     var reporter = Reporter.initQuiet(std.testing.allocator, null);
     defer reporter.deinit();
     const worker_shared = WorkerShared{
@@ -1366,6 +1385,7 @@ test "selected known failure that now passes is counted as fixed" {
         .known_errors = known,
         .skipped_features = skipped,
         .next_index = &next_index,
+        .durations_ms = &durations_ms,
         .verbose = 0,
         .timeout_ms = null,
         .global_module = false,

@@ -60,6 +60,10 @@ pub const BytecodeImpl = struct {
     allocator: std.mem.Allocator,
     /// NoTrigger facade for stack-size scratch. Same account as `allocator`.
     scratch: std.mem.Allocator,
+    /// Owns `pc2line_buf`, which the finished FunctionBytecode adopts and
+    /// frees natively: the native account even when `allocator` is a
+    /// compile arena. Defaults to `allocator`.
+    pc2line_allocator: std.mem.Allocator,
     atoms: *atom.AtomTable,
     /// Borrowed realm pointer copied into the canonical FB. Mutable legacy
     /// module/test bytecode leaves this null and supplies its realm at the
@@ -169,6 +173,7 @@ pub const BytecodeImpl = struct {
         return .{
             .allocator = allocator,
             .scratch = scratch,
+            .pc2line_allocator = allocator,
             .atoms = atoms,
             .name = name,
             .filename = name,
@@ -187,7 +192,7 @@ pub const BytecodeImpl = struct {
         const owns_pc2line_buf = self.owns_pc2line_buf;
         self.pc2line_buf = &.{};
         self.owns_pc2line_buf = false;
-        if (owns_pc2line_buf and pc2line_buf.len != 0) self.allocator.free(pc2line_buf);
+        if (owns_pc2line_buf and pc2line_buf.len != 0) self.pc2line_allocator.free(pc2line_buf);
     }
 
     pub fn setCode(self: *BytecodeImpl, bytes: []const u8) !void {
@@ -230,7 +235,7 @@ pub const BytecodeImpl = struct {
         const old_owned = self.owns_pc2line_buf;
         self.pc2line_buf = owned;
         self.owns_pc2line_buf = owned.len != 0;
-        if (old_owned and old.len != 0) self.allocator.free(old);
+        if (old_owned and old.len != 0) self.pc2line_allocator.free(old);
     }
 
     /// Replace the `atom_operands` buffer with a caller-owned backing
@@ -350,10 +355,26 @@ pub fn publishExecutionFlags(fb: *FunctionBytecode, facts: ExecutionFacts) void 
             break;
         }
     }
-    const simple_inline_base = fb.functionKind() == .normal and
-        !class_syntax_excludes_inline and
-        fb.hasSimpleParameterList() and
+    // A base class constructor is an ordinary strict function whose entry
+    // opcode (OP_check_ctor) rejects a plain call; its frame needs nothing
+    // the simple layout lacks. Only a derived constructor (uninitialized
+    // `this`, super() completion) keeps the general frame. Small-inline
+    // eligibility (`scanSmallInlineEligible`) still excludes all class syntax.
+    //
+    // A non-simple parameter list (defaults, destructuring, rest) changes
+    // nothing about the frame either: its initializers are ordinary prologue
+    // bytecode over the padded argument slots, and OP_rest reads the live
+    // slots past the formals, which no binding names. What it does change is
+    // the arguments object, which is then unmapped and must not see parameter
+    // writes -- so such a function takes the plain layouts only while it never
+    // materializes `arguments`, and the snapshot layout when it is strict.
+    const frame_inline_base = fb.functionKind() == .normal and
+        !fb.isDerivedClassConstructor() and
         !has_global_declarations;
+    const simple_parameters = fb.hasSimpleParameterList();
+    // The leaf specializations below keep the simple-parameter requirement.
+    const simple_inline_base = frame_inline_base and simple_parameters;
+    const plain_frame_arguments = simple_parameters or !materializes_arguments_object;
     const leaf_body_geometry = fb.var_count == 0 and
         fb.openVarRefCount() == 0 and
         !materializes_arguments_object and
@@ -383,9 +404,9 @@ pub fn publishExecutionFlags(fb: *FunctionBytecode, facts: ExecutionFacts) void 
     }
 
     call_facts.execution = .{
-        .simple_inline_eligible = simple_inline_base and !strict_mode,
-        .strict_simple_inline_eligible = simple_inline_base and strict_mode and !materializes_arguments_object,
-        .strict_simple_snapshot_inline_eligible = simple_inline_base and strict_mode and materializes_arguments_object,
+        .simple_inline_eligible = frame_inline_base and !strict_mode and plain_frame_arguments,
+        .strict_simple_inline_eligible = frame_inline_base and strict_mode and !materializes_arguments_object,
+        .strict_simple_snapshot_inline_eligible = frame_inline_base and strict_mode and materializes_arguments_object,
         .simple_inline_empty_leaf = simple_inline_base and !strict_mode and empty_leaf_geometry,
         .raw_this_inline_empty_leaf = simple_inline_base and strict_mode and empty_leaf_geometry,
         .simple_inline_exact_args_leaf = sloppy_exact,
@@ -395,6 +416,7 @@ pub fn publishExecutionFlags(fb: *FunctionBytecode, facts: ExecutionFacts) void 
         .is_module = is_module,
         .entry_rejects_plain_call = entry_rejects_plain_call,
         .small_inline_eligible = small_inline_eligible,
+        .snapshots_original_args = materializes_arguments_object and (strict_mode or !simple_parameters),
     };
     fb.hotExtensionRequiredMut().async_execution_policy = @intFromEnum(classifyAsyncExecution(fb));
     fb.hotExtensionRequiredMut().call_facts = call_facts;
