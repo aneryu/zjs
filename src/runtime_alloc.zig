@@ -87,16 +87,6 @@ pub const oom_coverage = struct {
     }
 };
 
-/// Number of distinct allocation call sites observed since process start.
-/// The set is never reset -- there is no reset entry point. Always 0 when
-/// coverage is disabled.
-pub fn oomCoverageDistinctSiteCount() usize {
-    if (comptime !oom_coverage_enabled) return 0;
-    oom_coverage.lock();
-    defer oom_coverage.unlock();
-    return oom_coverage.sites.count();
-}
-
 /// Optional observations, never a production allocator or a heap budget.
 pub const AllocationDiagnostics = struct {
     allocated_bytes: usize = 0,

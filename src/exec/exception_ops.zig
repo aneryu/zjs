@@ -8,6 +8,7 @@
 //! `JS_ThrowError2` and stack setup.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 
 const bytecode = @import("../bytecode.zig");
 const core = @import("../core/root.zig");
@@ -28,7 +29,8 @@ pub const msg_derived_this_uninitialized = "this is not initialized";
 /// runs `build_backtrace` inside the `JS_ThrowError2` choke point). Paths
 /// that must not capture a stack go through `createNamedErrorWithoutStack`
 /// and are documented there.
-pub fn createNamedError(ctx: *core.JSContext, global: *core.Object, name: []const u8, message: []const u8) !core.JSValue {
+pub noinline fn createNamedError(ctx: *core.JSContext, global: *core.Object, name: []const u8, message: []const u8) !core.JSValue {
+    @branchHint(.cold);
     const error_value = try createNamedErrorWithoutStack(ctx.runtime, global, name, message);
     try attachStackToErrorValue(ctx, global, error_value);
     return error_value;
@@ -352,7 +354,8 @@ pub fn rejectedPromiseForRuntimeError(
 
 /// Throw a `TypeError` with `message`: construct (stack attached by the
 /// primitive), set the context exception, and return the VM sentinel.
-pub fn throwTypeErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+pub noinline fn throwTypeErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+    @branchHint(.cold);
     const error_value = try createNamedError(ctx, global, "TypeError", message);
     _ = ctx.throwValue(error_value);
     return error.TypeError;
@@ -366,7 +369,8 @@ pub fn throwInvalidConstVariable(ctx: *core.JSContext, global: *core.Object) Hos
     unreachable;
 }
 
-pub fn throwRangeErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+pub noinline fn throwRangeErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+    @branchHint(.cold);
     const error_value = try createNamedError(ctx, global, "RangeError", message);
     _ = ctx.throwValue(error_value);
     return error.RangeError;
@@ -378,7 +382,8 @@ pub fn throwRangeErrorMessage(ctx: *core.JSContext, global: *core.Object, messag
 /// `InternalError`-shaped one: the callers are stack/recursion budget guards
 /// (`vm_opcodes`, `inline_calls`, `builtin_dispatch`) whose unwind paths match
 /// on that sentinel; host/globals.zig's GC-marking failure reuses it. The thrown JS value is the InternalError.
-pub fn throwInternalErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+pub noinline fn throwInternalErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+    @branchHint(.cold);
     const error_value = try createNamedError(ctx, global, "InternalError", message);
     _ = ctx.throwValue(error_value);
     return error.StackOverflow;
@@ -414,7 +419,7 @@ pub fn throwInterrupted(ctx: *core.JSContext, global: *core.Object) !void {
 /// "interrupted" InternalError. It never runs a GC safepoint, but throwing
 /// allocates, so poll where the loop could already allocate or call user
 /// code (its head), never mid-update.
-pub inline fn pollNativeLoop(ctx: *core.JSContext, global: *core.Object) !void {
+pub fn pollNativeLoop(ctx: *core.JSContext, global: *core.Object) !void {
     ctx.runtime.interrupt.pollNativeWork() catch return throwInterrupted(ctx, global);
 }
 
@@ -444,7 +449,8 @@ pub inline fn pollInterrupt(ctx: *core.JSContext, global: *core.Object) !void {
     return throwInterrupted(ctx, global);
 }
 
-pub fn throwReferenceErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+pub noinline fn throwReferenceErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+    @branchHint(.cold);
     const error_value = try createNamedError(ctx, global, "ReferenceError", message);
     _ = ctx.throwValue(error_value);
     return error.ReferenceError;
@@ -469,7 +475,8 @@ pub fn throwReferenceErrorNotDefined(ctx: *core.JSContext, global: *core.Object,
     return throwReferenceErrorMessage(ctx, global, message);
 }
 
-pub fn throwSyntaxErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+pub noinline fn throwSyntaxErrorMessage(ctx: *core.JSContext, global: *core.Object, message: []const u8) !core.JSValue {
+    @branchHint(.cold);
     const error_value = try createNamedError(ctx, global, "SyntaxError", message);
     _ = ctx.throwValue(error_value);
     return error.SyntaxError;
@@ -501,7 +508,7 @@ fn backtraceFunctionNameAtom(ctx: *core.JSContext, fallback: core.Atom, current_
     if (core.string.asFlat(name_desc.value)) |flat| {
         if (!flat.isWide() and core.string.isAsciiBytes(flat.latin1())) return ctx.runtime.atoms.internString(flat.latin1());
     }
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(ctx.runtime.nativeAllocator());
     try value_ops.appendRawString(ctx.runtime, &bytes, name_desc.value);
     return ctx.runtime.atoms.internString(bytes.items);
@@ -880,27 +887,24 @@ fn errorCall(
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const realm = try builtin_dispatch.callableRealm(host_call);
     const ctx = realm.realm;
-    const output = host_call.output;
     const id: u32 = host_call.magic;
     const args = host_call.args;
     const this_value = host_call.this_value;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
 
     // Like V8 and QuickJS-ng, captureStackTrace ignores its receiver, so
     // subclasses (`AppError.captureStackTrace`) and unbound calls work.
     if (id == @backingInt(StaticMethod.capture_stack_trace)) {
-        return errorCaptureStackTrace(ctx, output, realm.global, args);
+        return errorCaptureStackTrace(ctx, realm.global, args);
     }
     if (id == @backingInt(StaticMethod.is_error)) return errorIsError(args);
 
     const func_obj = host_call.func_obj;
     return switch (id) {
-        @backingInt(PrototypeMethod.to_string) => string_ops.errorToStringCall(ctx, output, realm.global, this_value, caller_function, caller_frame),
-        @backingInt(PrototypeMethod.stack_getter) => errorStackGetter(ctx, output, realm.global, this_value),
+        @backingInt(PrototypeMethod.to_string) => string_ops.errorToStringCall(ctx, realm.global, this_value),
+        @backingInt(PrototypeMethod.stack_getter) => errorStackGetter(ctx, realm.global, this_value),
         @backingInt(PrototypeMethod.stack_setter) => blk: {
             const setter_func = func_obj orelse return error.TypeError;
-            break :blk errorStackSetter(ctx, output, realm.global, this_value, setter_func, args, caller_function, caller_frame);
+            break :blk errorStackSetter(ctx, realm.global, this_value, setter_func, args);
         },
         else => error.TypeError,
     };
@@ -956,14 +960,14 @@ pub const StackSkip = union(enum) {
     }
 };
 
-fn buildErrorStackValue(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, error_value: core.JSValue, skip: StackSkip) !core.JSValue {
+fn buildErrorStackValue(ctx: *core.JSContext, global: *core.Object, error_value: core.JSValue, skip: StackSkip) !core.JSValue {
     if (ctx.runtime.execution.formatting_error_stack) return buildErrorStackStringValue(ctx, global, skip);
 
     if (try errorPrepareStackTrace(global)) |prepare| {
         const sites = try buildCallSiteArray(ctx, global, skip);
         ctx.runtime.execution.beginErrorStackFormatting();
         defer ctx.runtime.execution.endErrorStackFormatting();
-        return callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), prepare, &.{ error_value, sites }, null, null) catch |err| {
+        return callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), prepare, &.{ error_value, sites }) catch |err| {
             if (pendingExceptionMatchesError(ctx, err)) {
                 _ = ctx.takeException();
                 return core.JSValue.nullValue();
@@ -978,7 +982,6 @@ fn buildErrorStackValue(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *
 
 fn formatCapturedErrorStackValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     error_value: core.JSValue,
     sites_value: core.JSValue,
@@ -989,7 +992,7 @@ fn formatCapturedErrorStackValue(
     if (try errorPrepareStackTrace(global)) |prepare| {
         ctx.runtime.execution.beginErrorStackFormatting();
         defer ctx.runtime.execution.endErrorStackFormatting();
-        return callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), prepare, &.{ error_value, sites_value }, null, null) catch |err| {
+        return callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), prepare, &.{ error_value, sites_value }) catch |err| {
             if (pendingExceptionMatchesError(ctx, err)) {
                 _ = ctx.takeException();
                 return core.JSValue.nullValue();
@@ -1048,7 +1051,7 @@ fn defineParseErrorSurface(
     try instance.defineOwnProperty(rt, core.atom.ids.lineNumber, core.Descriptor.data(core.JSValue.int32(line_num), .method));
     try instance.defineOwnProperty(rt, core.atom.ids.columnNumber, core.Descriptor.data(core.JSValue.int32(col_num), .method));
 
-    var bytes: std.ArrayList(u8) = .empty;
+    var bytes: ByteList = .empty;
     defer bytes.deinit(rt.nativeAllocator());
     try bytes.print(rt.nativeAllocator(), "    at {s}:{d}:{d}\n", .{ filename, line_num, col_num });
     const frames_value = try buildErrorStackStringValue(ctx, global, .none);
@@ -1087,14 +1090,6 @@ fn isTopLevelFrameName(name: []const u8, file: []const u8) bool {
     return std.mem.eql(u8, name, replaced);
 }
 
-pub fn callSiteFunctionName(ctx: *core.JSContext, entry: core.BacktraceFrame) []const u8 {
-    const name = ctx.runtime.atoms.name(entry.function_name) orelse "";
-    const file = ctx.runtime.atoms.name(entry.filename) orelse "";
-    if (name.len == 0) return "<anonymous>";
-    if (isTopLevelFrameName(name, file)) return "<eval>";
-    return name;
-}
-
 pub fn callSiteFunctionNameValue(ctx: *core.JSContext, entry: core.BacktraceFrame) !core.JSValue {
     const name = ctx.runtime.atoms.name(entry.function_name) orelse "";
     const file = ctx.runtime.atoms.name(entry.filename) orelse "";
@@ -1121,7 +1116,7 @@ pub fn errorStackTraceLimit(global: *core.Object) usize {
 
 pub fn appendBacktraceFunctionName(
     ctx: *core.JSContext,
-    bytes: *std.ArrayList(u8),
+    bytes: *ByteList,
     function_name: core.Atom,
     filename: core.Atom,
 ) !void {
@@ -1137,7 +1132,7 @@ pub fn appendBacktraceFunctionName(
     }
 }
 
-pub fn appendCallSiteFunctionName(rt: *core.JSRuntime, bytes: *std.ArrayList(u8), site: *core.Object) !void {
+pub fn appendCallSiteFunctionName(rt: *core.JSRuntime, bytes: *ByteList, site: *core.Object) !void {
     const name_value = site.callSiteFunctionName() orelse {
         try bytes.appendSlice(rt.nativeAllocator(), "<anonymous>");
         return;
@@ -1149,7 +1144,7 @@ pub fn appendCallSiteFunctionName(rt: *core.JSRuntime, bytes: *std.ArrayList(u8)
     try value_ops.appendRawString(rt, bytes, name_value);
 }
 
-pub fn appendCallSiteFileName(rt: *core.JSRuntime, bytes: *std.ArrayList(u8), site: *core.Object) !void {
+pub fn appendCallSiteFileName(rt: *core.JSRuntime, bytes: *ByteList, site: *core.Object) !void {
     const file_value = site.callSiteFile() orelse {
         try bytes.appendSlice(rt.nativeAllocator(), "<anonymous>");
         return;
@@ -1163,7 +1158,6 @@ pub fn appendCallSiteFileName(rt: *core.JSRuntime, bytes: *std.ArrayList(u8), si
 
 pub fn errorStackGetter(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
 ) !core.JSValue {
@@ -1171,7 +1165,7 @@ pub fn errorStackGetter(
     if (object.class_id != core.class.ids.error_) return core.JSValue.undefinedValue();
     if (object.errorStack()) |stack| return stack;
     if (object.errorStackSites()) |sites| {
-        const stack = try formatCapturedErrorStackValue(ctx, output, global, this_value, sites, object.errorStackSiteCount());
+        const stack = try formatCapturedErrorStackValue(ctx, global, this_value, sites, object.errorStackSiteCount());
         try object.setErrorStack(ctx.runtime, stack);
         return stack;
     }
@@ -1183,13 +1177,10 @@ pub fn errorStackGetter(
 
 fn errorStackSetter(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const receiver = object_ops.objectFromValue(this_value) orelse return error.NotAnObject;
     const value = value_ops.argOrUndefined(args, 0);
@@ -1201,12 +1192,12 @@ fn errorStackSetter(
     }
 
     const stack_key = core.atom.ids.stack;
-    const desc = try object_ops.proxyAwareOwnPropertyDescriptor(ctx, output, global, receiver, stack_key, caller_function, caller_frame);
+    const desc = try object_ops.proxyAwareOwnPropertyDescriptor(ctx, global, receiver, stack_key);
 
     if (desc == null) {
         const create_desc = core.Descriptor.data(value, .all);
         const ok = if (receiver.proxyTarget() != null)
-            try object_ops.proxyDefineOwnProperty(ctx, output, global, receiver, stack_key, create_desc, caller_function, caller_frame)
+            try object_ops.proxyDefineOwnProperty(ctx, global, receiver, stack_key, create_desc)
         else blk: {
             receiver.defineOwnProperty(ctx.runtime, stack_key, create_desc) catch |err| switch (err) {
                 error.ReadOnly, error.NotExtensible, error.IncompatibleDescriptor => break :blk false,
@@ -1220,15 +1211,15 @@ fn errorStackSetter(
 
     const own_desc = desc.?;
     if (own_desc.kind == .accessor and object_ops.sameObjectIdentity(own_desc.setter, function_object.value()) and isErrorStackSetterValue(own_desc.setter)) {
-        if (try object_ops.proxySetTrapForErrorStackSetter(ctx, output, global, this_value, receiver, stack_key, value, caller_function, caller_frame)) {
+        if (try object_ops.proxySetTrapForErrorStackSetter(ctx, global, this_value, receiver, stack_key, value)) {
             return core.JSValue.undefinedValue();
         }
-        try object_ops.defineErrorStackDataProperty(ctx, output, global, receiver, stack_key, core.Descriptor.data(value, .all), caller_function, caller_frame);
+        try object_ops.defineErrorStackDataProperty(ctx, global, receiver, stack_key, core.Descriptor.data(value, .all));
         return core.JSValue.undefinedValue();
     }
 
     if (receiver.proxyTarget() != null) {
-        const ok = try object_ops.proxySetValueProperty(ctx, output, global, this_value, receiver, stack_key, value, caller_function, caller_frame);
+        const ok = try object_ops.proxySetValueProperty(ctx, global, this_value, receiver, stack_key, value);
         if (!ok) return error.ReadOnly;
         return core.JSValue.undefinedValue();
     }
@@ -1236,12 +1227,12 @@ fn errorStackSetter(
     switch (own_desc.kind) {
         .accessor => {
             if (own_desc.setter.is(.undefined_value)) return error.AccessorWithoutSetter;
-            _ = try call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, global, this_value, own_desc.setter, &.{value}, caller_function, caller_frame);
+            _ = try call_runtime.callValueOrBytecodeSyncInternal(ctx, global, this_value, own_desc.setter, &.{value});
             return core.JSValue.undefinedValue();
         },
         .data, .generic => {
             if (own_desc.kind == .data and own_desc.writable == false) return error.ReadOnly;
-            try object_ops.defineErrorStackDataProperty(ctx, output, global, receiver, stack_key, core.Descriptor{ .kind = .data, .value = value, .value_present = true }, caller_function, caller_frame);
+            try object_ops.defineErrorStackDataProperty(ctx, global, receiver, stack_key, core.Descriptor{ .kind = .data, .value = value, .value_present = true });
             return core.JSValue.undefinedValue();
         },
     }
@@ -1261,18 +1252,17 @@ fn errorIsError(args: []const core.JSValue) core.JSValue {
 
 fn errorCaptureStackTrace(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     if (args.len < 1 or !args[0].is(.object)) return throwTypeErrorMessage(ctx, global, "not an object");
     const target = try property_ops.expectObject(args[0]);
     const skip: StackSkip = if (args.len >= 2 and isCallableValue(args[1])) .{ .through = args[1] } else .api_frame;
-    const stack_value = try buildErrorStackValue(ctx, output, global, args[0], skip);
+    const stack_value = try buildErrorStackValue(ctx, global, args[0], skip);
     const desc = core.Descriptor.data(stack_value, .method);
     // DefinePropertyOrThrow: a Proxy target defines through its trap.
     if (target.proxyTarget() != null) {
-        if (!try object_ops.proxyDefineOwnProperty(ctx, output, global, target, core.atom.ids.stack, desc, null, null)) return error.IncompatibleDescriptor;
+        if (!try object_ops.proxyDefineOwnProperty(ctx, global, target, core.atom.ids.stack, desc)) return error.IncompatibleDescriptor;
     } else {
         try target.defineOwnProperty(ctx.runtime, core.atom.ids.stack, desc);
     }

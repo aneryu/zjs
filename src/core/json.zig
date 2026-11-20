@@ -9,6 +9,7 @@
 //! (which re-exports them).
 
 const std = @import("std");
+const ByteList = @import("byte_list.zig").ByteList;
 
 const core = @import("root.zig");
 const value_format = @import("value_format.zig");
@@ -27,7 +28,7 @@ pub fn createJsonStringValue(rt: *core.JSRuntime, bytes: []const u8) !core.JSVal
 /// Append the JSON quoted-string form of a string JSValue to `buffer`.
 /// Only native output storage may grow. Borrowed leaves never cross a GC or
 /// materialization point; a surrogate pair may span two different leaves.
-pub fn appendJsonStringValue(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) !void {
+pub fn appendJsonStringValue(rt: *core.JSRuntime, buffer: *ByteList, value: core.JSValue) !void {
     if (!value.isString()) return appendEscapedJsonString(rt, buffer, "");
     // A flat Latin-1 string is one leaf: nothing below allocates on the GC
     // heap, so the borrow needs no scope and no leaf iterator.
@@ -75,7 +76,7 @@ pub fn appendJsonStringValue(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), va
 
 /// Append the JSON quoted-string form of a property key atom to `buffer`,
 /// rendering tagged-int atoms as their decimal index.
-pub fn appendJsonAtomName(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), atom_id: core.Atom) !void {
+pub fn appendJsonAtomName(rt: *core.JSRuntime, buffer: *ByteList, atom_id: core.Atom) !void {
     if (atom_id.isTaggedInt()) {
         var int_buf: [10]u8 = undefined;
         const printed = std.fmt.bufPrint(&int_buf, "{d}", .{atom_id.toUInt32()}) catch unreachable;
@@ -106,7 +107,7 @@ pub fn appendJsonAtomName(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), atom_
 }
 
 /// Append `bytes` (treated as ASCII/UTF-8 source) as a JSON quoted string.
-pub fn appendEscapedJsonString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), bytes: []const u8) !void {
+pub fn appendEscapedJsonString(rt: *core.JSRuntime, buffer: *ByteList, bytes: []const u8) !void {
     try buffer.ensureUnusedCapacity(rt.nativeAllocator(), bytes.len + 2);
     buffer.appendAssumeCapacity('"');
     var rest = bytes;
@@ -121,7 +122,7 @@ pub fn appendEscapedJsonString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), 
     try buffer.append(rt.nativeAllocator(), '"');
 }
 
-fn appendEscapedJsonLatin1Units(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), bytes: []const u8) !void {
+fn appendEscapedJsonLatin1Units(rt: *core.JSRuntime, buffer: *ByteList, bytes: []const u8) !void {
     var rest = bytes;
     while (true) {
         const plain = jsonVerbatimPrefix(rest);
@@ -160,7 +161,7 @@ pub fn jsonVerbatimPrefix(bytes: []const u8) usize {
     return index;
 }
 
-fn appendEscapedJsonUtf16Units(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), units: []const u16) !void {
+fn appendEscapedJsonUtf16Units(rt: *core.JSRuntime, buffer: *ByteList, units: []const u16) !void {
     var index: usize = 0;
     while (index < units.len) : (index += 1) {
         const unit = units[index];
@@ -184,7 +185,7 @@ fn appendEscapedJsonUtf16Units(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), 
     }
 }
 
-fn appendEscapedJsonByte(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), byte: u8) !void {
+fn appendEscapedJsonByte(rt: *core.JSRuntime, buffer: *ByteList, byte: u8) !void {
     switch (byte) {
         '"' => try buffer.appendSlice(rt.nativeAllocator(), "\\\""),
         '\\' => try buffer.appendSlice(rt.nativeAllocator(), "\\\\"),
@@ -198,12 +199,12 @@ fn appendEscapedJsonByte(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), byte: 
     }
 }
 
-fn appendEscapedJsonUnit(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), unit: anytype) !void {
+fn appendEscapedJsonUnit(rt: *core.JSRuntime, buffer: *ByteList, unit: anytype) !void {
     const digits = value_format.hex4(@as(u16, unit));
     try buffer.appendSlice(rt.nativeAllocator(), "\\u");
     try buffer.appendSlice(rt.nativeAllocator(), &digits);
 }
 
-fn appendUtf8CodePoint(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), cp: u32) !void {
+fn appendUtf8CodePoint(rt: *core.JSRuntime, buffer: *ByteList, cp: u32) !void {
     return unicode.appendUtf8CodePoint(rt.nativeAllocator(), buffer, cp);
 }

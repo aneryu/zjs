@@ -133,7 +133,7 @@ pub const ResolvedInlineFunction = struct {
 /// Prove the receiver-independent portion of inline-call eligibility. Keeping
 /// this prefix separate lets OP_call0 enter a published empty leaf without
 /// first constructing fields that its dedicated frame constructor cannot use.
-pub inline fn resolveInlineFunction(global: *core.Object, func: core.JSValue) ?ResolvedInlineFunction {
+pub noinline fn resolveInlineFunction(global: *core.Object, func: core.JSValue) ?ResolvedInlineFunction {
     // qjs single-compare admission (JS_CallInternal, quickjs.c):
     // generator/async function classes fall to the slow path here instead of
     // passing the four-class set test only to be rejected by the kind check.
@@ -356,15 +356,6 @@ pub const ReturnContinuation = struct {
     pub fn deinit(self: *ReturnContinuation) void {
         self.action = .next;
         self.payload = 0;
-    }
-
-    /// Move the owned atom into the caller's continuation slot.
-    pub fn takeAtom(self: *ReturnContinuation) core.Atom {
-        std.debug.assert(self.action == .proxy_get or self.action == .proxy_set or self.action == .proxy_has);
-        std.debug.assert(self.payload != core.atom.null_atom.raw());
-        const atom_id: core.Atom = core.Atom.fromRaw(@intCast(self.payload));
-        self.payload = 0;
-        return atom_id;
     }
 
     pub fn takeForOfDepth(self: *ReturnContinuation) u8 {
@@ -895,7 +886,6 @@ pub const L0State = struct {
     strict_unresolved_get_var: bool = false,
     generator_state: ?*core.Object = null,
     stop_on_yield: bool = false,
-    stop_before_pc: ?usize = null,
     suspend_on_module_await: bool = false,
 };
 
@@ -1080,36 +1070,6 @@ pub const NativeBoundaryScope = struct {
     /// calls overwrite and retire the Machine's single cell.
     pending_call_region: stack_mod.PendingCallRegion,
     validation: NativeBoundaryValidation,
-
-    /// The idle-machine fence (the embedder's resident host invocation at
-    /// depth 0) has its own transaction type, `IdleBoundaryScope`: it needs
-    /// none of the state below.
-    pub fn init(invocation: *ActiveInvocation) NativeBoundaryScope {
-        const machine = invocation.machine;
-        return .{
-            .invocation = invocation,
-            .outer_view = invocation.current_backtrace_view,
-            // `machine.vm.rt` (resident, one load) rather than
-            // `machine.ctx.runtime` (machine -> ctx -> runtime, two dependent
-            // loads in front of every boundary scope).
-            .rt = machine.vm.rt,
-            .view = MachineBacktraceView.segment(machine, machine.top),
-            .fence_depth = machine.depth,
-            .vm_entry = machine.vm.saveEntryState(),
-            .pending_call_region = machine.pending_call_region,
-            .validation = if (comptime builtin.mode == .debug or builtin.mode == .safe) blk: {
-                const stack = machine.currentLevel().stack;
-                break :blk .{
-                    .stack_top = stack.topPtr(),
-                    .stack_len = stack.len(),
-                    .arena_mark = machine.ctx.runtime.vm_stack.mark(),
-                    .call_depth = machine.ctx.runtime.stack.call_depth,
-                    .native_call_depth = machine.ctx.runtime.stack.native_call_depth,
-                    .stack_bytes = machine.ctx.runtime.stack.bytecode_bytes,
-                };
-            } else .{},
-        };
-    }
 
     /// `init` + `push`, writing the scope where it lives. Built as a value
     /// and then copied, the scope's fields were stored one by one and read
@@ -1392,7 +1352,6 @@ pub const LeanFrame = struct {
 pub const Machine = struct {
     async_completions: Store = .{},
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     /// Borrowed invocation root, used when the inline chain reaches depth 0.
     /// Mutable because the generator shell it holds is a ROOT: a copying
@@ -1430,38 +1389,36 @@ pub const Machine = struct {
     /// through `NativeBoundaryScope`. Layout of the bundle itself is the
     /// measured one in tailcall_dispatch.zig.
     vm: tailcall_dispatch.Vm,
-    pub fn init(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, l0: *L0State) Machine {
+    pub fn init(ctx: *core.JSContext, global: *core.Object, l0: *L0State) Machine {
         if (comptime builtin.is_test) TestMetricStorage.metrics.machine_inits += 1;
         // `global` is cached untraced here and in the Vm: realm globals are
         // built with the nursery suspended and never move.
         std.debug.assert(!core.gc.Registry.isNurseryHeader(global.gcHeader()));
         var machine: Machine = .{
             .ctx = ctx,
-            .output = output,
             .global = global,
             .l0 = l0,
             .pending_call_region = .{},
             .vm = undefined,
         };
-        machine.vm.initResident(ctx, output, global);
+        machine.vm.initResident(ctx, global);
         return machine;
     }
 
     /// Re-target an idle machine to another context of the same runtime
     /// (the resident host invocation is per runtime).
     /// A `callFunction` / `CallSite` loop re-acquires the resident host
-    /// invocation for the SAME (ctx, global, output) on every call; the
+    /// invocation for the SAME (ctx, global) on every call; the
     /// re-target is then five dead stores, so it is guarded.
-    pub inline fn alreadyTargets(self: *const Machine, ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object) bool {
-        return self.ctx == ctx and self.global == global and self.output == output;
+    pub inline fn alreadyTargets(self: *const Machine, ctx: *core.JSContext, global: *core.Object) bool {
+        return self.ctx == ctx and self.global == global;
     }
 
-    pub fn retarget(self: *Machine, ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object) void {
+    pub fn retarget(self: *Machine, ctx: *core.JSContext, global: *core.Object) void {
         std.debug.assert(self.depth == 0);
         self.ctx = ctx;
         self.global = global;
-        self.output = output;
-        self.vm.retarget(ctx, output, global);
+        self.vm.retarget(ctx, global);
     }
 
     /// Free the chunk storage of an idle machine through that runtime's
@@ -3412,7 +3369,8 @@ pub const Machine = struct {
         if (frame_windows.open_var_refs) |open_refs| {
             try entry.frame.installOpenVarRefSlots(open_refs);
         } else if (open_var_ref_count != 0) {
-            try entry.frame.ensureOpenVarRefSlots(rt, &rt.vm_stack);
+            // The slab layout carves a window whenever the count is nonzero.
+            return error.InvalidBytecode;
         }
         if (borrow_var_refs) {
             // Alias the closure's captures (mutable slice; no merge replaced it).
@@ -3421,7 +3379,7 @@ pub const Machine = struct {
             entry.frame.var_refs = target.captureSlice();
             entry.frame.ownership.var_refs = .borrowed;
         } else if (frame_var_refs.len != 0 or function.varRefNamesLen() != 0) {
-            try vm_opcodes.initFrameVarRefs(ctx, function, &entry.frame, frame_var_refs, true, frame_windows);
+            try vm_opcodes.initFrameVarRefs(function, &entry.frame, frame_var_refs, frame_windows);
         }
     }
 
@@ -3561,7 +3519,7 @@ pub const Machine = struct {
         }
     }
 
-    fn cleanupStackSource(source: ArgsSource) void {
+    noinline fn cleanupStackSource(source: ArgsSource) void {
         if (source.metadata.moved) return;
         var index = source.valueCount();
         while (index > 0) {
@@ -4043,7 +4001,7 @@ pub const Machine = struct {
         return self.tryPushNativeBoundarySimpleGeneralFast(move_args, rt, target, args, moved_args);
     }
 
-    inline fn tryPushNativeBoundaryEmptyFast(
+    noinline fn tryPushNativeBoundaryEmptyFast(
         self: *Machine,
         rt: *core.JSRuntime,
         target: *const InlineTarget,
@@ -4745,7 +4703,7 @@ pub const Machine = struct {
     pub fn completeAsync(self: *Machine, id: u32, rejected: bool) HostError!core.JSValue {
         const boundary = self.async_completions.at(id);
         defer self.async_completions.release(id);
-        try @import("promise_ops.zig").settleAsyncPromise(self.ctx, self.output, self.global, boundary.promise, boundary.value, rejected);
+        try @import("promise_ops.zig").settleAsyncPromise(self.ctx, self.global, boundary.promise, boundary.value, rejected);
         if (rejected) @import("promise_ops.zig").clearHandledRejectionException(self.ctx);
         return boundary.promise;
     }
@@ -5231,10 +5189,9 @@ pub const Machine = struct {
     pub inline fn returnsCallFree(self: *const Machine, comptime valueless: bool, dying: *const Entry, window_empty: bool) CallFreeReturn {
         // Below the first Entry is the driver's own frame (the body of a
         // generator resumed natively, a callback's caller): resumable in
-        // place unless it is stopped at a boundary or runs unmaterialized
-        // fixture bytecode.
+        // place unless it runs unmaterialized fixture bytecode.
         if (dying.prev == null) {
-            if (self.l0.stop_before_pc != null or self.l0.level.frame.function.byte_code == null) return .no;
+            if (self.l0.level.frame.function.byte_code == null) return .no;
         }
         if (!dying.stack.isFrameWindow()) return .no;
         if (dying.isOrdinaryReturn()) return if (ordinaryFrameRetiresCallFree(dying)) .plain else .no;
@@ -5332,7 +5289,7 @@ pub const Machine = struct {
     /// while non-simple and tail-replacement frames retain the authoritative
     /// returned-frame cleanup. Only the cold `.native_boundary` continuation
     /// selects this adapter, so ordinary return layout is unchanged.
-    pub inline fn popReturnedNativeBoundary(self: *Machine, rt: *core.JSRuntime) void {
+    pub fn popReturnedNativeBoundary(self: *Machine, rt: *core.JSRuntime) void {
         const dying = self.topEntry();
         std.debug.assert(rt == self.ctx.runtime);
         std.debug.assert(dying.isNativeBoundaryReturn());
@@ -5483,30 +5440,6 @@ pub const Machine = struct {
         self.endPendingCallRegion();
     }
 
-    /// Pop the top inline frame after a completed return. Ordinary calls push
-    /// `result` onto the caller stack; continuations retain it in the driver's
-    /// return slot until their post-call action runs. Takes ownership of
-    /// `result` either way and returns the selected action.
-    pub fn popReturn(self: *Machine, result: core.JSValue) ReturnContinuation {
-        if (self.topEntry().return_action == .async_complete)
-            self.async_completions.at(self.topEntry().continuation_payload).value = result;
-        if (self.topEntry().isNativeBoundaryReturn()) {
-            self.popReturnedNativeBoundary(self.ctx.runtime);
-            return .{ .action = .native_boundary, .payload = 0 };
-        }
-        if (self.topEntry().completesConstructor()) {
-            const completed = self.popConstructorReturn(result);
-            self.currentLevel().stack.pushOwnedAssumeCapacity(completed);
-            return .{ .action = .next, .payload = 0 };
-        }
-        const continuation = self.popReturnedFrame();
-        if (continuation.action == .next) {
-            std.debug.assert(continuation.payload == 0);
-            self.currentLevel().stack.pushOwnedAssumeCapacity(result);
-        }
-        return continuation;
-    }
-
     /// Apply constructor return completion, fused to qjs's construct-return
     /// two-branch: after the shared done: epilogue
     /// JS_CallConstructorInternal keeps only a tag test plus one free.
@@ -5618,8 +5551,8 @@ pub const Machine = struct {
             if (iterator_next_depth) |depth| {
                 try forof_ops.abandonForOfIteratorAtDepth(level.stack, depth);
             }
-            try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, self.output, global, level.stack);
-            if (try call_runtime.tryCatchInFrame(ctx, self.output, level.stack, level.frame, level.catch_target, global, err)) return true;
+            try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, global, level.stack);
+            if (try call_runtime.tryCatchInFrame(ctx, level.stack, level.frame, level.catch_target, global, err)) return true;
         }
         return false;
     }
@@ -5648,8 +5581,8 @@ pub const Machine = struct {
             if (iterator_next_depth) |depth| {
                 try forof_ops.abandonForOfIteratorAtDepth(level.stack, depth);
             }
-            try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, self.output, global, level.stack);
-            if (try call_runtime.tryCatchInFrame(ctx, self.output, level.stack, level.frame, level.catch_target, global, err)) return true;
+            try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, global, level.stack);
+            if (try call_runtime.tryCatchInFrame(ctx, level.stack, level.frame, level.catch_target, global, err)) return true;
             if (self.depth == 0) return false;
         }
         return false;
@@ -5706,7 +5639,7 @@ pub const Store = struct {
         while (remaining != 0) : (remaining -= 1) chunk = chunk.next.?;
         return &chunk.slots[(id - 1) % per_chunk];
     }
-    pub fn release(self: *Store, id: u32) void {
+    pub noinline fn release(self: *Store, id: u32) void {
         std.debug.assert(self.count != 0 and id == self.count - 1);
         self.at(id).* = .{};
         self.count -= 1;

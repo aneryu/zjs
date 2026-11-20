@@ -10,6 +10,7 @@
 const dtoa = @import("../libs/number_format.zig");
 const bignum = @import("../libs/bigint.zig");
 const std = @import("std");
+const ByteList = @import("byte_list.zig").ByteList;
 const BigIntObject = @import("bigint.zig").BigInt;
 const JSValue = @import("value.zig").JSValue;
 
@@ -56,7 +57,7 @@ pub const BigIntView = struct {
 };
 
 /// `interrupt`: null, or a runtime polled through the quadratic conversion.
-pub fn appendBigIntBase10(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), value: JSValue, interrupt: anytype) !void {
+pub fn appendBigIntBase10(allocator: std.mem.Allocator, buffer: *ByteList, value: JSValue, interrupt: anytype) !void {
     if (value.as(.short_big_int)) |bigint_value| {
         var bigint_buf: [32]u8 = undefined;
         const printed = dtoa.formatInt64(&bigint_buf, bigint_value);

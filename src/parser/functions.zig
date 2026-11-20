@@ -102,7 +102,6 @@ pub fn newChildFunctionDef(s: *State, parent_fd: *function_def_mod.FunctionDef, 
     child_fd.col_num = @intCast(source.col_num);
     child_fd.parent = parent_fd;
     child_fd.parent_scope_level = parent_fd.scope_level;
-    child_fd.use_short_opcodes = parent_fd.use_short_opcodes;
     return child_fd;
 }
 

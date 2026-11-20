@@ -37,7 +37,7 @@ test "dense parameter arrays spread retains CreateDataProperty constraints" {
             1 => error.ReadOnly,
             else => error.IncompatibleDescriptor,
         };
-        try std.testing.expectError(expected, engine.exec.call_runtime.appendSpreadValuesEnumerate(js.context, null, js.context.global.?, target, source, 0));
+        try std.testing.expectError(expected, engine.exec.call_runtime.appendSpreadValuesEnumerate(js.context, js.context.global.?, target, source, 0));
         try std.testing.expectEqual(@as(u32, if (mode == 2) 1 else 0), target.arrayLength());
         if (mode == 2) try std.testing.expectEqual(@as(?i32, 42), (try target.getProperty(core.Atom.taggedInt(0))).as(.int));
     }
@@ -54,7 +54,7 @@ test "dense parameter arrays spread reserves one backing cell for a known dense 
     const target = try core.Object.createArray(js.runtime, null);
     target_value = target.value();
     const before = js.runtime.gc.liveCountKind(.array_storage);
-    try std.testing.expectEqual(@as(i32, 8), try engine.exec.call_runtime.appendSpreadValuesEnumerate(js.context, null, js.context.global.?, target, source, 0));
+    try std.testing.expectEqual(@as(i32, 8), try engine.exec.call_runtime.appendSpreadValuesEnumerate(js.context, js.context.global.?, target, source, 0));
     try std.testing.expectEqual(before + 1, js.runtime.gc.liveCountKind(.array_storage));
     for (target.arrayElements(), 1..) |value, index| try std.testing.expectEqual(@as(?i32, @intCast(index)), value.as(.int));
 }
@@ -78,11 +78,11 @@ test "dense parameter arrays spread reserve OOM preserves iterator progress and 
     {
         defer js.runtime.setNativeBytesLimitForTest(null);
         defer js.runtime.suppressLimitCollectionForTest(false);
-        try std.testing.expectError(error.OutOfMemory, engine.exec.call_runtime.appendSpreadValuesEnumerate(js.context, null, js.context.global.?, target, source, 0));
+        try std.testing.expectError(error.OutOfMemory, engine.exec.call_runtime.appendSpreadValuesEnumerate(js.context, js.context.global.?, target, source, 0));
     }
     try std.testing.expectEqual(@as(usize, 1), helpers.objectFromValue(source).iteratorIndexSlot().*);
     try std.testing.expectEqual(@as(u32, 0), target.arrayLength());
-    try std.testing.expectEqual(@as(i32, 1023), try engine.exec.call_runtime.appendSpreadValuesEnumerate(js.context, null, js.context.global.?, target, source, 0));
+    try std.testing.expectEqual(@as(i32, 1023), try engine.exec.call_runtime.appendSpreadValuesEnumerate(js.context, js.context.global.?, target, source, 0));
     for (target.arrayElements()) |value| try std.testing.expectEqual(@as(?i32, 37), value.as(.int));
     try std.testing.expect(helpers.objectFromValue(source).iteratorTargetSlot().* == null);
 }
@@ -209,13 +209,10 @@ const NativeFenceProbe = struct {
         const global = invocation.realm.global orelse return error.InvalidBuiltinRegistry;
         return engine.exec.call_runtime.callValueOrBytecodeSyncInternal(
             invocation.realm,
-            invocation.output,
             global,
             core.JSValue.undefinedValue(),
             invocation.args[0],
             invocation.args[1..],
-            null,
-            null,
         );
     }
 
@@ -286,13 +283,10 @@ test "fused cmp_if_false8 interrupt poll stays uncatchable in a for loop" {
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             spin,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), state.hits);
@@ -401,13 +395,10 @@ test "interrupt remains uncatchable when error construction runs out of memory" 
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             function,
             &.{core.JSValue.boolean(true)},
-            null,
-            null,
         ),
     );
     js.runtime.setNativeBytesLimitForTest(null);
@@ -429,13 +420,10 @@ test "interrupt remains uncatchable when error construction runs out of memory" 
     js.runtime.setInterruptHandler(null, null);
     const recovered = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         function,
         &.{core.JSValue.boolean(false)},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), recovered.as(.int));
     try std.testing.expectEqual(@as(usize, 2), arm.calls);
@@ -490,13 +478,10 @@ test "uncatchable interrupt skips outer inline for-of close and catch" {
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             outer,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), state.hits);
@@ -636,13 +621,10 @@ test "synchronous native reentry crosses Entry chunk boundaries exactly" {
 
         const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             function,
             &.{core.JSValue.int32(@intCast(depth))},
-            null,
-            null,
         );
         try std.testing.expectEqual(@as(?i32, @intCast(depth)), result.as(.int));
 
@@ -711,13 +693,10 @@ test "synchronous native fence restores every budget after interrupt" {
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             outer,
             &.{},
-            null,
-            null,
         ),
     );
 
@@ -769,13 +748,10 @@ test "Function and Reflect apply opt into the active Machine explicitly" {
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 18), result.as(.int));
 
@@ -814,13 +790,10 @@ test "synchronous apply fallbacks restore the outer active invocation" {
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), result.as(.int));
 
@@ -871,13 +844,10 @@ test "ordinary spread calls enter eligible bytecode targets on the current Machi
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), result.as(.int));
 
@@ -1067,13 +1037,10 @@ test "constructor spread preserves new target on the current Machine" {
     inline_calls.resetMachineTestMetrics();
     const ordinary_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         ordinary_outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 20), ordinary_result.as(.int));
     try std.testing.expectEqual(@as(usize, 1), inline_calls.machineTestMetrics().machine_inits);
@@ -1084,13 +1051,10 @@ test "constructor spread preserves new target on the current Machine" {
     inline_calls.resetMachineTestMetrics();
     const derived_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         derived_outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 21), derived_result.as(.int));
     const derived_metrics = inline_calls.machineTestMetrics();
@@ -1104,13 +1068,10 @@ test "constructor spread preserves new target on the current Machine" {
     inline_calls.resetMachineTestMetrics();
     const foreign_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         foreign_outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), foreign_result.as(.int));
     try std.testing.expectEqual(@as(usize, 2), inline_calls.machineTestMetrics().machine_inits);
@@ -1215,13 +1176,10 @@ test "Array and TypedArray synchronous callback cohort stays on one Machine" {
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), result.as(.int));
 
@@ -1369,13 +1327,10 @@ test "Map and Set synchronous callback cohort stays on one Machine" {
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), result.as(.int));
 
@@ -1398,13 +1353,10 @@ test "Map and Set synchronous callback cohort stays on one Machine" {
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             interrupt_function,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), interrupt_state.hits);
@@ -1418,13 +1370,10 @@ test "Map and Set synchronous callback cohort stays on one Machine" {
     js.runtime.setInterruptHandler(null, null);
     const recovered = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         interrupt_function,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), recovered.as(.int));
 }
@@ -1687,13 +1636,10 @@ test "accessors Proxy traps and primitive coercion stay on the active Machine" {
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), result.as(.int));
 
@@ -1718,13 +1664,10 @@ test "accessors Proxy traps and primitive coercion stay on the active Machine" {
     inline_calls.resetMachineTestMetrics();
     const foreign_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         foreign,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), foreign_result.as(.int));
     const foreign_metrics = inline_calls.machineTestMetrics();
@@ -1743,13 +1686,10 @@ test "accessors Proxy traps and primitive coercion stay on the active Machine" {
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             interrupt_function,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), interrupt_state.hits);
@@ -1763,13 +1703,10 @@ test "accessors Proxy traps and primitive coercion stay on the active Machine" {
     js.runtime.setInterruptHandler(null, null);
     const recovered = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         interrupt_function,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), recovered.as(.int));
 }
@@ -1890,13 +1827,10 @@ test "JSON synchronous callback cohort stays on one Machine" {
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), result.as(.int));
 
@@ -1915,13 +1849,10 @@ test "JSON synchronous callback cohort stays on one Machine" {
     inline_calls.resetMachineTestMetrics();
     const foreign_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         foreign,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 20), foreign_result.as(.int));
     const foreign_metrics = inline_calls.machineTestMetrics();
@@ -1938,13 +1869,10 @@ test "JSON synchronous callback cohort stays on one Machine" {
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             interrupt_function,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), interrupt_state.hits);
@@ -1958,13 +1886,10 @@ test "JSON synchronous callback cohort stays on one Machine" {
     js.runtime.setInterruptHandler(null, null);
     const recovered = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         interrupt_function,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), recovered.as(.int));
 }
@@ -2143,13 +2068,10 @@ test "string regexp iterator helpers and DisposableStack stay on one Machine" {
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), result.as(.int));
 
@@ -2168,13 +2090,10 @@ test "string regexp iterator helpers and DisposableStack stay on one Machine" {
     inline_calls.resetMachineTestMetrics();
     const foreign_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         foreign,
         &.{},
-        null,
-        null,
     );
     try helpers.expectStringValueBytes(foreign_result, "ab");
     const foreign_metrics = inline_calls.machineTestMetrics();
@@ -2191,13 +2110,10 @@ test "string regexp iterator helpers and DisposableStack stay on one Machine" {
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             interrupt_function,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), interrupt_state.hits);
@@ -2211,13 +2127,10 @@ test "string regexp iterator helpers and DisposableStack stay on one Machine" {
     js.runtime.setInterruptHandler(null, null);
     const recovered = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         interrupt_function,
         &.{},
-        null,
-        null,
     );
     try helpers.expectStringValueBytes(recovered, "42");
 }
@@ -2366,13 +2279,10 @@ test "Promise executor reuses the active Machine while reactions remain roots" {
     inline_calls.resetMachineTestMetrics();
     const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), result.as(.int));
 
@@ -2407,13 +2317,10 @@ test "Promise executor reuses the active Machine while reactions remain roots" {
     inline_calls.resetMachineTestMetrics();
     const foreign_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         foreign,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), foreign_result.as(.int));
     const foreign_metrics = inline_calls.machineTestMetrics();
@@ -2429,13 +2336,10 @@ test "Promise executor reuses the active Machine while reactions remain roots" {
     inline_calls.resetMachineTestMetrics();
     const interrupted_executor_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         interrupt_function,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), interrupted_executor_result.as(.int));
     try std.testing.expectEqual(@as(usize, 1), interrupt_state.hits);
@@ -2459,13 +2363,10 @@ test "Promise executor reuses the active Machine while reactions remain roots" {
 
     const recovered = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         interrupt_function,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 42), recovered.as(.int));
 }
@@ -2520,13 +2421,10 @@ test "nested calls and generator resumes share one Realm interrupt cadence" {
     js.context.interrupt_counter = 2;
     const nested_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         outer,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 7), nested_result.as(.int));
     try std.testing.expectEqual(@as(usize, 1), state.hits);
@@ -2537,13 +2435,10 @@ test "nested calls and generator resumes share one Realm interrupt cadence" {
     js.context.interrupt_counter = 2;
     const branch_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         numeric_branch,
         &.{core.JSValue.int32(1)},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 11), branch_result.as(.int));
     try std.testing.expectEqual(@as(usize, 2), state.hits);
@@ -2554,12 +2449,9 @@ test "nested calls and generator resumes share one Realm interrupt cadence" {
     js.context.interrupt_counter = 2;
     _ = try engine.exec.call_runtime.constructValueOrBytecode(
         js.context,
-        null,
         global,
         constructor,
         &.{core.JSValue.int32(23)},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(usize, 3), state.hits);
     try std.testing.expectEqual(core.JSContext.interrupt_counter_reset, js.context.interrupt_counter);
@@ -2571,13 +2463,10 @@ test "nested calls and generator resumes share one Realm interrupt cadence" {
     js.context.interrupt_counter = 3;
     const forwarded_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         forward_wrapper,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 13), forwarded_result.as(.int));
     try std.testing.expectEqual(@as(usize, 3), state.hits);
@@ -2590,13 +2479,10 @@ test "nested calls and generator resumes share one Realm interrupt cadence" {
     js.context.interrupt_counter = 4;
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         async_function,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(usize, 3), state.hits);
     try std.testing.expectEqual(@as(i32, 1), js.context.interrupt_counter);
@@ -2606,26 +2492,20 @@ test "nested calls and generator resumes share one Realm interrupt cadence" {
     js.context.interrupt_counter = 3;
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         generator,
         next,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(usize, 3), state.hits);
     try std.testing.expectEqual(@as(i32, 1), js.context.interrupt_counter);
 
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         generator,
         next,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(usize, 4), state.hits);
     // The resumed body reaches its next yield through one additional jump poll.
@@ -2665,13 +2545,10 @@ test "initial async resume rejects with the caller-Realm interrupt exception" {
 
     const promise_value = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         parent_global,
         core.JSValue.undefinedValue(),
         async_function,
         &.{},
-        null,
-        null,
     );
     const promise = try core.Object.expect(promise_value);
     try std.testing.expect(promise.promiseIsRejected());
@@ -2751,13 +2628,10 @@ test "cross-Realm interrupt polls charge caller entry and callee body separately
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             parent_global,
             core.JSValue.undefinedValue(),
             foreign,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(core.JSContext.interrupt_counter_reset, js.context.interrupt_counter);
@@ -2778,13 +2652,10 @@ test "cross-Realm interrupt polls charge caller entry and callee body separately
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             parent_global,
             core.JSValue.undefinedValue(),
             foreign,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(@as(i32, 99), js.context.interrupt_counter);
@@ -2807,13 +2678,10 @@ test "cross-Realm interrupt polls charge caller entry and callee body separately
         error.StackOverflow,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             parent_global,
             core.JSValue.undefinedValue(),
             stack_foreign,
             &.{ core.JSValue.int32(20), core.JSValue.int32(22) },
-            null,
-            null,
         ),
     );
     const stack_body_before = try child_global.getProperty(stack_body_key);
@@ -2831,13 +2699,10 @@ test "cross-Realm interrupt polls charge caller entry and callee body separately
         error.Interrupted,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             parent_global,
             core.JSValue.undefinedValue(),
             stack_foreign,
             &.{ core.JSValue.int32(20), core.JSValue.int32(22) },
-            null,
-            null,
         ),
     );
     const precedence_exception = js.context.takeException();
@@ -3008,13 +2873,10 @@ test "exact-simple method admission respects aggregate stack byte budget" {
         error.StackOverflow,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             receiver,
             method,
             &.{core.JSValue.int32(10)},
-            null,
-            null,
         ),
     );
 
@@ -3153,13 +3015,10 @@ test "tail target setup OOM remains catchable in the retiring caller" {
 
     const warm = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         driver,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?f64, 42), warm.asNumber());
 
@@ -3179,13 +3038,10 @@ test "tail target setup OOM remains catchable in the retiring caller" {
     arm.exhaust = true;
     const caught = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         driver,
         &.{},
-        null,
-        null,
     );
     js.runtime.setNativeBytesLimitForTest(null);
     arm.exhaust = false;
@@ -3212,13 +3068,10 @@ test "tail target setup OOM remains catchable in the retiring caller" {
     arm.exhaust = true;
     const caught_again = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         driver,
         &.{},
-        null,
-        null,
     );
     js.runtime.setNativeBytesLimitForTest(null);
     arm.exhaust = false;
@@ -3237,13 +3090,10 @@ test "tail target setup OOM remains catchable in the retiring caller" {
 
     const recovered = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         driver,
         &.{},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?f64, 42), recovered.asNumber());
     try std.testing.expectEqual(@as(usize, 4), arm.calls);

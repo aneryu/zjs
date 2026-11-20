@@ -264,7 +264,7 @@ const State = struct {
     level: usize = 0,
     print_stack: [max_stack_depth]*const core.Object = undefined,
 
-    fn puts(self: *State, text: []const u8) Error!void {
+    noinline fn puts(self: *State, text: []const u8) Error!void {
         try self.writer.writeAll(text);
     }
 
@@ -641,7 +641,7 @@ fn printError(s: *State, object: *const core.Object) Error!void {
     // same captured text, so read it through the native getter when no own
     // data `stack` shadows it.
     const stack_value: ?core.JSValue = ownOrProtoDataString(object, core.atom.ids.stack) orelse blk: {
-        const got = exception_ops.errorStackGetter(s.ctx, s.output, s.global, @constCast(object).value()) catch |err| switch (err) {
+        const got = exception_ops.errorStackGetter(s.ctx, s.global, @constCast(object).value()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 // A throwing stack formatter must not leave its exception

@@ -23,6 +23,7 @@
 //! so the flag is a runtime value and one outlined helper serves every site.
 
 const std = @import("std");
+const ByteList = @import("byte_list.zig").ByteList;
 
 const dtoa = @import("../libs/number_format.zig");
 const atom = @import("atom.zig");
@@ -58,7 +59,7 @@ pub const Policy = struct {
 
 pub noinline fn appendValueString(
     rt: *JSRuntime,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     value: JSValue,
     policy: Policy,
 ) AppendStringError!void {
@@ -88,7 +89,7 @@ pub noinline fn appendValueString(
     return unsupportedValue(rt, buffer, policy);
 }
 
-fn appendFloat(rt: *JSRuntime, buffer: *std.ArrayList(u8), float_value: f64) AppendStringError!void {
+fn appendFloat(rt: *JSRuntime, buffer: *ByteList, float_value: f64) AppendStringError!void {
     if (std.math.isNan(float_value)) return buffer.appendSlice(rt.nativeAllocator(), "NaN");
     if (std.math.isPositiveInf(float_value)) return buffer.appendSlice(rt.nativeAllocator(), "Infinity");
     if (std.math.isNegativeInf(float_value)) return buffer.appendSlice(rt.nativeAllocator(), "-Infinity");
@@ -101,7 +102,7 @@ fn appendFloat(rt: *JSRuntime, buffer: *std.ArrayList(u8), float_value: f64) App
 
 fn appendObjectString(
     rt: *JSRuntime,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     value: JSValue,
     policy: Policy,
 ) AppendStringError!void {
@@ -129,7 +130,7 @@ fn appendObjectString(
     return buffer.appendSlice(rt.nativeAllocator(), "[object Object]");
 }
 
-fn unsupportedValue(rt: *JSRuntime, buffer: *std.ArrayList(u8), policy: Policy) AppendStringError!void {
+fn unsupportedValue(rt: *JSRuntime, buffer: *ByteList, policy: Policy) AppendStringError!void {
     return switch (policy.unsupported) {
         .object_tag => buffer.appendSlice(rt.nativeAllocator(), "[object Object]"),
         // qjs `JS_ToString` throws for Symbols rather than tagging them; the
@@ -144,7 +145,7 @@ fn unsupportedValue(rt: *JSRuntime, buffer: *std.ArrayList(u8), policy: Policy) 
 /// a no-GC traversal even though it does not invoke JavaScript ToString.
 fn appendArrayString(
     rt: *JSRuntime,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     array: *Object,
     policy: Policy,
 ) AppendStringError!void {

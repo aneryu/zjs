@@ -519,7 +519,6 @@ fn createFunctionBytecodeAfterChildren(
     std.debug.assert(fd.builder == null);
     fd.consumeGlobalVars();
     fd.finalization_state = .resolved;
-    fd.use_short_opcodes = true;
     try publishLoweredMetadata(&lowered, fd);
 
     try validateFinalArtifactShape(fd, &lowered);

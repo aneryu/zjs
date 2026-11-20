@@ -33,10 +33,6 @@ pub const Occupant = struct {
     lo: usize,
     hi: usize,
     ptr: usize,
-
-    pub fn gcHeader(self: Occupant) *gc.Header {
-        return @ptrFromInt(self.ptr);
-    }
 };
 
 const PageBucket = struct {

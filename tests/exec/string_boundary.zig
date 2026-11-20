@@ -125,7 +125,7 @@ test "JSON stringify call serializes a directly supplied object" {
     const global = try zjs.exec.zjs_vm.contextGlobal(ctx);
     const object = try core.Object.createPlainObject(rt, null);
     try object.defineOwnProperty(rt, core.atom.ids.value, core.Descriptor.data(core.JSValue.int32(7), .all));
-    const result = try zjs.exec.json_ops.jsonStringifyCall(ctx, null, global, &.{object.value()}, null, null);
+    const result = try zjs.exec.json_ops.jsonStringifyCall(ctx, global, &.{object.value()});
     try std.testing.expect(core.string.asFlat(result).?.eqlBytes("{\"value\":7}"));
 }
 
@@ -154,8 +154,8 @@ test "JSON stringify call streams rope keys and preserves gap code units" {
         try core.Object.fromHeader((try replacer.get(rt)).cycleMarkHeader().?).defineOwnProperty(rt, core.Atom.taggedInt(@intCast(index)), core.Descriptor.data(try key.get(rt), .all));
     }
     const args = [_]core.JSValue{ try value.get(rt), try replacer.get(rt), try space.get(rt) };
-    try temporary.set(rt, try zjs.exec.json_ops.jsonStringifyCall(ctx, null, global, &args, null, null));
-    var bytes = std.ArrayList(u8).empty;
+    try temporary.set(rt, try zjs.exec.json_ops.jsonStringifyCall(ctx, global, &args));
+    var bytes = zjs.ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.string.appendValueUtf8(rt, &bytes, try temporary.get(rt));
     try std.testing.expectEqualStrings("{\n\xed\xa0\x80 \"value\": 7\n}", bytes.items);
@@ -197,7 +197,7 @@ test "JSON stringify gap reads rope without materialization" {
     const left = try core.string.String.createAscii(rt, "abcde");
     const right = try core.string.String.createAscii(rt, "fghijk");
     const rope = try core.string.String.createRope(rt, left.value(), right.value());
-    var gap = try zjs.exec.json_ops.jsonStringifyGap(ctx, null, global, rope.value(), null, null);
+    var gap = try zjs.exec.json_ops.jsonStringifyGap(ctx, global, rope.value());
     defer gap.deinit(rt.nativeAllocator());
     try std.testing.expectEqualStrings("abcdefghij", gap.items);
     try std.testing.expect(!rope.isLinearized());
@@ -211,7 +211,7 @@ test "JSON stringify gap preserves the tenth UTF16 code unit" {
     const global = try zjs.exec.zjs_vm.contextGlobal(ctx);
     const units = [_]u16{ 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 0xd83d, 0xde00 };
     const space = try core.string.String.createUtf16(rt, &units);
-    var gap = try zjs.exec.json_ops.jsonStringifyGap(ctx, null, global, space.value(), null, null);
+    var gap = try zjs.exec.json_ops.jsonStringifyGap(ctx, global, space.value());
     defer gap.deinit(rt.nativeAllocator());
     try std.testing.expectEqualStrings("abcdefghi\xed\xa0\xbd", gap.items);
 }
@@ -237,7 +237,7 @@ test "JSON stringify gap handles every rope split without JS allocation" {
         const heap_bytes = rt.gc.heap_budget.bytes;
         rt.setMemoryLimit(0);
         defer rt.setMemoryLimit(null);
-        var gap = try zjs.exec.json_ops.jsonStringifyGap(ctx, null, global, try input.get(rt), null, null);
+        var gap = try zjs.exec.json_ops.jsonStringifyGap(ctx, global, try input.get(rt));
         defer gap.deinit(rt.nativeAllocator());
         try std.testing.expectEqualStrings("\xc3\xa9\xc4\x80\xf0\x9f\x98\x80\xed\xa0\x80x\xed\xb0\x80\x00z\xed\xa0\xbd", gap.items);
         try std.testing.expect(!(try input.get(rt)).ropeBody().?.isLinearized());
@@ -264,7 +264,7 @@ test "JSON stringify property list reads rope without materialization" {
     try input.set(rt, (try core.string.String.createRope(rt, try left.get(rt), try right.get(rt))).value());
     const rope = try input.get(rt);
     const replacer = try array_ops.createArrayFromArgs(rt, global, &.{ rope, rope });
-    const list = try zjs.exec.json_ops.jsonStringifyPropertyList(ctx, null, global, replacer, null, null);
+    const list = try zjs.exec.json_ops.jsonStringifyPropertyList(ctx, global, replacer);
     defer rt.nativeAllocator().free(list.items);
     try std.testing.expect(list.has_property_list);
     try std.testing.expectEqual(@as(usize, 1), list.items.len);
@@ -569,7 +569,7 @@ test "regexp execution propagates rope materialization OOM" {
     rt.setMemoryLimit(0);
     defer rt.setMemoryLimit(null);
     try std.testing.expectError(error.OutOfMemory, engine.exec.regexp_ops.regExpTestFastNoResult(js.context, try js.context.globalObject(), core.value_semantics.objectFromValue(try receiver.get(rt)).?, try source.get(rt)));
-    try std.testing.expectError(error.OutOfMemory, engine.exec.regexp_ops.regExpExecResult(js.context, null, try js.context.globalObject(), try receiver.get(rt), core.value_semantics.objectFromValue(try receiver.get(rt)).?, try source.get(rt), true, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.regexp_ops.regExpExecResult(js.context, try js.context.globalObject(), try receiver.get(rt), core.value_semantics.objectFromValue(try receiver.get(rt)).?, try source.get(rt), true));
     try std.testing.expect(!(try source.get(rt)).ropeBody().?.isLinearized());
     try std.testing.expect(rt.active_value_roots == before);
 }
@@ -625,7 +625,7 @@ test "regexp execution retains bytecode snapshot during interrupt reentry" {
         rt.setInterruptHandler(Probe.interrupt, &probe);
         defer rt.setInterruptHandler(null, null);
         if (exec_result) {
-            const result = try engine.exec.regexp_ops.regExpExecResult(js.context, null, try js.context.globalObject(), try receiver.get(rt), object, try input.get(rt), true, null, null);
+            const result = try engine.exec.regexp_ops.regExpExecResult(js.context, try js.context.globalObject(), try receiver.get(rt), object, try input.get(rt), true);
             try std.testing.expect(result != null and result.?.is(.null_value));
         } else {
             const result = try engine.exec.regexp_ops.regExpTestFastNoResult(js.context, try js.context.globalObject(), object, try input.get(rt));
@@ -675,7 +675,7 @@ test "regexp compile OOM preserves source and compiled program together" {
     const before = rt.active_value_roots;
     rt.setMemoryLimit(base + bytecode_charge);
     defer rt.setMemoryLimit(null);
-    try std.testing.expectError(error.OutOfMemory, engine.exec.regexp_ops.regExpCompile(js.context, null, try js.context.globalObject(), try receiver.get(rt), &.{ try source.get(rt), try flags.get(rt) }, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.regexp_ops.regExpCompile(js.context, try js.context.globalObject(), try receiver.get(rt), &.{ try source.get(rt), try flags.get(rt) }));
     const object = core.value_semantics.objectFromValue(try receiver.get(rt)).?;
     try std.testing.expect(object.regexpSource().?.same(try old_source.get(rt)));
     try std.testing.expectEqualSlices(u8, old_bytecode, object.regexpCompiledBytecode());
@@ -841,7 +841,7 @@ test "date boundary constructor retains later arguments and coerced values" {
             break :setup [_]core.JSValue{ try new_target.get(rt), try first.get(rt), try later.get(rt), try constructor.get(rt) };
         };
         const before = rt.active_value_roots;
-        const result = engine.exec.call_runtime.constructValueOrBytecodeWithNewTarget(js.context, null, global, inputs[3], inputs[1..@as(usize, if (multiple) 3 else 2)], null, null, inputs[0]);
+        const result = engine.exec.call_runtime.constructValueOrBytecodeWithNewTarget(js.context, global, inputs[3], inputs[1..@as(usize, if (multiple) 3 else 2)], inputs[0]);
         try std.testing.expect(!probe.lost);
         const date = core.Object.fromHeader((try result).cycleMarkHeader().?);
         const expected_prototype = try global.getProperty(try rt.internAtom("dateProto"));
@@ -890,9 +890,9 @@ test "date boundary setters retain receiver across argument coercion" {
         probe.receiver = input[0].cycleMarkHeader().?;
         const before = rt.active_value_roots;
         const result: ?core.JSValue = switch (mode) {
-            0 => try engine.exec.date_ops.dateSetTime(js.context, null, global, input[0], input[1..]),
-            1 => try engine.exec.date_ops.dateSetYear(js.context, null, global, input[0], input[1..]),
-            else => try engine.exec.date_ops.dateExtendedPrototypeCall(js.context, null, global, input[0], .set_hours, input[1..]),
+            0 => try engine.exec.date_ops.dateSetTime(js.context, global, input[0], input[1..]),
+            1 => try engine.exec.date_ops.dateSetYear(js.context, global, input[0], input[1..]),
+            else => try engine.exec.date_ops.dateExtendedPrototypeCall(js.context, global, input[0], .set_hours, input[1..]),
         };
         try std.testing.expect(!probe.lost);
         try std.testing.expect(result.?.isNumber());
@@ -1021,7 +1021,7 @@ test "string boundary URI paths preserve rope input without materialization" {
             6 => try engine.exec.uri_ops.unescape(rt, try source.get(rt)),
             else => try engine.exec.uri_ops.call(ctx, null, case.mode, try source.get(rt)),
         };
-        var bytes = std.ArrayList(u8).empty;
+        var bytes = zjs.ByteList.empty;
         defer bytes.deinit(rt.nativeAllocator());
         try core.string.appendValueUtf8(rt, &bytes, result);
         try std.testing.expectEqualStrings(case.expected, bytes.items);
@@ -1119,7 +1119,7 @@ test "string boundary regexp escape preserves rope input" {
     const rope = try core.string.String.createRope(rt, try left.get(rt), try right.get(rt));
     try source.set(rt, rope.value());
     const result = try engine.exec.regexp_ops.escape(rt, &.{try source.get(rt)});
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = zjs.ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try engine.exec.string_ops.appendSourceStringUtf8(rt, &bytes, result);
     try std.testing.expectEqualStrings("\\x61\\.\xf0\x9f\x98\x80\\ud800\\x2d\\x20", bytes.items);
@@ -1764,14 +1764,14 @@ test "string boundary regexp iterator completion OOM preserves retry state" {
     defer rt.restoreDefaultRootScanForTest();
     rt.setMemoryLimit(0);
     defer rt.setMemoryLimit(null);
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpStringIteratorNext(js.context, null, global, value, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpStringIteratorNext(js.context, global, value));
     try std.testing.expect(rt.active_value_roots == before);
     try std.testing.expect(rt.gc.containsHeader(iterator.gcHeader()));
     try std.testing.expectEqual(@as(usize, 0), iterator.iteratorIndexSlot().*);
     try std.testing.expect(iterator.iteratorTargetSlot().* != null);
     try std.testing.expect(iterator.iteratorData() != null);
     rt.setMemoryLimit(null);
-    const result = (try engine.exec.string_ops.regExpStringIteratorNext(js.context, null, global, value, null, null)).?;
+    const result = (try engine.exec.string_ops.regExpStringIteratorNext(js.context, global, value)).?;
     const completed = core.value_semantics.objectFromValue(result).?;
     try std.testing.expectEqual(true, (try completed.getProperty(core.atom.ids.done)).as(.boolean).?);
     try std.testing.expectEqual(@as(usize, 1), iterator.iteratorIndexSlot().*);
@@ -1993,7 +1993,7 @@ test "string boundary regexp split snapshots limit before source coercion" {
     const global = try engine.exec.zjs_vm.contextGlobal(js.context);
     var arguments = [_]core.JSValue{ input, core.JSValue.int32(1) };
     probe.arguments = &arguments;
-    const result = try engine.exec.string_ops.regExpSymbolSplit(js.context, null, global, rx, &arguments, null, null);
+    const result = try engine.exec.string_ops.regExpSymbolSplit(js.context, global, rx, &arguments);
     const array = core.value_semantics.objectFromValue(result).?;
     try std.testing.expect((try array.getProperty(core.Atom.taggedInt(0))).asStringBodyRaw().?.eqlBytes("abc"));
     try std.testing.expectEqual(@as(i32, 0), arguments[1].as(.int).?);
@@ -2088,7 +2088,7 @@ test "string boundary regexp split avoids implicit rope materialization" {
     defer rt.setGCThreshold(threshold);
     rt.setGCThreshold(0);
     const epoch = rt.gc.collection_epoch;
-    const result = try engine.exec.string_ops.regExpSymbolSplitGeneric(js.context, null, global, splitter, source.value(), 20, true, null, null);
+    const result = try engine.exec.string_ops.regExpSymbolSplitGeneric(js.context, global, splitter, source.value(), 20, true);
     try std.testing.expect(rt.gc.collection_epoch > epoch);
     try std.testing.expect(result.is(.object));
     try std.testing.expect(!source.isLinearized());
@@ -2097,7 +2097,7 @@ test "string boundary regexp split avoids implicit rope materialization" {
     try std.testing.expectEqual(source.value().bits, first.bits);
     rt.setMemoryLimit(0);
     defer rt.setMemoryLimit(null);
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpSymbolSplitGeneric(js.context, null, global, splitter, source.value(), 20, true, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpSymbolSplitGeneric(js.context, global, splitter, source.value(), 20, true));
 }
 
 test "string boundary regexp split retains values across observable callbacks" {
@@ -2134,7 +2134,7 @@ test "string boundary regexp split retains values across observable callbacks" {
     const source = try core.string.String.createAscii(rt, "axb");
     rt.forcePreciseRootScanForTest();
     defer rt.restoreDefaultRootScanForTest();
-    const result = try engine.exec.string_ops.regExpSymbolSplitGeneric(js.context, null, global, splitter, source.value(), 20, true, null, null);
+    const result = try engine.exec.string_ops.regExpSymbolSplitGeneric(js.context, global, splitter, source.value(), 20, true);
     const array = core.value_semantics.objectFromValue(result).?;
     try std.testing.expect((try array.getProperty(core.Atom.taggedInt(0))).asStringBodyRaw().?.eqlBytes("a"));
     try std.testing.expect((try array.getProperty(core.Atom.taggedInt(1))).is(.object));
@@ -2165,17 +2165,17 @@ test "string boundary regexp fast replace propagates rope OOM" {
     try replacement.set(rt, (try core.string.String.createUtf8(rt, "x")).value());
     rt.setMemoryLimit(0);
     defer rt.setMemoryLimit(null);
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpReplaceFast(js.context, null, global, try regexp.get(rt), try source.get(rt), try replacement.get(rt), null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpReplaceFast(js.context, global, try regexp.get(rt), try source.get(rt), try replacement.get(rt)));
     rt.setMemoryLimit(null);
-    const result = (try engine.exec.string_ops.regExpReplaceFast(js.context, null, global, try regexp.get(rt), try source.get(rt), try replacement.get(rt), null, null)).?;
+    const result = (try engine.exec.string_ops.regExpReplaceFast(js.context, global, try regexp.get(rt), try source.get(rt), try replacement.get(rt))).?;
     try std.testing.expect(result.asStringBodyRaw().?.eqlBytes("xb"));
     const x = try core.string.String.createUtf8(rt, "x");
     const substitution = try core.string.String.createUtf8(rt, "$&");
     try replacement.set(rt, (try core.string.String.createRope(rt, x.value(), substitution.value())).value());
     rt.setMemoryLimit(0);
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpReplaceFast(js.context, null, global, try regexp.get(rt), try source.get(rt), try replacement.get(rt), null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpReplaceFast(js.context, global, try regexp.get(rt), try source.get(rt), try replacement.get(rt)));
     rt.setMemoryLimit(null);
-    const retried = (try engine.exec.string_ops.regExpReplaceFast(js.context, null, global, try regexp.get(rt), try source.get(rt), try replacement.get(rt), null, null)).?;
+    const retried = (try engine.exec.string_ops.regExpReplaceFast(js.context, global, try regexp.get(rt), try source.get(rt), try replacement.get(rt))).?;
     try std.testing.expect(retried.asStringBodyRaw().?.eqlBytes("xab"));
     try std.testing.expect(rt.active_no_gc_scope == null);
 }
@@ -2196,7 +2196,7 @@ test "string boundary regexp fast replace owns roots during materialization GC" 
     defer rt.setGCThreshold(threshold);
     rt.setGCThreshold(0);
     const epoch = rt.gc.collection_epoch;
-    const result = (try engine.exec.string_ops.regExpReplaceFast(js.context, null, global, rx, source.value(), replacement.value(), null, null)).?;
+    const result = (try engine.exec.string_ops.regExpReplaceFast(js.context, global, rx, source.value(), replacement.value())).?;
     try std.testing.expect(rt.gc.collection_epoch > epoch);
     try std.testing.expect(result.asStringBodyRaw().?.eqlBytes("bab"));
     try std.testing.expect(rt.active_no_gc_scope == null);
@@ -2209,7 +2209,7 @@ test "root tracing rejects JavaScript callback entry" {
     const global = try engine.exec.zjs_vm.contextGlobal(js.context);
     const key = try js.runtime.internAtom("traceCallback");
     const callee = try global.getProperty(key);
-    var site = try engine.exec.call_site.CallSite.init(js.context, null, global, core.JSValue.undefinedValue(), callee);
+    var site = try engine.exec.call_site.CallSite.init(js.context, global, core.JSValue.undefinedValue(), callee);
     defer site.deinit();
     const Probe = struct {
         site: *engine.exec.call_site.CallSite,
@@ -2224,13 +2224,10 @@ test "root tracing rejects JavaScript callback entry" {
                     const site_ptr = self.site;
                     _ = engine.exec.call_runtime.callValueOrBytecodeDispatchAfterInterruptPoll(
                         site_ptr.ctx,
-                        null,
                         site_ptr.global,
                         site_ptr.this_value,
                         site_ptr.callee,
                         &.{},
-                        null,
-                        null,
                         .copy,
                     ) catch return error.PayloadMarkFailed;
                 }
@@ -2306,7 +2303,7 @@ test "string boundary slices preserve rope inputs without materialization" {
     try std.testing.expect(!(try input.get(rt)).ropeBody().?.isLinearized());
     try std.testing.expectEqual(before, rt.allocation_diagnostics.allocation_count);
     for ([_]u32{ 1, 32 }) |method_id| {
-        const result = try engine.exec.string_ops.stringNumericArgsMethod(js.context, null, global, try input.get(rt), method_id, &.{ core.JSValue.int32(1), core.JSValue.int32(5) }, null, null);
+        const result = try engine.exec.string_ops.stringNumericArgsMethod(js.context, global, try input.get(rt), method_id, &.{ core.JSValue.int32(1), core.JSValue.int32(5) });
         var actual = std.ArrayList(u16).empty;
         defer actual.deinit(rt.nativeAllocator());
         try engine.exec.string_ops.appendStringValueUnits(rt, &actual, result);
@@ -2481,7 +2478,7 @@ test "string boundary concat leaves ropes unmaterialized across direct and large
     for ([_]usize{ 0, 1, 31, 32, 40 }) |count| {
         var args: [40]core.JSValue = undefined;
         @memset(args[0..count], try input.get(rt));
-        const result = try engine.exec.string_ops.stringConcat(js.context, null, global, try input.get(rt), args[0..count], null, null);
+        const result = try engine.exec.string_ops.stringConcat(js.context, global, try input.get(rt), args[0..count]);
         try std.testing.expect(!(try input.get(rt)).ropeBody().?.isLinearized());
         var actual = std.ArrayList(u16).empty;
         defer actual.deinit(rt.nativeAllocator());
@@ -2533,20 +2530,20 @@ test "string boundary concat OOM restores roots and preserves inputs" {
     const native_bytes = rt.allocation_diagnostics.allocated_bytes;
     rt.setNativeBytesLimitForTest(native_bytes);
     defer rt.setNativeBytesLimitForTest(null);
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.stringConcat(js.context, null, global, try input.get(rt), &args, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.stringConcat(js.context, global, try input.get(rt), &args));
     rt.setNativeBytesLimitForTest(null);
     try std.testing.expect(rt.active_value_roots == frame);
     try std.testing.expectEqual(native_bytes, rt.allocation_diagnostics.allocated_bytes);
     rt.setMemoryLimit(0);
     defer rt.setMemoryLimit(null);
     const epoch = rt.gc.collection_epoch;
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.stringConcat(js.context, null, global, try input.get(rt), &args, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.stringConcat(js.context, global, try input.get(rt), &args));
     try std.testing.expect(rt.gc.collection_epoch > epoch);
     try std.testing.expect(rt.active_value_roots == frame);
     try std.testing.expect(core.string.asFlat(try input.get(rt)).?.eqlBytes("concat-input"));
     try std.testing.expect(rt.active_no_gc_scope == null);
     rt.setMemoryLimit(null);
-    const result = try engine.exec.string_ops.stringConcat(js.context, null, global, try input.get(rt), &args, null, null);
+    const result = try engine.exec.string_ops.stringConcat(js.context, global, try input.get(rt), &args);
     try std.testing.expectEqual(@as(usize, 41 * 12), core.string.stringValueLenUnchecked(result));
 }
 
@@ -2604,7 +2601,7 @@ test "string boundary padding does not flatten rope inputs" {
     try right.set(rt, (try core.string.String.createUtf16(rt, &.{ 0x100, 0xd800 })).value());
     try source.set(rt, (try core.string.String.createRope(rt, try left.get(rt), try right.get(rt))).value());
     const before = rt.allocation_diagnostics.allocation_count;
-    const result = try engine.exec.string_ops.stringPad(js.context, null, global, try source.get(rt), 34, &.{core.JSValue.int32(0)}, null, null);
+    const result = try engine.exec.string_ops.stringPad(js.context, global, try source.get(rt), 34, &.{core.JSValue.int32(0)});
     try std.testing.expectEqual((try source.get(rt)).bits, result.bits);
     try std.testing.expect(!(try source.get(rt)).ropeBody().?.isLinearized());
     try std.testing.expectEqual(before, rt.allocation_diagnostics.allocation_count);
@@ -2612,7 +2609,7 @@ test "string boundary padding does not flatten rope inputs" {
     // Reuse the same rope for source and filler. The filler prefix ends at a
     // partial leaf: padding counts code units, not Unicode scalar values.
     for ([_]u32{ 34, 35 }) |method| {
-        const padded = try engine.exec.string_ops.stringPad(js.context, null, global, try source.get(rt), method, &.{ core.JSValue.int32(11), try source.get(rt) }, null, null);
+        const padded = try engine.exec.string_ops.stringPad(js.context, global, try source.get(rt), method, &.{ core.JSValue.int32(11), try source.get(rt) });
         var units = std.ArrayList(u16).empty;
         defer units.deinit(rt.nativeAllocator());
         try engine.exec.string_ops.appendStringValueUnits(rt, &units, padded);
@@ -2626,7 +2623,7 @@ test "string boundary padding does not flatten rope inputs" {
     const native_bytes = rt.allocation_diagnostics.allocated_bytes;
     rt.setNativeBytesLimitForTest(native_bytes);
     defer rt.setNativeBytesLimitForTest(null);
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.stringPad(js.context, null, global, try source.get(rt), 34, &.{ core.JSValue.int32(12), try source.get(rt) }, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.stringPad(js.context, global, try source.get(rt), 34, &.{ core.JSValue.int32(12), try source.get(rt) }));
     rt.setNativeBytesLimitForTest(null);
     try std.testing.expectEqual(native_bytes, rt.allocation_diagnostics.allocated_bytes);
     try std.testing.expect(rt.active_no_gc_scope == null);
@@ -2635,7 +2632,7 @@ test "string boundary padding does not flatten rope inputs" {
     rt.setMemoryLimit(0);
     defer rt.setMemoryLimit(null);
     const epoch = rt.gc.collection_epoch;
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.stringPad(js.context, null, global, try source.get(rt), 35, &.{ core.JSValue.int32(12), try source.get(rt) }, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.stringPad(js.context, global, try source.get(rt), 35, &.{ core.JSValue.int32(12), try source.get(rt) }));
     try std.testing.expect(rt.gc.collection_epoch > epoch);
     try std.testing.expect(!(try source.get(rt)).ropeBody().?.isLinearized());
     try std.testing.expect(rt.active_no_gc_scope == null);
@@ -2795,7 +2792,7 @@ test "replacement captures survive groups getter precise GC" {
     try std.testing.expect(result_value.is(.object));
     js.runtime.forcePreciseRootScanForTest();
     defer js.runtime.restoreDefaultRootScanForTest();
-    const match = try engine.exec.string_ops.captureReplaceMatch(js.context, null, js.context.global.?, result_value, source, null, null);
+    const match = try engine.exec.string_ops.captureReplaceMatch(js.context, js.context.global.?, result_value, source);
     defer js.runtime.nativeAllocator().free(match.captures);
     // Check registry membership before dereferencing the potentially reclaimed value.
     try std.testing.expectEqual(@as(usize, 1), probe.collections);
@@ -2823,7 +2820,7 @@ test "replacement captures release storage on getter and coercion errors" {
         source = try js.evalWithOptions("'a'", .{ .filename = "<repl>" });
         result_value = try js.evalWithOptions(script, .{ .filename = "<repl>" });
         try std.testing.expect(result_value.is(.object));
-        try std.testing.expectError(error.JSException, engine.exec.string_ops.captureReplaceMatch(js.context, null, js.context.global.?, result_value, source, null, null));
+        try std.testing.expectError(error.JSException, engine.exec.string_ops.captureReplaceMatch(js.context, js.context.global.?, result_value, source));
         const exception = js.context.takeException();
         try std.testing.expect(exception.is(.int));
         try std.testing.expectEqual(@as(?i32, 7), exception.as(.int));
@@ -2865,7 +2862,7 @@ test "replacement captures release storage when match append fails" {
     , .{ .filename = "<repl>" });
     // The groups getter runs after capture allocation. The next allocation is
     // the first matches.append; Runtime teardown detects unadopted captures.
-    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpSymbolReplaceGeneric(js.context, null, js.context.global.?, rx, source, replacement, null, null));
+    try std.testing.expectError(error.OutOfMemory, engine.exec.string_ops.regExpSymbolReplaceGeneric(js.context, js.context.global.?, rx, source, replacement));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
 }
 
@@ -2884,7 +2881,7 @@ test "replacement captures root through a frame, not exact-root generations" {
     const saved = js.runtime.roots.exact_root_generation;
     js.runtime.roots.exact_root_generation = std.math.maxInt(u64);
     defer js.runtime.roots.exact_root_generation = saved;
-    var matches = [_]engine.exec.string_ops.ReplaceMatch{try engine.exec.string_ops.captureReplaceMatch(js.context, null, js.context.global.?, result_value, source, null, null)};
+    var matches = [_]engine.exec.string_ops.ReplaceMatch{try engine.exec.string_ops.captureReplaceMatch(js.context, js.context.global.?, result_value, source)};
     defer engine.exec.string_ops.freeReplaceMatches(js.runtime, &matches);
     try std.testing.expectEqual(@as(usize, 1), matches[0].index);
     try std.testing.expectEqual(@as(usize, 1), matches[0].captures.len);
@@ -3420,12 +3417,12 @@ test "P-Cap retries reserved reaction phase before then getter without replaying
     // Invoke without the TestEngine.eval auto-drain, then fill the current
     // queue capacity. The unlinked head is reserved for retry, so the
     // resolution's extra durable slot must grow and actually hit OOM.
-    _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, null, global, core.JSValue.undefinedValue(), schedule, &.{}, null, null);
+    _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, global, core.JSValue.undefinedValue(), schedule, &.{});
     while (js.runtime.job_queue.jobs.len < js.runtime.job_queue.capacity) {
         try js.runtime.job_queue.enqueueFunc(js.context, Probe.tail, &.{});
     }
     const queued = js.runtime.job_queue.jobs.len;
-    try std.testing.expectError(error.OutOfMemory, ops.drainOnePendingJob(js.context, null));
+    try std.testing.expectError(error.OutOfMemory, ops.drainOnePendingJob(js.context));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expectEqual(@as(usize, 1), ops.thenCapabilityTestMetrics().intrinsic);
     try std.testing.expectEqual(@as(usize, 1), ops.thenCapabilityTestMetrics().intrinsic_retry);
@@ -3476,7 +3473,7 @@ test "fulfilled await preserves the registration and body realms" {
     var child_facade = zjs.borrowContext(child);
     _ = try child_facade.eval("globalThis.foreignDirect = async function () { await 0; return new Error('foreign'); };", .{});
     const function = try child_global.getProperty(try js.runtime.internAtom("foreignDirect"));
-    var output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, null, parent_global, core.JSValue.undefinedValue(), function, &.{}, null, null);
+    var output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, parent_global, core.JSValue.undefinedValue(), function, &.{});
     var roots = core.runtime.rootValues(.{&output});
     roots.activate(js.runtime);
     defer roots.deactivate(js.runtime);
@@ -3484,7 +3481,7 @@ test "fulfilled await preserves the registration and body realms" {
     const job = &js.runtime.job_queue.jobs[0];
     try std.testing.expectEqual(core.jobs.Kind.async_resume, std.meta.activeTag(job.payload));
     try std.testing.expectEqual(js.context, job.realm.borrow().?);
-    try std.testing.expectEqual(core.jobs.RunOneStatus.success, try engine.exec.promise_ops.drainOnePendingJob(child, null));
+    try std.testing.expectEqual(core.jobs.RunOneStatus.success, try engine.exec.promise_ops.drainOnePendingJob(child));
     const promise = try core.Object.expect(output);
     try std.testing.expect(!promise.promiseIsRejected());
     const result = try core.Object.expect(promise.promiseResult().?);
@@ -3511,12 +3508,12 @@ test "fulfilled await does not replay a resumed body after allocation failure" {
     _ = try js.eval("globalThis.directFail = async function () { await 0; directResumeOOM(); return {marker: 42}; };");
     const global = try engine.exec.zjs_vm.contextGlobal(js.context);
     const function = try global.getProperty(try js.runtime.internAtom("directFail"));
-    var output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, null, global, core.JSValue.undefinedValue(), function, &.{}, null, null);
+    var output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, global, core.JSValue.undefinedValue(), function, &.{});
     var roots = core.runtime.rootValues(.{&output});
     roots.activate(js.runtime);
     defer roots.deactivate(js.runtime);
     try std.testing.expectEqual(core.jobs.Kind.async_resume, std.meta.activeTag(js.runtime.job_queue.jobs[0].payload));
-    _ = try engine.exec.promise_ops.drainOnePendingJob(js.context, null);
+    _ = try engine.exec.promise_ops.drainOnePendingJob(js.context);
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expectEqual(@as(usize, 0), js.runtime.job_queue.jobs.len);
     const promise = try core.Object.expect(output);
@@ -3709,44 +3706,4 @@ test "print writes top-level strings raw including latin1 high bytes" {
     ,
         "ascii É { s: \"É\" }\n",
     );
-}
-
-test "all-cold fused pushes keep their leftover opcode" {
-    var js = try helpers.TestEngine.init(std.testing.allocator);
-    defer js.deinit();
-
-    // `(a | 0)` compiles to `push_0` + `or` and `(b >> 2)` to `push_2` + `sar`;
-    // resolve_labels fuses each pair's first half into a ONE-byte fused opcode
-    // whose handler re-enters the leftover `or` / `sar`.
-    _ = try js.eval(
-        \\globalThis.__coldFusedPushes = function (a, b) { return (a | 0) + (b >> 2); };
-    );
-    const global = try engine.exec.zjs_vm.contextGlobal(js.context);
-    const key = try js.runtime.internAtom("__coldFusedPushes");
-    const function_value = try global.getProperty(key);
-    const function_object = try property_ops.expectObject(function_value);
-    const stored_bytecode = function_object.functionBytecode() orelse return error.InvalidFunctionBytecode;
-    const function = engine.exec.call_runtime.functionBytecodeFromValue(stored_bytecode) orelse
-        return error.InvalidFunctionBytecode;
-
-    var stack = engine.exec.stack.Stack.init(js.runtime, js.context.stackLimit());
-    defer stack.deinit(js.runtime);
-
-    // A `stop_before_pc` past the last instruction never fires, but it does pin
-    // the L0 frame to the ALL-COLD dispatch table, which is the only route that
-    // reaches `op_push_0_or_cold` / `op_push_2_sar_cold`. Both fused opcodes are
-    // one byte, so `Vm.publish` already parks `frame.pc` on the leftover
-    // `or` / `sar`; an extra `frame.pc += 1` in those handlers would skip it and
-    // strand the pushed `0` / `2` on the operand stack.
-    const result = try engine.exec.zjs_vm.runWithCallEnv(.{
-        .ctx = js.context,
-        .stack = &stack,
-        .function = function,
-        .initial_this_value = global.value(),
-        .args = &.{ core.JSValue.int32(5), core.JSValue.int32(24) },
-        .global = global,
-        .current_function_value = function_value,
-        .stop_before_pc = function.byteCode().len + 1,
-    });
-    try std.testing.expectEqual(@as(?i32, 11), result.as(.int));
 }

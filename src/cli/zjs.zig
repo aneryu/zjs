@@ -8,6 +8,15 @@ const host = @import("zjs_host");
 const sort_erased = zjs.sort_erased;
 
 const eval_filename = "<eval>";
+
+/// Release tarballs are stripped ReleaseFast, where the default handler's
+/// symbolizer (ELF and DWARF readers, a flate decompressor, their sort
+/// instantiations) has nothing to read and still costs machine code. Debug
+/// and ReleaseSafe keep the resolved trace; that is where panics are diagnosed.
+pub const panic = switch (@import("builtin").mode) {
+    .fast, .small => std.debug.simple_panic,
+    else => std.debug.FullPanic(std.debug.defaultPanic),
+};
 const max_include_paths = 16;
 
 pub const CliError = error{

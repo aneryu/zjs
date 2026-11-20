@@ -48,7 +48,7 @@ pub const BytecodeRoute = struct {
     /// when no invocation is active.
     host_eligible: bool,
     /// The resident host invocation this site last entered through, with the
-    /// re-target epoch that proved its Machine targets (ctx, output, global).
+    /// re-target epoch that proved its Machine targets (ctx, global).
     /// A matching epoch replaces `HostInvocation.acquire`'s three-field
     /// re-proof with one compare; any other caller re-targeting the shared
     /// Machine bumps the epoch and sends this site back through `acquire`.
@@ -63,12 +63,9 @@ pub const Route = union(enum) {
 
 pub const CallSite = struct {
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: JSValue,
     callee: JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     route: Route,
     /// The pre-built lean frame for a bytecode route of a lean-eligible
     /// shape (native-boundary design section 6), initialized in place on
@@ -105,12 +102,11 @@ pub const CallSite = struct {
     /// lifetime and resolves the route once. `deinit` releases the pins.
     pub fn init(
         ctx: *core.JSContext,
-        output: ?*std.Io.Writer,
         global: *core.Object,
         this_value: JSValue,
         callee: JSValue,
     ) !CallSite {
-        var site = initInternal(ctx, output, global, this_value, callee, null, null);
+        var site = initInternal(ctx, global, this_value, callee);
         site.pins.callee = try core.JSValueHandle.init(ctx.runtime, callee);
         errdefer site.pins.callee.deinit();
         site.pins.this_value = try core.JSValueHandle.init(ctx.runtime, this_value);
@@ -123,22 +119,16 @@ pub const CallSite = struct {
     /// its final address, then defer deinit. Do not copy an activated site.
     pub inline fn initInternal(
         ctx: *core.JSContext,
-        output: ?*std.Io.Writer,
         global: *core.Object,
         this_value: JSValue,
         callee: JSValue,
-        caller_function: ?*const bytecode.FunctionBytecode,
-        caller_frame: ?*frame_mod.Frame,
     ) CallSite {
         return .{
             .ctx = ctx,
-            .output = output,
             .global = global,
             .this_value = this_value,
             .callee = callee,
-            .caller_function = caller_function,
-            .caller_frame = caller_frame,
-            .route = resolveRoute(ctx, output, global, this_value, callee),
+            .route = resolveRoute(ctx, global, this_value, callee),
             .lean = undefined,
             .lean_state = .unknown,
             .roots_epoch = ctx.runtime.gc.collection_epoch,
@@ -154,14 +144,11 @@ pub const CallSite = struct {
     pub inline fn startInternalAt(
         storage: *CallSite,
         ctx: *core.JSContext,
-        output: ?*std.Io.Writer,
         global: *core.Object,
         this_value: JSValue,
         callee: JSValue,
-        caller_function: ?*const bytecode.FunctionBytecode,
-        caller_frame: ?*frame_mod.Frame,
     ) *CallSite {
-        storage.* = initInternal(ctx, output, global, this_value, callee, caller_function, caller_frame);
+        storage.* = initInternal(ctx, global, this_value, callee);
         storage.activateRoots();
         return storage;
     }
@@ -190,7 +177,7 @@ pub const CallSite = struct {
     inline fn sessionInvocation(self: *const CallSite, route: *const BytecodeRoute) ?*inline_calls.ActiveInvocation {
         if (!route.simple or !self.internal_roots.active) return null;
         const active = inline_calls.activeInvocation(self.ctx.runtime) orelse return null;
-        if (active != route.invocation and !call_runtime.machineMatches(active.machine, self.ctx, self.output, self.global)) return null;
+        if (active != route.invocation and !call_runtime.machineMatches(active.machine, self.ctx, self.global)) return null;
         return active;
     }
 
@@ -208,7 +195,7 @@ pub const CallSite = struct {
 
     /// Allocation-free, in-place registration of actual writable root slots.
     /// Rooting a caller's copy alone cannot update this site's cached values.
-    pub fn activateRoots(self: *CallSite) void {
+    pub noinline fn activateRoots(self: *CallSite) void {
         std.debug.assert(!self.internal_roots.active and self.pins.global.slot == null);
         const roots = &self.internal_roots;
         roots.values = .{ self.global.value(), self.this_value, self.callee };
@@ -238,7 +225,7 @@ pub const CallSite = struct {
         self.global = global;
         self.callee = callee;
         self.this_value = receiver;
-        self.route = resolveRoute(self.ctx, self.output, global, receiver, callee);
+        self.route = resolveRoute(self.ctx, global, receiver, callee);
         self.lean_state = .unknown;
     }
 
@@ -249,38 +236,43 @@ pub const CallSite = struct {
     /// The result travels through `out` as two 64-bit words (pinned
     /// `ldp`/`stp`, see `Vm.takeNativeReturnInto`) and the error tag in a
     /// register: no 24-byte error union is materialized in memory, and the
-    /// caller's 64-bit reads of the result forward. `callInto` is outlined so
+    /// caller's 64-bit reads of the result forward. The walk is outlined so
     /// a native algorithm's loop body does not absorb the call's spill set;
     /// `call` is the by-value convenience wrapper.
-    pub noinline fn callInto(self: *CallSite, args: []const JSValue, out: *JSValue) HostError!void {
+    pub inline fn callInto(self: *CallSite, args: []const JSValue, out: *JSValue) HostError!void {
+        return self.callResolved(null, args, out);
+    }
+
+    /// The one outlined walk behind `callInto` and `callWithThisInto`.
+    /// `this_override` replaces the site's receiver for this call only: the
+    /// target template is copied to the stack so nested or reentrant calls
+    /// cannot mutate the site's immutable one.
+    noinline fn callResolved(self: *CallSite, this_override: ?*const JSValue, args: []const JSValue, out: *JSValue) HostError!void {
         self.refreshRoots();
-        try pollCallInterrupt(self.ctx, self.global, self.this_value, self.callee, args);
+        const this_value: *const JSValue = this_override orelse &self.this_value;
+        try pollCallInterrupt(self.ctx, self.global, this_value.*, self.callee, args);
         switch (self.route) {
             .bytecode => |*route| {
+                var rebound: inline_calls.InlineTarget = undefined;
+                var target: *const inline_calls.InlineTarget = &route.target;
+                if (this_override != null) {
+                    rebound = route.target;
+                    rebound.this_value = this_value.*;
+                    target = &rebound;
+                }
                 if (self.sessionInvocation(route)) |active|
-                    return call_runtime.runSyncInlineRouteInSession(&self.session, active, &route.target, self.global, &self.this_value, args, self.leanFrame(route), out);
-                return enterBytecode(null, self.ctx, self.output, self.global, route, &route.target, &self.this_value, &self.callee, args, self.caller_function, self.caller_frame, self.leanFrame(route), out);
+                    return call_runtime.runSyncInlineRouteInSession(&self.session, active, target, self.global, this_value, args, self.leanFrame(route), out);
+                return enterBytecode(null, self.ctx, self.global, route, target, this_value, &self.callee, args, self.leanFrame(route), out);
             },
             .generic => {},
         }
-        return callGeneric(self.ctx, self.output, self.global, self.this_value, self.callee, args, self.caller_function, self.caller_frame, out);
+        return callGeneric(self.ctx, self.global, this_value.*, self.callee, args, out);
     }
 
     pub inline fn call(self: *CallSite, args: []const JSValue) HostError!JSValue {
         var out: JSValue = undefined;
         try self.callInto(args, &out);
         return pinnedLoad(&out);
-    }
-
-    /// Fixed-arity forms. The argument window is written with pinned
-    /// integer-pair stores from general registers: the frame constructor
-    /// copies it with 64-bit loads, and a window LLVM had assembled through
-    /// q registers (or left as a mem-to-mem copy of a sret temporary) misses
-    /// store-to-load forwarding on every element.
-    pub inline fn call1(self: *CallSite, a0: JSValue) HostError!JSValue {
-        var args: [1]JSValue = undefined;
-        pinnedStore(&args[0], a0);
-        return self.callFixed(1, &args);
     }
 
     pub inline fn call2(self: *CallSite, a0: JSValue, a1: JSValue) HostError!JSValue {
@@ -327,20 +319,9 @@ pub const CallSite = struct {
     /// stack-local so nested or reentrant calls cannot mutate the site's
     /// immutable template. `this_value` must be rooted by the caller for the
     /// duration of the call.
-    pub noinline fn callWithThisInto(self: *CallSite, this_value: JSValue, args: []const JSValue, out: *JSValue) HostError!void {
-        self.refreshRoots();
-        try pollCallInterrupt(self.ctx, self.global, this_value, self.callee, args);
-        switch (self.route) {
-            .bytecode => |*route| {
-                var target = route.target;
-                target.this_value = this_value;
-                if (self.sessionInvocation(route)) |active|
-                    return call_runtime.runSyncInlineRouteInSession(&self.session, active, &target, self.global, &this_value, args, self.leanFrame(route), out);
-                return enterBytecode(null, self.ctx, self.output, self.global, route, &target, &this_value, &self.callee, args, self.caller_function, self.caller_frame, self.leanFrame(route), out);
-            },
-            .generic => {},
-        }
-        return callGeneric(self.ctx, self.output, self.global, this_value, self.callee, args, self.caller_function, self.caller_frame, out);
+    pub inline fn callWithThisInto(self: *CallSite, this_value: JSValue, args: []const JSValue, out: *JSValue) HostError!void {
+        const receiver = this_value;
+        return self.callResolved(&receiver, args, out);
     }
 
     pub inline fn callWithThis(self: *CallSite, this_value: JSValue, args: []const JSValue) HostError!JSValue {
@@ -385,26 +366,20 @@ pub inline fn pinnedStore(slot: *JSValue, value: JSValue) void {
 /// read by pointer). The result lands in `out` as two 64-bit words.
 pub inline fn callOnceInto(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: JSValue,
     callee: JSValue,
     args: []const JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     out: *JSValue,
 ) HostError!void {
     const rt = ctx.runtime;
     const outermost = !rt.isExecuting();
-    try callOnceIntoInternal(ctx, output, global, this_value, callee, args, caller_function, caller_frame, out);
+    try callOnceIntoInternal(ctx, global, this_value, callee, args, out);
     if (outermost) {
         const slices = [_]core.runtime.ValueRootSlice{.{ .borrowed = @as([*]JSValue, @ptrCast(out))[0..1] }};
         var roots = core.runtime.ValueRootFrame{ .slices = &slices };
         roots.activate(rt);
         defer roots.deactivate(rt);
-        const previous_output = rt.microtasks.output;
-        rt.microtasks.output = output;
-        defer rt.microtasks.output = previous_output;
         try rt.runAutomaticMicrotasks();
     }
 }
@@ -415,16 +390,13 @@ pub inline fn callOnceInto(
 /// owes its caller. `args` must stay rooted by the caller.
 pub fn callOnce(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: JSValue,
     callee: JSValue,
     args: []const JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!JSValue {
     var out: JSValue = undefined;
-    try callOnceIntoInternal(ctx, output, global, this_value, callee, args, caller_function, caller_frame, &out);
+    try callOnceIntoInternal(ctx, global, this_value, callee, args, &out);
     return pinnedLoad(&out);
 }
 
@@ -453,13 +425,10 @@ noinline fn pollCallInterruptSlow(ctx: *core.JSContext, global: *core.Object, th
 
 inline fn callOnceIntoInternal(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: JSValue,
     callee: JSValue,
     args: []const JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     out: *JSValue,
 ) HostError!void {
     try pollCallInterrupt(ctx, global, this_value, callee, args);
@@ -469,7 +438,7 @@ inline fn callOnceIntoInternal(
         // resident Machine and must not be re-targeted while a call is live).
         if (inline_calls.resolveInlineFunction(global, callee)) |resolved| {
             const target = resolved.bind(this_value, callee);
-            if (call_runtime.machineMatches(active.machine, ctx, output, global)) {
+            if (call_runtime.machineMatches(active.machine, ctx, global)) {
                 const simple = inline_calls.Machine.nativeBoundarySimpleEligible(&target);
                 return call_runtime.runOnInvocation(null, false, active, simple, &target, ctx, global, &this_value, &callee, args, null, out);
             }
@@ -479,7 +448,7 @@ inline fn callOnceIntoInternal(
         // the resolved route and the lean frame of the last one-shot callee,
         // so a `callFunction` loop over one callback pays resolution once.
         const rt = ctx.runtime;
-        const host = try HostInvocation.acquire(rt, ctx, output, global);
+        const host = try HostInvocation.acquire(rt, ctx, global);
         if (host.oneShotRoute(rt, global, callee, this_value)) |route| {
             host.publish(rt);
             defer host.unpublish(rt);
@@ -490,7 +459,7 @@ inline fn callOnceIntoInternal(
             return call_runtime.runOnInvocation(null, true, &host.invocation, route.simple, route.target, ctx, global, &route.target.this_value, &route.target.callable, args, route.lean, out);
         }
     }
-    return callGeneric(ctx, output, global, this_value, callee, args, caller_function, caller_frame, out);
+    return callGeneric(ctx, global, this_value, callee, args, out);
 }
 
 /// The resident host Machine runs under the caller's context; the root path
@@ -506,15 +475,12 @@ inline fn hostEligible(ctx: *core.JSContext, global: *core.Object) bool {
 inline fn enterBytecode(
     comptime fixed_argc: ?usize,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     route: *BytecodeRoute,
     target: *const inline_calls.InlineTarget,
     this_value: *const JSValue,
     callee: *const JSValue,
     args: []const JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     lean: ?*inline_calls.LeanFrame,
     out: *JSValue,
 ) HostError!void {
@@ -522,13 +488,13 @@ inline fn enterBytecode(
         // A Machine other than the one the site was prepared under may still
         // run the callee: the route is Machine-independent, only the
         // execution authority (context, Realm global, output) has to agree.
-        if (active == route.invocation or call_runtime.machineMatches(active.machine, ctx, output, global)) {
+        if (active == route.invocation or call_runtime.machineMatches(active.machine, ctx, global)) {
             return call_runtime.runOnInvocation(fixed_argc, false, active, route.simple, target, ctx, global, this_value, callee, args, lean, out);
         }
     } else if (route.host_eligible) {
-        return runOnHostInvocation(fixed_argc, ctx, output, global, route, target, this_value, callee, args, lean, out);
+        return runOnHostInvocation(fixed_argc, ctx, global, route, target, this_value, callee, args, lean, out);
     }
-    return callGeneric(ctx, output, global, this_value.*, callee.*, args, caller_function, caller_frame, out);
+    return callGeneric(ctx, global, this_value.*, callee.*, args, out);
 }
 
 /// The JS_Call-shaped root path: a fresh execution root in the callee's
@@ -536,24 +502,18 @@ inline fn enterBytecode(
 /// cross-Machine callees all end here.
 fn callGeneric(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: JSValue,
     callee: JSValue,
     args: []const JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     out: *JSValue,
 ) HostError!void {
     const value = try call_runtime.callValueOrBytecodeDispatchAfterInterruptPoll(
         ctx,
-        output,
         global,
         this_value,
         callee,
         args,
-        caller_function,
-        caller_frame,
         .copy,
     );
     pinnedStore(out, value);
@@ -566,7 +526,6 @@ fn callGeneric(
 inline fn runOnHostInvocation(
     comptime fixed_argc: ?usize,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     route: *BytecodeRoute,
     target: *const inline_calls.InlineTarget,
@@ -581,7 +540,7 @@ inline fn runOnHostInvocation(
         if (route.host) |cached| {
             if (cached.retarget_epoch == route.host_epoch) break :blk cached;
         }
-        break :blk try acquireForRoute(rt, ctx, output, global, route);
+        break :blk try acquireForRoute(rt, ctx, global, route);
     };
     host.publish(rt);
     defer host.unpublish(rt);
@@ -594,11 +553,10 @@ inline fn runOnHostInvocation(
 noinline fn acquireForRoute(
     rt: *core.JSRuntime,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     route: *BytecodeRoute,
 ) HostError!*HostInvocation {
-    const host = try HostInvocation.acquire(rt, ctx, output, global);
+    const host = try HostInvocation.acquire(rt, ctx, global);
     route.host = host;
     route.host_epoch = host.retarget_epoch;
     return host;
@@ -608,9 +566,8 @@ noinline fn acquireForRoute(
 /// also rejects a callee whose Realm global is not `global`), the active
 /// invocation's execution authority, and whether the resident host Machine
 /// may run the callee under `ctx`.
-inline fn resolveRoute(
+noinline fn resolveRoute(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: JSValue,
     callee: JSValue,
@@ -623,7 +580,7 @@ inline fn resolveRoute(
         .host_eligible = false,
     };
     if (inline_calls.activeInvocation(ctx.runtime)) |active| {
-        if (call_runtime.machineMatches(active.machine, ctx, output, global)) {
+        if (call_runtime.machineMatches(active.machine, ctx, global)) {
             route.invocation = active;
         }
     }
@@ -672,7 +629,7 @@ pub const HostInvocation = struct {
     /// Bumped by every re-target of the resident Machine. A `CallSite` that
     /// has entered through this invocation once caches (invocation, epoch)
     /// and re-uses it with one compare, instead of re-proving
-    /// (ctx, output, global) against the Machine on every call.
+    /// (ctx, global) against the Machine on every call.
     retarget_epoch: u32 = 0,
     /// Lean frame (`inline_calls.LeanFrame`) of the last one-shot callee,
     /// keyed by the callee value, its FunctionBytecode and its capture base.
@@ -708,7 +665,7 @@ pub const HostInvocation = struct {
     one_shot_pin: core.JSValueHandle = .{},
     one_shot_simple: bool = false,
 
-    pub fn create(rt: *core.JSRuntime, ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object) !*HostInvocation {
+    pub fn create(rt: *core.JSRuntime, ctx: *core.JSContext, global: *core.Object) !*HostInvocation {
         const self = try rt.nativeAllocator().create(HostInvocation);
         self.* = .{
             .idle_frame = .{ .function = &host_idle_function },
@@ -724,7 +681,7 @@ pub const HostInvocation = struct {
             .stack = &self.idle_stack,
             .catch_target = &self.idle_catch_target,
         } };
-        self.machine = inline_calls.Machine.init(ctx, output, global, &self.l0);
+        self.machine = inline_calls.Machine.init(ctx, global, &self.l0);
         // A segment view with no bottom: the idle L0 level is never part of
         // a backtrace.
         self.root_view = inline_calls.MachineBacktraceView.segment(&self.machine, null);
@@ -751,21 +708,21 @@ pub const HostInvocation = struct {
     }
 
     /// Runtime-owned singleton, created on first use.
-    pub inline fn acquire(rt: *core.JSRuntime, ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object) !*HostInvocation {
+    pub inline fn acquire(rt: *core.JSRuntime, ctx: *core.JSContext, global: *core.Object) !*HostInvocation {
         if (rt.execution.host_invocation) |resident| {
             const self: *HostInvocation = @ptrCast(@alignCast(resident.ptr));
             std.debug.assert(!self.published and self.machine.depth == 0);
-            if (!self.machine.alreadyTargets(ctx, output, global)) {
-                self.machine.retarget(ctx, output, global);
+            if (!self.machine.alreadyTargets(ctx, global)) {
+                self.machine.retarget(ctx, global);
                 self.retarget_epoch +%= 1;
             }
             return self;
         }
-        return acquireSlow(rt, ctx, output, global);
+        return acquireSlow(rt, ctx, global);
     }
 
-    noinline fn acquireSlow(rt: *core.JSRuntime, ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object) !*HostInvocation {
-        const self = try create(rt, ctx, output, global);
+    noinline fn acquireSlow(rt: *core.JSRuntime, ctx: *core.JSContext, global: *core.Object) !*HostInvocation {
+        const self = try create(rt, ctx, global);
         rt.execution.host_invocation = .{ .ptr = self, .retire = retire };
         return self;
     }

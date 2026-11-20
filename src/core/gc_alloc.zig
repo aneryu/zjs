@@ -73,7 +73,7 @@ pub fn accountedSizeForRequest(request_bytes: usize, alignment: std.mem.Alignmen
 /// null when the class has no free arena (caller falls back to the slow
 /// twin, which builds a new arena / routes to the backing allocator).
 /// Inline: this is the entire qjs `__js_malloc` small-block hot arm.
-inline fn slabPopHot(self: *Registry, index: usize, comptime stamp_class: bool) ?[*]u8 {
+noinline fn slabPopHot(self: *Registry, index: usize, comptime stamp_class: bool) ?[*]u8 {
     const arena = self.cell_storage.slab.free_arenas[index] orelse return null;
     return self.cell_storage.slab.popFreeBlock(arena, index, stamp_class);
 }
@@ -629,42 +629,6 @@ pub inline fn createWithFam(self: *Registry, comptime T: type, fam_bytes: usize)
     return createWithFamInternal(self, T, fam_bytes, true, false);
 }
 
-/// Initial-shape path: `fam_bytes` is a comptime constant so the slab
-/// class is folded (qjs `js_new_shape2.constprop` folds `get_shape_size`).
-pub inline fn createWithFamComptime(self: *Registry, comptime T: type, comptime fam_bytes: usize) !*T {
-    comptime std.debug.assert(@hasDecl(T, "gc_kind_tag"));
-    const payload_bytes: usize = @sizeOf(T) + fam_bytes;
-    const alignment = comptime gcAlignment(T);
-    if (comptime oom_coverage_enabled) oom_coverage.record(@returnAddress());
-    if (comptime SmallObjectSlab.classIndex(payload_bytes, alignment)) |slab_class| {
-        if (self.cell_storage.slab_enabled) {
-            try admitHeapCharge(self, payload_bytes, true);
-            try native_alloc.checkAllocation(self.runtime.?, payload_bytes);
-            if (comptime allocation_gc_trigger_enabled) noteAllocProbe(self, payload_bytes);
-            const carrier_reservation = if (comptime carrier_audit_enabled)
-                try reserveGcExtent(self)
-            else {};
-            const raw = slabPopHot(self, slab_class, false) orelse
-                return createWithFamInternalSlow(self, T, fam_bytes, true);
-            initGcPrefix(T, @ptrFromInt(@intFromPtr(raw) - gc_prefix_size), slab_class);
-            creditAlloc(self, payload_bytes, slab_class);
-            if (comptime carrier_audit_enabled) commitGcExtent(
-                self,
-                carrier_reservation,
-                @intFromPtr(raw),
-                @intFromPtr(raw),
-                payload_bytes,
-                payload_bytes,
-                payload_bytes,
-                T.gc_kind_tag,
-            );
-            native_alloc.noteAllocDiagnostics(self.runtime.?, .create);
-            return @ptrCast(@alignCast(raw));
-        }
-    }
-    return createWithFamInternalSlow(self, T, fam_bytes, true);
-}
-
 pub inline fn createObjectWithFamNoTrigger(
     self: *Registry,
     comptime T: type,
@@ -1100,47 +1064,6 @@ pub inline fn createRuntimeCell(self: *Registry, comptime T: type) !*T {
     comptime requireGc(T);
     if (comptime allocation_gc_trigger_enabled) self.runtime.?.requestGCForAllocation(@sizeOf(T));
     return createNoTrigger(self, T);
-}
-
-/// Standalone Object with a custom aligned inline payload. The constructor
-/// supplies the checked layout and initializes metadata/body before publication.
-/// Like other NoTrigger routes, this cannot collect while sibling cells exist.
-pub noinline fn allocStandaloneObject(
-    self: *Registry,
-    allocation_size: usize,
-    alignment: std.mem.Alignment,
-    object_offset: usize,
-    object_size: usize,
-) ![*]u8 {
-    try self.heap_budget.checkOnly(object_size);
-    try self.prepareNonBlockObjectAuthority();
-    const reservation = if (comptime carrier_audit_enabled) try reserveGcExtent(self) else {};
-    if (comptime oom_coverage_enabled) oom_coverage.record(@returnAddress());
-    try native_alloc.checkAllocation(self.runtime.?, allocation_size);
-    const raw = self.allocator.rawAlloc(allocation_size, alignment, @returnAddress()) orelse return error.OutOfMemory;
-    creditAlloc(self, allocation_size, null);
-    native_alloc.noteAllocDiagnostics(self.runtime.?, .alloc);
-    const body = raw + object_offset;
-    if (comptime carrier_audit_enabled) {
-        commitGcExtent(self, reservation, @intFromPtr(body), @intFromPtr(raw), object_size, allocation_size, object_size, gc_representation.object_kind_tag);
-    }
-    return body;
-}
-
-/// Paired raw release for allocStandaloneObject, after any required unpublish.
-pub noinline fn freeStandaloneObject(
-    self: *Registry,
-    body: *anyopaque,
-    allocation_size: usize,
-    alignment: std.mem.Alignment,
-    object_offset: usize,
-) void {
-    const raw: [*]u8 = @ptrFromInt(@intFromPtr(body) - object_offset);
-    if (comptime carrier_audit_enabled) beginGcRawFree(self, @intFromPtr(body));
-    debitAlloc(self, allocation_size, null);
-    native_alloc.noteFreeDiagnostics(self.runtime.?, .alloc);
-    self.allocator.rawFree(raw[0..allocation_size], alignment, @returnAddress());
-    if (comptime carrier_audit_enabled) finishExtentGcRawFree(self, @intFromPtr(body));
 }
 
 test "allocation ownership keeps native bytes outside each Registry budget" {

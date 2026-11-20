@@ -363,12 +363,6 @@ pub const PendingDefinition = struct {
         self.func_obj = next;
     }
 
-    pub fn takeFuncObjectValueNoFail(self: *PendingDefinition) value_mod.JSValue {
-        const owned = self.func_obj;
-        self.func_obj = value_mod.JSValue.undefinedValue();
-        return owned;
-    }
-
     fn validateRequestIndex(self: *const PendingDefinition, request_index: u32) !void {
         if (@as(usize, request_index) >= self.requests.len) return error.InvalidModuleRequestIndex;
     }

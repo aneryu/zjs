@@ -41,7 +41,7 @@ const NativeRecordStackProbe = struct {
         calls += 1;
         if (!recurse or calls >= 256) return core.JSValue.int32(7);
         const global = ctx.global orelse return error.InvalidBuiltinRegistry;
-        return engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), callable, &.{}, null, null);
+        return engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), callable, &.{});
     }
 };
 
@@ -903,7 +903,7 @@ test "retired c_closure class is not a live callable" {
     const global = try engine.exec.zjs_vm.contextGlobal(ctx);
     try std.testing.expectError(
         error.TypeError,
-        engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), leftover, &.{}, null, null),
+        engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), leftover, &.{}),
     );
 }
 
@@ -955,7 +955,7 @@ test "bound function call skips zero-length combined args allocation" {
     const base_bytes = rt.allocation_diagnostics.allocated_bytes;
     const base_allocations = rt.allocation_diagnostics.allocation_count;
 
-    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), bound.value(), &.{}, null, null);
+    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), bound.value(), &.{});
     try std.testing.expect(result.is(.undefined_value));
     try std.testing.expectEqual(base_bytes, rt.allocation_diagnostics.allocated_bytes);
     try std.testing.expectEqual(base_allocations, rt.allocation_diagnostics.allocation_count);
@@ -1022,13 +1022,13 @@ test "value ops own primitive VM semantics" {
     const suffix = suffix_obj.value();
     const joined = try engine.exec.value_ops.binary(rt, op.add, core.JSValue.int32(2), suffix);
 
-    var joined_text = std.ArrayList(u8).empty;
+    var joined_text = zjs.ByteList.empty;
     defer joined_text.deinit(rt.nativeAllocator());
     try engine.exec.value_ops.appendRawString(rt, &joined_text, joined);
     try std.testing.expectEqualStrings("2px", joined_text.items);
 
     const int_string = try engine.exec.value_ops.toStringValue(rt, core.JSValue.int32(7));
-    var int_string_text = std.ArrayList(u8).empty;
+    var int_string_text = zjs.ByteList.empty;
     defer int_string_text.deinit(rt.nativeAllocator());
     try engine.exec.value_ops.appendRawString(rt, &int_string_text, int_string);
     try std.testing.expectEqualStrings("7", int_string_text.items);
@@ -1037,13 +1037,13 @@ test "value ops own primitive VM semantics" {
     const empty = empty_obj.value();
 
     const empty_suffix = try engine.exec.value_ops.binary(rt, op.add, empty, core.JSValue.int32(7));
-    var empty_suffix_text = std.ArrayList(u8).empty;
+    var empty_suffix_text = zjs.ByteList.empty;
     defer empty_suffix_text.deinit(rt.nativeAllocator());
     try engine.exec.value_ops.appendRawString(rt, &empty_suffix_text, empty_suffix);
     try std.testing.expectEqualStrings("7", empty_suffix_text.items);
 
     const empty_prefix = try engine.exec.value_ops.binary(rt, op.add, core.JSValue.int32(7), empty);
-    var empty_prefix_text = std.ArrayList(u8).empty;
+    var empty_prefix_text = zjs.ByteList.empty;
     defer empty_prefix_text.deinit(rt.nativeAllocator());
     try engine.exec.value_ops.appendRawString(rt, &empty_prefix_text, empty_prefix);
     try std.testing.expectEqualStrings("7", empty_prefix_text.items);
@@ -1457,7 +1457,9 @@ test "call subsystem installs and invokes host globals" {
     var output_buffer: [256]u8 = undefined;
     var stream = std.Io.Writer.fixed(&output_buffer);
     const args = [_]core.JSValue{ core.JSValue.int32(1), core.JSValue.boolean(true) };
-    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, &stream, global, core.JSValue.undefinedValue(), print, &args, null, null);
+    const output_scope = core.execution.OutputScope.enter(&ctx.runtime.execution, &stream);
+    defer output_scope.leave();
+    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), print, &args);
 
     try std.testing.expect(result.is(.undefined_value));
     try std.testing.expectEqualStrings("1 true\n", stream.buffered());
@@ -1470,7 +1472,7 @@ test "call subsystem installs and invokes host globals" {
     try std.testing.expect(log_object.nativeEntry() == print_object.nativeEntry());
 
     const log_args = [_]core.JSValue{ core.JSValue.int32(2), core.JSValue.boolean(false) };
-    const log_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, &stream, global, core.JSValue.undefinedValue(), log, &log_args, null, null);
+    const log_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), log, &log_args);
     try std.testing.expect(log_result.is(.undefined_value));
     try std.testing.expectEqualStrings("1 true\n2 false\n", stream.buffered());
 
@@ -1482,14 +1484,14 @@ test "call subsystem installs and invokes host globals" {
     const same_value = try assert_object.getProperty(same_value_key);
 
     const same_args = [_]core.JSValue{ core.JSValue.float64(std.math.nan(f64)), core.JSValue.float64(std.math.nan(f64)) };
-    const same_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), same_value, &same_args, null, null);
+    const same_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), same_value, &same_args);
     try std.testing.expect(same_result.is(.undefined_value));
     const mismatch_args = [_]core.JSValue{ core.JSValue.int32(1), core.JSValue.int32(2) };
-    try std.testing.expectError(error.JSException, engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), same_value, &mismatch_args, null, null));
+    try std.testing.expectError(error.JSException, engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), same_value, &mismatch_args));
 
     const test262_key = try rt.internAtom("Test262Error");
     const test262_ctor = try global.getProperty(test262_key);
-    const test262_error = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), test262_ctor, &.{}, null, null);
+    const test262_error = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), test262_ctor, &.{});
     try std.testing.expect(test262_error.is(.object));
 
     const map_value = try engine.exec.collection_ops.construct(ctx, 1);
@@ -1503,15 +1505,15 @@ test "call subsystem installs and invokes host globals" {
     const stored_value_obj = try core.string.String.createUtf8(rt, "value");
     const stored_value = stored_value_obj.value();
     const set_args = [_]core.JSValue{ stored_key, stored_value };
-    const set_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, map_value, map_set, &set_args, null, null);
+    const set_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, map_value, map_set, &set_args);
     try std.testing.expect(set_result.same(map_value));
     // NB2 (design §7 C3): the Zig error identity across the native seam is
     // `JSException`; the class lives on the pending exception.
-    try std.testing.expectError(error.JSException, engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), map_set, &set_args, null, null));
+    try std.testing.expectError(error.JSException, engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), map_set, &set_args));
     try std.testing.expect(ctx.hasException());
     ctx.clearException();
-    const get_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, map_value, map_get, &.{stored_key}, null, null);
-    var get_text = std.ArrayList(u8).empty;
+    const get_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, map_value, map_get, &.{stored_key});
+    var get_text = zjs.ByteList.empty;
     defer get_text.deinit(rt.nativeAllocator());
     try engine.exec.value_ops.appendRawString(rt, &get_text, get_result);
     try std.testing.expectEqualStrings("value", get_text.items);
@@ -1545,14 +1547,14 @@ test "native builtin record dispatch is independent from dispatch-name strings" 
     try std.testing.expectEqualStrings("notMathAbs", dispatch_name);
 
     const args = [_]core.JSValue{core.JSValue.int32(-8)};
-    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), fake, &args, null, null);
+    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), fake, &args);
     try std.testing.expectEqual(@as(f64, 8.0), engine.exec.value_ops.numberValue(result).?);
 
     // Plain op_call must prefer the resolved record memo. The encoded id is a
     // bootstrap key, not work to repeat after the function object is bound.
     fake_object.nativeEntrySlot().* = abs_record;
     fake_object.nativeFunctionIdSlot().* = 0;
-    const memo_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), fake, &args, null, null);
+    const memo_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), fake, &args);
     try std.testing.expectEqual(@as(f64, 8.0), engine.exec.value_ops.numberValue(memo_result).?);
 
     const fake_key = try rt.internAtom("fake");
@@ -1592,26 +1594,20 @@ test "bytecode calls execute directly from the shared function bytecode" {
     const first_args = [_]core.JSValue{core.JSValue.int32(1)};
     const first = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         function_value,
         &first_args,
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 2), first.as(.int));
 
     const second_args = [_]core.JSValue{core.JSValue.int32(2)};
     const second = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         function_value,
         &second_args,
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(?i32, 3), second.as(.int));
 
@@ -3212,7 +3208,7 @@ test "number native builtin records cover static and prototype dispatch" {
     defer rt.nativeAllocator().free(static_dispatch_name);
     try std.testing.expectEqualStrings("notNumberIsInteger", static_dispatch_name);
     const static_args = [_]core.JSValue{core.JSValue.float64(3.5)};
-    const static_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), fake_static, &static_args, null, null);
+    const static_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), fake_static, &static_args);
     try std.testing.expectEqual(false, static_result.as(.boolean).?);
 
     const prototype_value = try number_object.getProperty(prototype_key);
@@ -3227,7 +3223,7 @@ test "number native builtin records cover static and prototype dispatch" {
     defer rt.nativeAllocator().free(proto_dispatch_name);
     try std.testing.expectEqualStrings("notNumberToFixed", proto_dispatch_name);
     const fixed_args = [_]core.JSValue{core.JSValue.int32(2)};
-    const proto_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.float64(1.25), fake_proto, &fixed_args, null, null);
+    const proto_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.float64(1.25), fake_proto, &fixed_args);
     const proto_string = proto_result.asStringBody().?;
     try std.testing.expect(proto_string.eqlBytes("1.25"));
 
@@ -3266,7 +3262,7 @@ test "string static native builtin records ignore dispatch names" {
     try std.testing.expectEqualStrings("notStringFromCodePoint", dispatch_name);
 
     const args = [_]core.JSValue{core.JSValue.int32(0x41)};
-    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), fake, &args, null, null);
+    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), fake, &args);
     const result_string = result.asStringBody().?;
     try std.testing.expect(result_string.eqlBytes("A"));
 
@@ -3307,7 +3303,7 @@ test "string prototype native builtin records ignore dispatch names" {
     const needle_string = try core.string.String.createUtf8(rt, "n");
     const receiver_string = try core.string.String.createUtf8(rt, "banana");
     const direct_args = [_]core.JSValue{ needle_string.value(), core.JSValue.int32(3) };
-    const direct_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver_string.value(), fake, &direct_args, null, null);
+    const direct_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver_string.value(), fake, &direct_args);
     try std.testing.expectEqual(@as(i32, 4), direct_result.as(.int).?);
 
     const fake_key = try rt.internAtom("fakeStringIndexOf");
@@ -3379,7 +3375,7 @@ test "date static native builtin records ignore dispatch names" {
     try std.testing.expectEqualStrings("notDateUTC", dispatch_name);
 
     const args = [_]core.JSValue{ core.JSValue.int32(2024), core.JSValue.int32(0), core.JSValue.int32(1) };
-    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), fake, &args, null, null);
+    const result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), fake, &args);
     try std.testing.expectEqual(@as(f64, 1704067200000), engine.exec.value_ops.numberValue(result).?);
 
     const fake_key = try rt.internAtom("fakeDateUTC");
@@ -3419,8 +3415,8 @@ test "date constructor native builtin records ignore dispatch names" {
     const prototype_value = try date_object.getProperty(core.atom.ids.prototype);
     try fake_object.defineOwnProperty(rt, core.atom.ids.prototype, core.Descriptor.data(prototype_value, .method));
 
-    const call_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), fake, &.{}, null, null);
-    var call_buffer = std.ArrayList(u8).empty;
+    const call_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), fake, &.{});
+    var call_buffer = zjs.ByteList.empty;
     defer call_buffer.deinit(rt.nativeAllocator());
     try engine.exec.value_ops.appendRawString(rt, &call_buffer, call_result);
     // Local-time toString shape (offset varies with the host timezone).
@@ -3429,12 +3425,9 @@ test "date constructor native builtin records ignore dispatch names" {
 
     const construct_result = try engine.exec.call_runtime.constructValueOrBytecode(
         ctx,
-        null,
         global,
         fake,
         &.{core.JSValue.int32(1)},
-        null,
-        null,
     );
     const construct_ms = try engine.exec.date_ops.methodCall(rt, construct_result, .get_time);
     try std.testing.expectEqual(@as(f64, 1), engine.exec.value_ops.numberValue(construct_ms).?);
@@ -3494,7 +3487,7 @@ test "AggregateError construct releases copied errors array owner" {
 
     const ConstructOnce = struct {
         noinline fn run(c: *core.JSContext, g: *core.Object, ctor: core.JSValue, src: core.JSValue) !void {
-            var constructed = try engine.exec.call_runtime.constructValueOrBytecode(c, null, g, ctor, &.{src}, null, null);
+            var constructed = try engine.exec.call_runtime.constructValueOrBytecode(c, g, ctor, &.{src});
             constructed = core.JSValue.undefinedValue();
         }
     };
@@ -3609,7 +3602,7 @@ test "date prototype native builtin records ignore dispatch names" {
 
     const direct_receiver = try engine.exec.date_ops.construct(rt, &.{core.JSValue.int32(0)});
     const direct_args = [_]core.JSValue{core.JSValue.int32(1)};
-    const direct_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, direct_receiver, fake, &direct_args, null, null);
+    const direct_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, direct_receiver, fake, &direct_args);
     try std.testing.expectEqual(@as(f64, 1), engine.exec.value_ops.numberValue(direct_result).?);
 
     const fake_key = try rt.internAtom("fakeDateSetTime");
@@ -3648,7 +3641,7 @@ test "array static native builtin records ignore dispatch names" {
 
     const direct_array = try engine.exec.array_builtin_ops.construct(rt, &.{core.JSValue.int32(1)});
     const direct_is_array_args = [_]core.JSValue{direct_array};
-    const is_array_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), fake_is_array, &direct_is_array_args, null, null);
+    const is_array_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), fake_is_array, &direct_is_array_args);
     try std.testing.expectEqual(true, is_array_result.as(.boolean).?);
 
     const fake_from = try engine.core.function.nativeFunction(ctx, "notArrayFrom", 1);
@@ -3658,7 +3651,7 @@ test "array static native builtin records ignore dispatch names" {
     defer rt.nativeAllocator().free(from_dispatch_name);
     try std.testing.expectEqualStrings("notArrayFrom", from_dispatch_name);
 
-    const direct_from_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, array_value, fake_from, &direct_is_array_args, null, null);
+    const direct_from_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, array_value, fake_from, &direct_is_array_args);
     const direct_from_array = core.Object.fromHeader(direct_from_result.refHeader().?);
     try std.testing.expect(direct_from_array.isArray());
     try std.testing.expectEqual(@as(u32, 1), direct_from_array.arrayLength());
@@ -3713,8 +3706,8 @@ test "array prototype native builtin records ignore dispatch names" {
 
     const direct_array = try engine.exec.array_builtin_ops.constructWithPrototype(rt, &.{ core.JSValue.int32(1), core.JSValue.int32(2) }, prototype_object);
     const separator = (try core.string.String.createUtf8(rt, ":")).value();
-    const join_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, direct_array, fake_join, &.{separator}, null, null);
-    var join_text = std.ArrayList(u8).empty;
+    const join_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, direct_array, fake_join, &.{separator});
+    var join_text = zjs.ByteList.empty;
     defer join_text.deinit(rt.nativeAllocator());
     try engine.exec.value_ops.appendRawString(rt, &join_text, join_result);
     try std.testing.expectEqualStrings("1:2", join_text.items);
@@ -3722,8 +3715,8 @@ test "array prototype native builtin records ignore dispatch names" {
     const fake_to_string = try engine.core.function.nativeFunction(ctx, "notArrayToString", 0);
     const fake_to_string_object = core.Object.fromHeader(fake_to_string.refHeader().?);
     fake_to_string_object.nativeFunctionIdSlot().* = to_string_object.nativeFunctionIdSlot().*;
-    const to_string_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, direct_array, fake_to_string, &.{}, null, null);
-    var to_string_text = std.ArrayList(u8).empty;
+    const to_string_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, direct_array, fake_to_string, &.{});
+    var to_string_text = zjs.ByteList.empty;
     defer to_string_text.deinit(rt.nativeAllocator());
     try engine.exec.value_ops.appendRawString(rt, &to_string_text, to_string_result);
     try std.testing.expectEqualStrings("1,2", to_string_text.items);
@@ -3790,7 +3783,7 @@ test "collection native builtin records ignore dispatch names" {
     const direct_map = try engine.exec.collection_ops.constructWithPrototype(rt, 1, map_prototype_object);
     const direct_key = (try core.string.String.createUtf8(rt, "direct")).value();
     const direct_args = [_]core.JSValue{ direct_key, core.JSValue.int32(7) };
-    const direct_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, direct_map, fake_map_set, &direct_args, null, null);
+    const direct_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, direct_map, fake_map_set, &direct_args);
     try std.testing.expect(direct_result.same(direct_map));
     const direct_get_result = try engine.exec.collection_ops.methodCall(rt, direct_map, 2, &.{direct_key});
     try std.testing.expectEqual(@as(?i32, 7), direct_get_result.as(.int));
@@ -3896,10 +3889,10 @@ test "buffer native builtin records ignore dispatch names" {
     try std.testing.expectEqualStrings("notArrayBufferSlice", dispatch_name);
 
     const direct_buffer = try core.typed_array.createArrayBufferWithPrototype(rt, 6, null, array_buffer_prototype_object);
-    const direct_slice_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, direct_buffer, fake_array_buffer_slice, &.{ core.JSValue.int32(1), core.JSValue.int32(4) }, null, null);
+    const direct_slice_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, direct_buffer, fake_array_buffer_slice, &.{ core.JSValue.int32(1), core.JSValue.int32(4) });
     const direct_slice_object = core.Object.fromHeader(direct_slice_result.refHeader().?);
     try std.testing.expectEqual(@as(usize, 3), direct_slice_object.byteStorage().len);
-    const direct_length_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, direct_buffer, fake_array_buffer_byte_length, &.{}, null, null);
+    const direct_length_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, direct_buffer, fake_array_buffer_byte_length, &.{});
     try std.testing.expectEqual(@as(?i32, 6), direct_length_result.as(.int));
 
     const fake_is_view_key = try rt.internAtom("fakeArrayBufferIsView");
@@ -3978,9 +3971,9 @@ test "typed array accessor native builtin records ignore dispatch names" {
 
     const direct_buffer = try core.typed_array.createArrayBufferWithPrototype(rt, 8, null, null);
     const direct_typed_array = try engine.exec.buffer_ops.typedArrayConstructWithOptions(rt, 1, .uint8, direct_buffer, &.{direct_buffer}, prototype_object);
-    const direct_byte_length = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, direct_typed_array, fake_byte_length, &.{}, null, null);
+    const direct_byte_length = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, direct_typed_array, fake_byte_length, &.{});
     try std.testing.expectEqual(@as(?i32, 8), direct_byte_length.as(.int));
-    const direct_length = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, direct_typed_array, fake_length, &.{}, null, null);
+    const direct_length = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, direct_typed_array, fake_length, &.{});
     try std.testing.expectEqual(@as(?i32, 8), direct_length.as(.int));
 
     const fake_byte_length_key = try rt.internAtom("fakeTypedArrayByteLength");
@@ -4027,7 +4020,7 @@ test "regexp static native builtin records ignore dispatch names" {
 
     const dot = try core.string.String.createUtf8(rt, ".");
     const direct_args = [_]core.JSValue{dot.value()};
-    const direct_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), fake, &direct_args, null, null);
+    const direct_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), fake, &direct_args);
     try std.testing.expect(direct_result.isString());
     const direct_result_string = direct_result.asStringBody().?;
     try std.testing.expect(direct_result_string.eqlBytes("\\."));
@@ -4091,7 +4084,7 @@ test "regexp prototype native builtin records ignore dispatch names" {
     const receiver = try engine.exec.regexp_ops.constructWithPrototype(rt, pattern_string.value(), flags_string.value(), prototype_object);
     const input_string = try core.string.String.createUtf8(rt, "cat");
     const direct_args = [_]core.JSValue{input_string.value()};
-    const exec_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_exec, &direct_args, null, null);
+    const exec_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_exec, &direct_args);
     const exec_array = core.Object.fromHeader(exec_result.refHeader().?);
     try std.testing.expect(exec_array.isArray());
     const first_match = try exec_array.getProperty(core.Atom.taggedInt(0));
@@ -4102,10 +4095,10 @@ test "regexp prototype native builtin records ignore dispatch names" {
     const index_value = try exec_array.getProperty(index_key);
     try std.testing.expectEqual(@as(i32, 1), index_value.as(.int).?);
 
-    const test_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_test, &direct_args, null, null);
+    const test_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_test, &direct_args);
     try std.testing.expectEqual(true, test_result.as(.boolean).?);
 
-    const to_string_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_to_string, &.{}, null, null);
+    const to_string_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_to_string, &.{});
     try std.testing.expect(to_string_result.isString());
     const to_string_result_string = to_string_result.asStringBody().?;
     try std.testing.expect(to_string_result_string.eqlBytes("/a/"));
@@ -4182,27 +4175,27 @@ test "regexp symbol native builtin records ignore dispatch names" {
     const replacement_string = try core.string.String.createUtf8(rt, "o");
 
     const one_arg = [_]core.JSValue{input_string.value()};
-    const search_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_search, &one_arg, null, null);
+    const search_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_search, &one_arg);
     try std.testing.expectEqual(@as(i32, 1), search_result.as(.int).?);
 
-    const match_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_match, &one_arg, null, null);
+    const match_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_match, &one_arg);
     const match_array = core.Object.fromHeader(match_result.refHeader().?);
     const match_zero = try match_array.getProperty(core.Atom.taggedInt(0));
     try std.testing.expect(match_zero.isString());
     const match_zero_string = match_zero.asStringBody().?;
     try std.testing.expect(match_zero_string.eqlBytes("a"));
 
-    const match_all_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_match_all, &one_arg, null, null);
+    const match_all_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_match_all, &one_arg);
     const match_all_iterator = core.Object.fromHeader(match_all_result.refHeader().?);
     try std.testing.expectEqual(core.class.ids.regexp_string_iterator, match_all_iterator.class_id);
 
     const replace_args = [_]core.JSValue{ input_string.value(), replacement_string.value() };
-    const replace_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_replace, &replace_args, null, null);
+    const replace_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_replace, &replace_args);
     try std.testing.expect(replace_result.isString());
     const replace_result_string = replace_result.asStringBody().?;
     try std.testing.expect(replace_result_string.eqlBytes("cot"));
 
-    const split_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_split, &one_arg, null, null);
+    const split_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_split, &one_arg);
     const split_array = core.Object.fromHeader(split_result.refHeader().?);
     try std.testing.expect(split_array.isArray());
     try std.testing.expectEqual(@as(u32, 2), split_array.arrayLength());
@@ -4271,12 +4264,12 @@ test "regexp accessor native builtin records ignore dispatch names" {
     const flags_string = try core.string.String.createUtf8(rt, "g");
     const receiver = try engine.exec.regexp_ops.constructWithPrototype(rt, pattern_string.value(), flags_string.value(), prototype_object);
 
-    const source_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_source, &.{}, null, null);
+    const source_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_source, &.{});
     try std.testing.expect(source_result.isString());
     const source_string = source_result.asStringBody().?;
     try std.testing.expect(source_string.eqlBytes("a\\/b"));
 
-    const global_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, receiver, fake_global, &.{}, null, null);
+    const global_result = try engine.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, receiver, fake_global, &.{});
     try std.testing.expectEqual(true, global_result.as(.boolean).?);
 
     const fake_source_key = try rt.internAtom("fakeRegExpSourceGetter");
@@ -4320,14 +4313,11 @@ test "vm host native builtin records dispatch by id before name fallback" {
     const receiver = try core.Object.create(rt, core.class.ids.object, null);
     const dispatched = try engine.exec.call_runtime.callNativeBuiltinRecordForVm(
         ctx,
-        null,
         global,
         receiver.value(),
         fake_species_object,
         native_ref,
         &.{},
-        null,
-        null,
     );
     try std.testing.expect(dispatched != null);
     const result = dispatched.?;
@@ -5349,13 +5339,10 @@ test "external C function preflight uses caller realm and callback errors use ca
         error.StackOverflow,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             caller_global,
             core.JSValue.undefinedValue(),
             native_value,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expect(probe.seen_realm == null);
@@ -5381,13 +5368,10 @@ test "external C function preflight uses caller realm and callback errors use ca
         error.JSException,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             caller_global,
             core.JSValue.undefinedValue(),
             native_value,
             &.{},
-            null,
-            null,
         ),
     );
     try std.testing.expectEqual(callee, probe.seen_realm.?);

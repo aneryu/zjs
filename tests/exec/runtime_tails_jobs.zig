@@ -1369,10 +1369,10 @@ test "waitAsync completions enter one typed cross-realm FIFO after facade releas
     realm_b_owner = false;
     try std.testing.expect(js.runtime.job_queue.jobs[1].realm.borrow() == realm_b);
 
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expect(promise_a.promiseResult() != null);
     try std.testing.expect(promise_b.promiseResult() == null);
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expect(promise_b.promiseResult() != null);
 
     // Fulfilling a promise nothing subscribed to queues no further job.
@@ -1427,7 +1427,7 @@ test "waitAsync completion OOM stays at FIFO head for same-runtime retry" {
     defer js.runtime.setNativeBytesLimitForTest(null);
     try std.testing.expectError(
         error.OutOfMemory,
-        engine.exec.promise_ops.drainOnePendingJob(js.context, null),
+        engine.exec.promise_ops.drainOnePendingJob(js.context),
     );
     try std.testing.expect(promise.promiseResult() == null);
     try std.testing.expectEqual(@as(usize, 2), js.runtime.job_queue.jobs.len);
@@ -1435,11 +1435,11 @@ test "waitAsync completion OOM stays at FIFO head for same-runtime retry" {
     try std.testing.expect(std.meta.activeTag(js.runtime.job_queue.jobs[1].payload) == .generic);
 
     js.runtime.setNativeBytesLimitForTest(null);
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expect(promise.promiseResult() != null);
     try std.testing.expectEqual(@as(usize, 1), js.runtime.job_queue.jobs.len);
     try std.testing.expect(std.meta.activeTag(js.runtime.job_queue.jobs[0].payload) == .generic);
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expectEqual(@as(usize, 1), helpers.test_engine.job_counter);
 }
 
@@ -1476,17 +1476,17 @@ test "dynamic import job OOM retains its FIFO position for retry" {
 
     try std.testing.expectError(
         error.OutOfMemory,
-        engine.exec.promise_ops.drainOnePendingJob(js.context, null),
+        engine.exec.promise_ops.drainOnePendingJob(js.context),
     );
     try std.testing.expectEqual(@as(usize, 2), js.runtime.job_queue.jobs.len);
     try std.testing.expect(std.meta.activeTag(js.runtime.job_queue.jobs[0].payload) == .dynamic_import);
     try std.testing.expect(std.meta.activeTag(js.runtime.job_queue.jobs[1].payload) == .generic);
 
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expectEqual(@as(usize, 2), ImportProbe.attempts);
     try std.testing.expectEqual(@as(usize, 1), js.runtime.job_queue.jobs.len);
     try std.testing.expect(std.meta.activeTag(js.runtime.job_queue.jobs[0].payload) == .generic);
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expectEqual(@as(usize, 1), helpers.test_engine.job_counter);
 }
 
@@ -1527,7 +1527,7 @@ test "dynamic import job keeps its enqueue Realm after creator facade release" {
 
     entry_realm.destroy();
     entry_realm_owner = false;
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expect(ImportProbe.seen_realm == entry_realm);
     try std.testing.expect(ImportProbe.seen_global == entry_global);
 }
@@ -1592,7 +1592,7 @@ test "dynamic import loader mutates only the enqueue Realm registry after public
 
     entry_realm.destroy();
     entry_realm_owner = false;
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expect(probe.saw_expected_realm);
     try std.testing.expect(probe.active_registry_has_record);
     try std.testing.expect(!probe.facade_registry_has_record);
@@ -1624,12 +1624,9 @@ test "thenable job reservation OOM leaves resolving function retryable" {
     defer js.runtime.setNativeBytesLimitForTest(null);
     try std.testing.expectError(error.OutOfMemory, engine.exec.promise_ops.promiseResolvingFunctionCall(
         js.context,
-        null,
         global,
         resolve_object,
         &.{thenable.value()},
-        null,
-        null,
     ));
 
     try std.testing.expectEqual(@as(usize, 0), js.runtime.job_queue.jobs.len);
@@ -1639,12 +1636,9 @@ test "thenable job reservation OOM leaves resolving function retryable" {
     js.runtime.setNativeBytesLimitForTest(null);
     _ = try engine.exec.promise_ops.promiseResolvingFunctionCall(
         js.context,
-        null,
         global,
         resolve_object,
         &.{thenable.value()},
-        null,
-        null,
     );
 
     try std.testing.expect(state.promiseAlreadyResolved());
@@ -1683,12 +1677,9 @@ test "published Promise resolution survives resolver collection through typed FI
     js.runtime.setNativeBytesLimitForTest(js.runtime.allocation_diagnostics.allocated_bytes);
     _ = try engine.exec.promise_ops.promiseResolvingFunctionCall(
         js.context,
-        null,
         global,
         resolve_object,
         &.{core.JSValue.int32(41)},
-        null,
-        null,
     );
     try std.testing.expect(promise.promiseResult() == null);
     try std.testing.expectEqual(@as(usize, 1), js.runtime.job_queue.jobs.len);
@@ -1700,11 +1691,11 @@ test "published Promise resolution survives resolver collection through typed FI
     _ = try js.runtime.collectForTest();
 
     js.runtime.setNativeBytesLimitForTest(null);
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try std.testing.expectEqual(@as(?i32, 41), promise.promiseResult().?.as(.int));
     try std.testing.expect(!promise.promiseIsRejected());
     try std.testing.expectEqual(@as(usize, 1), js.runtime.job_queue.jobs.len);
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
 }
 
 test "Promise reaction retains callable Proxy classification after revocation" {
@@ -1858,7 +1849,7 @@ test "ordinary script entry points do not run full-heap cycle collection on exit
     const function = compiled.functionBytecode() orelse return error.TestExpectedEqual;
     var stack = engine.exec.stack.Stack.init(js.runtime, js.context.stackLimit());
     defer stack.deinit(js.runtime);
-    const canonical = try engine.exec.zjs_vm.runWithOutput(js.context, &stack, function, null);
+    const canonical = try engine.exec.zjs_vm.runWithOutput(js.context, &stack, function);
     try std.testing.expectEqual(@as(?i32, 3), canonical.as(.int));
     try std.testing.expectEqual(baseline_major_gc_count, js.runtime.gcStats().major_gc_count);
 }

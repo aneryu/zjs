@@ -7,6 +7,7 @@
 //! arms with cold protocol fallbacks.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 
 const bytecode = @import("../bytecode.zig");
 const core = @import("../core/root.zig");
@@ -36,11 +37,8 @@ const for_in_iterator_kind: u8 = 251;
 
 fn forOfStart(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
     catch_target: ?usize,
     is_async: bool,
 ) !void {
@@ -48,12 +46,12 @@ fn forOfStart(
 
     if (is_async) {
         const async_iterator_atom = core.atom.ids.Symbol_asyncIterator;
-        const async_method = try object_ops.getValueProperty(ctx, output, global, iterable, async_iterator_atom, function, frame);
+        const async_method = try object_ops.getValueProperty(ctx, global, iterable, async_iterator_atom);
         if (!async_method.is(.undefined_value) and !async_method.is(.null_value)) {
             if (!call_runtime.isCallableValue(async_method)) return error.NotAFunction;
-            const iterator_value = try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterable, async_method, &.{}, function, frame);
+            const iterator_value = try call_runtime.callValueOrBytecodeRoot(ctx, global, iterable, async_method, &.{});
             _ = try property_ops.expectObject(iterator_value);
-            const next_method = try iteratorNextMethod(ctx, output, global, iterator_value, function, frame, object_ops.getValueProperty);
+            const next_method = try iteratorNextMethod(ctx, global, iterator_value, object_ops.getValueProperty);
             try pushForAwaitRecord(stack, iterator_value, next_method);
             return;
         }
@@ -63,7 +61,7 @@ fn forOfStart(
         if (try pristineArrayForOfStart(ctx, stack, iterable, catch_target)) return;
         if (try pristineGeneratorForOfStart(ctx, global, stack, iterable, catch_target)) return;
     }
-    const iterator_method = try call_runtime.getIteratorMethod(ctx, output, global, iterable);
+    const iterator_method = try call_runtime.getIteratorMethod(ctx, global, iterable);
     if (!call_runtime.isCallableValue(iterator_method)) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "value is not iterable");
         unreachable;
@@ -75,17 +73,17 @@ fn forOfStart(
     else
         try array_ops.builtinArrayValuesIterator(ctx, global, iterable, iterator_method) orelse
             try collection_ops.builtinCollectionIterator(ctx, global, iterable, iterator_method) orelse
-            try call_runtime.callSyncGeneratorFunctionDirect(ctx, output, global, iterable, iterator_method, &.{}) orelse
-            try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterable, iterator_method, &.{}, function, frame);
+            try call_runtime.callSyncGeneratorFunctionDirect(ctx, global, iterable, iterator_method, &.{}) orelse
+            try call_runtime.callValueOrBytecodeRoot(ctx, global, iterable, iterator_method, &.{});
     _ = try property_ops.expectObject(iterator_value);
     if (is_async) {
-        const wrapper = try createAsyncFromSyncIterator(ctx, output, global, iterator_value, function, frame, object_ops.getValueProperty);
-        const next_method = try iteratorNextMethod(ctx, output, global, wrapper, function, frame, object_ops.getValueProperty);
+        const wrapper = try createAsyncFromSyncIterator(ctx, global, iterator_value, object_ops.getValueProperty);
+        const next_method = try iteratorNextMethod(ctx, global, wrapper, object_ops.getValueProperty);
         try pushForAwaitRecord(stack, wrapper, next_method);
         return;
     }
 
-    const next_method = try iteratorNextMethod(ctx, output, global, iterator_value, function, frame, object_ops.getValueProperty);
+    const next_method = try iteratorNextMethod(ctx, global, iterator_value, object_ops.getValueProperty);
     try stack.reserveAdditional(3);
     stack.pushAssumeCapacity(iterator_value);
     stack.pushAssumeCapacity(recordNextMethod(next_method));
@@ -106,19 +104,16 @@ inline fn recordNextMethod(next_method: core.JSValue) core.JSValue {
 /// its own iterator without the native call.
 pub fn callIteratorMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source: core.JSValue,
     method: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (source.is(.object) and isIteratorPrototypeIteratorMethod(method)) return source;
     if (try array_ops.builtinArrayValuesIterator(ctx, global, source, method)) |iterator| return iterator;
     // A generator method (`*[Symbol.iterator]() {...}`) creates its generator
     // without the general call route.
-    if (try call_runtime.callSyncGeneratorFunctionDirect(ctx, output, global, source, method, &.{})) |iterator| return iterator;
-    return call_runtime.callValueOrBytecodeRoot(ctx, output, global, source, method, &.{}, caller_function, caller_frame);
+    if (try call_runtime.callSyncGeneratorFunctionDirect(ctx, global, source, method, &.{})) |iterator| return iterator;
+    return call_runtime.callValueOrBytecodeRoot(ctx, global, source, method, &.{});
 }
 
 fn isIteratorPrototypeIteratorMethod(method: core.JSValue) bool {
@@ -280,7 +275,7 @@ pub fn virtualArrayRecordClosesSilently(ctx: *core.JSContext) bool {
 }
 
 pub noinline fn forOfStartVm(vm: *Vm, opc: u8) HostError!void {
-    forOfStart(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame, vm.catch_target.*, opc == op.for_await_of_start) catch |err| return catchVmError(vm, err);
+    forOfStart(vm.ctx, vm.global, vm.stack, vm.catch_target.*, opc == op.for_await_of_start) catch |err| return catchVmError(vm, err);
 }
 
 fn catchTargetMarkerValue(catch_target: ?usize) i32 {
@@ -289,11 +284,8 @@ fn catchTargetMarkerValue(catch_target: ?usize) i32 {
 
 fn iteratorNextMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
-    function: ?*const bytecode.FunctionBytecode,
-    frame: ?*frame_mod.Frame,
     comptime getValueProperty: anytype,
 ) !core.JSValue {
     const next_key = core.atom.ids.next;
@@ -302,7 +294,7 @@ fn iteratorNextMethod(
     if (comptime getValueProperty == object_ops.getValueProperty) {
         if (property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, iterator_value, next_key)) |found| return found;
     }
-    const next_method = try getValueProperty(ctx, output, global, iterator_value, next_key, function, frame);
+    const next_method = try getValueProperty(ctx, global, iterator_value, next_key);
     return next_method;
 }
 
@@ -319,11 +311,8 @@ fn pushForAwaitRecord(
 
 pub fn createAsyncFromSyncIterator(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     sync_iterator: core.JSValue,
-    function: ?*const bytecode.FunctionBytecode,
-    frame: ?*frame_mod.Frame,
     comptime getValueProperty: anytype,
 ) !core.JSValue {
     const rt = ctx.runtime;
@@ -333,7 +322,7 @@ pub fn createAsyncFromSyncIterator(
     root_frame.activate(rt);
     defer root_frame.deactivate(rt);
 
-    rooted_next_method = try iteratorNextMethod(ctx, output, global, rooted_sync_iterator, function, frame, getValueProperty);
+    rooted_next_method = try iteratorNextMethod(ctx, global, rooted_sync_iterator, getValueProperty);
 
     const wrapper = try core.Object.create(rt, core.class.ids.async_from_sync_iterator, null);
     errdefer core.Object.destroyFromHeader(rt, wrapper.gcHeader());
@@ -355,20 +344,14 @@ var test_async_from_sync_next_method: core.JSValue = core.JSValue.undefinedValue
 
 fn testAsyncFromSyncGetValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     key: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = ctx;
-    _ = output;
     _ = global;
     _ = value;
     _ = key;
-    _ = caller_function;
-    _ = caller_frame;
     return test_async_from_sync_next_method;
 }
 
@@ -405,11 +388,8 @@ test "createAsyncFromSyncIterator roots direct function bytecode next method whi
 
     const wrapper_value = try createAsyncFromSyncIterator(
         ctx,
-        null,
         global,
         iterator.value(),
-        null,
-        null,
         testAsyncFromSyncGetValueProperty,
     );
     const wrapper = objectFromValue(wrapper_value) orelse return error.TypeError;
@@ -435,27 +415,23 @@ fn defineMethodProperty(rt: *core.JSRuntime, object: *core.Object, key: core.Ato
 
 fn forInStart(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
 ) !void {
     try stack.reserveAdditional(1);
     const object_value = try stack.pop();
-    const iterator = try createForInIterator(ctx, output, global, object_value);
+    const iterator = try createForInIterator(ctx, global, object_value);
     try stack.pushOwned(iterator);
 }
 
 pub noinline fn forInStartVm(vm: *Vm) HostError!void {
-    forInStart(vm.ctx, vm.output, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
+    forInStart(vm.ctx, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
 }
 
 pub fn iteratorNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) !void {
     if (stack.len() < 4) return error.StackUnderflow;
 
@@ -468,16 +444,16 @@ pub fn iteratorNext(
     // directly, as for-of does, instead of through the native call protocol.
     // The result object is still built -- `yield*` hands it on unchanged.
     const result = if (isIntrinsicGeneratorStep(iterator_value, next_method))
-        try call_runtime.generatorNext(ctx, output, global, iterator_value, &.{arg_value})
+        try call_runtime.generatorNext(ctx, global, iterator_value, &.{arg_value})
     else if (builtinStepInRealm(next_method, global)) native: {
         // This realm's builtin iterator (array, collection, string, typed
         // array, helper): its `next` ignores the argument and returns a fresh
         // `{ value, done }`, which a native step plus the same result object
         // reproduces without the call protocol.
-        const step = (try builtinIteratorStep(ctx, output, global, iterator_value, next_method)) orelse
-            break :native try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterator_value, next_method, &.{arg_value}, function, frame);
+        const step = (try builtinIteratorStep(ctx, global, iterator_value, next_method)) orelse
+            break :native try call_runtime.callValueOrBytecodeRoot(ctx, global, iterator_value, next_method, &.{arg_value});
         break :native try createIteratorResult(ctx.runtime, global, step.value, step.done);
-    } else try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterator_value, next_method, &.{arg_value}, function, frame);
+    } else try call_runtime.callValueOrBytecodeRoot(ctx, global, iterator_value, next_method, &.{arg_value});
     _ = try stack.pop();
     try stack.pushOwned(result);
 }
@@ -517,7 +493,7 @@ pub inline fn isIntrinsicGeneratorStep(iterator_value: core.JSValue, next_method
 }
 
 pub noinline fn iteratorNextVm(vm: *Vm) HostError!void {
-    iteratorNext(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
+    iteratorNext(vm.ctx, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
 }
 
 fn iteratorCheckObject(stack: *stack_mod.Stack) !void {
@@ -531,11 +507,8 @@ pub noinline fn iteratorCheckObjectVm(vm: *Vm) HostError!void {
 
 fn forAwaitOfNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) !void {
     if (stack.len() < 3) return error.StackUnderflow;
     const record_index = stack.len() - 3;
@@ -545,35 +518,32 @@ fn forAwaitOfNext(
 
     stack.values[marker_index] = core.JSValue.undefinedValue();
 
-    const result = try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterator_value, next_method, &.{}, function, frame);
+    const result = try call_runtime.callValueOrBytecodeRoot(ctx, global, iterator_value, next_method, &.{});
     try stack.pushOwned(result);
 }
 
 pub noinline fn forAwaitOfNextVm(vm: *Vm) HostError!void {
-    forAwaitOfNext(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
+    forAwaitOfNext(vm.ctx, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
 }
 
 fn iteratorGetValueDone(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) !void {
     try stack.reserveAdditional(1);
     if (stack.len() < 2) return error.StackUnderflow;
     const object_value = try stack.pop();
     _ = try property_ops.expectObject(object_value);
 
-    const done = try object_ops.getValueProperty(ctx, output, global, object_value, core.atom.ids.done, function, frame);
+    const done = try object_ops.getValueProperty(ctx, global, object_value, core.atom.ids.done);
     const done_bool = value_ops.valueTruthy(done);
 
     // §14.7.5.7 step 6: `value` is read only when the result is not done.
     const value = if (done_bool)
         core.JSValue.undefinedValue()
     else
-        try object_ops.getValueProperty(ctx, output, global, object_value, core.atom.ids.value, function, frame);
+        try object_ops.getValueProperty(ctx, global, object_value, core.atom.ids.value);
 
     const marker_index = stack.len() - 1;
     stack.values[marker_index] = asyncIteratorCatchMarker();
@@ -590,12 +560,11 @@ fn iteratorGetValueDone(
 }
 
 pub noinline fn iteratorGetValueDoneVm(vm: *Vm) HostError!void {
-    iteratorGetValueDone(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
+    iteratorGetValueDone(vm.ctx, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
 }
 
 fn iteratorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -611,16 +580,16 @@ fn iteratorCall(
     const arg_value = stack.values[stack.len() - 1];
 
     const atom_id = if ((flags & 1) != 0) core.atom.ids.throw else core.atom.ids.return_;
-    const method = try object_ops.getValueProperty(ctx, output, global, iterator_value, atom_id, function, frame);
+    const method = try object_ops.getValueProperty(ctx, global, iterator_value, atom_id);
     if (method.is(.undefined_value) or method.is(.null_value)) {
         try stack.pushOwned(core.JSValue.boolean(true));
         return;
     }
 
     const result = if ((flags & 2) != 0)
-        try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterator_value, method, &.{}, function, frame)
+        try call_runtime.callValueOrBytecodeRoot(ctx, global, iterator_value, method, &.{})
     else
-        try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterator_value, method, &.{arg_value}, function, frame);
+        try call_runtime.callValueOrBytecodeRoot(ctx, global, iterator_value, method, &.{arg_value});
 
     try stack.reserveAdditional(1);
     _ = try stack.pop();
@@ -629,7 +598,7 @@ fn iteratorCall(
 }
 
 pub noinline fn iteratorCallVm(vm: *Vm) HostError!void {
-    iteratorCall(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
+    iteratorCall(vm.ctx, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
 }
 
 /// Resolve the iterator record addressed by a `for_of_next depth` operand.
@@ -649,7 +618,6 @@ pub fn forOfIteratorIndex(stack: *const stack_mod.Stack, depth: u8) !usize {
 
 fn forOfNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -667,8 +635,6 @@ fn forOfNext(
     // the iterator to reject it.
     if (objectFromValue(stack.values[iterator_index])) |iterator| switch (iterator.class_id) {
         core.class.ids.array_iterator => if (try fastArrayForOfNext(ctx, stack, iterator_index, iterator)) return,
-        core.class.ids.map_iterator, core.class.ids.set_iterator => if (try fastMapSetForOfNext(ctx, stack, iterator_index, iterator)) return,
-        core.class.ids.generator => if (try fastGeneratorForOfNext(ctx, output, global, stack, iterator_index, iterator)) return,
         else => {},
     };
     const iterator_value = stack.values[iterator_index];
@@ -679,7 +645,7 @@ fn forOfNext(
         done = true;
     } else {
         const next_method = stack.values[iterator_index + 1];
-        const step = try iteratorStepWithNext(ctx, output, global, iterator_value, next_method, function, frame);
+        const step = try iteratorStepWithNext(ctx, global, iterator_value, next_method);
         value = step.value;
         done = step.done;
     }
@@ -696,11 +662,8 @@ fn forOfNext(
 /// owned by this function on every path.
 pub fn finishForOfNextResult(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
     depth: u8,
     next_result: core.JSValue,
 ) !void {
@@ -710,13 +673,10 @@ pub fn finishForOfNextResult(
     const next_object = objectFromValue(next_result) orelse return error.InvalidIteratorResult;
     const done_value = try iteratorResultProperty(
         ctx,
-        output,
         global,
         next_object,
         next_result,
         core.atom.ids.done,
-        function,
-        frame,
     );
 
     const done = value_ops.valueTruthy(done_value);
@@ -725,13 +685,10 @@ pub fn finishForOfNextResult(
     else
         try iteratorResultProperty(
             ctx,
-            output,
             global,
             next_object,
             next_result,
             core.atom.ids.value,
-            function,
-            frame,
         );
 
     // Normal bytecode frames reserve `stack_size + 1` at entry, so the two
@@ -755,13 +712,10 @@ pub fn finishForOfNextResult(
 /// observable action still delegates to the authoritative resolver.
 inline fn iteratorResultProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     receiver: core.JSValue,
     atom_id: core.Atom,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) !core.JSValue {
     // Iterator-result objects overwhelmingly expose own `done`/`value` data
     // slots. Probe that exact qjs shape leg before paying the generic ordinary
@@ -771,13 +725,13 @@ inline fn iteratorResultProperty(
         var slow_property = false;
         if (object.findOwnDataValueFast(atom_id, &slow_property)) |borrowed| return borrowed;
         if (slow_property) {
-            return object_ops.getValueProperty(ctx, output, global, receiver, atom_id, function, frame);
+            return object_ops.getValueProperty(ctx, global, receiver, atom_id);
         }
     }
     if (property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, receiver, atom_id)) |borrowed| {
         return borrowed;
     }
-    return object_ops.getValueProperty(ctx, output, global, receiver, atom_id, function, frame);
+    return object_ops.getValueProperty(ctx, global, receiver, atom_id);
 }
 
 fn fastArrayForOfNext(ctx: *core.JSContext, stack: *stack_mod.Stack, iterator_index: usize, iterator: *core.Object) !bool {
@@ -957,33 +911,6 @@ pub fn nativeForOfStepNoAlloc(ctx: *core.JSContext, iterator: *core.Object, next
     }
 }
 
-/// Result-object-free for-of step for the built-in Map/Set iterators (qjs
-/// JS_IteratorNext2 built-in fast path, quickjs.c): when the iterator is a
-/// default map/set iterator (its `next` is the builtin collection iterator_next,
-/// not user-overridden), advance its entry cursor and push the value + done flag
-/// straight onto the operand stack, skipping the per-step `{value, done}` result
-/// object the generic protocol allocates (collectionIteratorNext -> iteratorResult).
-///
-/// Scope: the `key` / `value` iterator kinds (Map.keys/values, Set, Map.values),
-/// whose value is a borrowed entry slot — alive via the collection regardless of a
-/// GC during reserveAdditional — plus the `key_value` (entries) kind, which builds
-/// a dense `[k,v]` pair array (`buildCollectionEntryPair`) right here.
-fn fastMapSetForOfNext(ctx: *core.JSContext, stack: *stack_mod.Stack, iterator_index: usize, iterator: *core.Object) !bool {
-    std.debug.assert(iterator.class_id == core.class.ids.map_iterator or iterator.class_id == core.class.ids.set_iterator);
-    const next_function = objectFromValue(stack.values[iterator_index + 1]) orelse return false;
-    const step = (try mapSetIteratorStep(ctx, iterator, next_function)) orelse return false;
-    // A fresh `[k,v]` pair is not reachable from anything yet.
-    var value = step.value;
-    var roots = core.runtime.rootValues(.{&value});
-    roots.activate(ctx.runtime);
-    defer roots.deactivate(ctx.runtime);
-    try stack.reserveAdditional(2);
-    if (step.done) stack.values[iterator_index] = core.JSValue.undefinedValue();
-    stack.pushOwnedAssumeCapacity(value);
-    stack.pushOwnedAssumeCapacity(core.JSValue.boolean(step.done));
-    return true;
-}
-
 /// One step of a default Map/Set iterator (its `next` is the builtin
 /// collection iterator_next) without the `{value, done}` result object.
 /// Null when `next_function` is something else; nothing has advanced then.
@@ -1121,7 +1048,6 @@ pub fn drainCollectionIteratorInto(
 /// protocol.
 pub fn builtinIteratorStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
     next_method: core.JSValue,
@@ -1147,7 +1073,7 @@ pub fn builtinIteratorStep(
             // through the same reads %ArrayIteratorPrototype%.next makes,
             // without its `{ value, done }` object.
             if (!target.isArray() or target.hasExoticMethods() or target.proxyTarget() != null)
-                return try arrayIteratorStepGeneric(ctx, output, global, iterator_value);
+                return try arrayIteratorStepGeneric(ctx, global, iterator_value);
             const index = iterator.iteratorIndexSlot().*;
             const length: usize = @intCast(target.arrayLength());
             if (index >= length) {
@@ -1159,7 +1085,7 @@ pub fn builtinIteratorStep(
                 // The element must be a plain dense slot; anything else
                 // (a hole, an accessor index) keeps the generic read.
                 if (target.findProperty(core.Atom.taggedInt(@intCast(index))) != null or index >= target.arrayElements().len)
-                    return try arrayIteratorStepGeneric(ctx, output, global, iterator_value);
+                    return try arrayIteratorStepGeneric(ctx, global, iterator_value);
             }
             try exception_ops.pollNativeLoop(ctx, global);
             const value = switch (kind) {
@@ -1194,21 +1120,21 @@ pub fn builtinIteratorStep(
         core.class.ids.regexp_string_iterator => {
             if (!string_ops.isRegExpStringIteratorNextFunction(next_function)) return null;
             try exception_ops.pollNativeLoop(ctx, global);
-            const step = (try string_ops.regExpStringIteratorStep(ctx, output, global, iterator_value)) orelse return null;
+            const step = (try string_ops.regExpStringIteratorStep(ctx, global, iterator_value)) orelse return null;
             return .{ .value = step.value, .done = step.done };
         },
         core.class.ids.generator => {
             if (!next_function.isGeneratorNextFunction()) return null;
-            const step = (try call_runtime.syncGeneratorStep(ctx, output, global, iterator_value)) orelse return null;
+            const step = (try call_runtime.syncGeneratorStep(ctx, global, iterator_value)) orelse return null;
             return .{ .value = step.value, .done = step.done };
         },
         core.class.ids.iterator_helper => {
             if (!isIntrinsicMethod(next_function, .iterator_helper_next)) return null;
             try exception_ops.pollNativeLoop(ctx, global);
-            return switch (try iteratorHelperResume(ctx, output, global, iterator_value, null, null)) {
+            return switch (try iteratorHelperResume(ctx, global, iterator_value)) {
                 .step => |step| step,
                 // Zip's fresh `{ value, done }` object reads unobservably.
-                .object => |result| try iteratorStepFromNextResult(ctx, output, global, result, null, null),
+                .object => |result| try iteratorStepFromNextResult(ctx, global, result),
             };
         },
         else => return null,
@@ -1219,39 +1145,6 @@ fn isIntrinsicMethod(function: *const core.Object, comptime method: method_ids.i
     if (function.class_id != core.class.ids.c_function) return false;
     const ref = core.function.decodeNativeBuiltinId(function.nativeFunctionId()) orelse return false;
     return ref.domain == .iterator and ref.id == @backingInt(method);
-}
-
-/// Result-object-free for-of step for a pristine sync generator (qjs JS_IteratorNext2
-/// built-in fast path, quickjs.c): when the iterator is a sync generator whose
-/// `next` is the un-overridden %GeneratorPrototype%.next, resume one step via
-/// `syncGeneratorStep` (returns the raw value+done) and push value + done straight onto
-/// the operand stack, skipping the per-step `{value, done}` iterator-result object the
-/// generic protocol (generatorNext -> createIteratorResult) allocates. All `return false`
-/// bails are BEFORE the resume (the generator has not advanced), so falling through to the
-/// generic path never double-advances.
-fn fastGeneratorForOfNext(
-    ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
-    global: *core.Object,
-    stack: *stack_mod.Stack,
-    iterator_index: usize,
-    iterator: *core.Object,
-) !bool {
-    std.debug.assert(iterator.class_id == core.class.ids.generator);
-    const next_function = objectFromValue(stack.values[iterator_index + 1]) orelse return false;
-    if (!next_function.isGeneratorNextFunction()) return false;
-
-    const step = try call_runtime.syncGeneratorObjectStep(ctx, output, global, stack.values[iterator_index], iterator);
-    const value = step.value;
-    const done = step.done;
-
-    try stack.reserveAdditional(2);
-    if (done) {
-        stack.values[iterator_index] = core.JSValue.undefinedValue();
-    }
-    stack.pushOwnedAssumeCapacity(value);
-    stack.pushOwnedAssumeCapacity(core.JSValue.boolean(done));
-    return true;
 }
 
 /// Build the `[key, value]` pair for a Map/Set entries iterator step. Mirrors
@@ -1277,21 +1170,8 @@ fn buildCollectionEntryPair(rt: *core.JSRuntime, is_set: bool, entry: core.objec
     return pair.value();
 }
 
-fn finishMapSetForOfDone(ctx: *core.JSContext, stack: *stack_mod.Stack, iterator_index: usize, clear_target: bool) !bool {
-    if (clear_target) {
-        if (objectFromValue(stack.values[iterator_index])) |iterator| {
-            iterator.detachCollectionIteratorTarget(ctx.runtime);
-        }
-    }
-    try stack.reserveAdditional(2);
-    stack.values[iterator_index] = core.JSValue.undefinedValue();
-    stack.pushOwnedAssumeCapacity(core.JSValue.undefinedValue());
-    stack.pushOwnedAssumeCapacity(core.JSValue.boolean(true));
-    return true;
-}
-
 pub noinline fn forOfNextVm(vm: *Vm) HostError!void {
-    forOfNext(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
+    forOfNext(vm.ctx, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
 }
 
 /// Array-pattern elision (IteratorDestructuringAssignmentEvaluation /
@@ -1299,16 +1179,13 @@ pub noinline fn forOfNextVm(vm: *Vm) HostError!void {
 /// top. Unlike `for_of_next` it never reads the result's `value`; a done
 /// result marks the record exhausted, and a throwing `next` abandons it.
 pub noinline fn forOfStepVm(vm: *Vm) HostError!void {
-    forOfStep(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
+    forOfStep(vm.ctx, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
 }
 
 fn forOfStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) !void {
     const iterator_index = try forOfIteratorIndex(stack, 0);
     errdefer abandonForOfIteratorAtIndex(stack, iterator_index);
@@ -1321,16 +1198,16 @@ fn forOfStep(
     // delegating through `yield*` hands back the delegate's result, whose
     // `value` this step must not read.
     const steps_builtin = if (objectFromValue(iterator_value)) |iterator| iterator.class_id != core.class.ids.generator else false;
-    if (steps_builtin) if (try builtinIteratorStep(ctx, output, global, iterator_value, next_method)) |step| {
+    if (steps_builtin) if (try builtinIteratorStep(ctx, global, iterator_value, next_method)) |step| {
         if (step.done) stack.values[iterator_index] = core.JSValue.undefinedValue();
         return;
     };
-    var next_result = try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterator_value, next_method, &.{}, function, frame);
+    var next_result = try call_runtime.callValueOrBytecodeRoot(ctx, global, iterator_value, next_method, &.{});
     var roots = core.runtime.rootValues(.{&next_result});
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     _ = objectFromValue(next_result) orelse return error.InvalidIteratorResult;
-    const done = try object_ops.getValueProperty(ctx, output, global, next_result, core.atom.ids.done, function, frame);
+    const done = try object_ops.getValueProperty(ctx, global, next_result, core.atom.ids.done);
     if (value_ops.valueTruthy(done)) stack.values[iterator_index] = core.JSValue.undefinedValue();
 }
 
@@ -1343,7 +1220,6 @@ fn forOfStep(
 /// gopd trap for proxies, NEVER a proto-walking [[HasProperty]]).
 noinline fn forInNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
 ) !void {
@@ -1361,7 +1237,7 @@ noinline fn forInNext(
             const obj = try property_ops.expectObject(obj_value);
             // "no more property in the current object: look in the prototype"
             if (forInInProtoChainSlot(iterator).* == 0) {
-                if (try forInPrepareProtoChainEnum(ctx, output, global, iterator, obj)) {
+                if (try forInPrepareProtoChainEnum(ctx, global, iterator, obj)) {
                     return pushForInDone(stack);
                 }
                 forInInProtoChainSlot(iterator).* = 1;
@@ -1370,7 +1246,7 @@ noinline fn forInNext(
             // (contract C8) per prototype step.
             try exception_ops.pollNativeLoop(ctx, global);
             // it->obj = JS_GetPrototypeFree(ctx, it->obj).
-            const proto_value = try object_ops.objectGetPrototypeOfValue(ctx, output, global, obj, null, null);
+            const proto_value = try object_ops.objectGetPrototypeOfValue(ctx, global, obj);
             // A Proxy can report itself as its own prototype (`a`'s prototype
             // a Proxy of `a`); every key it could add is already visited.
             if (proto_value.is(.null_value) or object_ops.sameObjectIdentity(proto_value, obj_value)) {
@@ -1380,7 +1256,7 @@ noinline fn forInNext(
             const proto = try property_ops.expectObject(proto_value);
             try iterator.setOptionalValueSlot(rt, iterator.iteratorTargetSlot(), proto_value);
             // snapshot the prototype's own string keys.
-            const keys = try forInSnapshotOwnStringKeys(ctx, output, global, proto, iterator);
+            const keys = try forInSnapshotOwnStringKeys(ctx, global, proto, iterator);
             iterator.setIteratorAtomKeys(rt, keys);
             iterator.setIteratorLength(std.math.cast(u32, keys.len) orelse return error.OutOfMemory);
             iterator.iteratorIndexSlot().* = 0;
@@ -1396,7 +1272,7 @@ noinline fn forInNext(
             // check if the property was deleted. A dense Array element is
             // present without a lookup.
             if (obj.isArray() and obj.isFastArrayIndexInBounds(@intCast(index))) break :loop key;
-            if (try object_ops.proxyAwareExistsOwnProperty(ctx, output, global, obj, key, null, null)) break :loop key;
+            if (try object_ops.proxyAwareExistsOwnProperty(ctx, global, obj, key)) break :loop key;
             continue;
         }
 
@@ -1412,7 +1288,7 @@ noinline fn forInNext(
         // it hides no prototype key of the same name: only a key that still
         // exists here is visited (the root's are defined when the walk
         // reaches the prototypes, so a deleted one is cleared from the list).
-        if (!try object_ops.proxyAwareExistsOwnProperty(ctx, output, global, obj, key, null, null)) {
+        if (!try object_ops.proxyAwareExistsOwnProperty(ctx, global, obj, key)) {
             if (!in_proto_chain) iterator.iteratorAtomKeysMut()[index] = core.atom.null_atom;
             continue;
         }
@@ -1478,7 +1354,6 @@ fn pushForInDone(stack: *stack_mod.Stack) !void {
 /// phase after seeding the visited-key set with the root snapshot.
 fn forInPrepareProtoChainEnum(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator: *core.Object,
     root: *core.Object,
@@ -1487,7 +1362,7 @@ fn forInPrepareProtoChainEnum(
 
     // "check if there are enumerable properties in the prototype chain (fast
     // path)": walk the chain with the ENUM_ONLY probe.
-    var obj1_val = try object_ops.objectGetPrototypeOfValue(ctx, output, global, root, null, null);
+    var obj1_val = try object_ops.objectGetPrototypeOfValue(ctx, global, root);
     var value_root_frame = core.runtime.rootValues(.{&obj1_val});
     value_root_frame.activate(rt);
     defer value_root_frame.deactivate(rt);
@@ -1495,11 +1370,11 @@ fn forInPrepareProtoChainEnum(
     var has_enumerable = false;
     while (!obj1_val.is(.null_value)) {
         const obj1 = try property_ops.expectObject(obj1_val);
-        if (try forInHasEnumerableStringKey(ctx, output, global, obj1)) {
+        if (try forInHasEnumerableStringKey(ctx, global, obj1)) {
             has_enumerable = true;
             break; // goto slow_path
         }
-        const next_val = try object_ops.objectGetPrototypeOfValue(ctx, output, global, obj1, null, null);
+        const next_val = try object_ops.objectGetPrototypeOfValue(ctx, global, obj1);
         obj1_val = next_val;
     }
     if (!has_enumerable) return true;
@@ -1512,7 +1387,7 @@ fn forInPrepareProtoChainEnum(
         // it->tab_atom, but the caller immediately steps it->obj to the
         // prototype and replaces the tab; it is only
         // ever read by the visited defines, so it stays local here.
-        const keys = try forInSnapshotOwnStringKeys(ctx, output, global, root, iterator);
+        const keys = try forInSnapshotOwnStringKeys(ctx, global, root, iterator);
         defer core.atom.freeAtomList(rt, keys);
         forInIsArraySlot(iterator).* = 0;
         for (keys) |key| try forInDefineVisited(rt, iterator, key);
@@ -1531,13 +1406,12 @@ fn forInPrepareProtoChainEnum(
 /// mid-iteration is an ordinary catchable JS exception in qjs (js_for_in_next
 /// returning -1 unwinds OP_for_in_next into the exception path).
 pub noinline fn forInNextVm(vm: *Vm) HostError!void {
-    forInNext(vm.ctx, vm.output, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
+    forInNext(vm.ctx, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
 }
 
 /// OP_iterator_close: pop the iterator record and close its iterator.
 fn iteratorCloseOpcode(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
 ) !void {
@@ -1562,11 +1436,11 @@ fn iteratorCloseOpcode(
     _ = try stack.pop();
     const it = try stack.pop();
     if (it.is(.undefined_value) or virtual) return;
-    try iteratorClose(ctx, output, global, it, null, null);
+    try iteratorClose(ctx, global, it);
 }
 
 pub noinline fn iteratorCloseVm(vm: *Vm) HostError!void {
-    iteratorCloseOpcode(vm.ctx, vm.output, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
+    iteratorCloseOpcode(vm.ctx, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
 }
 
 pub fn arrayIteratorPrototypeFromContext(
@@ -1600,7 +1474,6 @@ pub fn arrayIteratorPrototypeFromContext(
 
 noinline fn arrayIteratorNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
 ) !core.JSValue {
@@ -1613,8 +1486,8 @@ noinline fn arrayIteratorNext(
         if (try core.typed_array.typedArrayOutOfBounds(target)) return error.TypedArrayOutOfBounds;
         break :blk try core.typed_array.typedArrayLength(ctx.runtime, target);
     } else if (target.isArray()) target.arrayLength() else blk: {
-        const length_value = try object_ops.getValueProperty(ctx, output, global, target_value, core.atom.ids.length, null, null);
-        break :blk @min(try value_ops.toLengthIndex(ctx, output, global, length_value), std.math.maxInt(u32));
+        const length_value = try object_ops.getValueProperty(ctx, global, target_value, core.atom.ids.length);
+        break :blk @min(try value_ops.toLengthIndex(ctx, global, length_value), std.math.maxInt(u32));
     };
     if ((iterator.iteratorIndexSlot().*) >= length) {
         const done_result = try createIteratorResult(ctx.runtime, global, core.JSValue.undefinedValue(), true);
@@ -1623,7 +1496,7 @@ noinline fn arrayIteratorNext(
     }
     const index: u32 = @intCast((iterator.iteratorIndexSlot().*));
     iterator.iteratorIndexSlot().* += 1;
-    const value = try arrayIteratorValue(ctx, output, global, target, index, arrayIteratorKind(iterator), object_ops.getValueProperty);
+    const value = try arrayIteratorValue(ctx, global, target, index, arrayIteratorKind(iterator), object_ops.getValueProperty);
     return try createIteratorResult(ctx.runtime, global, value, false);
 }
 
@@ -1632,7 +1505,6 @@ noinline fn arrayIteratorNext(
 /// iterator and its target are re-read from roots after each.
 fn arrayIteratorStepGeneric(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
 ) HostError!IteratorStep {
@@ -1651,8 +1523,8 @@ fn arrayIteratorStepGeneric(
         if (try core.typed_array.typedArrayOutOfBounds(target)) return error.TypedArrayOutOfBounds;
         break :blk try core.typed_array.typedArrayLength(ctx.runtime, target);
     } else if (target.isArray()) target.arrayLength() else blk: {
-        const length_value = try object_ops.getValueProperty(ctx, output, global, values[1], core.atom.ids.length, null, null);
-        break :blk @min(try value_ops.toLengthIndex(ctx, output, global, length_value), std.math.maxInt(u32));
+        const length_value = try object_ops.getValueProperty(ctx, global, values[1], core.atom.ids.length);
+        break :blk @min(try value_ops.toLengthIndex(ctx, global, length_value), std.math.maxInt(u32));
     };
     const iterator = objectFromValue(values[0]).?;
     if (iterator.iteratorIndexSlot().* >= length) {
@@ -1661,13 +1533,12 @@ fn arrayIteratorStepGeneric(
     }
     const index: u32 = @intCast(iterator.iteratorIndexSlot().*);
     iterator.iteratorIndexSlot().* += 1;
-    const value = try arrayIteratorValue(ctx, output, global, objectFromValue(values[1]).?, index, arrayIteratorKind(iterator), object_ops.getValueProperty);
+    const value = try arrayIteratorValue(ctx, global, objectFromValue(values[1]).?, index, arrayIteratorKind(iterator), object_ops.getValueProperty);
     return .{ .value = value, .done = false };
 }
 
 fn arrayIteratorValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: *core.Object,
     index: u32,
@@ -1679,7 +1550,7 @@ fn arrayIteratorValue(
         .value => if (core.typed_array.isTypedArrayObject(target))
             try core.typed_array.typedArrayGetIndex(ctx.runtime, target, index)
         else
-            try getValueProperty(ctx, output, global, target.value(), core.Atom.taggedInt(index), null, null),
+            try getValueProperty(ctx, global, target.value(), core.Atom.taggedInt(index)),
         .key_value => blk: {
             var pair_value = core.JSValue.undefinedValue();
             var value = core.JSValue.undefinedValue();
@@ -1693,7 +1564,7 @@ fn arrayIteratorValue(
             value = if (core.typed_array.isTypedArrayObject(target))
                 try core.typed_array.typedArrayGetIndex(ctx.runtime, target, index)
             else
-                try getValueProperty(ctx, output, global, target.value(), core.Atom.taggedInt(index), null, null);
+                try getValueProperty(ctx, global, target.value(), core.Atom.taggedInt(index));
             try pair.defineOwnProperty(ctx.runtime, core.Atom.taggedInt(0), core.Descriptor.data(core.JSValue.int32(@intCast(index)), .all));
             try pair.defineOwnProperty(ctx.runtime, core.Atom.taggedInt(1), core.Descriptor.data(value, .all));
             break :blk pair_value;
@@ -1703,18 +1574,12 @@ fn arrayIteratorValue(
 
 fn testArrayIteratorGetValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = ctx;
-    _ = output;
     _ = global;
-    _ = caller_function;
-    _ = caller_frame;
     const object = try property_ops.expectObject(value);
     return try object.getProperty(atom_id);
 }
@@ -1737,7 +1602,7 @@ test "arrayIteratorValue roots entry value while creating pair array" {
     rt.setGCThreshold(0);
     defer rt.setGCThreshold(old_threshold);
 
-    const pair_value = try arrayIteratorValue(ctx, null, global, target, 0, .key_value, testArrayIteratorGetValueProperty);
+    const pair_value = try arrayIteratorValue(ctx, global, target, 0, .key_value, testArrayIteratorGetValueProperty);
     const pair = try property_ops.expectObject(pair_value);
 
     try std.testing.expect(rt.atoms.name(symbol_atom) != null);
@@ -1807,13 +1672,10 @@ pub fn iteratorPrototype(rt: *core.JSRuntime, global: *core.Object, tag_name: []
 
 noinline fn iteratorPrototypeAccessor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
     id: u32,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     switch (id) {
@@ -1821,11 +1683,11 @@ noinline fn iteratorPrototypeAccessor(
             return global.cachedRealmValue(ctx.runtime, .iterator_constructor) orelse error.InvalidBuiltinRegistry;
         },
         @backingInt(method_ids.iterator.AccessorMethod.constructor_setter) => {
-            try iteratorPrototypeAccessorSet(ctx, output, global, receiver, core.atom.ids.constructor, value, caller_function, caller_frame);
+            try iteratorPrototypeAccessorSet(ctx, global, receiver, core.atom.ids.constructor, value);
         },
         @backingInt(method_ids.iterator.AccessorMethod.to_string_tag_getter) => return try value_ops.createStringValue(ctx.runtime, "Iterator"),
         @backingInt(method_ids.iterator.AccessorMethod.to_string_tag_setter) => {
-            try iteratorPrototypeAccessorSet(ctx, output, global, receiver, core.atom.ids.@"Symbol.toStringTag", value, caller_function, caller_frame);
+            try iteratorPrototypeAccessorSet(ctx, global, receiver, core.atom.ids.@"Symbol.toStringTag", value);
         },
         else => return error.TypeError,
     }
@@ -1839,13 +1701,10 @@ noinline fn iteratorPrototypeAccessor(
 /// Proxy receiver sees its traps and an own accessor runs its setter.
 fn iteratorPrototypeAccessorSet(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     const object = core.value_semantics.objectFromValue(receiver) orelse {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "not an object");
@@ -1858,26 +1717,23 @@ fn iteratorPrototypeAccessorSet(
             unreachable;
         }
     }
-    if (try object_ops.proxyAwareOwnPropertyDescriptor(ctx, output, global, object, atom_id, caller_function, caller_frame) == null) {
-        try object_ops.createDataPropertyOrThrow(ctx, output, global, object, atom_id, value, caller_function, caller_frame);
+    if (try object_ops.proxyAwareOwnPropertyDescriptor(ctx, global, object, atom_id) == null) {
+        try object_ops.createDataPropertyOrThrow(ctx, global, object, atom_id, value);
     } else {
-        try object_ops.setValuePropertyStrict(ctx, output, global, receiver, atom_id, value, caller_function, caller_frame);
+        try object_ops.setValuePropertyStrict(ctx, global, receiver, atom_id, value);
     }
 }
 
 pub fn iteratorFromCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (args.len < 1) return error.NotIterable;
     const source = args[0];
     if (!source.isString() and (core.value_semantics.objectFromValue(source)) == null) return error.NotIterable;
 
-    const result = try iteratorFromSourceForIteratorFrom(ctx, output, global, source, caller_function, caller_frame);
+    const result = try iteratorFromSourceForIteratorFrom(ctx, global, source);
     if (!result.wrap) {
         return result.iterator;
     }
@@ -1931,7 +1787,6 @@ pub fn iteratorHelperPrototype(
 
 pub fn iteratorConcatCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     comptime arrayPrototypeFromGlobal: anytype,
@@ -1952,7 +1807,7 @@ pub fn iteratorConcatCall(
     for (args, 0..) |item, index| {
         values[1] = item;
         if (!values[1].is(.object)) return error.NotIterable;
-        values[2] = try getIteratorMethod(ctx, output, global, values[1]);
+        values[2] = try getIteratorMethod(ctx, global, values[1]);
         if (!isCallableValue(values[2])) return error.NotIterable;
         try objectFromValue(values[0]).?.setProperty(ctx.runtime, core.Atom.taggedInt(@intCast(index * 2)), values[1]);
         try objectFromValue(values[0]).?.setProperty(ctx.runtime, core.Atom.taggedInt(@intCast(index * 2 + 1)), values[2]);
@@ -1978,11 +1833,9 @@ fn testIteratorConcatArrayPrototypeFromGlobal(rt: *core.JSRuntime, global: *core
 
 fn testIteratorConcatGetIteratorMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !core.JSValue {
-    _ = output;
     _ = global;
     _ = value;
     ctx.runtime.setGCThreshold(0);
@@ -2019,7 +1872,6 @@ test "iteratorConcatCall roots direct function bytecode iterator method while cr
 
     const helper_value = try iteratorConcatCall(
         ctx,
-        null,
         global,
         &.{iterator.value()},
         testIteratorConcatArrayPrototypeFromGlobal,
@@ -2113,12 +1965,9 @@ const objectFromValue = core.value_semantics.objectFromValue;
 
 pub fn iteratorZipCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     keyed: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
     if (args.len < 1) return error.NotAnObject;
@@ -2132,9 +1981,9 @@ pub fn iteratorZipCall(
     roots.activate(rt);
     defer roots.deactivate(rt);
     _ = objectFromValue(values[0]) orelse return error.NotAnObject;
-    const mode = try iteratorZipModeFromOptions(ctx, output, global, values[1], caller_function, caller_frame);
+    const mode = try iteratorZipModeFromOptions(ctx, global, values[1]);
     if (mode == .longest and !values[1].is(.undefined_value)) {
-        values[6] = try object_ops.getValueProperty(ctx, output, global, values[1], core.atom.ids.padding, caller_function, caller_frame);
+        values[6] = try object_ops.getValueProperty(ctx, global, values[1], core.atom.ids.padding);
         if (!values[6].is(.undefined_value) and objectFromValue(values[6]) == null) return error.NotAnObject;
     }
     values[2] = (try core.Object.create(rt, core.class.ids.object, null)).value();
@@ -2142,27 +1991,24 @@ pub fn iteratorZipCall(
     values[4] = (try core.Object.create(rt, core.class.ids.object, null)).value();
     if (keyed) values[5] = (try core.Object.create(rt, core.class.ids.object, null)).value();
     const count = if (!keyed) blk: {
-        const iterables = try getIterator(ctx, output, global, values[0], caller_function, caller_frame);
+        const iterables = try getIterator(ctx, global, values[0]);
         values[7] = iterables.iterator;
         values[8] = iterables.next;
-        break :blk try iteratorZipCollectIndexed(ctx, output, global, values[7], values[8], objectFromValue(values[2]).?, objectFromValue(values[3]).?, objectFromValue(values[4]).?, values[6], mode, caller_function, caller_frame);
-    } else try iteratorZipCollectKeyed(ctx, output, global, objectFromValue(values[0]).?, objectFromValue(values[2]).?, objectFromValue(values[3]).?, objectFromValue(values[4]).?, objectFromValue(values[5]).?, values[6], mode, caller_function, caller_frame);
+        break :blk try iteratorZipCollectIndexed(ctx, global, values[7], values[8], objectFromValue(values[2]).?, objectFromValue(values[3]).?, objectFromValue(values[4]).?, values[6], mode);
+    } else try iteratorZipCollectKeyed(ctx, global, objectFromValue(values[0]).?, objectFromValue(values[2]).?, objectFromValue(values[3]).?, objectFromValue(values[4]).?, objectFromValue(values[5]).?, values[6], mode);
     if (count > std.math.maxInt(i32)) return error.RangeError;
     return try iteratorZipCreateHelper(rt, global, objectFromValue(values[2]).?, objectFromValue(values[3]).?, objectFromValue(values[4]).?, objectFromValue(values[5]), count, mode);
 }
 
 fn iteratorZipModeFromOptions(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     options: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorZipMode {
     if (options.is(.undefined_value)) return .shortest;
     _ = objectFromValue(options) orelse return error.NotAnObject;
     const mode_key = core.atom.ids.mode;
-    const mode_value = try object_ops.getValueProperty(ctx, output, global, options, mode_key, caller_function, caller_frame);
+    const mode_value = try object_ops.getValueProperty(ctx, global, options, mode_key);
     if (mode_value.is(.undefined_value)) return .shortest;
     if (string_ops.stringValueUnitsEqualBytes(mode_value, "shortest")) return .shortest;
     if (string_ops.stringValueUnitsEqualBytes(mode_value, "longest")) return .longest;
@@ -2172,7 +2018,6 @@ fn iteratorZipModeFromOptions(
 
 fn iteratorZipCollectIndexed(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterables_iterator: core.JSValue,
     iterables_next: core.JSValue,
@@ -2181,8 +2026,6 @@ fn iteratorZipCollectIndexed(
     pads: *core.Object,
     padding: core.JSValue,
     mode: IteratorZipMode,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !usize {
     var rooted = [_]core.JSValue{ iterables_iterator, iterables_next, iters.value(), nexts.value(), pads.value(), padding } ++ (@as([5]core.JSValue, @splat(core.JSValue.undefinedValue())));
     var slots: []core.JSValue = &rooted;
@@ -2195,21 +2038,21 @@ fn iteratorZipCollectIndexed(
     var count: usize = 0;
 
     while (true) {
-        rooted[6] = call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, global, rooted[0], rooted[1], &.{}, caller_function, caller_frame) catch |err| {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, null, caller_function, caller_frame);
+        rooted[6] = call_runtime.callValueOrBytecodeSyncInternal(ctx, global, rooted[0], rooted[1], &.{}) catch |err| {
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, null);
         };
         _ = objectFromValue(rooted[6]) orelse {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, error.InvalidIteratorResult, null, caller_function, caller_frame);
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, error.InvalidIteratorResult, null);
         };
-        const done_value = object_ops.getValueProperty(ctx, output, global, rooted[6], core.atom.ids.done, caller_function, caller_frame) catch |err| {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, null, caller_function, caller_frame);
+        const done_value = object_ops.getValueProperty(ctx, global, rooted[6], core.atom.ids.done) catch |err| {
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, null);
         };
         if (value_ops.valueTruthy(done_value)) break;
-        const item = object_ops.getValueProperty(ctx, output, global, rooted[6], core.atom.ids.value, caller_function, caller_frame) catch |err| {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, null, caller_function, caller_frame);
+        const item = object_ops.getValueProperty(ctx, global, rooted[6], core.atom.ids.value) catch |err| {
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, null);
         };
-        const record = iteratorZipFlattenableRecord(ctx, output, global, item, caller_function, caller_frame) catch |err| {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, rooted[0], caller_function, caller_frame);
+        const record = iteratorZipFlattenableRecord(ctx, global, item) catch |err| {
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, rooted[0]);
         };
         rooted[9] = record.iterator;
         rooted[10] = record.next;
@@ -2220,8 +2063,8 @@ fn iteratorZipCollectIndexed(
 
     if (mode == .longest) {
         if (!rooted[5].is(.undefined_value) and !rooted[5].is(.null_value)) {
-            const padding_record = getIterator(ctx, output, global, rooted[5], caller_function, caller_frame) catch |err| {
-                return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, null, caller_function, caller_frame);
+            const padding_record = getIterator(ctx, global, rooted[5]) catch |err| {
+                return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, null);
             };
             rooted[7] = padding_record.iterator;
             rooted[8] = padding_record.next;
@@ -2229,31 +2072,31 @@ fn iteratorZipCollectIndexed(
             var index: usize = 0;
             var done = false;
             while (index < count) : (index += 1) {
-                rooted[6] = call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, global, rooted[7], rooted[8], &.{}, caller_function, caller_frame) catch |err| {
+                rooted[6] = call_runtime.callValueOrBytecodeSyncInternal(ctx, global, rooted[7], rooted[8], &.{}) catch |err| {
                     rooted[7] = core.JSValue.undefinedValue();
-                    return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, null, caller_function, caller_frame);
+                    return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, null);
                 };
                 _ = objectFromValue(rooted[6]) orelse {
                     rooted[7] = core.JSValue.undefinedValue();
-                    return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, error.InvalidIteratorResult, null, caller_function, caller_frame);
+                    return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, error.InvalidIteratorResult, null);
                 };
-                const done_value = object_ops.getValueProperty(ctx, output, global, rooted[6], core.atom.ids.done, caller_function, caller_frame) catch |err| {
+                const done_value = object_ops.getValueProperty(ctx, global, rooted[6], core.atom.ids.done) catch |err| {
                     rooted[7] = core.JSValue.undefinedValue();
-                    return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, null, caller_function, caller_frame);
+                    return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, null);
                 };
                 done = value_ops.valueTruthy(done_value);
                 // IteratorStepValue: a done result's `value` is never read.
                 if (done) break;
-                const value = object_ops.getValueProperty(ctx, output, global, rooted[6], core.atom.ids.value, caller_function, caller_frame) catch |err| {
+                const value = object_ops.getValueProperty(ctx, global, rooted[6], core.atom.ids.value) catch |err| {
                     rooted[7] = core.JSValue.undefinedValue();
-                    return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, null, caller_function, caller_frame);
+                    return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, null);
                 };
                 try iteratorZipStoreIndex(ctx.runtime, objectFromValue(rooted[4]).?, index, value);
             }
             if (!done) {
-                iteratorClose(ctx, output, global, rooted[7], caller_function, caller_frame) catch |err| {
+                iteratorClose(ctx, global, rooted[7]) catch |err| {
                     rooted[7] = core.JSValue.undefinedValue();
-                    return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[2]).?, count, err, null, caller_function, caller_frame);
+                    return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[2]).?, count, err, null);
                 };
             }
             while (index < count) : (index += 1) {
@@ -2271,7 +2114,6 @@ fn iteratorZipCollectIndexed(
 
 fn iteratorZipCollectKeyed(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterables: *core.Object,
     iters: *core.Object,
@@ -2280,8 +2122,6 @@ fn iteratorZipCollectKeyed(
     keys: *core.Object,
     padding: core.JSValue,
     mode: IteratorZipMode,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !usize {
     var rooted = [_]core.JSValue{ iterables.value(), iters.value(), nexts.value(), pads.value(), keys.value(), padding } ++ (@as([3]core.JSValue, @splat(core.JSValue.undefinedValue())));
     var slots: []core.JSValue = &rooted;
@@ -2293,28 +2133,28 @@ fn iteratorZipCollectKeyed(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
 
-    own_keys = try object_ops.objectRestOwnKeys(ctx, output, global, objectFromValue(rooted[0]).?);
+    own_keys = try object_ops.objectRestOwnKeys(ctx, global, objectFromValue(rooted[0]).?);
     defer core.Object.freeKeys(ctx.runtime, own_keys);
 
     var count: usize = 0;
     for (own_keys) |key| {
-        const desc = object_ops.proxyAwareOwnPropertyDescriptor(ctx, output, global, objectFromValue(rooted[0]).?, key, caller_function, caller_frame) catch |err| {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[1]).?, count, err, null, caller_function, caller_frame);
+        const desc = object_ops.proxyAwareOwnPropertyDescriptor(ctx, global, objectFromValue(rooted[0]).?, key) catch |err| {
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[1]).?, count, err, null);
         } orelse continue;
         if (desc.enumerable != true) continue;
 
-        const iter = object_ops.getValueProperty(ctx, output, global, objectFromValue(rooted[0]).?.value(), key, caller_function, caller_frame) catch |err| {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[1]).?, count, err, null, caller_function, caller_frame);
+        const iter = object_ops.getValueProperty(ctx, global, objectFromValue(rooted[0]).?.value(), key) catch |err| {
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[1]).?, count, err, null);
         };
         if (iter.is(.undefined_value)) continue;
 
-        const record = iteratorZipFlattenableRecord(ctx, output, global, iter, caller_function, caller_frame) catch |err| {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[1]).?, count, err, null, caller_function, caller_frame);
+        const record = iteratorZipFlattenableRecord(ctx, global, iter) catch |err| {
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[1]).?, count, err, null);
         };
         rooted[6] = record.iterator;
         rooted[7] = record.next;
         rooted[8] = object_ops.proxyTrapKeyValue(ctx.runtime, key) catch |err| {
-            return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[1]).?, count, err, null, caller_function, caller_frame);
+            return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[1]).?, count, err, null);
         };
 
         try iteratorZipStoreIndex(ctx.runtime, objectFromValue(rooted[1]).?, count, rooted[6]);
@@ -2328,10 +2168,10 @@ fn iteratorZipCollectKeyed(
             if (!rooted[5].is(.undefined_value) and !rooted[5].is(.null_value)) {
                 const key_value = iteratorZipGetIndex(objectFromValue(rooted[4]).?, index);
                 const key = property_ops.propertyKeyAtom(ctx.runtime, key_value) catch |err| {
-                    return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[1]).?, count, err, null, caller_function, caller_frame);
+                    return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[1]).?, count, err, null);
                 };
-                const pad_value = object_ops.getValueProperty(ctx, output, global, rooted[5], key, caller_function, caller_frame) catch |err| {
-                    return iteratorZipCloseAllAndPropagate(ctx, output, global, objectFromValue(rooted[1]).?, count, err, null, caller_function, caller_frame);
+                const pad_value = object_ops.getValueProperty(ctx, global, rooted[5], key) catch |err| {
+                    return iteratorZipCloseAllAndPropagate(ctx, global, objectFromValue(rooted[1]).?, count, err, null);
                 };
                 try iteratorZipStoreIndex(ctx.runtime, objectFromValue(rooted[3]).?, index, pad_value);
             } else {
@@ -2345,11 +2185,8 @@ fn iteratorZipCollectKeyed(
 
 fn iteratorZipFlattenableRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorRecord {
     var values = [_]core.JSValue{ value, core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     var slots: []core.JSValue = &values;
@@ -2360,13 +2197,13 @@ fn iteratorZipFlattenableRecord(
     defer roots.deactivate(ctx.runtime);
     _ = objectFromValue(values[0]) orelse return error.NotIterable;
     const symbol_key = core.atom.ids.Symbol_iterator;
-    values[1] = try object_ops.getValueProperty(ctx, output, global, values[0], symbol_key, caller_function, caller_frame);
+    values[1] = try object_ops.getValueProperty(ctx, global, values[0], symbol_key);
     if (!values[1].is(.undefined_value) and !values[1].is(.null_value)) {
         if (!call_runtime.isCallableValue(values[1])) return error.NotIterable;
-        values[2] = try call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, global, values[0], values[1], &.{}, caller_function, caller_frame);
+        values[2] = try call_runtime.callValueOrBytecodeSyncInternal(ctx, global, values[0], values[1], &.{});
         _ = objectFromValue(values[2]) orelse return error.InvalidIteratorResult;
     } else values[2] = values[0];
-    return getIteratorDirect(ctx, output, global, values[2], caller_function, caller_frame);
+    return getIteratorDirect(ctx, global, values[2]);
 }
 
 pub fn iteratorZipCreateHelper(
@@ -2495,7 +2332,7 @@ fn iteratorZipSetIndex(rt: *core.JSRuntime, object: *core.Object, index: usize, 
 /// not discard them. Every other `return()` failure follows ES §7.4.11:
 /// a throw completion keeps the original error; a normal completion keeps
 /// the close failure.
-fn noteCloseFailure(completion: *IteratorCloseCompletion, ctx: *core.JSContext, err: HostError) void {
+noinline fn noteCloseFailure(completion: *IteratorCloseCompletion, ctx: *core.JSContext, err: HostError) void {
     if (ctx.exceptionIsUncatchable()) {
         // Leave the interruption pending. `restore` will not replace it.
         completion.err = err;
@@ -2518,29 +2355,23 @@ fn closeIntroducedOutOfMemory(completion: *const IteratorCloseCompletion, origin
     return !original_oom and err == error.OutOfMemory;
 }
 
-fn iteratorCloseIntoCompletion(
+noinline fn iteratorCloseIntoCompletion(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     completion: *IteratorCloseCompletion,
     iterator_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) void {
-    iteratorClose(ctx, output, global, iterator_value, caller_function, caller_frame) catch |err| {
+    iteratorClose(ctx, global, iterator_value) catch |err| {
         noteCloseFailure(completion, ctx, err);
     };
 }
 
 pub fn iteratorZipCloseAllWithCompletion(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     completion: *IteratorCloseCompletion,
     iters: *core.Object,
     count: usize,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     var values = [_]core.JSValue{ iters.value(), core.JSValue.undefinedValue() };
     var slots: []core.JSValue = &values;
@@ -2555,7 +2386,7 @@ pub fn iteratorZipCloseAllWithCompletion(
         values[1] = iteratorZipGetIndex(objectFromValue(values[0]).?, index);
         try iteratorZipSetIndex(ctx.runtime, objectFromValue(values[0]).?, index, core.JSValue.undefinedValue());
         if (values[1].is(.undefined_value) or values[1].is(.null_value)) continue;
-        iteratorCloseIntoCompletion(ctx, output, global, completion, values[1], caller_function, caller_frame);
+        iteratorCloseIntoCompletion(ctx, global, completion, values[1]);
     }
 }
 
@@ -2564,13 +2395,10 @@ pub fn iteratorZipCloseAllWithCompletion(
 /// `iteratorCloseForThrow`.
 pub fn iteratorClose(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
-    const result = (try callIteratorReturn(ctx, output, global, iterator_value, caller_function, caller_frame)) orelse return;
+    const result = (try callIteratorReturn(ctx, global, iterator_value)) orelse return;
     if (!result.is(.object)) return error.InvalidIteratorResult;
 }
 
@@ -2613,11 +2441,8 @@ pub fn ordinaryChainLacks(value: core.JSValue, key: core.Atom) bool {
 
 fn callIteratorReturn(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     var values = [_]core.JSValue{iterator_value};
     var slots: []core.JSValue = &values;
@@ -2628,7 +2453,7 @@ fn callIteratorReturn(
     defer roots.deactivate(ctx.runtime);
     const return_key = core.atom.ids.return_;
     const return_method = property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, values[0], return_key) orelse
-        try object_ops.getValueProperty(ctx, output, global, values[0], return_key, caller_function, caller_frame);
+        try object_ops.getValueProperty(ctx, global, values[0], return_key);
     if (return_method.is(.undefined_value) or return_method.is(.null_value)) return null;
     if (!call_runtime.isCallableValue(return_method)) return error.NotAFunction;
     // The intrinsic %GeneratorPrototype%.return on a generator: resume it
@@ -2638,7 +2463,7 @@ fn callIteratorReturn(
             const method_object = objectFromValue(return_method).?;
             if (core.function.decodeNativeBuiltinId(method_object.nativeFunctionId())) |native_ref| {
                 if (native_ref.domain == .iterator and native_ref.id == @backingInt(method_ids.iterator.IntrinsicMethod.generator_return)) {
-                    try call_runtime.generatorReturnForClose(ctx, output, global, values[0]);
+                    try call_runtime.generatorReturnForClose(ctx, global, values[0]);
                     return closedGeneratorResult(values[0]);
                 }
             }
@@ -2646,12 +2471,9 @@ fn callIteratorReturn(
     }
     var close_call = CallSite.initInternal(
         ctx,
-        output,
         global,
         values[0],
         return_method,
-        caller_function,
-        caller_frame,
     );
     close_call.activateRoots();
     defer close_call.deinit();
@@ -2660,14 +2482,11 @@ fn callIteratorReturn(
 
 pub fn iteratorZipCloseAllAndPropagate(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iters: *core.Object,
     count: usize,
     err: HostError,
     extra_iterator: ?core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError {
     var values = [_]core.JSValue{ iters.value(), extra_iterator orelse core.JSValue.undefinedValue() };
     var slots: []core.JSValue = &values;
@@ -2679,12 +2498,12 @@ pub fn iteratorZipCloseAllAndPropagate(
     var completion = IteratorCloseCompletion.initThrow(ctx, err);
     completion.activateRoots(ctx.runtime);
     defer completion.deinit(ctx.runtime);
-    iteratorZipCloseAllWithCompletion(ctx, output, global, &completion, objectFromValue(values[0]).?, count, caller_function, caller_frame) catch |close_err| {
+    iteratorZipCloseAllWithCompletion(ctx, global, &completion, objectFromValue(values[0]).?, count) catch |close_err| {
         completion.restore(ctx);
         return close_err;
     };
     if (extra_iterator != null) {
-        iteratorCloseIntoCompletion(ctx, output, global, &completion, values[1], caller_function, caller_frame);
+        iteratorCloseIntoCompletion(ctx, global, &completion, values[1]);
     }
     completion.restore(ctx);
     return completion.err orelse err;
@@ -2704,34 +2523,28 @@ const IteratorPredicateKind = enum {
 
 pub fn iteratorCloseWithCompletionAndPropagate(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
     err: HostError,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError {
     var completion = IteratorCloseCompletion.initThrow(ctx, err);
     completion.activateRoots(ctx.runtime);
     defer completion.deinit(ctx.runtime);
-    iteratorCloseIntoCompletion(ctx, output, global, &completion, iterator_value, caller_function, caller_frame);
+    iteratorCloseIntoCompletion(ctx, global, &completion, iterator_value);
     completion.restore(ctx);
     return completion.err orelse err;
 }
 
 noinline fn iteratorHelperCloseWithCompletionAndPropagate(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     helper: *core.Object,
     err: anytype,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError {
     var completion = IteratorCloseCompletion.initThrow(ctx, err);
     completion.activateRoots(ctx.runtime);
     defer completion.deinit(ctx.runtime);
-    iteratorHelperClose(ctx, output, global, helper, caller_function, caller_frame) catch |close_err| {
+    iteratorHelperClose(ctx, global, helper) catch |close_err| {
         noteCloseFailure(&completion, ctx, close_err);
     };
     completion.restore(ctx);
@@ -2742,41 +2555,35 @@ noinline fn iteratorHelperCloseWithCompletionAndPropagate(
 /// callback a method makes, so it must not reserve all bodies' locals.
 pub fn iteratorPrototypeMethodCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
     method_id: u32,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     return switch (method_id) {
-        @backingInt(method_ids.iterator.PrototypeMethod.to_array) => try iteratorToArrayCall(ctx, output, global, receiver, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.every) => try iteratorPredicateCall(ctx, output, global, receiver, args, .every, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.find) => try iteratorPredicateCall(ctx, output, global, receiver, args, .find, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.for_each) => try iteratorPredicateCall(ctx, output, global, receiver, args, .for_each, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.reduce) => try iteratorReduceCall(ctx, output, global, receiver, args, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.some) => try iteratorPredicateCall(ctx, output, global, receiver, args, .some, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.map) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .map, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.filter) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .filter, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.take) => try iteratorCreateLimitHelper(ctx, output, global, receiver, args, .take, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.drop) => try iteratorCreateLimitHelper(ctx, output, global, receiver, args, .drop, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.flat_map) => try iteratorCreateCallbackHelper(ctx, output, global, receiver, args, .flatMap, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.PrototypeMethod.dispose) => try iteratorDisposeCall(ctx, output, global, receiver, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.PrototypeMethod.to_array) => try iteratorToArrayCall(ctx, global, receiver),
+        @backingInt(method_ids.iterator.PrototypeMethod.every) => try iteratorPredicateCall(ctx, global, receiver, args, .every),
+        @backingInt(method_ids.iterator.PrototypeMethod.find) => try iteratorPredicateCall(ctx, global, receiver, args, .find),
+        @backingInt(method_ids.iterator.PrototypeMethod.for_each) => try iteratorPredicateCall(ctx, global, receiver, args, .for_each),
+        @backingInt(method_ids.iterator.PrototypeMethod.reduce) => try iteratorReduceCall(ctx, global, receiver, args),
+        @backingInt(method_ids.iterator.PrototypeMethod.some) => try iteratorPredicateCall(ctx, global, receiver, args, .some),
+        @backingInt(method_ids.iterator.PrototypeMethod.map) => try iteratorCreateCallbackHelper(ctx, global, receiver, args, .map),
+        @backingInt(method_ids.iterator.PrototypeMethod.filter) => try iteratorCreateCallbackHelper(ctx, global, receiver, args, .filter),
+        @backingInt(method_ids.iterator.PrototypeMethod.take) => try iteratorCreateLimitHelper(ctx, global, receiver, args, .take),
+        @backingInt(method_ids.iterator.PrototypeMethod.drop) => try iteratorCreateLimitHelper(ctx, global, receiver, args, .drop),
+        @backingInt(method_ids.iterator.PrototypeMethod.flat_map) => try iteratorCreateCallbackHelper(ctx, global, receiver, args, .flatMap),
+        @backingInt(method_ids.iterator.PrototypeMethod.dispose) => try iteratorDisposeCall(ctx, global, receiver),
         else => null,
     };
 }
 
 noinline fn iteratorDisposeCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // %Iterator.prototype%[@@dispose]: the return() result is not checked.
-    _ = try callIteratorReturn(ctx, output, global, receiver, caller_function, caller_frame);
+    _ = try callIteratorReturn(ctx, global, receiver);
     return core.JSValue.undefinedValue();
 }
 
@@ -2784,24 +2591,18 @@ noinline fn iteratorDisposeCall(
 /// callable. The caller activates its roots once it is in place.
 fn iteratorDirectNextCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !CallSite {
-    const next_method = try object_ops.getValueProperty(ctx, output, global, iterator, core.atom.ids.next, caller_function, caller_frame);
+    const next_method = try object_ops.getValueProperty(ctx, global, iterator, core.atom.ids.next);
     if (!call_runtime.isCallableValue(next_method)) return error.NotAFunction;
-    return CallSite.initInternal(ctx, output, global, iterator, next_method, caller_function, caller_frame);
+    return CallSite.initInternal(ctx, global, iterator, next_method);
 }
 
 noinline fn iteratorToArrayCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = objectFromValue(receiver) orelse return error.NotAnObject;
     var values = [_]core.JSValue{ receiver, core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
@@ -2811,14 +2612,14 @@ noinline fn iteratorToArrayCall(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    var next_call = try iteratorDirectNextCall(ctx, output, global, values[0], caller_function, caller_frame);
+    var next_call = try iteratorDirectNextCall(ctx, global, values[0]);
     next_call.activateRoots();
     defer next_call.deinit();
 
     values[1] = (try core.Object.createArray(ctx.runtime, array_ops.arrayPrototypeFromGlobal(ctx.runtime, global))).value();
     var index: u32 = 0;
     while (true) : (index += 1) {
-        const step = try iteratorStepWithSyncCall(ctx, output, global, &next_call, caller_function, caller_frame);
+        const step = try iteratorStepWithSyncCall(ctx, global, &next_call);
         if (step.done) {
             objectFromValue(values[1]).?.setArrayLength(index);
             return values[1];
@@ -2833,13 +2634,10 @@ noinline fn iteratorToArrayCall(
 
 noinline fn iteratorPredicateCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
     kind: IteratorPredicateKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = objectFromValue(receiver) orelse return error.NotAnObject;
     var values = [_]core.JSValue{ receiver, if (args.len > 0) args[0] else core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
@@ -2850,26 +2648,23 @@ noinline fn iteratorPredicateCall(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     if (!call_runtime.isCallableValue(values[1])) {
-        return iteratorCloseWithCompletionAndPropagate(ctx, output, global, values[0], error.NotAFunction, caller_function, caller_frame);
+        return iteratorCloseWithCompletionAndPropagate(ctx, global, values[0], error.NotAFunction);
     }
-    var next_call = try iteratorDirectNextCall(ctx, output, global, values[0], caller_function, caller_frame);
+    var next_call = try iteratorDirectNextCall(ctx, global, values[0]);
     next_call.activateRoots();
     defer next_call.deinit();
     var callback_call = CallSite.initInternal(
         ctx,
-        output,
         global,
         core.JSValue.undefinedValue(),
         values[1],
-        caller_function,
-        caller_frame,
     );
     callback_call.activateRoots();
     defer callback_call.deinit();
 
     var index: usize = 0;
     while (true) : (index += 1) {
-        const step = try iteratorStepWithSyncCall(ctx, output, global, &next_call, caller_function, caller_frame);
+        const step = try iteratorStepWithSyncCall(ctx, global, &next_call);
         if (step.done) {
             return switch (kind) {
                 .every => core.JSValue.boolean(true),
@@ -2880,20 +2675,20 @@ noinline fn iteratorPredicateCall(
 
         values[2] = step.value;
         const result = callback_call.call(&.{ values[2], core.JSValue.number(@floatFromInt(index)) }) catch |err| {
-            return iteratorCloseWithCompletionAndPropagate(ctx, output, global, values[0], err, caller_function, caller_frame);
+            return iteratorCloseWithCompletionAndPropagate(ctx, global, values[0], err);
         };
         const truthy = value_ops.valueTruthy(result);
         switch (kind) {
             .every => if (!truthy) {
-                try iteratorClose(ctx, output, global, values[0], caller_function, caller_frame);
+                try iteratorClose(ctx, global, values[0]);
                 return core.JSValue.boolean(false);
             },
             .some => if (truthy) {
-                try iteratorClose(ctx, output, global, values[0], caller_function, caller_frame);
+                try iteratorClose(ctx, global, values[0]);
                 return core.JSValue.boolean(true);
             },
             .find => if (truthy) {
-                try iteratorClose(ctx, output, global, values[0], caller_function, caller_frame);
+                try iteratorClose(ctx, global, values[0]);
                 return values[2];
             },
             .for_each => {},
@@ -2903,12 +2698,9 @@ noinline fn iteratorPredicateCall(
 
 noinline fn iteratorReduceCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = objectFromValue(receiver) orelse return error.NotAnObject;
     var values = [_]core.JSValue{ receiver, if (args.len > 0) args[0] else core.JSValue.undefinedValue(), if (args.len > 1) args[1] else core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
@@ -2919,38 +2711,35 @@ noinline fn iteratorReduceCall(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     if (!call_runtime.isCallableValue(values[1])) {
-        return iteratorCloseWithCompletionAndPropagate(ctx, output, global, values[0], error.NotAFunction, caller_function, caller_frame);
+        return iteratorCloseWithCompletionAndPropagate(ctx, global, values[0], error.NotAFunction);
     }
-    var next_call = try iteratorDirectNextCall(ctx, output, global, values[0], caller_function, caller_frame);
+    var next_call = try iteratorDirectNextCall(ctx, global, values[0]);
     next_call.activateRoots();
     defer next_call.deinit();
     var callback_call = CallSite.initInternal(
         ctx,
-        output,
         global,
         core.JSValue.undefinedValue(),
         values[1],
-        caller_function,
-        caller_frame,
     );
     callback_call.activateRoots();
     defer callback_call.deinit();
 
     var index: usize = 0;
     if (args.len < 2) {
-        const first = try iteratorStepWithSyncCall(ctx, output, global, &next_call, caller_function, caller_frame);
+        const first = try iteratorStepWithSyncCall(ctx, global, &next_call);
         if (first.done) return error.EmptyReduce;
         index = 1;
         values[2] = first.value;
     }
 
     while (true) : (index += 1) {
-        const step = try iteratorStepWithSyncCall(ctx, output, global, &next_call, caller_function, caller_frame);
+        const step = try iteratorStepWithSyncCall(ctx, global, &next_call);
         if (step.done) return values[2];
         values[3] = step.value;
 
         const result = callback_call.call(&.{ values[2], values[3], core.JSValue.number(@floatFromInt(index)) }) catch |err| {
-            return iteratorCloseWithCompletionAndPropagate(ctx, output, global, values[0], err, caller_function, caller_frame);
+            return iteratorCloseWithCompletionAndPropagate(ctx, global, values[0], err);
         };
         values[2] = result;
     }
@@ -2961,11 +2750,8 @@ noinline fn iteratorReduceCall(
 /// only how `next()` is invoked differs between callers.
 noinline fn iteratorStepFromNextResult(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     next_result: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorStep {
     var values = [_]core.JSValue{next_result};
     var slots: []core.JSValue = &values;
@@ -2982,54 +2768,45 @@ noinline fn iteratorStepFromNextResult(
         if (property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, values[0], core.atom.ids.value)) |fast_value| {
             return .{ .value = fast_value, .done = false };
         }
-        const slow_value = try object_ops.getValueProperty(ctx, output, global, values[0], core.atom.ids.value, caller_function, caller_frame);
+        const slow_value = try object_ops.getValueProperty(ctx, global, values[0], core.atom.ids.value);
         return .{ .value = slow_value, .done = false };
     }
     const done = try object_ops.getValueProperty(
         ctx,
-        output,
         global,
         values[0],
         core.atom.ids.done,
-        caller_function,
-        caller_frame,
     );
     if (value_ops.valueTruthy(done)) return .{ .value = core.JSValue.undefinedValue(), .done = true };
     const value = try object_ops.getValueProperty(
         ctx,
-        output,
         global,
         values[0],
         core.atom.ids.value,
-        caller_function,
-        caller_frame,
     );
     return .{ .value = value, .done = false };
 }
 
 pub inline fn iteratorStepWithNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
     next_method: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorStep {
-    if (try builtinIteratorStep(ctx, output, global, iterator_value, next_method)) |step| return step;
-    const next_result = try call_runtime.callValueOrBytecodeRoot(ctx, output, global, iterator_value, next_method, &.{}, caller_function, caller_frame);
-    return iteratorStepFromNextResult(ctx, output, global, next_result, caller_function, caller_frame);
+    if (try builtinIteratorStep(ctx, global, iterator_value, next_method)) |step| return step;
+    const next_result = try call_runtime.callValueOrBytecodeRoot(ctx, global, iterator_value, next_method, &.{});
+    return iteratorStepFromNextResult(ctx, global, next_result);
 }
 
 /// IteratorStep without reading `value`: only whether the iterator is done
 /// (what `drop` needs while it skips).
-fn iteratorStepDoneWithSyncCall(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, next_call: *CallSite, caller_function: ?*const bytecode.FunctionBytecode, caller_frame: ?*frame_mod.Frame) !bool {
+fn iteratorStepDoneWithSyncCall(ctx: *core.JSContext, global: *core.Object, next_call: *CallSite) !bool {
     var next_result = try next_call.call(&.{});
     var roots = core.runtime.rootValues(.{&next_result});
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     _ = objectFromValue(next_result) orelse return error.InvalidIteratorResult;
-    const done = try object_ops.getValueProperty(ctx, output, global, next_result, core.atom.ids.done, caller_function, caller_frame);
+    const done = try object_ops.getValueProperty(ctx, global, next_result, core.atom.ids.done);
     return value_ops.valueTruthy(done);
 }
 
@@ -3039,8 +2816,8 @@ fn iteratorStepDoneWithSyncCall(ctx: *core.JSContext, output: ?*std.Io.Writer, g
 pub const SyncStepper = struct {
     call: CallSite,
 
-    pub fn init(self: *SyncStepper, ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, iterator_value: core.JSValue, next_method: core.JSValue) void {
-        self.call = CallSite.initInternal(ctx, output, global, iterator_value, next_method, null, null);
+    pub fn init(self: *SyncStepper, ctx: *core.JSContext, global: *core.Object, iterator_value: core.JSValue, next_method: core.JSValue) void {
+        self.call = CallSite.initInternal(ctx, global, iterator_value, next_method);
         self.call.activateRoots();
     }
 
@@ -3051,79 +2828,64 @@ pub const SyncStepper = struct {
     pub fn step(self: *SyncStepper) !IteratorStep {
         // One poll per step, as `iteratorStepValue` makes.
         try exception_ops.pollNativeLoop(self.call.ctx, self.call.global);
-        return iteratorStepWithSyncCall(self.call.ctx, self.call.output, self.call.global, &self.call, null, null);
+        return iteratorStepWithSyncCall(self.call.ctx, self.call.global, &self.call);
     }
 };
 
 inline fn iteratorStepWithSyncCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     next_call: *CallSite,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorStep {
     // A builtin iterator (array, collection, generator, another helper)
     // steps natively with no `{ value, done }` object.
     next_call.refreshRoots();
-    if (try builtinIteratorStep(ctx, output, global, next_call.this_value, next_call.callee)) |step| return step;
+    if (try builtinIteratorStep(ctx, global, next_call.this_value, next_call.callee)) |step| return step;
     const next_result = try next_call.call(&.{});
-    return iteratorStepFromNextResult(ctx, output, global, next_result, caller_function, caller_frame);
+    return iteratorStepFromNextResult(ctx, global, next_result);
 }
 
 fn iteratorStepWithSyncValues(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
     next_method: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorStep {
     // A builtin iterator steps natively: build the call site only for a
     // `next` that has to be called.
-    if (try builtinIteratorStep(ctx, output, global, iterator_value, next_method)) |step| return step;
+    if (try builtinIteratorStep(ctx, global, iterator_value, next_method)) |step| return step;
     var next_call = CallSite.initInternal(
         ctx,
-        output,
         global,
         iterator_value,
         next_method,
-        caller_function,
-        caller_frame,
     );
     next_call.activateRoots();
     defer next_call.deinit();
     const next_result = try next_call.call(&.{});
-    return iteratorStepFromNextResult(ctx, output, global, next_result, caller_function, caller_frame);
+    return iteratorStepFromNextResult(ctx, global, next_result);
 }
 
 noinline fn iteratorCreateCallbackHelper(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
     kind: IteratorHelperKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = objectFromValue(receiver) orelse return error.NotAnObject;
     if (args.len < 1 or !call_runtime.isCallableValue(args[0])) {
-        return iteratorCloseWithCompletionAndPropagate(ctx, output, global, receiver, error.NotAFunction, caller_function, caller_frame);
+        return iteratorCloseWithCompletionAndPropagate(ctx, global, receiver, error.NotAFunction);
     }
-    return try iteratorCreateHelper(ctx, output, global, receiver, kind, args[0], null, caller_function, caller_frame, object_ops.getValueProperty);
+    return try iteratorCreateHelper(ctx, global, receiver, kind, args[0], null, object_ops.getValueProperty);
 }
 
 noinline fn iteratorCreateLimitHelper(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
     kind: IteratorHelperKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = objectFromValue(receiver) orelse return error.NotAnObject;
     var values = [_]core.JSValue{ receiver, if (args.len > 0) args[0] else core.JSValue.undefinedValue() };
@@ -3133,21 +2895,20 @@ noinline fn iteratorCreateLimitHelper(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    const limit = iteratorLimitArgument(ctx, output, global, values[1..]) catch |err| {
-        return iteratorCloseWithCompletionAndPropagate(ctx, output, global, values[0], err, caller_function, caller_frame);
+    const limit = iteratorLimitArgument(ctx, global, values[1..]) catch |err| {
+        return iteratorCloseWithCompletionAndPropagate(ctx, global, values[0], err);
     };
-    return try iteratorCreateHelper(ctx, output, global, values[0], kind, core.JSValue.undefinedValue(), limit, caller_function, caller_frame, object_ops.getValueProperty);
+    return try iteratorCreateHelper(ctx, global, values[0], kind, core.JSValue.undefinedValue(), limit, object_ops.getValueProperty);
 }
 
 fn iteratorLimitArgument(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !usize {
     const limit_arg = if (args.len > 0) args[0] else core.JSValue.undefinedValue();
     const primitive = if (limit_arg.is(.object))
-        try value_ops.toPrimitiveForNumber(ctx, output, global, limit_arg)
+        try value_ops.toPrimitiveForNumber(ctx, global, limit_arg)
     else
         limit_arg;
     const number_value = try value_ops.toNumberValue(ctx.runtime, primitive);
@@ -3164,14 +2925,11 @@ fn iteratorLimitArgument(
 
 fn iteratorCreateHelper(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     kind: IteratorHelperKind,
     callback: core.JSValue,
     limit: ?usize,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     comptime getValueProperty: anytype,
 ) !core.JSValue {
     var values = [_]core.JSValue{ receiver, callback, core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
@@ -3184,7 +2942,7 @@ fn iteratorCreateHelper(
 
     _ = objectFromValue(values[0]) orelse return error.NotAnObject;
     const next_key = core.atom.ids.next;
-    values[2] = try getValueProperty(ctx, output, global, values[0], next_key, caller_function, caller_frame);
+    values[2] = try getValueProperty(ctx, global, values[0], next_key);
 
     values[3] = (try iteratorHelperPrototype(ctx.runtime, global)).value();
     values[4] = (try core.Object.create(ctx.runtime, core.class.ids.iterator_helper, objectFromValue(values[3]).?)).value();
@@ -3231,13 +2989,10 @@ test "iteratorCreateHelper roots direct function bytecode callback while creatin
 
     const helper_value = try iteratorCreateHelper(
         ctx,
-        null,
         global,
         iterator.value(),
         .map,
         callback,
-        null,
-        null,
         null,
         testIteratorGetValuePropertyOptional,
     );
@@ -3275,15 +3030,12 @@ fn iteratorZipPutResult(
 
 fn iteratorZipCompleteAbrupt(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     helper: *core.Object,
     iters: *core.Object,
     count: usize,
     current_index: ?usize,
     err: HostError,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError {
     var rooted = [_]core.JSValue{helper.value()};
     var slots: []core.JSValue = &rooted;
@@ -3300,7 +3052,7 @@ fn iteratorZipCompleteAbrupt(
     if (current_index) |index| {
         try iteratorZipSetIndex(ctx.runtime, iters, index, core.JSValue.undefinedValue());
     }
-    iteratorZipCloseAllWithCompletion(ctx, output, global, &completion, iters, count, caller_function, caller_frame) catch |close_err| {
+    iteratorZipCloseAllWithCompletion(ctx, global, &completion, iters, count) catch |close_err| {
         completion.restore(ctx);
         return close_err;
     };
@@ -3312,11 +3064,8 @@ fn iteratorZipCompleteAbrupt(
 
 noinline fn iteratorZipHelperNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     helper: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // helper, iterators, next methods, padding, keys, unpublished row, step.
     // Re-project after every callback; rooting the owner does not pin children.
@@ -3364,21 +3113,21 @@ noinline fn iteratorZipHelperNext(
         }
 
         const next_method = iteratorZipGetIndex(objectFromValue(rooted[2]).?, index);
-        rooted[6] = call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, global, iter, next_method, &.{}, caller_function, caller_frame) catch |err| {
-            return iteratorZipCompleteAbrupt(ctx, output, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, index, err, caller_function, caller_frame);
+        rooted[6] = call_runtime.callValueOrBytecodeSyncInternal(ctx, global, iter, next_method, &.{}) catch |err| {
+            return iteratorZipCompleteAbrupt(ctx, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, index, err);
         };
         _ = objectFromValue(rooted[6]) orelse {
-            return iteratorZipCompleteAbrupt(ctx, output, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, index, error.InvalidIteratorResult, caller_function, caller_frame);
+            return iteratorZipCompleteAbrupt(ctx, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, index, error.InvalidIteratorResult);
         };
-        const done_value = object_ops.getValueProperty(ctx, output, global, rooted[6], core.atom.ids.done, caller_function, caller_frame) catch |err| {
-            return iteratorZipCompleteAbrupt(ctx, output, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, index, err, caller_function, caller_frame);
+        const done_value = object_ops.getValueProperty(ctx, global, rooted[6], core.atom.ids.done) catch |err| {
+            return iteratorZipCompleteAbrupt(ctx, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, index, err);
         };
         if (!value_ops.valueTruthy(done_value)) {
             if (mode == .strict and dones > 0) {
-                return iteratorZipCompleteAbrupt(ctx, output, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, null, error.IteratorLengthMismatch, caller_function, caller_frame);
+                return iteratorZipCompleteAbrupt(ctx, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, null, error.IteratorLengthMismatch);
             }
-            const value = object_ops.getValueProperty(ctx, output, global, rooted[6], core.atom.ids.value, caller_function, caller_frame) catch |err| {
-                return iteratorZipCompleteAbrupt(ctx, output, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, index, err, caller_function, caller_frame);
+            const value = object_ops.getValueProperty(ctx, global, rooted[6], core.atom.ids.value) catch |err| {
+                return iteratorZipCompleteAbrupt(ctx, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, index, err);
             };
             try iteratorZipPutResult(ctx.runtime, objectFromValue(rooted[5]).?, objectFromValue(rooted[4]), index, value);
             values += 1;
@@ -3395,7 +3144,7 @@ noinline fn iteratorZipHelperNext(
                 var completion = IteratorCloseCompletion.initNormal();
                 completion.activateRoots(ctx.runtime);
                 defer completion.deinit(ctx.runtime);
-                try iteratorZipCloseAllWithCompletion(ctx, output, global, &completion, objectFromValue(rooted[1]).?, count, caller_function, caller_frame);
+                try iteratorZipCloseAllWithCompletion(ctx, global, &completion, objectFromValue(rooted[1]).?, count);
                 iteratorHelperClear(ctx.runtime, objectFromValue(rooted[0]).?);
                 setHelperState(objectFromValue(rooted[0]).?, .done);
                 if (completion.err) |err| {
@@ -3415,7 +3164,7 @@ noinline fn iteratorZipHelperNext(
             },
             .strict => {
                 if (values > 0) {
-                    return iteratorZipCompleteAbrupt(ctx, output, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, null, error.IteratorLengthMismatch, caller_function, caller_frame);
+                    return iteratorZipCompleteAbrupt(ctx, global, objectFromValue(rooted[0]).?, objectFromValue(rooted[1]).?, count, null, error.IteratorLengthMismatch);
                 }
             },
         }
@@ -3434,11 +3183,8 @@ noinline fn iteratorZipHelperNext(
 
 fn iteratorZipHelperReturn(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     helper: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var rooted = [_]core.JSValue{helper.value()};
     var slots: []core.JSValue = &rooted;
@@ -3459,7 +3205,7 @@ fn iteratorZipHelperReturn(
         var completion = IteratorCloseCompletion.initNormal();
         completion.activateRoots(ctx.runtime);
         defer completion.deinit(ctx.runtime);
-        try iteratorZipCloseAllWithCompletion(ctx, output, global, &completion, iters, (objectFromValue(rooted[0]).?.iteratorIndexSlot().*), caller_function, caller_frame);
+        try iteratorZipCloseAllWithCompletion(ctx, global, &completion, iters, (objectFromValue(rooted[0]).?.iteratorIndexSlot().*));
         iteratorHelperClear(ctx.runtime, objectFromValue(rooted[0]).?);
         setHelperState(objectFromValue(rooted[0]).?, .done);
         if (completion.err) |err| {
@@ -3477,13 +3223,10 @@ const helper_done_step: IteratorStep = .{ .value = core.JSValue.undefinedValue()
 
 pub fn iteratorHelperNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    switch (try iteratorHelperResume(ctx, output, global, receiver, caller_function, caller_frame)) {
+    switch (try iteratorHelperResume(ctx, global, receiver)) {
         .object => |result| return result,
         .step => |step| return createIteratorResult(ctx.runtime, global, step.value, step.done) catch |err| {
             // An abrupt completion completes the helper (see the errdefer in
@@ -3501,11 +3244,8 @@ const HelperResume = union(enum) { step: IteratorStep, object: core.JSValue };
 
 fn iteratorHelperResume(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!HelperResume {
     const helper = objectFromValue(receiver) orelse return error.IncompatibleReceiver;
     if (helper.class_id != core.class.ids.iterator_helper) return error.IncompatibleReceiver;
@@ -3533,23 +3273,20 @@ fn iteratorHelperResume(
     // Each arm runs in its own frame: this one stays live under every
     // callback an arm makes, so it must not reserve all arms' call sites.
     switch (kind) {
-        .zip, .zip_keyed => return .{ .object = try iteratorZipHelperNext(ctx, output, global, objectFromValue(values[0]).?, caller_function, caller_frame) },
-        .concat => return .{ .step = try iteratorConcatHelperNext(ctx, output, global, &values, caller_function, caller_frame) },
-        .take, .drop => return .{ .step = try iteratorLimitHelperNext(ctx, output, global, &values, iterator, kind, caller_function, caller_frame) },
-        .map, .filter, .flatMap => return .{ .step = try iteratorMapHelperNext(ctx, output, global, &values, iterator, kind, caller_function, caller_frame) },
+        .zip, .zip_keyed => return .{ .object = try iteratorZipHelperNext(ctx, global, objectFromValue(values[0]).?) },
+        .concat => return .{ .step = try iteratorConcatHelperNext(ctx, global, &values) },
+        .take, .drop => return .{ .step = try iteratorLimitHelperNext(ctx, global, &values, iterator, kind) },
+        .map, .filter, .flatMap => return .{ .step = try iteratorMapHelperNext(ctx, global, &values, iterator, kind) },
     }
 }
 
 noinline fn iteratorConcatHelperNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     values: *[3]core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorStep {
     while (true) {
-        if (try iteratorHelperInnerYield(ctx, output, global, values, caller_function, caller_frame)) |value| {
+        if (try iteratorHelperInnerYield(ctx, global, values)) |value| {
             return .{ .value = value, .done = false };
         }
 
@@ -3562,8 +3299,8 @@ noinline fn iteratorConcatHelperNext(
         objectFromValue(values[0]).?.iteratorIndexSlot().* += 1;
         const item = try records.getProperty(core.Atom.taggedInt(item_index));
         const method = try records.getProperty(core.Atom.taggedInt(item_index + 1));
-        const inner_iterator = try call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, global, item, method, &.{}, caller_function, caller_frame);
-        try iteratorHelperSetInnerFromIterator(ctx, output, global, objectFromValue(values[0]).?, inner_iterator, caller_function, caller_frame);
+        const inner_iterator = try call_runtime.callValueOrBytecodeSyncInternal(ctx, global, item, method, &.{});
+        try iteratorHelperSetInnerFromIterator(ctx, global, objectFromValue(values[0]).?, inner_iterator);
     }
 }
 
@@ -3572,37 +3309,34 @@ noinline fn iteratorConcatHelperNext(
 /// skipped step is done. The yielding step is the same.
 noinline fn iteratorLimitHelperNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     values: *[3]core.JSValue,
     iterator: core.JSValue,
     kind: IteratorHelperKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorStep {
     const helper = objectFromValue(values[0]).?;
     const next_method = helper.iteratorNext() orelse return error.TypeError;
     if (kind == .take) {
         if (helper.iteratorIndexSlot().* == 0) {
-            try iteratorHelperClose(ctx, output, global, helper, caller_function, caller_frame);
+            try iteratorHelperClose(ctx, global, helper);
             return helper_done_step;
         }
         helper.iteratorIndexSlot().* -= 1;
         // One step: a builtin underlying iterator needs no call site.
-        const step = try iteratorStepWithSyncValues(ctx, output, global, iterator, next_method, caller_function, caller_frame);
+        const step = try iteratorStepWithSyncValues(ctx, global, iterator, next_method);
         if (step.done) {
             iteratorHelperClear(ctx.runtime, helper);
             return helper_done_step;
         }
         return .{ .value = step.value, .done = false };
     }
-    var next_call = CallSite.initInternal(ctx, output, global, iterator, next_method, caller_function, caller_frame);
+    var next_call = CallSite.initInternal(ctx, global, iterator, next_method);
     next_call.activateRoots();
     defer next_call.deinit();
     switch (kind) {
         .drop => {
             while (helper.iteratorIndexSlot().* > 0) : (helper.iteratorIndexSlot().* -= 1) {
-                if (try iteratorStepDoneWithSyncCall(ctx, output, global, &next_call, caller_function, caller_frame)) {
+                if (try iteratorStepDoneWithSyncCall(ctx, global, &next_call)) {
                     iteratorHelperClear(ctx.runtime, helper);
                     return helper_done_step;
                 }
@@ -3610,7 +3344,7 @@ noinline fn iteratorLimitHelperNext(
         },
         else => unreachable,
     }
-    const step = try iteratorStepWithSyncCall(ctx, output, global, &next_call, caller_function, caller_frame);
+    const step = try iteratorStepWithSyncCall(ctx, global, &next_call);
     if (step.done) {
         iteratorHelperClear(ctx.runtime, helper);
         return helper_done_step;
@@ -3623,16 +3357,13 @@ noinline fn iteratorLimitHelperNext(
 /// caller so a result-allocation failure is not an inner-step failure.
 fn iteratorHelperInnerYield(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     values: *[3]core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const helper = objectFromValue(values[0]).?;
     const inner_iterator = helper.iteratorData() orelse return null;
     const inner_next = helper.iteratorInnerNext() orelse return error.TypeError;
-    const inner_step = try iteratorStepWithSyncValues(ctx, output, global, inner_iterator, inner_next, caller_function, caller_frame);
+    const inner_step = try iteratorStepWithSyncValues(ctx, global, inner_iterator, inner_next);
     if (inner_step.done) {
         iteratorHelperClearInner(ctx.runtime, helper);
         return null;
@@ -3642,13 +3373,10 @@ fn iteratorHelperInnerYield(
 
 noinline fn iteratorMapHelperNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     values: *[3]core.JSValue,
     iterator: core.JSValue,
     kind: IteratorHelperKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorStep {
     // The underlying iterator is re-read from the helper per step (below).
     _ = iterator;
@@ -3668,9 +3396,9 @@ noinline fn iteratorMapHelperNext(
             // before the close. IteratorStepValue(inner) is IfAbruptCloseIterator.
             const helper = objectFromValue(values[0]).?;
             if (helper.iteratorData() != null and helper.iteratorInnerNext() == null) return error.TypeError;
-            const yielded = iteratorHelperInnerYield(ctx, output, global, values, caller_function, caller_frame) catch |err| {
+            const yielded = iteratorHelperInnerYield(ctx, global, values) catch |err| {
                 iteratorHelperClearInner(ctx.runtime, objectFromValue(values[0]).?);
-                return iteratorHelperCloseWithCompletionAndPropagate(ctx, output, global, objectFromValue(values[0]).?, err, caller_function, caller_frame);
+                return iteratorHelperCloseWithCompletionAndPropagate(ctx, global, objectFromValue(values[0]).?, err);
             };
             if (yielded) |value| return .{ .value = value, .done = false };
         }
@@ -3679,12 +3407,12 @@ noinline fn iteratorMapHelperNext(
                 // The underlying record is read from the rooted helper: a
                 // callback may have collected since the arm began.
                 const live_iterator = objectFromValue(values[0]).?.iteratorTargetSlot().* orelse return error.TypeError;
-                if (try builtinIteratorStep(ctx, output, global, live_iterator, next_method)) |native_step| break :blk native_step;
-                next_call = CallSite.initInternal(ctx, output, global, live_iterator, next_method, caller_function, caller_frame);
+                if (try builtinIteratorStep(ctx, global, live_iterator, next_method)) |native_step| break :blk native_step;
+                next_call = CallSite.initInternal(ctx, global, live_iterator, next_method);
                 next_call.activateRoots();
                 next_call_ready = true;
             }
-            break :blk try iteratorStepWithSyncCall(ctx, output, global, &next_call, caller_function, caller_frame);
+            break :blk try iteratorStepWithSyncCall(ctx, global, &next_call);
         };
         if (step.done) {
             iteratorHelperClear(ctx.runtime, objectFromValue(values[0]).?);
@@ -3695,14 +3423,14 @@ noinline fn iteratorMapHelperNext(
         values[1] = step.value;
         values[2] = core.JSValue.number(@floatFromInt(index));
         const callback = objectFromValue(values[0]).?.iteratorCallback() orelse return error.TypeError;
-        values[2] = call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, global, core.JSValue.undefinedValue(), callback, values[1..3], caller_function, caller_frame) catch |err| {
-            return iteratorHelperCloseWithCompletionAndPropagate(ctx, output, global, objectFromValue(values[0]).?, err, caller_function, caller_frame);
+        values[2] = call_runtime.callValueOrBytecodeSyncInternal(ctx, global, core.JSValue.undefinedValue(), callback, values[1..3]) catch |err| {
+            return iteratorHelperCloseWithCompletionAndPropagate(ctx, global, objectFromValue(values[0]).?, err);
         };
         if (kind == .map) return .{ .value = values[2], .done = false };
         if (kind == .flatMap) {
             // GetIteratorFlattenable is IfAbruptCloseIterator(_, iterated).
-            iteratorHelperSetInner(ctx, output, global, objectFromValue(values[0]).?, values[2], caller_function, caller_frame) catch |err| {
-                return iteratorHelperCloseWithCompletionAndPropagate(ctx, output, global, objectFromValue(values[0]).?, err, caller_function, caller_frame);
+            iteratorHelperSetInner(ctx, global, objectFromValue(values[0]).?, values[2]) catch |err| {
+                return iteratorHelperCloseWithCompletionAndPropagate(ctx, global, objectFromValue(values[0]).?, err);
             };
             continue;
         }
@@ -3722,12 +3450,9 @@ const IteratorFlattenableMode = enum {
 
 fn getIteratorFlattenable(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source: core.JSValue,
     mode: IteratorFlattenableMode,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (mode == .reject_primitives and objectFromValue(source) == null) return error.NotIterable;
 
@@ -3745,12 +3470,12 @@ fn getIteratorFlattenable(
     // Iterator.from's lookup passes a null caller (getIteratorMethod). flatMap
     // forwards the helper's caller into the @@iterator get.
     values[1] = if (mode == .iterate_strings)
-        try call_runtime.getIteratorMethod(ctx, output, global, values[0])
+        try call_runtime.getIteratorMethod(ctx, global, values[0])
     else
-        try object_ops.getValueProperty(ctx, output, global, values[0], core.atom.ids.Symbol_iterator, caller_function, caller_frame);
+        try object_ops.getValueProperty(ctx, global, values[0], core.atom.ids.Symbol_iterator);
 
     if (mode == .iterate_strings and values[0].isString()) {
-        return try call_runtime.callValueOrBytecodeRoot(ctx, output, global, values[0], values[1], &.{}, caller_function, caller_frame);
+        return try call_runtime.callValueOrBytecodeRoot(ctx, global, values[0], values[1], &.{});
     }
     if (mode == .iterate_strings and objectFromValue(values[0]) == null) return error.NotAnObject;
     if (values[1].is(.undefined_value) or values[1].is(.null_value)) return values[0];
@@ -3764,11 +3489,11 @@ fn getIteratorFlattenable(
         // An array (or typed array) with the intrinsic @@iterator: the
         // Array Iterator that call would return, built directly.
         if (try array_ops.builtinArrayValuesIterator(ctx, global, values[0], values[1])) |iterator| break :blk iterator;
-        var iterator_call = CallSite.initInternal(ctx, output, global, values[0], values[1], caller_function, caller_frame);
+        var iterator_call = CallSite.initInternal(ctx, global, values[0], values[1]);
         iterator_call.activateRoots();
         defer iterator_call.deinit();
         break :blk try iterator_call.call(&.{});
-    } else try call_runtime.callValueOrBytecodeRoot(ctx, output, global, values[0], values[1], &.{}, caller_function, caller_frame);
+    } else try call_runtime.callValueOrBytecodeRoot(ctx, global, values[0], values[1], &.{});
     if (objectFromValue(values[2]) == null) {
         return if (mode == .reject_primitives) error.InvalidIteratorResult else error.NotAnObject;
     }
@@ -3777,25 +3502,19 @@ fn getIteratorFlattenable(
 
 noinline fn iteratorHelperSetInner(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     helper: *core.Object,
     mapped: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
-    const iterator = try getIteratorFlattenable(ctx, output, global, mapped, .reject_primitives, caller_function, caller_frame);
-    try iteratorHelperSetInnerFromIterator(ctx, output, global, helper, iterator, caller_function, caller_frame);
+    const iterator = try getIteratorFlattenable(ctx, global, mapped, .reject_primitives);
+    try iteratorHelperSetInnerFromIterator(ctx, global, helper, iterator);
 }
 
 fn iteratorHelperSetInnerFromIterator(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     helper: *core.Object,
     inner_iterator: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     _ = objectFromValue(inner_iterator) orelse return error.NotAnObject;
     var values = [_]core.JSValue{ helper.value(), inner_iterator, core.JSValue.undefinedValue() };
@@ -3806,18 +3525,15 @@ fn iteratorHelperSetInnerFromIterator(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     const next_key = core.atom.ids.next;
-    values[2] = try object_ops.getValueProperty(ctx, output, global, values[1], next_key, caller_function, caller_frame);
+    values[2] = try object_ops.getValueProperty(ctx, global, values[1], next_key);
     try objectFromValue(values[0]).?.setOptionalValueSlot(ctx.runtime, objectFromValue(values[0]).?.iteratorDataSlot(), values[1]);
     try objectFromValue(values[0]).?.setOptionalValueSlot(ctx.runtime, objectFromValue(values[0]).?.iteratorInnerNextSlot(), values[2]);
 }
 
 pub noinline fn iteratorHelperReturn(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const helper = objectFromValue(receiver) orelse return error.IncompatibleReceiver;
     if (helper.class_id != core.class.ids.iterator_helper) return error.IncompatibleReceiver;
@@ -3829,7 +3545,7 @@ pub noinline fn iteratorHelperReturn(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     if (helperKind(objectFromValue(values[0]).?) == .zip or helperKind(objectFromValue(values[0]).?) == .zip_keyed) {
-        return try iteratorZipHelperReturn(ctx, output, global, objectFromValue(values[0]).?, caller_function, caller_frame);
+        return try iteratorZipHelperReturn(ctx, global, objectFromValue(values[0]).?);
     }
     if (objectFromValue(values[0]).?.generatorExecuting()) return error.GeneratorRunning;
     if (helperState(objectFromValue(values[0]).?) == .fresh) {
@@ -3841,12 +3557,12 @@ pub noinline fn iteratorHelperReturn(
         values[1] = helper_object.iteratorTargetSlot().* orelse core.JSValue.undefinedValue();
         const closes_target = helperKind(helper_object) != .concat;
         iteratorHelperClear(ctx.runtime, helper_object);
-        if (closes_target and values[1].is(.object)) try iteratorClose(ctx, output, global, values[1], caller_function, caller_frame);
+        if (closes_target and values[1].is(.object)) try iteratorClose(ctx, global, values[1]);
         return try createIteratorResult(ctx.runtime, global, core.JSValue.undefinedValue(), true);
     }
     objectFromValue(values[0]).?.generatorExecutingSlot().* = true;
     defer objectFromValue(values[0]).?.generatorExecutingSlot().* = false;
-    try iteratorHelperClose(ctx, output, global, objectFromValue(values[0]).?, caller_function, caller_frame);
+    try iteratorHelperClose(ctx, global, objectFromValue(values[0]).?);
     return try createIteratorResult(ctx.runtime, global, core.JSValue.undefinedValue(), true);
 }
 
@@ -3855,11 +3571,8 @@ pub noinline fn iteratorHelperReturn(
 /// (IfAbruptCloseIterator) and its error wins.
 fn iteratorHelperClose(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     helper: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     var values = [_]core.JSValue{helper.value()};
     var slots: []core.JSValue = &values;
@@ -3869,14 +3582,14 @@ fn iteratorHelperClose(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     defer iteratorHelperClear(ctx.runtime, objectFromValue(values[0]).?);
-    const inner_closed = iteratorHelperCloseInner(ctx, output, global, objectFromValue(values[0]).?, caller_function, caller_frame);
+    const inner_closed = iteratorHelperCloseInner(ctx, global, objectFromValue(values[0]).?);
     if (helperKind(objectFromValue(values[0]).?) == .concat) return inner_closed;
     const iterator = (objectFromValue(values[0]).?.iteratorTargetSlot().*) orelse return inner_closed;
     inner_closed catch |err| {
-        try iteratorCloseForThrow(ctx, output, global, iterator);
+        try iteratorCloseForThrow(ctx, global, iterator);
         return err;
     };
-    try iteratorClose(ctx, output, global, iterator, caller_function, caller_frame);
+    try iteratorClose(ctx, global, iterator);
 }
 
 fn iteratorHelperClear(rt: *core.JSRuntime, helper: *core.Object) void {
@@ -3891,11 +3604,8 @@ fn iteratorHelperClear(rt: *core.JSRuntime, helper: *core.Object) void {
 
 fn iteratorHelperCloseInner(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     helper: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     var values = [_]core.JSValue{helper.value()};
     var slots: []core.JSValue = &values;
@@ -3906,7 +3616,7 @@ fn iteratorHelperCloseInner(
     defer roots.deactivate(ctx.runtime);
     const inner_iterator = objectFromValue(values[0]).?.iteratorData() orelse return;
     defer iteratorHelperClearInner(ctx.runtime, objectFromValue(values[0]).?);
-    try iteratorClose(ctx, output, global, inner_iterator, caller_function, caller_frame);
+    try iteratorClose(ctx, global, inner_iterator);
 }
 
 fn iteratorHelperClearInner(rt: *core.JSRuntime, helper: *core.Object) void {
@@ -3916,18 +3626,12 @@ fn iteratorHelperClearInner(rt: *core.JSRuntime, helper: *core.Object) void {
 
 fn testIteratorGetValuePropertyOptional(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     key: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = ctx;
-    _ = output;
     _ = global;
-    _ = caller_function;
-    _ = caller_frame;
     const object = try property_ops.expectObject(value);
     return try object.getProperty(key);
 }
@@ -3935,11 +3639,8 @@ fn testIteratorGetValuePropertyOptional(
 /// GetIterator(obj, sync) (ES §7.4.3): always calls `@@iterator`.
 pub fn getIterator(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorRecord {
     var values = [_]core.JSValue{ source_value, core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     var slots: []core.JSValue = &values;
@@ -3949,20 +3650,17 @@ pub fn getIterator(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
 
-    values[1] = try call_runtime.getIteratorMethod(ctx, output, global, values[0]);
+    values[1] = try call_runtime.getIteratorMethod(ctx, global, values[0]);
     if (!call_runtime.isCallableValue(values[1])) return throwIteratorTypeError(ctx, global, "value is not iterable");
-    values[2] = try callIteratorMethod(ctx, output, global, values[0], values[1], caller_function, caller_frame);
-    return getIteratorDirect(ctx, output, global, values[2], caller_function, caller_frame);
+    values[2] = try callIteratorMethod(ctx, global, values[0], values[1]);
+    return getIteratorDirect(ctx, global, values[2]);
 }
 
 /// GetIteratorDirect (ES §7.4.2): the object itself with its `next`, read once.
 pub fn getIteratorDirect(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorRecord {
     if (!iterator_value.is(.object)) return throwIteratorTypeError(ctx, global, "iterator must return an object");
     var values = [_]core.JSValue{iterator_value};
@@ -3971,7 +3669,7 @@ pub fn getIteratorDirect(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    const next = try object_ops.getValueProperty(ctx, output, global, values[0], core.atom.ids.next, caller_function, caller_frame);
+    const next = try object_ops.getValueProperty(ctx, global, values[0], core.atom.ids.next);
     return .{ .iterator = values[0], .next = next };
 }
 
@@ -3983,13 +3681,12 @@ fn throwIteratorTypeError(ctx: *core.JSContext, global: *core.Object, message: [
 /// IteratorNext (ES §7.4.4): call the record's `next` and require an object.
 fn iteratorRecordNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     record: IteratorRecord,
     args: []const core.JSValue,
 ) !core.JSValue {
     if (!call_runtime.isCallableValue(record.next)) return throwIteratorTypeError(ctx, global, "not a function");
-    const result = try call_runtime.callValueOrBytecodeRoot(ctx, output, global, record.iterator, record.next, args, null, null);
+    const result = try call_runtime.callValueOrBytecodeRoot(ctx, global, record.iterator, record.next, args);
     if (!result.is(.object)) return throwIteratorTypeError(ctx, global, "iterator must return an object");
     return result;
 }
@@ -3998,7 +3695,6 @@ fn iteratorRecordNext(
 /// propagate without closing the iterator.
 pub fn iteratorStepValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     record: IteratorRecord,
 ) !IteratorStep {
@@ -4016,20 +3712,19 @@ pub fn iteratorStepValue(
     // observe its internal state outside the job queue), and a RegExp is too.
     // A native loop over a native iterator never reaches a VM poll.
     try exception_ops.pollNativeLoop(ctx, global);
-    if (try builtinIteratorStep(ctx, output, global, values[0], values[1])) |step| return step;
-    values[2] = try iteratorRecordNext(ctx, output, global, .{ .iterator = values[0], .next = values[1] }, &.{});
+    if (try builtinIteratorStep(ctx, global, values[0], values[1])) |step| return step;
+    values[2] = try iteratorRecordNext(ctx, global, .{ .iterator = values[0], .next = values[1] }, &.{});
     const done_key = core.atom.ids.done;
-    const done = try object_ops.getValueProperty(ctx, output, global, values[2], done_key, null, null);
+    const done = try object_ops.getValueProperty(ctx, global, values[2], done_key);
     if (value_ops.isTruthy(done)) return .{ .value = core.JSValue.undefinedValue(), .done = true };
     const value_key = core.atom.ids.value;
-    return .{ .value = try object_ops.getValueProperty(ctx, output, global, values[2], value_key, null, null), .done = false };
+    return .{ .value = try object_ops.getValueProperty(ctx, global, values[2], value_key), .done = false };
 }
 
 /// IteratorToList (ES §7.4.13): every value into a fresh Array. A failing
 /// step propagates without closing the iterator.
 pub fn iteratorToList(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     record: IteratorRecord,
 ) !core.JSValue {
@@ -4042,7 +3737,7 @@ pub fn iteratorToList(
     values[2] = (try core.Object.createArray(ctx.runtime, array_ops.arrayPrototypeFromGlobal(ctx.runtime, global))).value();
     var index: u32 = 0;
     while (true) : (index += 1) {
-        const step = try iteratorStepValue(ctx, output, global, .{ .iterator = values[0], .next = values[1] });
+        const step = try iteratorStepValue(ctx, global, .{ .iterator = values[0], .next = values[1] });
         if (step.done) break;
         try objectFromValue(values[2]).?.defineOwnProperty(ctx.runtime, core.Atom.taggedInt(index), core.Descriptor.data(step.value, .all));
     }
@@ -4052,34 +3747,31 @@ pub fn iteratorToList(
 
 fn iteratorCallForNativeRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const IteratorIntrinsic = method_ids.iterator.IntrinsicMethod;
     switch (id) {
-        @backingInt(IteratorIntrinsic.array_iterator_next) => return try arrayIteratorNext(ctx, output, global, receiver),
-        @backingInt(IteratorIntrinsic.generator_next) => return try call_runtime.generatorNext(ctx, output, global, receiver, args),
-        @backingInt(IteratorIntrinsic.generator_return) => return try call_runtime.generatorReturn(ctx, output, global, receiver, args),
-        @backingInt(IteratorIntrinsic.generator_throw) => return try call_runtime.generatorThrow(ctx, output, global, receiver, args),
-        @backingInt(IteratorIntrinsic.regexp_string_iterator_next) => return (try string_ops.regExpStringIteratorNext(ctx, output, global, receiver, caller_function, caller_frame)) orelse
+        @backingInt(IteratorIntrinsic.array_iterator_next) => return try arrayIteratorNext(ctx, global, receiver),
+        @backingInt(IteratorIntrinsic.generator_next) => return try call_runtime.generatorNext(ctx, global, receiver, args),
+        @backingInt(IteratorIntrinsic.generator_return) => return try call_runtime.generatorReturn(ctx, global, receiver, args),
+        @backingInt(IteratorIntrinsic.generator_throw) => return try call_runtime.generatorThrow(ctx, global, receiver, args),
+        @backingInt(IteratorIntrinsic.regexp_string_iterator_next) => return (try string_ops.regExpStringIteratorNext(ctx, global, receiver)) orelse
             try exception_ops.throwTypeErrorMessage(ctx, global, "next called on incompatible receiver"),
-        @backingInt(IteratorIntrinsic.iterator_helper_next) => return try iteratorHelperNext(ctx, output, global, receiver, caller_function, caller_frame),
-        @backingInt(IteratorIntrinsic.iterator_helper_return) => return try iteratorHelperReturn(ctx, output, global, receiver, caller_function, caller_frame),
-        @backingInt(IteratorIntrinsic.wrap_for_valid_iterator_next) => return try iteratorWrapMethodCall(ctx, output, global, receiver, .next, caller_function, caller_frame),
-        @backingInt(IteratorIntrinsic.wrap_for_valid_iterator_return) => return try iteratorWrapMethodCall(ctx, output, global, receiver, .return_, caller_function, caller_frame),
-        @backingInt(IteratorIntrinsic.async_from_sync_iterator_next) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .next, args, caller_function, caller_frame),
-        @backingInt(IteratorIntrinsic.async_from_sync_iterator_return) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .return_, args, caller_function, caller_frame),
-        @backingInt(IteratorIntrinsic.async_from_sync_iterator_throw) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, output, global, receiver, .throw, args, caller_function, caller_frame),
-        @backingInt(IteratorIntrinsic.async_generator_next) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .next),
-        @backingInt(IteratorIntrinsic.async_generator_return) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .return_),
-        @backingInt(IteratorIntrinsic.async_generator_throw) => return try promise_ops.asyncGeneratorMethodCall(ctx, output, global, receiver, args, .throw),
+        @backingInt(IteratorIntrinsic.iterator_helper_next) => return try iteratorHelperNext(ctx, global, receiver),
+        @backingInt(IteratorIntrinsic.iterator_helper_return) => return try iteratorHelperReturn(ctx, global, receiver),
+        @backingInt(IteratorIntrinsic.wrap_for_valid_iterator_next) => return try iteratorWrapMethodCall(ctx, global, receiver, .next),
+        @backingInt(IteratorIntrinsic.wrap_for_valid_iterator_return) => return try iteratorWrapMethodCall(ctx, global, receiver, .return_),
+        @backingInt(IteratorIntrinsic.async_from_sync_iterator_next) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, global, receiver, .next, args),
+        @backingInt(IteratorIntrinsic.async_from_sync_iterator_return) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, global, receiver, .return_, args),
+        @backingInt(IteratorIntrinsic.async_from_sync_iterator_throw) => return try promise_ops.asyncFromSyncIteratorMethodCall(ctx, global, receiver, .throw, args),
+        @backingInt(IteratorIntrinsic.async_generator_next) => return try promise_ops.asyncGeneratorMethodCall(ctx, global, receiver, args, .next),
+        @backingInt(IteratorIntrinsic.async_generator_return) => return try promise_ops.asyncGeneratorMethodCall(ctx, global, receiver, args, .return_),
+        @backingInt(IteratorIntrinsic.async_generator_throw) => return try promise_ops.asyncGeneratorMethodCall(ctx, global, receiver, args, .throw),
         @backingInt(IteratorIntrinsic.iterator), @backingInt(IteratorIntrinsic.async_iterator) => return receiver,
-        @backingInt(IteratorIntrinsic.async_iterator_async_dispose) => return try disposable_ops.asyncIteratorAsyncDispose(ctx, output, global, receiver, caller_function, caller_frame),
+        @backingInt(IteratorIntrinsic.async_iterator_async_dispose) => return try disposable_ops.asyncIteratorAsyncDispose(ctx, global, receiver),
         else => {},
     }
     switch (id) {
@@ -4087,38 +3779,32 @@ fn iteratorCallForNativeRecord(
         @backingInt(method_ids.iterator.AccessorMethod.constructor_setter),
         @backingInt(method_ids.iterator.AccessorMethod.to_string_tag_getter),
         @backingInt(method_ids.iterator.AccessorMethod.to_string_tag_setter),
-        => return @as(?core.JSValue, try iteratorPrototypeAccessor(ctx, output, global, receiver, args, id, caller_function, caller_frame)),
+        => return @as(?core.JSValue, try iteratorPrototypeAccessor(ctx, global, receiver, args, id)),
         else => {},
     }
-    if (try iteratorStaticCall(ctx, output, global, args, id, caller_function, caller_frame)) |value| return value;
-    return iteratorPrototypeMethodCall(ctx, output, global, receiver, args, id, caller_function, caller_frame);
+    if (try iteratorStaticCall(ctx, global, args, id)) |value| return value;
+    return iteratorPrototypeMethodCall(ctx, global, receiver, args, id);
 }
 
 noinline fn iteratorStaticCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     method_id: u32,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     return switch (method_id) {
-        @backingInt(method_ids.iterator.StaticMethod.from) => try iteratorFromCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.StaticMethod.concat) => try iteratorConcatCall(ctx, output, global, args, array_ops.arrayPrototypeFromGlobal, call_runtime.getIteratorMethod, call_runtime.isCallableValue),
-        @backingInt(method_ids.iterator.StaticMethod.zip) => try iteratorZipCall(ctx, output, global, args, false, caller_function, caller_frame),
-        @backingInt(method_ids.iterator.StaticMethod.zip_keyed) => try iteratorZipCall(ctx, output, global, args, true, caller_function, caller_frame),
+        @backingInt(method_ids.iterator.StaticMethod.from) => try iteratorFromCall(ctx, global, args),
+        @backingInt(method_ids.iterator.StaticMethod.concat) => try iteratorConcatCall(ctx, global, args, array_ops.arrayPrototypeFromGlobal, call_runtime.getIteratorMethod, call_runtime.isCallableValue),
+        @backingInt(method_ids.iterator.StaticMethod.zip) => try iteratorZipCall(ctx, global, args, false),
+        @backingInt(method_ids.iterator.StaticMethod.zip_keyed) => try iteratorZipCall(ctx, global, args, true),
         else => null,
     };
 }
 
 fn iteratorFromSourceForIteratorFrom(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !IteratorFromResult {
     var values = [_]core.JSValue{ source, core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     var slots: []core.JSValue = &values;
@@ -4131,9 +3817,9 @@ fn iteratorFromSourceForIteratorFrom(
     // ES Iterator.from: GetIteratorFlattenable(source, iterate-string-primitives),
     // then GetIteratorDirect (the `next` read below), then
     // OrdinaryHasInstance(%Iterator%, the resolved iterator).
-    values[2] = try getIteratorFlattenable(ctx, output, global, values[0], .iterate_strings, caller_function, caller_frame);
-    values[3] = try object_ops.getValueProperty(ctx, output, global, values[2], core.atom.ids.next, caller_function, caller_frame);
-    const wrap = !try object_ops.iteratorIsOnIteratorPrototypeChain(ctx, output, global, values[2], caller_function, caller_frame);
+    values[2] = try getIteratorFlattenable(ctx, global, values[0], .iterate_strings);
+    values[3] = try object_ops.getValueProperty(ctx, global, values[2], core.atom.ids.next);
+    const wrap = !try object_ops.iteratorIsOnIteratorPrototypeChain(ctx, global, values[2]);
     return .{ .iterator = values[2], .next_method = values[3], .wrap = wrap };
 }
 
@@ -4144,12 +3830,9 @@ const IteratorWrapKind = enum { next, return_ };
 /// `iteratorCallForNativeRecord` calls it directly with the record's `kind`.
 pub noinline fn iteratorWrapMethodCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     kind: IteratorWrapKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ receiver, core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     var slots: []core.JSValue = &values;
@@ -4167,7 +3850,7 @@ pub noinline fn iteratorWrapMethodCall(
         .next => wrapper.iteratorNext() orelse return error.IncompatibleReceiver,
         .return_ => blk: {
             const return_key = core.atom.ids.return_;
-            const return_method = try object_ops.getValueProperty(ctx, output, global, values[1], return_key, caller_function, caller_frame);
+            const return_method = try object_ops.getValueProperty(ctx, global, values[1], return_key);
             if (return_method.is(.undefined_value) or return_method.is(.null_value)) {
                 return try createIteratorResult(ctx.runtime, global, core.JSValue.undefinedValue(), true);
             }
@@ -4176,7 +3859,7 @@ pub noinline fn iteratorWrapMethodCall(
         },
     };
     // §27.1.3.2.1.1: the wrapper returns the underlying result as is.
-    return try call_runtime.callValueOrBytecodeRoot(ctx, output, global, values[1], values[2], &.{}, caller_function, caller_frame);
+    return try call_runtime.callValueOrBytecodeRoot(ctx, global, values[1], values[2], &.{});
 }
 
 /// The single owner of ES `CreateIterResultObject` (7.4.14). `value` stays a
@@ -4258,7 +3941,6 @@ noinline fn cacheIteratorResultShape(rt: *core.JSRuntime, ctx: *core.JSContext, 
 /// instead, so the caller unwinds with that engine failure.
 pub fn iteratorCloseForThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
 ) error{ Interrupted, OutOfMemory }!void {
@@ -4267,7 +3949,7 @@ pub fn iteratorCloseForThrow(
     var completion = IteratorCloseCompletion.initThrow(ctx, if (original_oom) error.OutOfMemory else error.JSException);
     completion.activateRoots(ctx.runtime);
     defer completion.deinit(ctx.runtime);
-    iteratorCloseIntoCompletion(ctx, output, global, &completion, iterator_value, null, null);
+    iteratorCloseIntoCompletion(ctx, global, &completion, iterator_value);
     if (ctx.exceptionIsUncatchable()) return error.Interrupted;
     if (closeIntroducedOutOfMemory(&completion, original_oom)) {
         completion.restore(ctx);
@@ -4296,7 +3978,7 @@ test "for-of throw completion keeps the original error when return throws" {
         \\catch (e) { broken = e.message; }
         \\thrown + "|" + broken
     , .{});
-    var text = std.ArrayList(u8).empty;
+    var text = ByteList.empty;
     defer text.deinit(rt.nativeAllocator());
     try value_ops.appendRawString(rt, &text, value);
     try std.testing.expectEqualStrings("body|close", text.items);
@@ -4319,7 +4001,7 @@ test "iterator close OOM overrides a pending throw completion" {
     objectFromValue(method).?.installNativeEntry(entry);
     try iterator.defineOwnProperty(rt, core.atom.ids.return_, core.Descriptor.data(method, .all));
     try std.testing.expectError(error.TypeError, exception_ops.throwTypeErrorMessage(ctx, global, "body"));
-    const err = iteratorCloseWithCompletionAndPropagate(ctx, null, global, iterator.value(), error.JSException, null, null);
+    const err = iteratorCloseWithCompletionAndPropagate(ctx, global, iterator.value(), error.JSException);
     try std.testing.expectEqual(error.OutOfMemory, err);
     try std.testing.expect(ctx.exceptionIsOutOfMemory());
 }
@@ -4555,9 +4237,8 @@ noinline fn iteratorDirect(
     const args = argv[0..argc];
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, iteratorCallNative(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
     const id: u32 = @intCast(entry.magic);
-    const result: HostError!core.JSValue = if (iteratorCallForNativeRecord(ctx, view.output, global, this_value, id, args, view.caller_function, view.caller_frame)) |maybe|
+    const result: HostError!core.JSValue = if (iteratorCallForNativeRecord(ctx, global, this_value, id, args)) |maybe|
         maybe orelse error.TypeError
     else |err|
         err;
@@ -4579,9 +4260,7 @@ fn iteratorCallNative(
     const realm = try builtin_dispatch.callableRealm(host_call);
     const ctx = realm.realm;
     const id: u32 = host_call.magic;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
-    if (try iteratorCallForNativeRecord(ctx, host_call.output, realm.global, host_call.this_value, id, host_call.args, caller_function, caller_frame)) |value| return value;
+    if (try iteratorCallForNativeRecord(ctx, realm.global, host_call.this_value, id, host_call.args)) |value| return value;
     return error.TypeError;
 }
 
@@ -4625,7 +4304,6 @@ fn forInInProtoChainSlot(iterator: *core.Object) *u8 {
 /// quickjs.c), one prototype at a time.
 fn createForInIterator(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object_value: core.JSValue,
 ) !core.JSValue {
@@ -4664,7 +4342,7 @@ fn createForInIterator(
         iterator.setIteratorLength(count);
     } else {
         // normal_case.
-        const keys = try forInSnapshotOwnStringKeys(ctx, output, global, source, iterator);
+        const keys = try forInSnapshotOwnStringKeys(ctx, global, source, iterator);
         iterator.setIteratorAtomKeys(rt, keys);
         iterator.setIteratorLength(std.math.cast(u32, keys.len) orelse return error.OutOfMemory);
     }
@@ -4707,14 +4385,13 @@ fn forInFastArrayCount(rt: *core.JSRuntime, source: *core.Object) ?u32 {
 /// instead of carrying a parallel is_enumerable array.
 fn forInSnapshotOwnStringKeys(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     iterator: *core.Object,
 ) ![]core.Atom {
     const rt = ctx.runtime;
     if (try forInSnapshotPlainObjectKeys(rt, object, iterator)) |keys| return keys;
-    const all = try objectRestOwnKeys(ctx, output, global, object);
+    const all = try objectRestOwnKeys(ctx, global, object);
     defer core.Object.freeKeys(rt, all);
     var out = try core.atom.AtomListBuilder.initCapacity(rt, all.len);
     defer out.deinit(rt);
@@ -4730,7 +4407,7 @@ fn forInSnapshotOwnStringKeys(
     for (all) |key| {
         // JS_GPN_STRING_MASK: array-index atoms are string kind (JS_AtomGetKind).
         if (rt.atoms.kind(key) != .string) continue;
-        switch (try forInOwnKeyState(ctx, output, global, object, key)) {
+        switch (try forInOwnKeyState(ctx, global, object, key)) {
             .enumerable => try out.append(rt, key),
             // A non-enumerable own property still shadows the prototype's.
             .not_enumerable => try forInDefineVisited(rt, iterator, key),
@@ -4810,7 +4487,6 @@ const ForInOwnKeyState = enum { enumerable, not_enumerable, absent };
 
 fn forInOwnKeyState(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     key: core.Atom,
@@ -4822,7 +4498,7 @@ fn forInOwnKeyState(
             .descriptor => {},
         }
     }
-    const desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, object, key, null, null) orelse return .absent;
+    const desc = try proxyAwareOwnPropertyDescriptor(ctx, global, object, key) orelse return .absent;
     return if (desc.enumerable orelse false) .enumerable else .not_enumerable;
 }
 
@@ -4848,7 +4524,6 @@ fn forInDefineVisited(rt: *core.JSRuntime, iterator: *core.Object, key: core.Ato
 /// quickjs.c).
 fn forInHasEnumerableStringKey(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
 ) !bool {
@@ -4862,7 +4537,7 @@ fn forInHasEnumerableStringKey(
     {
         // Exotic own-keys behavior: build-and-discard the filtered tab like
         // qjs. No early exit -- qjs probes every string key's descriptor.
-        const all = try objectRestOwnKeys(ctx, output, global, object);
+        const all = try objectRestOwnKeys(ctx, global, object);
         defer core.Object.freeKeys(rt, all);
         // A Proxy ownKeys result lives only in this native list across the
         // traps and allocations below; keep its atoms alive.
@@ -4872,7 +4547,7 @@ fn forInHasEnumerableStringKey(
         var found = false;
         for (all) |key| {
             if (rt.atoms.kind(key) != .string) continue;
-            if (try forInOwnKeyState(ctx, output, global, object, key) == .enumerable) found = true;
+            if (try forInOwnKeyState(ctx, global, object, key) == .enumerable) found = true;
         }
         return found;
     } else if (object.arrayElements().len != 0) {
@@ -4943,7 +4618,6 @@ test "iterator catch markers are distinct from ordinary catch offsets" {
 /// replace the exception that was already pending on the context.
 pub fn closeStackTopForOfIteratorForPendingError(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
 ) !void {
@@ -4980,7 +4654,7 @@ pub fn closeStackTopForOfIteratorForPendingError(
         }
         const iterator_value = stack.values[record_index];
         stack.values[record_index] = core.JSValue.undefinedValue();
-        iteratorCloseIntoCompletion(ctx, output, global, &completion, iterator_value, null, null);
+        iteratorCloseIntoCompletion(ctx, global, &completion, iterator_value);
         if (ctx.exceptionIsUncatchable()) return completion.err orelse error.Interrupted;
         if (closeIntroducedOutOfMemory(&completion, original_oom)) {
             completion.restore(ctx);

@@ -85,7 +85,7 @@ test "FinalizationRegistry cleanup job keeps registry realm before invoking call
     // still follows the callback C_FUNCTION's independent RealmRef.
     try std.testing.expectEqual(
         .exception,
-        try engine.exec.promise_ops.drainOnePendingJob(registry_realm, null),
+        try engine.exec.promise_ops.drainOnePendingJob(registry_realm),
     );
     try std.testing.expectEqual(callback_realm, probe.seen_realm.?);
     try std.testing.expectEqual(callback_global, probe.seen_global.?);
@@ -186,13 +186,10 @@ test "true C function without its RealmRef fails the final-arm invariant" {
         error.InvalidBuiltinRegistry,
         engine.exec.call_runtime.callValueOrBytecodeRoot(
             js.context,
-            null,
             global,
             core.JSValue.undefinedValue(),
             function_value,
             &.{},
-            null,
-            null,
         ),
     );
 }
@@ -258,23 +255,17 @@ test "generator creation avoids a second payload copy of rooted input slices" {
 
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         argument_generator,
         &argument_values,
-        null,
-        null,
     );
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         argument_generator,
         &.{},
-        null,
-        null,
     );
     // Keep one final-prototype root Shape live. A qjs-style detached generator
     // construction then needs two fixed creates (public Object + compact
@@ -285,13 +276,10 @@ test "generator creation avoids a second payload copy of rooted input slices" {
     var create_calls = js.runtime.allocation_diagnostics.create_calls;
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         argument_generator,
         &.{},
-        null,
-        null,
     );
     const no_argument_alloc_count = js.runtime.allocation_diagnostics.alloc_calls - alloc_calls;
     const no_argument_create_count = js.runtime.allocation_diagnostics.create_calls - create_calls;
@@ -302,13 +290,10 @@ test "generator creation avoids a second payload copy of rooted input slices" {
     create_calls = js.runtime.allocation_diagnostics.create_calls;
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         argument_generator,
         &argument_values,
-        null,
-        null,
     );
     const argument_alloc_count = js.runtime.allocation_diagnostics.alloc_calls - alloc_calls;
     const argument_create_count = js.runtime.allocation_diagnostics.create_calls - create_calls;
@@ -323,26 +308,20 @@ test "generator creation avoids a second payload copy of rooted input slices" {
     const capture_generator = try global.getProperty(capture_key);
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         capture_generator,
         &.{},
-        null,
-        null,
     );
 
     alloc_calls = js.runtime.allocation_diagnostics.alloc_calls;
     create_calls = js.runtime.allocation_diagnostics.create_calls;
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         argument_generator,
         &.{},
-        null,
-        null,
     );
     const no_capture_alloc_count = js.runtime.allocation_diagnostics.alloc_calls - alloc_calls;
     const no_capture_create_count = js.runtime.allocation_diagnostics.create_calls - create_calls;
@@ -351,13 +330,10 @@ test "generator creation avoids a second payload copy of rooted input slices" {
     create_calls = js.runtime.allocation_diagnostics.create_calls;
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         capture_generator,
         &.{},
-        null,
-        null,
     );
     const capture_alloc_count = js.runtime.allocation_diagnostics.alloc_calls - alloc_calls;
     const capture_create_count = js.runtime.allocation_diagnostics.create_calls - create_calls;
@@ -527,7 +503,7 @@ test "dynamic import failures preserve unsupported not-found and host I/O mappin
         "/fixture/main.mjs",
         unsupported_specifier,
     );
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try expectRejectedPromiseNamedError(&js, unsupported, "TypeError", "dynamic import is not supported");
 
     const dir = helpers.scratchDirForProcess(".zig-cache/q16-host-errors");
@@ -563,7 +539,7 @@ test "dynamic import failures preserve unsupported not-found and host I/O mappin
         main_path,
         missing_specifier,
     );
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     const missing_path = try std.fs.path.resolve(std.testing.allocator, &.{ dir, "missing.mjs" });
     defer std.testing.allocator.free(missing_path);
     const missing_message = try std.fmt.allocPrint(
@@ -582,7 +558,7 @@ test "dynamic import failures preserve unsupported not-found and host I/O mappin
         main_path,
         large_specifier,
     );
-    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context, null)) == .success);
+    try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(js.context)) == .success);
     try expectRejectedPromiseNamedError(&js, too_large, "Error", (try std.fmt.bufPrint(&expected_message_buf, "could not load module '{s}/large.mjs': StreamTooLong", .{dir})));
 }
 
@@ -1396,7 +1372,7 @@ test "Runtime loader keeps same-path TLA continuations and waiters in parent and
     // the second sees that Realm's evaluating record and adds only a waiter.
     // All four dynamic-import jobs precede the Promise reactions they enqueue.
     for (0..4) |_| {
-        try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(child, null)) == .success);
+        try std.testing.expect((try engine.exec.promise_ops.drainOnePendingJob(child)) == .success);
     }
     try std.testing.expectEqual(@as(usize, 2), state.continuations.items.len);
     try std.testing.expectEqual(@as(usize, 4), state.waiters.items.len);

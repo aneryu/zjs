@@ -1,5 +1,6 @@
 //! Exercises bytecode carriers, label resolution, and constant-pool ownership.
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const zjs = @import("zjs");
 const engine = zjs;
 const bytecode = zjs.bytecode;
@@ -1254,7 +1255,7 @@ test "resolve_labels converges for a large branch topology" {
     const branch_count = 2048;
     const branch_source = "if (input) { value += 1; } else { value -= 1; }";
 
-    var source: std.ArrayList(u8) = .empty;
+    var source: ByteList = .empty;
     defer source.deinit(std.testing.allocator);
     try source.ensureTotalCapacity(
         std.testing.allocator,
@@ -2414,7 +2415,6 @@ test "sloppy function-name references lower to an uncaptured dummy object proper
 
     var fd = function_def.FunctionDef.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, function_name);
     defer fd.deinit(rt);
-    fd.use_short_opcodes = true;
     _ = try fd.appendScope(-1);
     fd.is_named_func_expr = true;
     try std.testing.expectEqual(@as(u16, 0), try fd.ensureFuncExprSelfBinding());

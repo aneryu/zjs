@@ -1,6 +1,7 @@
 //! Identifier, keyword, and atom predicates shared by the parser modules.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const root = @import("../parser.zig");
 const atom_module = @import("../core/atom.zig");
 const libs_bignum = @import("../libs/bigint.zig");
@@ -205,7 +206,7 @@ pub fn canUseAwaitAsIdentifier(s: *State) bool {
     return !s.ctx.in_async and !s.lex.is_module and !s.ctx.in_class_static_block;
 }
 
-pub fn isIdentifierLikeToken(s: *State) bool {
+pub noinline fn isIdentifierLikeToken(s: *State) bool {
     return s.peekKind() == .ident or
         (s.peekKind() == .kw_await and canUseAwaitAsIdentifier(s)) or
         (s.peekKind() == .kw_yield and !s.ctx.in_generator and !s.isStrict()) or
@@ -330,7 +331,7 @@ pub fn atomNameIsPrivate(s: *State, atom_id: Atom) bool {
 
 pub fn formatBigIntPropertyName(s: *State, text: []const u8) Error![]const u8 {
     const parse_text = if (std.mem.indexOfScalar(u8, text, '_')) |_| blk: {
-        var normalized = std.ArrayList(u8).empty;
+        var normalized = ByteList.empty;
         errdefer normalized.deinit(s.scratch);
         for (text) |ch| {
             if (ch != '_') try normalized.append(s.scratch, ch);

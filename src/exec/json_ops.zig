@@ -6,6 +6,7 @@ const core = @import("../core/root.zig");
 const array_list_erased = @import("../core/array_list_erased.zig");
 const unicode = @import("../libs/unicode.zig");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const builtin_dispatch = @import("builtin_dispatch.zig");
 const call_runtime = @import("call_runtime.zig");
 const call_site_mod = @import("call_site.zig");
@@ -99,7 +100,7 @@ fn jsonRawJsonCall(
     const value = if (host_call.args.len >= 1) host_call.args[0] else core.JSValue.undefinedValue();
     var owned_input: ?core.JSValue = null;
     const input = if (!value.isString()) input: {
-        owned_input = try string_ops.toStringForAnnexB(host_call.ctx, host_call.output, realm.global, value, builtin_dispatch.callerBytecode(host_call), builtin_dispatch.callerFrame(host_call));
+        owned_input = try string_ops.toStringForAnnexB(host_call.ctx, realm.global, value);
         break :input owned_input.?;
     } else value;
     return rawJSON(host_call.ctx.runtime, input) catch |err| switch (err) {
@@ -130,7 +131,7 @@ fn jsonParseRecordCall(
         if (host_call.func_obj != null) return error.InvalidBuiltinRegistry;
         break :blk host_call.global orelse return error.InvalidBuiltinRegistry;
     };
-    return jsonParseCall(ctx, host_call.output, global, host_call.args, builtin_dispatch.callerBytecode(host_call), builtin_dispatch.callerFrame(host_call));
+    return jsonParseCall(ctx, global, host_call.args);
 }
 
 pub fn parse(rt: *core.JSRuntime, global: ?*core.Object, value: core.JSValue) !core.JSValue {
@@ -150,7 +151,7 @@ pub fn parse(rt: *core.JSRuntime, global: ?*core.Object, value: core.JSValue) !c
         }
     }
 
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     // Consume the input before any parsing allocation; the fallback reads
     // this native snapshot exclusively.
@@ -297,7 +298,7 @@ test "json boundary parser roots recursive construction during allocation GC" {
 /// Root the returned value and record edges before the next potential GC.
 fn parseWithRecord(rt: *core.JSRuntime, global: ?*core.Object, value: core.JSValue) !JsonParseWithRecord {
     const units = if (value.isString()) try jsonStringUnits(rt, value) else blk: {
-        var bytes = std.ArrayList(u8).empty;
+        var bytes = ByteList.empty;
         defer bytes.deinit(rt.nativeAllocator());
         try appendJsonInputString(rt, &bytes, value);
         break :blk try jsonUnitsFromBytes(rt, bytes.items);
@@ -890,7 +891,7 @@ const JsonUnitParser = struct {
         var key_units = std.ArrayList(u16).empty;
         defer key_units.deinit(self.rt.nativeAllocator());
         try self.parseStringUnits(&key_units);
-        var key_bytes = std.ArrayList(u8).empty;
+        var key_bytes = ByteList.empty;
         defer key_bytes.deinit(self.rt.nativeAllocator());
         try unicode.appendUtf16UnitsAsUtf8(self.rt.nativeAllocator(), &key_bytes, key_units.items);
         return self.rt.internAtom(key_bytes.items);
@@ -947,7 +948,7 @@ const JsonUnitParser = struct {
 
     fn parseNumber(self: *Self) !core.JSValue {
         const start = self.index;
-        var ascii = std.ArrayList(u8).empty;
+        var ascii = ByteList.empty;
         defer ascii.deinit(self.rt.nativeAllocator());
         var had_fraction = false;
         if (self.peek() == '-') self.index += 1;
@@ -1003,7 +1004,7 @@ const JsonUnitParser = struct {
 };
 
 pub fn rawJSON(rt: *core.JSRuntime, value: core.JSValue) !core.JSValue {
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     // Snapshot the input without GC. Validation and construction consume
     // only native bytes, so the original value need not survive their GC.
@@ -1064,7 +1065,7 @@ const SimpleJsonParser = struct {
     /// an escape or a non-ASCII byte. Never live across a nested parse.
     string_units: std.ArrayList(u16) = .empty,
     /// UTF-8 spelling of such a literal used as a property key.
-    key_bytes: std.ArrayList(u8) = .empty,
+    key_bytes: ByteList = .empty,
     /// The atoms of recent ASCII keys, direct-mapped by a cheap hash of the
     /// spelling: the records of an array repeat their keys, and comparing a
     /// key against a remembered atom's name is far cheaper than interning it
@@ -1476,7 +1477,7 @@ fn arrayPrototypeFromGlobal(rt: *core.JSRuntime, global: ?*core.Object) ?*core.O
     return array_ops.arrayPrototypeFromGlobal(rt, global orelse return null);
 }
 
-fn appendJsonInputString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) !void {
+fn appendJsonInputString(rt: *core.JSRuntime, buffer: *ByteList, value: core.JSValue) !void {
     // This is the pre-parse snapshot, with no VM coercion or JS allocation.
     // Only native output/BigInt formatting buffers may grow while borrowing.
     var borrow = core.runtime.NoGcScope{};
@@ -1550,11 +1551,8 @@ const SimpleJsonResult = enum {
 
 pub fn jsonParseCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), if (args.len >= 1) args[0] else core.JSValue.undefinedValue(), if (args.len >= 2) args[1] else core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -1563,7 +1561,7 @@ pub fn jsonParseCall(
     root_frame.activate(ctx.runtime);
     defer root_frame.deactivate(ctx.runtime);
 
-    values[3] = try string_ops.toStringForAnnexB(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    values[3] = try string_ops.toStringForAnnexB(ctx, object_ops.objectFromValue(values[0]).?, values[1]);
 
     if (!call_runtime.isCallableValue(values[2])) {
         // Nesting past the native stack is a resource limit, not a syntax
@@ -1605,16 +1603,13 @@ pub fn jsonParseCall(
 
     var reviver_call = CallSite.initInternal(
         ctx,
-        output,
         object_ops.objectFromValue(values[0]).?,
         values[5],
         values[2],
-        caller_function,
-        caller_frame,
     );
     reviver_call.activateRoots();
     defer reviver_call.deinit();
-    return try jsonInternalizeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[5], root_key, values[2], &reviver_call, &parse_result.record, parse_result.units, caller_function, caller_frame);
+    return try jsonInternalizeProperty(ctx, object_ops.objectFromValue(values[0]).?, values[5], root_key, values[2], &reviver_call, &parse_result.record, parse_result.units);
 }
 
 test "JSON.parse roots direct function bytecode input while coercing to string" {
@@ -1635,7 +1630,7 @@ test "JSON.parse roots direct function bytecode input while coercing to string" 
     rt.setGCThreshold(0);
     defer rt.setGCThreshold(old_threshold);
 
-    try std.testing.expectError(error.SyntaxError, jsonParseCall(ctx, null, global, &args, null, null));
+    try std.testing.expectError(error.SyntaxError, jsonParseCall(ctx, global, &args));
     try std.testing.expect(rt.atoms.name(symbol_atom) != null);
 
     _ = try rt.collectForTest();
@@ -1652,7 +1647,6 @@ test "JSON.parse roots direct function bytecode input while coercing to string" 
 /// whose parse-time value still matches (json#8).
 fn jsonInternalizeProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     holder_value: core.JSValue,
     key: core.Atom,
@@ -1660,8 +1654,6 @@ fn jsonInternalizeProperty(
     reviver_call: *CallSite,
     record: ?*const JsonParseRecord,
     units: []const u16,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!core.JSValue {
     var values = [_]core.JSValue{ global.value(), holder_value, reviver, core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -1673,7 +1665,7 @@ fn jsonInternalizeProperty(
 
     // ONE [[Get]] per property (val = JS_GetProperty(holder, name),
     // quickjs.c).
-    values[3] = try object_ops.getValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], key, caller_function, caller_frame);
+    values[3] = try object_ops.getValueProperty(ctx, object_ops.objectFromValue(values[0]).?, values[1], key);
 
     // Same-value guard: if the current value no longer matches the value
     // recorded at parse time (the reviver mutated the holder during the
@@ -1685,13 +1677,13 @@ fn jsonInternalizeProperty(
 
     if (values[3].is(.object)) {
         if (try core.array.isArrayValue(values[3])) {
-            const length_value = try object_ops.getValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], core.atom.ids.length, caller_function, caller_frame);
-            const length = try value_ops.toLengthIndex(ctx, output, object_ops.objectFromValue(values[0]).?, length_value);
+            const length_value = try object_ops.getValueProperty(ctx, object_ops.objectFromValue(values[0]).?, values[3], core.atom.ids.length);
+            const length = try value_ops.toLengthIndex(ctx, object_ops.objectFromValue(values[0]).?, length_value);
             for (0..length) |index| {
                 const child_key = try object_ops.propertyAtomFromLengthIndex(ctx.runtime, index);
                 defer child_key.deinit(ctx.runtime);
                 const child_record: ?*const JsonParseRecord = if (active_record) |rec| rec.arrayElement(index) else null;
-                try jsonInternalizeChild(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], child_key.atom, values[2], reviver_call, child_record, units, caller_function, caller_frame);
+                try jsonInternalizeChild(ctx, object_ops.objectFromValue(values[0]).?, values[3], child_key.atom, values[2], reviver_call, child_record, units);
             }
         } else {
             // qjs snapshots own enumerable STRING property names ONCE via
@@ -1703,7 +1695,7 @@ fn jsonInternalizeProperty(
             // the mutated/deleted value). Doing the descriptor probe per
             // iteration instead would wrongly skip a deleted key (json#9 walk
             // matrix: `del-mut` must still visit `c`).
-            const keys = try object_ops.objectRestOwnKeys(ctx, output, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[3]).?);
+            const keys = try object_ops.objectRestOwnKeys(ctx, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[3]).?);
             defer core.Object.freeKeys(ctx.runtime, keys);
             const key_atoms = [_]core.runtime.AtomRootSlot{.{ .list = &keys }};
             var key_roots = core.runtime.ValueRootFrame{ .atoms = &key_atoms };
@@ -1713,7 +1705,7 @@ fn jsonInternalizeProperty(
             defer enumerable_keys.deinit(ctx.runtime.nativeAllocator());
             for (keys) |child_key| {
                 if (ctx.runtime.atoms.isPublicSymbol(child_key)) continue;
-                const desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, output, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[3]).?, child_key) orelse continue;
+                const desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[3]).?, child_key) orelse continue;
                 if (desc.enumerable != true) continue;
                 try enumerable_keys.append(ctx.runtime.nativeAllocator(), child_key);
             }
@@ -1723,7 +1715,7 @@ fn jsonInternalizeProperty(
             defer entry_index.deinit(ctx.runtime.nativeAllocator());
             for (enumerable_keys.items) |child_key| {
                 const child_record = entry_index.find(active_record, child_key);
-                try jsonInternalizeChild(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], child_key, values[2], reviver_call, child_record, units, caller_function, caller_frame);
+                try jsonInternalizeChild(ctx, object_ops.objectFromValue(values[0]).?, values[3], child_key, values[2], reviver_call, child_record, units);
             }
         }
     }
@@ -1742,7 +1734,6 @@ fn jsonInternalizeProperty(
 /// single [[Get]] for this child; no prefetch Get is done here.
 fn jsonInternalizeChild(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     holder_value: core.JSValue,
     key: core.Atom,
@@ -1750,8 +1741,6 @@ fn jsonInternalizeChild(
     reviver_call: *CallSite,
     record: ?*const JsonParseRecord,
     units: []const u16,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!void {
     var values = [_]core.JSValue{ global.value(), holder_value, reviver, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -1761,11 +1750,11 @@ fn jsonInternalizeChild(
     root_frame.activate(ctx.runtime);
     defer root_frame.deactivate(ctx.runtime);
 
-    values[3] = try jsonInternalizeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], key, values[2], reviver_call, record, units, caller_function, caller_frame);
+    values[3] = try jsonInternalizeProperty(ctx, object_ops.objectFromValue(values[0]).?, values[1], key, values[2], reviver_call, record, units);
     if (values[3].is(.undefined_value)) {
-        _ = try object_ops.deleteValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[1]).?, key, caller_function, caller_frame);
+        _ = try object_ops.deleteValueProperty(ctx, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[1]).?, key);
     } else {
-        try jsonCreateDataProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], key, values[3], caller_function, caller_frame);
+        try jsonCreateDataProperty(ctx, object_ops.objectFromValue(values[0]).?, values[1], key, values[3]);
     }
 }
 
@@ -1800,13 +1789,10 @@ fn jsonReviverContext(rt: *core.JSRuntime, global: *core.Object, record: ?*const
 
 fn jsonCreateDataProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     holder_value: core.JSValue,
     key: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!void {
     var values = [_]core.JSValue{ global.value(), holder_value, value };
     const live: []core.JSValue = &values;
@@ -1840,10 +1826,10 @@ fn jsonCreateDataProperty(
     // or a typed array conversion's abrupt completion propagates.
     const desc = core.Descriptor.data(values[2], .all);
     if (live_holder.proxyTarget() != null) {
-        _ = try object_ops.proxyDefineOwnProperty(ctx, output, object_ops.objectFromValue(values[0]).?, live_holder, key, desc, caller_function, caller_frame);
+        _ = try object_ops.proxyDefineOwnProperty(ctx, object_ops.objectFromValue(values[0]).?, live_holder, key, desc);
         return;
     }
-    if (try array_ops.typedArrayDefineOwnPropertyVm(ctx, output, object_ops.objectFromValue(values[0]).?, live_holder, key, desc)) |_| return;
+    if (try array_ops.typedArrayDefineOwnPropertyVm(ctx, object_ops.objectFromValue(values[0]).?, live_holder, key, desc)) |_| return;
     live_holder.defineOwnProperty(ctx.runtime, key, desc) catch |err| switch (err) {
         error.IncompatibleDescriptor, error.NotExtensible, error.ReadOnly => return,
         else => return err,
@@ -1852,11 +1838,8 @@ fn jsonCreateDataProperty(
 
 pub fn jsonStringifyCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), if (args.len >= 1) args[0] else core.JSValue.undefinedValue(), if (args.len >= 2) args[1] else core.JSValue.undefinedValue(), if (args.len >= 3) args[2] else core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -1873,23 +1856,20 @@ pub fn jsonStringifyCall(
         if (fast_result) |fast| return fast;
     }
 
-    const property_list = try jsonStringifyPropertyList(ctx, output, object_ops.objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+    const property_list = try jsonStringifyPropertyList(ctx, object_ops.objectFromValue(values[0]).?, values[2]);
     defer property_list.deinit(ctx.runtime);
     var property_roots = core.runtime.rootAtomList(&property_list.items);
     property_roots.activate(ctx.runtime);
     defer property_roots.deactivate(ctx.runtime);
-    var gap = try jsonStringifyGap(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], caller_function, caller_frame);
+    var gap = try jsonStringifyGap(ctx, object_ops.objectFromValue(values[0]).?, values[3]);
     defer gap.deinit(ctx.runtime.nativeAllocator());
     var replacer_call_storage: CallSite = undefined;
     const replacer_call: ?*CallSite = if (call_runtime.isCallableValue(values[2])) blk: {
         replacer_call_storage = CallSite.initInternal(
             ctx,
-            output,
             object_ops.objectFromValue(values[0]).?,
             core.JSValue.undefinedValue(),
             values[2],
-            caller_function,
-            caller_frame,
         );
         replacer_call_storage.activateRoots();
         break :blk &replacer_call_storage;
@@ -1908,7 +1888,7 @@ pub fn jsonStringifyCall(
     const root_key = core.atom.ids.empty_string;
     try holder.defineOwnProperty(ctx.runtime, root_key, core.Descriptor.data(values[1], .all));
 
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(ctx.runtime.nativeAllocator());
     var stack = std.ArrayList(core.JSValue).empty;
     defer stack.deinit(ctx.runtime.nativeAllocator());
@@ -1918,7 +1898,7 @@ pub fn jsonStringifyCall(
     var stack_roots = core.runtime.ValueRootFrame{ .slices = &stack_slices };
     stack_roots.activate(ctx.runtime);
     defer stack_roots.deactivate(ctx.runtime);
-    try jsonSerializeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, &buffer, values[4], root_key, false, &stack, options, 0, caller_function, caller_frame);
+    try jsonSerializeProperty(ctx, object_ops.objectFromValue(values[0]).?, &buffer, values[4], root_key, false, &stack, options, 0);
     if (buffer.items.len == 0) return core.JSValue.undefinedValue();
     return try createJsonStringValue(ctx.runtime, buffer.items);
 }
@@ -1945,8 +1925,8 @@ test "JSON.stringify roots direct function bytecode value while creating holder"
     rt.setGCThreshold(0);
     defer rt.setGCThreshold(old_threshold);
 
-    const result = try jsonStringifyCall(ctx, null, global, &args, null, null);
-    var bytes = std.ArrayList(u8).empty;
+    const result = try jsonStringifyCall(ctx, global, &args);
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.string.appendValueUtf8(rt, &bytes, result);
     try std.testing.expectEqualStrings("null", bytes.items);
@@ -1957,7 +1937,7 @@ test "JSON.stringify roots direct function bytecode value while creating holder"
 }
 
 fn jsonStringifySimpleNoOptions(rt: *core.JSRuntime, global: *core.Object, value: core.JSValue) SimpleJsonStringifyError!?core.JSValue {
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     var stack = std.ArrayList(*core.Object).empty;
     defer stack.deinit(rt.nativeAllocator());
@@ -1981,7 +1961,7 @@ fn jsonStringifySimpleNoOptions(rt: *core.JSRuntime, global: *core.Object, value
 /// `false` means it is omitted: undefined or a symbol outside an array slot.
 fn appendJsonPrimitive(
     rt: *core.JSRuntime,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     value: core.JSValue,
     array_slot: bool,
 ) !?bool {
@@ -2026,7 +2006,7 @@ fn appendJsonPrimitive(
 fn jsonAppendSimpleValue(
     rt: *core.JSRuntime,
     global: *core.Object,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     value: core.JSValue,
     array_slot: bool,
     stack: *std.ArrayList(*core.Object),
@@ -2065,7 +2045,7 @@ fn jsonSimplePrototypeChainHasNoToJSON(object: *core.Object) bool {
 fn jsonAppendSimpleArray(
     rt: *core.JSRuntime,
     global: *core.Object,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     object: *core.Object,
     stack: *std.ArrayList(*core.Object),
 ) SimpleJsonStringifyError!SimpleJsonResult {
@@ -2107,7 +2087,7 @@ fn jsonAppendSimpleArray(
 fn jsonAppendSimpleObject(
     rt: *core.JSRuntime,
     global: *core.Object,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     object: *core.Object,
     stack: *std.ArrayList(*core.Object),
 ) SimpleJsonStringifyError!SimpleJsonResult {
@@ -2166,11 +2146,8 @@ fn jsonAppendSimpleObject(
 
 pub fn jsonStringifyPropertyList(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     replacer: core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) !JsonStringifyPropertyList {
     var values = [_]core.JSValue{ global.value(), replacer, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -2191,8 +2168,8 @@ pub fn jsonStringifyPropertyList(
     var listed: std.AutoHashMapUnmanaged(core.Atom, void) = .empty;
     defer listed.deinit(ctx.runtime.nativeAllocator());
 
-    values[2] = try object_ops.getValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], core.atom.ids.length, caller_function, caller_frame);
-    const length = try value_ops.toLengthIndex(ctx, output, object_ops.objectFromValue(values[0]).?, values[2]);
+    values[2] = try object_ops.getValueProperty(ctx, object_ops.objectFromValue(values[0]).?, values[1], core.atom.ids.length);
+    const length = try value_ops.toLengthIndex(ctx, object_ops.objectFromValue(values[0]).?, values[2]);
 
     for (0..length) |index| {
         const index_key = try object_ops.propertyAtomFromLengthIndex(ctx.runtime, index);
@@ -2200,8 +2177,8 @@ pub fn jsonStringifyPropertyList(
         var key_roots = core.runtime.rootAtoms(.{&index_key.atom});
         key_roots.activate(ctx.runtime);
         defer key_roots.deactivate(ctx.runtime);
-        values[2] = try object_ops.getValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], index_key.atom, caller_function, caller_frame);
-        const atom = try jsonStringifyPropertyListAtom(ctx, output, object_ops.objectFromValue(values[0]).?, values[2], caller_function, caller_frame) orelse continue;
+        values[2] = try object_ops.getValueProperty(ctx, object_ops.objectFromValue(values[0]).?, values[1], index_key.atom);
+        const atom = try jsonStringifyPropertyListAtom(ctx, object_ops.objectFromValue(values[0]).?, values[2]) orelse continue;
         if ((try listed.getOrPut(ctx.runtime.nativeAllocator(), atom)).found_existing) continue;
         try list.append(ctx.runtime.nativeAllocator(), atom);
     }
@@ -2214,11 +2191,8 @@ pub fn jsonStringifyPropertyList(
 
 fn jsonStringifyPropertyListAtom(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) !?core.Atom {
     var values = [_]core.JSValue{ global.value(), value, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -2232,7 +2206,7 @@ fn jsonStringifyPropertyListAtom(
         jsonIsStringOrNumberObject(values[1]);
     if (!needs_string) return null;
 
-    values[2] = try string_ops.toStringForAnnexB(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    values[2] = try string_ops.toStringForAnnexB(ctx, object_ops.objectFromValue(values[0]).?, values[1]);
     return try jsonInternStringValue(ctx.runtime, values[2]);
 }
 
@@ -2243,7 +2217,7 @@ fn jsonInternStringValue(rt: *core.JSRuntime, value: core.JSValue) !core.Atom {
     borrow.activate(rt);
     defer borrow.deactivate();
     if (core.string.asFlat(value)) |flat| return flat.internAtom(rt);
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.string.appendValueUtf8(rt, &bytes, value);
     return rt.internAtom(bytes.items);
@@ -2256,12 +2230,9 @@ fn jsonIsStringOrNumberObject(value: core.JSValue) bool {
 
 pub fn jsonStringifyGap(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     space: core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
-) !std.ArrayList(u8) {
+) !ByteList {
     var values = [_]core.JSValue{ global.value(), space, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
     const slices = [_]core.runtime.ValueRootSlice{.{ .mutable = &live }};
@@ -2271,10 +2242,10 @@ pub fn jsonStringifyGap(
 
     if (object_ops.objectFromValue(values[1])) |object| {
         if (object.class_id == core.class.ids.number) {
-            values[2] = try value_ops.toPrimitiveForNumber(ctx, output, object_ops.objectFromValue(values[0]).?, values[1]);
+            values[2] = try value_ops.toPrimitiveForNumber(ctx, object_ops.objectFromValue(values[0]).?, values[1]);
             values[1] = try value_ops.toNumberValue(ctx.runtime, values[2]);
         } else if (object.class_id == core.class.ids.string) {
-            values[1] = try string_ops.toStringForAnnexB(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+            values[1] = try string_ops.toStringForAnnexB(ctx, object_ops.objectFromValue(values[0]).?, values[1]);
         }
     }
     return jsonGapFromPrimitive(ctx.runtime, values[1]);
@@ -2283,8 +2254,8 @@ pub fn jsonStringifyGap(
 /// ECMA-262 JSON.stringify takes the first ten UTF-16 code units, including
 /// a high surrogate cut off from its low surrogate. Snapshot this bounded
 /// prefix without materializing the input; the output buffer owns WTF-8.
-fn jsonGapFromPrimitive(rt: *core.JSRuntime, value: core.JSValue) std.mem.Allocator.Error!std.ArrayList(u8) {
-    var out = std.ArrayList(u8).empty;
+fn jsonGapFromPrimitive(rt: *core.JSRuntime, value: core.JSValue) std.mem.Allocator.Error!ByteList {
+    var out = ByteList.empty;
     errdefer out.deinit(rt.nativeAllocator());
     if (value.isString()) {
         var units: [10]u16 = undefined;
@@ -2310,17 +2281,14 @@ fn jsonGapFromPrimitive(rt: *core.JSRuntime, value: core.JSValue) std.mem.Alloca
 
 fn jsonSerializeProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     holder_value: core.JSValue,
     key: core.Atom,
     array_slot: bool,
     stack: *std.ArrayList(core.JSValue),
     options: JsonStringifyVmOptions,
     depth: usize,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!void {
     // Native recursion guard: deep JSON.stringify nesting is a catchable
     // InternalError "stack overflow" in QuickJS (js_json_to_str
@@ -2335,13 +2303,13 @@ fn jsonSerializeProperty(
     root_frame.activate(ctx.runtime);
     defer root_frame.deactivate(ctx.runtime);
 
-    values[3] = try object_ops.getValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], key, caller_function, caller_frame);
+    values[3] = try object_ops.getValueProperty(ctx, object_ops.objectFromValue(values[0]).?, values[1], key);
     values[4] = try ctx.runtime.atoms.toStringValue(ctx.runtime, key);
 
     if (object_ops.objectFromValue(values[3]) != null or values[3].isBigInt()) {
-        values[5] = try object_ops.getValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], core.atom.ids.toJSON, caller_function, caller_frame);
+        values[5] = try object_ops.getValueProperty(ctx, object_ops.objectFromValue(values[0]).?, values[3], core.atom.ids.toJSON);
         if (call_runtime.isCallableValue(values[5])) {
-            const next = try call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, object_ops.objectFromValue(values[0]).?, values[3], values[5], &.{values[4]}, caller_function, caller_frame);
+            const next = try call_runtime.callValueOrBytecodeSyncInternal(ctx, object_ops.objectFromValue(values[0]).?, values[3], values[5], &.{values[4]});
             values[3] = next;
         }
     }
@@ -2351,21 +2319,18 @@ fn jsonSerializeProperty(
         values[3] = next;
     }
 
-    try jsonAppendValue(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[3], array_slot, stack, options, depth, caller_function, caller_frame);
+    try jsonAppendValue(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[3], array_slot, stack, options, depth);
 }
 
 fn jsonAppendValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     value: core.JSValue,
     array_slot: bool,
     stack: *std.ArrayList(core.JSValue),
     options: JsonStringifyVmOptions,
     depth: usize,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) !void {
     var values = [_]core.JSValue{ global.value(), value, core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -2381,29 +2346,29 @@ fn jsonAppendValue(
     } else if (object_ops.objectFromValue(values[1])) |object| {
         if (object.class_id == core.class.ids.raw_json) {
             values[2] = try object.getProperty(core.atom.ids.rawJSON);
-            var raw_bytes = std.ArrayList(u8).empty;
+            var raw_bytes = ByteList.empty;
             defer raw_bytes.deinit(ctx.runtime.nativeAllocator());
             try core.string.appendValueUtf8(ctx.runtime, &raw_bytes, values[2]);
             try buffer.appendSlice(ctx.runtime.nativeAllocator(), raw_bytes.items);
         } else if (call_runtime.isCallableValue(values[1])) {
             try buffer.appendSlice(ctx.runtime.nativeAllocator(), if (array_slot) "null" else "");
         } else if (object.class_id == core.class.ids.number) {
-            values[3] = try value_ops.toPrimitiveForNumber(ctx, output, object_ops.objectFromValue(values[0]).?, values[1]);
+            values[3] = try value_ops.toPrimitiveForNumber(ctx, object_ops.objectFromValue(values[0]).?, values[1]);
             values[4] = try value_ops.toNumberValue(ctx.runtime, values[3]);
-            try jsonAppendValue(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[4], array_slot, stack, options, depth, caller_function, caller_frame);
+            try jsonAppendValue(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[4], array_slot, stack, options, depth);
         } else if (object.class_id == core.class.ids.string) {
-            values[5] = try string_ops.toStringForAnnexB(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
-            try jsonAppendValue(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[5], array_slot, stack, options, depth, caller_function, caller_frame);
+            values[5] = try string_ops.toStringForAnnexB(ctx, object_ops.objectFromValue(values[0]).?, values[1]);
+            try jsonAppendValue(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[5], array_slot, stack, options, depth);
         } else if (object.class_id == core.class.ids.boolean) {
             values[3] = jsonPrimitiveWrapperValue(object) orelse core.JSValue.undefinedValue();
-            try jsonAppendValue(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[3], array_slot, stack, options, depth, caller_function, caller_frame);
+            try jsonAppendValue(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[3], array_slot, stack, options, depth);
         } else if (object.class_id == core.class.ids.big_int) {
             values[3] = value_ops.primitiveWrapperStoredValue(values[1]) orelse return error.TypeError;
-            try jsonAppendValue(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[3], array_slot, stack, options, depth, caller_function, caller_frame);
+            try jsonAppendValue(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[3], array_slot, stack, options, depth);
         } else if (try core.array.isArrayValue(values[1])) {
-            try jsonAppendArray(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[1], stack, options, depth, caller_function, caller_frame);
+            try jsonAppendArray(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[1], stack, options, depth);
         } else {
-            try jsonAppendObject(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[1], stack, options, depth, caller_function, caller_frame);
+            try jsonAppendObject(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[1], stack, options, depth);
         }
     } else {
         try buffer.appendSlice(ctx.runtime.nativeAllocator(), "null");
@@ -2412,15 +2377,12 @@ fn jsonAppendValue(
 
 fn jsonAppendArray(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     value: core.JSValue,
     stack: *std.ArrayList(core.JSValue),
     options: JsonStringifyVmOptions,
     depth: usize,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) !void {
     var values = [_]core.JSValue{ global.value(), value, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -2435,8 +2397,8 @@ fn jsonAppendArray(
     }
     try stack.append(ctx.runtime.nativeAllocator(), values[1]);
     defer _ = stack.pop();
-    values[2] = try object_ops.getValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], core.atom.ids.length, caller_function, caller_frame);
-    const length = try value_ops.toLengthIndex(ctx, output, object_ops.objectFromValue(values[0]).?, values[2]);
+    values[2] = try object_ops.getValueProperty(ctx, object_ops.objectFromValue(values[0]).?, values[1], core.atom.ids.length);
+    const length = try value_ops.toLengthIndex(ctx, object_ops.objectFromValue(values[0]).?, values[2]);
     // Every element serializes to at least one unit plus its separator: fail
     // fast rather than walk billions of holes toward an impossible string.
     if (length > core.string.max_length / 2) return error.StringTooLong;
@@ -2451,7 +2413,7 @@ fn jsonAppendArray(
         }
         const child_key = try object_ops.propertyAtomFromLengthIndex(ctx.runtime, index);
         defer child_key.deinit(ctx.runtime);
-        try jsonSerializeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[1], child_key.atom, true, stack, options, depth + 1, caller_function, caller_frame);
+        try jsonSerializeProperty(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[1], child_key.atom, true, stack, options, depth + 1);
     }
     if (options.gap.len != 0 and length != 0) {
         try buffer.append(ctx.runtime.nativeAllocator(), '\n');
@@ -2462,15 +2424,12 @@ fn jsonAppendArray(
 
 fn jsonAppendObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    buffer: *std.ArrayList(u8),
+    buffer: *ByteList,
     value: core.JSValue,
     stack: *std.ArrayList(core.JSValue),
     options: JsonStringifyVmOptions,
     depth: usize,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) !void {
     var values = [_]core.JSValue{ global.value(), value, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -2486,7 +2445,7 @@ fn jsonAppendObject(
     try stack.append(ctx.runtime.nativeAllocator(), values[1]);
     defer _ = stack.pop();
     try buffer.append(ctx.runtime.nativeAllocator(), '{');
-    const owned_keys: []core.Atom = if (!options.has_property_list) try object_ops.objectRestOwnKeys(ctx, output, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[1]).?) else &.{};
+    const owned_keys: []core.Atom = if (!options.has_property_list) try object_ops.objectRestOwnKeys(ctx, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[1]).?) else &.{};
     defer if (!options.has_property_list) core.Object.freeKeys(ctx.runtime, owned_keys);
     var key_roots = core.runtime.rootAtomList(&owned_keys);
     key_roots.activate(ctx.runtime);
@@ -2496,7 +2455,7 @@ fn jsonAppendObject(
     if (!options.has_property_list) {
         for (owned_keys) |key| {
             if (ctx.runtime.atoms.isPublicSymbol(key)) continue;
-            const desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, output, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[1]).?, key) orelse continue;
+            const desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, object_ops.objectFromValue(values[0]).?, object_ops.objectFromValue(values[1]).?, key) orelse continue;
             if (desc.enumerable == true) try enumerable_keys.append(ctx.runtime.nativeAllocator(), key);
         }
     }
@@ -2519,7 +2478,7 @@ fn jsonAppendObject(
         try appendJsonAtomName(ctx.runtime, buffer, key);
         try buffer.appendSlice(ctx.runtime.nativeAllocator(), if (options.gap.len == 0) ":" else ": ");
         const value_start = buffer.items.len;
-        try jsonSerializeProperty(ctx, output, object_ops.objectFromValue(values[0]).?, buffer, values[1], key, false, stack, options, depth + 1, caller_function, caller_frame);
+        try jsonSerializeProperty(ctx, object_ops.objectFromValue(values[0]).?, buffer, values[1], key, false, stack, options, depth + 1);
         if (buffer.items.len == value_start) {
             buffer.shrinkRetainingCapacity(mark);
             continue;
@@ -2552,7 +2511,7 @@ fn jsonPrimitiveWrapperValue(object: *core.Object) ?core.JSValue {
 /// units, at most three bytes each: past three times that, it cannot fit.
 /// Checked per element, so an oversized result fails while the buffer is
 /// still bounded instead of after it has grown without limit.
-fn ensureJsonOutputFits(buffer: *const std.ArrayList(u8)) error{StringTooLong}!void {
+fn ensureJsonOutputFits(buffer: *const ByteList) error{StringTooLong}!void {
     if (buffer.items.len / 3 > core.string.max_length) return error.StringTooLong;
 }
 
@@ -2570,7 +2529,7 @@ fn jsonObjectInStack(items: []const *core.Object, object: *core.Object) bool {
     return false;
 }
 
-fn jsonAppendIndent(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), gap: []const u8, depth: usize) !void {
+fn jsonAppendIndent(rt: *core.JSRuntime, buffer: *ByteList, gap: []const u8, depth: usize) !void {
     var index: usize = 0;
     while (index < depth) : (index += 1) try buffer.appendSlice(rt.nativeAllocator(), gap);
 }
@@ -2650,7 +2609,7 @@ test "TGC S3-d: a duplicate JSON key's shadowed record value survives majors tak
     } else return error.TestUnexpectedResult;
     const shadowed_object = object_ops.objectFromValue(shadowed_record.recordValue()) orelse
         return error.TestUnexpectedResult;
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.string.appendValueUtf8(rt, &bytes, try shadowed_object.getProperty(inner));
     try std.testing.expectEqualStrings("zjsS3DupPayload", bytes.items);
@@ -2700,7 +2659,7 @@ test "a reviver record's sole-held value survives the minors that skip the froze
 
     const held = object_ops.objectFromValue(parse_result.record.object.entries[0].record.recordValue()) orelse
         return error.TestUnexpectedResult;
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.string.appendValueUtf8(rt, &bytes, try held.getProperty(inner));
     try std.testing.expectEqualStrings("zjsFrozenPayload", bytes.items);

@@ -161,7 +161,7 @@ pub const Slab = struct {
     /// Hot small-block pop, mirroring the qjs `__js_malloc` small arm:
     /// unlink the first free block, stamp its live
     /// block index, and retire the arena from the free list when it fills.
-    pub inline fn popFreeBlock(self: *Slab, arena: *Arena, index: usize, comptime stamp_class: bool) [*]u8 {
+    pub noinline fn popFreeBlock(self: *Slab, arena: *Arena, index: usize, comptime stamp_class: bool) [*]u8 {
         const block_size = block_sizes[index];
         const block_idx = arena.first_free_block;
         std.debug.assert(block_idx != free_nil);

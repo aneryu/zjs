@@ -162,7 +162,7 @@ pub const table: [domain_count]EntryTable = build: {
 
 /// Standard native record for `domain`/`id`; null for gap or out-of-range ids.
 /// `table` has a slot for every `NativeBuiltinDomain` value.
-pub fn lookup(domain: core.function.NativeBuiltinDomain, id: u32) ?*const core.NativeEntry {
+pub noinline fn lookup(domain: core.function.NativeBuiltinDomain, id: u32) ?*const core.NativeEntry {
     return table[@intCast(@backingInt(domain))].get(id);
 }
 

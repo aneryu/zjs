@@ -34,6 +34,7 @@ fn addEngine(
         .optimize = ctx.optimize,
         .link_libc = true,
         .omit_frame_pointer = omit_frame_pointer,
+        .unwind_tables = config.unwindTables(ctx.optimize),
     });
     mod.addOptions("build_options", options);
     return mod;
@@ -55,6 +56,7 @@ fn addCli(
             .target = ctx.target,
             .optimize = ctx.optimize,
             .link_libc = true,
+            .unwind_tables = config.unwindTables(ctx.optimize),
             .imports = &.{.{ .name = "zjs", .module = engine }},
         }),
     });

@@ -6,6 +6,7 @@
 //! draining, while parser/compiler policy stays in their own modules.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const bytecode = @import("../bytecode.zig");
 const core = @import("../core/root.zig");
 const parser = @import("../parser.zig");
@@ -21,13 +22,15 @@ const stack_mod = @import("stack.zig");
 const zjs_vm = @import("zjs_vm.zig");
 
 pub fn evalScriptSource(ctx: *core.JSContext, source_text: []const u8, options: core.context.ScriptEvalOptions) !core.JSValue {
+    const output_scope = core.execution.OutputScope.enter(&ctx.runtime.execution, options.output);
+    defer output_scope.leave();
     const global = options.realm_global orelse try zjs_vm.contextGlobal(ctx);
-    return evalGlobalScriptSource(ctx, options.output, global, source_text, options.filename);
+    return evalGlobalScriptSource(ctx, global, source_text, options.filename);
 }
 
 pub fn evalScriptValue(ctx: *core.JSContext, source_value: core.JSValue, options: core.context.ScriptEvalOptions) !core.JSValue {
     if (!source_value.isString()) return error.TypeError;
-    var source = std.ArrayList(u8).empty;
+    var source = ByteList.empty;
     defer source.deinit(ctx.runtime.nativeAllocator());
     try string_ops.appendSourceStringUtf8(ctx.runtime, &source, source_value);
     return evalScriptSource(ctx, source.items, options);
@@ -35,7 +38,6 @@ pub fn evalScriptValue(ctx: *core.JSContext, source_value: core.JSValue, options
 
 pub fn evalGlobalScriptSource(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source: []const u8,
     filename: []const u8,
@@ -91,7 +93,7 @@ pub fn evalGlobalScriptSource(
             .function = function,
             .initial_this_value = global.value(),
             .var_refs = root_function_object.functionCaptures(),
-            .output = output,
+            .output = ctx.runtime.execution.output,
             .global = global,
             .strict_unresolved_get_var = function.isStrictMode(),
             .current_function_value = root_function_value,
@@ -285,6 +287,8 @@ noinline fn prepareRootFunction(
 
 pub fn eval(ctx: *core.JSContext, source_text: []const u8, options: core.context.ContextEvalOptions) !core.JSValue {
     const rt = ctx.runtime;
+    const output_scope = core.execution.OutputScope.enter(&rt.execution, options.output);
+    defer output_scope.leave();
     // Refresh the native C-stack recursion base at the outermost JS entry only
     // (QuickJS JS_UpdateStackTop): a nested direct `eval()` runs while bytecode
     // is executing (call_depth > 0) and must keep measuring against the true
@@ -332,7 +336,7 @@ pub fn eval(ctx: *core.JSContext, source_text: []const u8, options: core.context
             record.status = .errored;
             if (ctx.hasException()) record.setEvalException(rt, ctx.runtime.exception.value);
         };
-        const value = try runEvalModule(ctx, record, options.output, options.timing);
+        const value = try runEvalModule(ctx, record, options.timing);
         if (record.status == .evaluating) record.status = .evaluated;
         break :blk value;
     } else blk: {
@@ -426,9 +430,6 @@ noinline fn drainAndFinish(
     defer completion_roots.deactivate(rt);
 
     const jobs_start = if (options.timing != null) ctx.runtime.diagnosticNanos() else 0;
-    const previous_output = rt.microtasks.output;
-    rt.microtasks.output = options.output;
-    defer rt.microtasks.output = previous_output;
     try rt.runAutomaticMicrotasks();
     if (options.timing) |timing| timing.promise_jobs_ns += ctx.runtime.diagnosticElapsedSince(jobs_start);
 
@@ -444,7 +445,6 @@ noinline fn drainAndFinish(
 fn runEvalModule(
     ctx: *core.JSContext,
     record: *core.module.ModuleRecord,
-    output: ?*std.Io.Writer,
     timing: ?*core.context.ContextEvalTiming,
 ) !core.JSValue {
     const rt = ctx.runtime;
@@ -457,7 +457,6 @@ fn runEvalModule(
         const result = module_mod.runModuleEvaluationStep(
             ctx,
             record,
-            output,
             module_state,
             resume_value,
         ) catch |err| return module_mod.moduleResolutionError(err);
@@ -467,7 +466,6 @@ fn runEvalModule(
         if (module_state.generatorJustYielded() and !module_state.generatorDone()) {
             const await_resume = try waitForModuleAwaitReaction(
                 ctx,
-                output,
                 result,
                 timing,
             );
@@ -490,7 +488,6 @@ const ModuleAwaitResume = struct {
 /// the module has run to its next suspension or completion.
 fn waitForModuleAwaitReaction(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     awaited: core.JSValue,
     timing: ?*core.context.ContextEvalTiming,
 ) !ModuleAwaitResume {
@@ -499,7 +496,6 @@ fn waitForModuleAwaitReaction(
     const reaction_value = try module_mod.createModuleAwaitReactionPromise(
         rt,
         ctx,
-        output,
         global,
         awaited,
     );
@@ -512,10 +508,10 @@ fn waitForModuleAwaitReaction(
             defer if (timing) |item| {
                 item.promise_jobs_ns += ctx.runtime.diagnosticElapsedSince(jobs_start);
             };
-            switch (try promise_ops.drainOnePendingJob(ctx, output)) {
+            switch (try promise_ops.drainOnePendingJob(ctx)) {
                 .success => break :progress true,
                 .exception => return error.JSException,
-                .empty => break :progress try module_mod.drainOneModuleHostEvent(ctx, output),
+                .empty => break :progress try module_mod.drainOneModuleHostEvent(ctx),
             }
         };
         if (!progressed) {
@@ -772,7 +768,6 @@ pub fn execDirectEval(
     frame: *frame_mod.Frame,
     catch_target: *?usize,
     argc: u16,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     eval_scope_head: i32,
     caller_eval_global_var_bindings: bool,
@@ -805,18 +800,18 @@ pub fn execDirectEval(
     const args: []const core.JSValue = stack.values[region_base + 1 ..][0..argc];
 
     const result = if (isContextIntrinsicEval(ctx, func))
-        directEval(ctx, output, global, args, function, frame, eval_scope_head, caller_eval_global_var_bindings) catch |err| {
+        directEval(ctx, global, args, function, frame, eval_scope_head, caller_eval_global_var_bindings) catch |err| {
             call_runtime.popOwnedStackRegion(stack, region_base);
             const eval_err = normalizeEvalRuntimeError(err);
-            if (try handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, eval_err)) {
+            if (try handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, eval_err)) {
                 return .continue_loop;
             }
             return eval_err;
         }
     else
-        call_runtime.callValueOrBytecodeDispatch(ctx, output, global, core.JSValue.undefinedValue(), func, args, function, frame, .borrow) catch |err| {
+        call_runtime.callValueOrBytecodeDispatch(ctx, global, core.JSValue.undefinedValue(), func, args, .borrow) catch |err| {
             call_runtime.popOwnedStackRegion(stack, region_base);
-            if (try handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) {
+            if (try handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) {
                 return .continue_loop;
             }
             return err;
@@ -836,7 +831,6 @@ pub fn execApplyEval(
     function: *const bytecode.FunctionBytecode,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     eval_scope_head: i32,
     caller_eval_global_var_bindings: bool,
@@ -859,16 +853,16 @@ pub fn execApplyEval(
     args_root.init(ctx.runtime, &args);
     defer args_root.deinit();
     const result = if (isContextIntrinsicEval(ctx, func))
-        directEval(ctx, output, global, args, function, frame, eval_scope_head, caller_eval_global_var_bindings) catch |err| {
+        directEval(ctx, global, args, function, frame, eval_scope_head, caller_eval_global_var_bindings) catch |err| {
             const eval_err = normalizeEvalRuntimeError(err);
-            if (try handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, eval_err)) {
+            if (try handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, eval_err)) {
                 return;
             }
             return eval_err;
         }
     else
-        callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), func, args, function, frame) catch |err| {
-            if (try handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) {
+        callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), func, args) catch |err| {
+            if (try handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) {
                 return;
             }
             return err;
@@ -878,7 +872,6 @@ pub fn execApplyEval(
 
 fn directEval(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     caller_function: *const bytecode.FunctionBytecode,
@@ -888,7 +881,7 @@ fn directEval(
 ) !core.JSValue {
     if (args.len == 0) return core.JSValue.undefinedValue();
     if (!args[0].isString()) return args[0];
-    var source = std.ArrayList(u8).empty;
+    var source = ByteList.empty;
     defer source.deinit(ctx.runtime.nativeAllocator());
     try appendSourceStringUtf8(ctx.runtime, &source, args[0]);
     const caller_entry = caller_function.entryContract();
@@ -959,7 +952,7 @@ fn directEval(
         .function = function,
         .initial_this_value = eval_this,
         .var_refs = eval_function_object.functionCaptures(),
-        .output = output,
+        .output = ctx.runtime.execution.output,
         .global = global,
         .strict_unresolved_get_var = eval_strict,
         .current_function_value = eval_function_value,

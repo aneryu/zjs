@@ -5,6 +5,7 @@
 //! QuickJS `quickjs.c`.
 //!
 const std = @import("std");
+const ByteList = @import("core/byte_list.zig").ByteList;
 const atom_module = @import("core/atom.zig");
 const simple_token = @import("simple_token.zig");
 const unicode = @import("libs/unicode.zig");
@@ -128,18 +129,16 @@ pub const Lexer = struct {
     }
 
     inline fn releaseTokenPayload(self: *Lexer, tok: *t.Token) void {
-        switch (tok.payload) {
-            .str => |s| {
-                if (s.bytes.len > 0 and !self.isSourceSlice(s.bytes)) self.allocator.free(s.bytes);
-                if (s.raw_bytes.len > 0 and !self.isSourceSlice(s.raw_bytes)) self.allocator.free(s.raw_bytes);
-            },
-            // qjs free_token releases every identifier/private-name atom
-            // here. TGC S3-c: the token's id is
-            // an ordinary borrow now -- the compile scope roots it and
-            // the sweep retires it, so dropping the payload is all that
-            // is left.
-            else => {},
-        }
+        // qjs free_token releases every identifier/private-name atom
+        // here. TGC S3-c: the token's id is an ordinary borrow now -- the
+        // compile scope roots it and the sweep retires it, so only a string
+        // payload owns anything.
+        if (tok.payload == .str) self.releaseStringPayload(tok.payload.str);
+    }
+
+    noinline fn releaseStringPayload(self: *Lexer, s: @FieldType(t.Payload, "str")) void {
+        if (s.bytes.len > 0 and !self.isSourceSlice(s.bytes)) self.allocator.free(s.bytes);
+        if (s.raw_bytes.len > 0 and !self.isSourceSlice(s.raw_bytes)) self.allocator.free(s.raw_bytes);
     }
 
     pub fn freeToken(self: *Lexer, tok: *t.Token) void {
@@ -494,7 +493,7 @@ pub const Lexer = struct {
         var has_escape = false;
         // Scratch buffer for the decoded identifier (used for keyword
         // lookup and atom interning when escapes are present).
-        var decoded = std.ArrayList(u8).empty;
+        var decoded = ByteList.empty;
         defer decoded.deinit(self.allocator);
 
         // First code point.
@@ -630,7 +629,7 @@ pub const Lexer = struct {
         };
     }
 
-    fn consumeIdentCodePoint(self: *Lexer, out: *std.ArrayList(u8), is_start: bool) Error!void {
+    fn consumeIdentCodePoint(self: *Lexer, out: *ByteList, is_start: bool) Error!void {
         const start = self.pos;
         const c0 = self.peek();
         if (c0 < 0x80) {
@@ -650,7 +649,7 @@ pub const Lexer = struct {
         // Consume `#`. The atom keeps the leading `#` (matches QuickJS
         // representation: private name atoms start with `#`).
         self.bump();
-        var decoded = std.ArrayList(u8).empty;
+        var decoded = ByteList.empty;
         defer decoded.deinit(self.allocator);
         try decoded.append(self.allocator, '#');
         var has_escape = false;
@@ -818,7 +817,7 @@ pub const Lexer = struct {
         }
         if (self.pos >= self.source.len) return error.UnterminatedString;
 
-        var buf = std.ArrayList(u8).empty;
+        var buf = ByteList.empty;
         defer buf.deinit(self.allocator);
         try buf.appendSlice(self.allocator, self.source[content_start..self.pos]);
         var contains_escape = false;
@@ -854,7 +853,7 @@ pub const Lexer = struct {
         return error.UnterminatedString;
     }
 
-    fn decodeStringEscape(self: *Lexer, out: *std.ArrayList(u8), in_template: bool) Error!bool {
+    fn decodeStringEscape(self: *Lexer, out: *ByteList, in_template: bool) Error!bool {
         if (self.pos >= self.source.len) return error.InvalidEscape;
         const c = self.peek();
         switch (c) {
@@ -1047,9 +1046,9 @@ pub const Lexer = struct {
                 self.bump();
             }
         }
-        var buf = std.ArrayList(u8).empty;
+        var buf = ByteList.empty;
         defer buf.deinit(self.allocator);
-        var raw_buf = std.ArrayList(u8).empty;
+        var raw_buf = ByteList.empty;
         defer raw_buf.deinit(self.allocator);
         var cooked_invalid = false;
 
@@ -1124,7 +1123,7 @@ pub const Lexer = struct {
     }
 
     fn appendNormalizedTemplateRaw(
-        out: *std.ArrayList(u8),
+        out: *ByteList,
         allocator: std.mem.Allocator,
         bytes: []const u8,
     ) Error!void {
@@ -1480,7 +1479,7 @@ fn hexNibble(c: u8) u16 {
     return unicode.asciiHexDigitValueByte(c).?;
 }
 
-fn appendUtf8(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cp: u21) !void {
+fn appendUtf8(out: *ByteList, allocator: std.mem.Allocator, cp: u21) !void {
     var buf: [4]u8 = undefined;
     const len = std.unicode.utf8Encode(cp, &buf) catch {
         // Encode lone surrogates as 3-byte ED A0..BF (CESU-8-style),

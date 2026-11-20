@@ -132,9 +132,11 @@ pub const EventLoop = struct {
 
     pub fn drain(self: *EventLoop) !EventLoopRunResult {
         const global = try self.context.globalObject();
+        const output_scope = core.execution.OutputScope.enter(&self.context.runtimePtr().execution, self.output);
+        defer output_scope.leave();
         while (true) {
             try exec.atomics_ops.processExpiredAtomicsWaiters(self.context);
-            try exec.zjs_vm.drainPendingPromiseJobs(self.context, self.output, global);
+            try exec.zjs_vm.drainPendingPromiseJobs(self.context, global);
             if (try self.runNextTimer(self.context, self.output, global)) continue;
             if (try exec.atomics_ops.runNextAtomicsHostCompletion(self.context, false)) continue;
             break;
@@ -178,6 +180,8 @@ pub const EventLoop = struct {
     }
 
     pub fn runNextTimer(self: *EventLoop, ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object) !bool {
+        const output_scope = core.execution.OutputScope.enter(&ctx.runtimePtr().execution, output);
+        defer output_scope.leave();
         if (self.timers.items.len == 0) return false;
         const rt = ctx.runtimePtr();
         const now = nowMs();
@@ -205,7 +209,7 @@ pub const EventLoop = struct {
             callback_root_frame.activate(rt);
             defer callback_root_frame.deactivate(rt);
             self.timers.removeAt(ctx, index);
-            _ = try exec.call_runtime.callValueOrBytecodeRoot(ctx, output, global, global.value(), callback, &.{}, null, null);
+            _ = try exec.call_runtime.callValueOrBytecodeRoot(ctx, global, global.value(), callback, &.{});
             return true;
         }
         if (next_delay != std.math.maxInt(u64)) {

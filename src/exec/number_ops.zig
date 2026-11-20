@@ -8,6 +8,7 @@
 const core = @import("../core/root.zig");
 const dtoa = @import("../libs/number_format.zig");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const builtin_dispatch = @import("builtin_dispatch.zig");
 const builtin_glue = @import("builtin_glue.zig");
 const exception_ops = @import("exception_ops.zig");
@@ -45,10 +46,9 @@ pub fn prototypeMethodId(name: []const u8) ?u32 {
 /// Declaration table: one entry per `Number.*` static, the four global
 /// number functions, and the `Number.prototype.*` methods. `id` is the
 /// `StaticMethod`/`PrototypeMethod` enum value, reused as the dispatch
-/// `magic`. All share `numberCall`. Static parse helpers and the
-/// realm-coercing prototype/parse paths reach exec VM ops through
-/// `builtin_glue`/`object_ops` (shared with the fast-call entry points);
-/// bare-runtime parse callers use the primitive-only `parse*Value` fallback.
+/// `magic`. Static parse helpers and the realm-coercing prototype/parse paths
+/// reach exec VM ops through `builtin_glue`/`object_ops` (shared with the
+/// fast-call entry points).
 pub const internal_entries = [_]core.host_function.InternalEntry{
     numberParseEntry("parseInt", 2, @backingInt(StaticMethod.parse_int)),
     numberParseEntry("parseFloat", 1, @backingInt(StaticMethod.parse_float)),
@@ -68,8 +68,7 @@ pub const internal_entries = [_]core.host_function.InternalEntry{
 const numberEntry = builtin_dispatch.entryWithHandler;
 
 /// The numeric predicates also carry an environment-free body: they are
-/// called in inner loops and their work is a tag test. `numberCall` stays
-/// the record handler for every other route.
+/// called in inner loops and their work is a tag test.
 /// `parseInt` / `parseFloat` (global and `Number.*`) with an
 /// environment-free body for ordinary calls.
 fn numberParseEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
@@ -80,24 +79,22 @@ fn numberParseEntry(comptime name: []const u8, comptime length: u8, comptime id:
 
 noinline fn numberParseDirect(
     ctx: *core.JSContext,
-    this_value: core.JSValue,
+    _: core.JSValue,
     argv: [*]const core.JSValue,
     argc: u32,
     entry: *const core.NativeEntry,
-    func_obj: ?*core.Object,
+    _: ?*core.Object,
 ) callconv(.c) core.JSValue {
     const args = argv[0..argc];
-    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, numberCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
     return builtin_dispatch.hostResultToValue(ctx, if (entry.magic == @backingInt(StaticMethod.parse_int))
-        builtin_glue.globalParseInt(ctx, view.output, global, args, view.caller_function, view.caller_frame)
+        builtin_glue.globalParseInt(ctx, global, args)
     else
-        builtin_glue.globalParseFloat(ctx, view.output, global, args, view.caller_function, view.caller_frame));
+        builtin_glue.globalParseFloat(ctx, global, args));
 }
 
 /// A `Number.prototype` formatter with an environment-free body for
-/// ordinary calls (the record handler stays the synthetic-call arm).
+/// ordinary calls.
 fn numberPrototypeEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
     var entry = numberEntry(name, length, id, &numberCall);
     entry.managed = &numberPrototypeDirect;
@@ -110,15 +107,11 @@ noinline fn numberPrototypeDirect(
     argv: [*]const core.JSValue,
     argc: u32,
     entry: *const core.NativeEntry,
-    func_obj: ?*core.Object,
+    _: ?*core.Object,
 ) callconv(.c) core.JSValue {
     const args = argv[0..argc];
-    // No function object: synthetic record reuse, which publishes the
-    // environment `numberCall` reads.
-    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, numberCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
-    return builtin_dispatch.hostResultToValue(ctx, numberPrototypeMethod(ctx, view.output, global, this_value, @intCast(entry.magic), args));
+    return builtin_dispatch.hostResultToValue(ctx, numberPrototypeMethod(ctx, global, this_value, @intCast(entry.magic), args));
 }
 
 fn numberPredicateEntry(comptime name: []const u8, comptime id: u32) core.host_function.InternalEntry {
@@ -149,82 +142,17 @@ noinline fn numberPredicateDirect(
             // A Number needs no ToNumber; anything else may run user code.
             if (number) |n| return core.JSValue.boolean(if (is_nan) std.math.isNan(n) else std.math.isFinite(n));
             const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-            return builtin_dispatch.hostResultToValue(ctx, builtin_glue.globalIsNaNOrFinite(ctx, builtin_dispatch.vmCallerView(ctx).output, global, args, is_nan));
+            return builtin_dispatch.hostResultToValue(ctx, builtin_glue.globalIsNaNOrFinite(ctx, global, args, is_nan));
         },
         // Only `numberPredicateEntry` installs this body, for the ids above.
         else => unreachable,
     };
 }
 
-/// Shared record handler for the `.number` domain: realm parse/predicate
-/// and prototype methods take the VM-coercing exec ops, the bare-runtime
-/// `parse*` fall back to the primitive-only path, and the integer predicates
-/// stay self-contained.
-fn numberCall(
-    native_ctx: *core.JSContext,
-    native_this: core.JSValue,
-    native_args: []const core.JSValue,
-    native_magic: i32,
-) HostError!core.JSValue {
-    const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
-    const ctx = host_call.ctx;
-    // Number prototype glue deliberately reuses these records without a
-    // materialized function object after coercion. Only that synthetic arm may
-    // consume the algorithm-supplied optional global.
-    const call_global: ?*core.Object = if (host_call.func_obj != null) blk: {
-        const realm = try builtin_dispatch.callableRealm(host_call);
-        std.debug.assert(realm.realm == ctx);
-        break :blk realm.global;
-    } else host_call.global;
-    const id: u32 = host_call.magic;
-    const args = host_call.args;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
-    return switch (id) {
-        @backingInt(StaticMethod.parse_int) => {
-            if (call_global) |global| return builtin_glue.globalParseInt(ctx, host_call.output, global, args, caller_function, caller_frame);
-            const input = value_ops.argOrUndefined(args, 0);
-            const radix = if (args.len >= 2) args[1] else null;
-            return value_ops.numberToValue(try parseIntValue(ctx.runtime, input, radix));
-        },
-        @backingInt(StaticMethod.parse_float) => {
-            if (call_global) |global| return builtin_glue.globalParseFloat(ctx, host_call.output, global, args, caller_function, caller_frame);
-            const input = value_ops.argOrUndefined(args, 0);
-            return value_ops.numberToValue(try parseFloatValue(ctx.runtime, input));
-        },
-        @backingInt(StaticMethod.is_nan) => {
-            const value = value_ops.argOrUndefined(args, 0);
-            return core.JSValue.boolean(value.isNumber() and std.math.isNan(value_ops.numberValue(value).?));
-        },
-        @backingInt(StaticMethod.is_finite) => {
-            const value = value_ops.argOrUndefined(args, 0);
-            return core.JSValue.boolean(value.isNumber() and std.math.isFinite(value_ops.numberValue(value).?));
-        },
-        @backingInt(StaticMethod.global_is_nan), @backingInt(StaticMethod.global_is_finite) => {
-            const global = call_global orelse return error.TypeError;
-            return builtin_glue.globalIsNaNOrFinite(ctx, host_call.output, global, args, id == @backingInt(StaticMethod.global_is_nan));
-        },
-        @backingInt(StaticMethod.is_integer) => {
-            const value = value_ops.argOrUndefined(args, 0);
-            return core.JSValue.boolean(numberIsInteger(value));
-        },
-        @backingInt(StaticMethod.is_safe_integer) => {
-            const value = value_ops.argOrUndefined(args, 0);
-            if (!numberIsInteger(value)) return core.JSValue.boolean(false);
-            const number = value_ops.numberValue(value).?;
-            return core.JSValue.boolean(@abs(number) <= 9007199254740991.0);
-        },
-        @backingInt(PrototypeMethod.to_string),
-        @backingInt(PrototypeMethod.to_locale_string),
-        @backingInt(PrototypeMethod.to_fixed),
-        @backingInt(PrototypeMethod.to_exponential),
-        @backingInt(PrototypeMethod.to_precision),
-        => {
-            const global = call_global orelse return error.TypeError;
-            return numberPrototypeMethod(ctx, host_call.output, global, host_call.this_value, id, args);
-        },
-        else => error.TypeError,
-    };
+/// Every `.number` entry carries a managed body, which is the only one the
+/// entry table installs; the record slot is never dispatched.
+fn numberCall(_: *core.JSContext, _: core.JSValue, _: []const core.JSValue, _: i32) HostError!core.JSValue {
+    return error.TypeError;
 }
 
 /// `Number.prototype.{toString,toLocaleString,toFixed,toExponential,toPrecision}`
@@ -234,7 +162,6 @@ fn numberCall(
 /// `id` is a `PrototypeMethod` enum value.
 fn numberPrototypeMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     id: u32,
@@ -247,7 +174,7 @@ fn numberPrototypeMethod(
     const coerced_arg: ?core.JSValue = if (id == @backingInt(PrototypeMethod.to_locale_string))
         null
     else
-        try value_ops.coerceOptionalNumberMethodArgument(ctx, output, global, args);
+        try value_ops.coerceOptionalNumberMethodArgument(ctx, global, args);
     var coerced_storage: [1]core.JSValue = undefined;
     const method_args = if (coerced_arg) |value| blk: {
         coerced_storage[0] = value;
@@ -364,7 +291,7 @@ fn toStringMethod(rt: *core.JSRuntime, receiver: core.JSValue, args: []const cor
     // Integers and short fractions fit on the stack; only long expansions
     // (small magnitudes in a low radix) need the heap.
     var stack_buffer: [128]u8 = undefined;
-    var out = std.ArrayList(u8).empty;
+    var out = ByteList.empty;
     defer out.deinit(rt.nativeAllocator());
     const buffer = if (needed <= stack_buffer.len) stack_buffer[0..needed] else blk: {
         try out.resize(rt.nativeAllocator(), needed);

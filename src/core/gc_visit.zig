@@ -275,7 +275,7 @@ pub fn assertClassified(comptime T: type) void {
 
 /// Trace the `strong` and `nested` edges `T.gc_edges` declares, in manifest
 /// order.  The hand-written part of a payload's `traceChildEdges` follows.
-pub inline fn traceDeclared(self: anytype, visitor: anytype) !void {
+pub noinline fn traceDeclared(self: anytype, visitor: anytype) !void {
     const T = @typeInfo(@TypeOf(self)).pointer.child;
     const edges: Edges = T.gc_edges;
     inline for (edges.strong) |name| {

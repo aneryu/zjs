@@ -105,7 +105,7 @@ noinline fn mathHypotDirect(
     for (args) |arg| {
         if (!arg.is(.int) and !arg.is(.float64)) {
             const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-            return builtin_dispatch.hostResultToValue(ctx, preparedOpCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, 29, args));
+            return builtin_dispatch.hostResultToValue(ctx, preparedOpCall(ctx, global, 29, args));
         }
     }
     // Every argument is an int32 or float64, which `numberValue` accepts.
@@ -160,7 +160,7 @@ noinline fn mathIntDirect(
         return core.JSValue.int32(@clz(@as(u32, @bitCast(x))));
     }
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    return builtin_dispatch.hostResultToValue(ctx, preparedOpCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, id, args));
+    return builtin_dispatch.hostResultToValue(ctx, preparedOpCall(ctx, global, id, args));
 }
 
 /// `Math.min` / `Math.max`: the shared `mathOpCall` record plus an exec_direct
@@ -190,7 +190,7 @@ noinline fn mathMinMaxDirect(
     const args = argv[0..argc];
     if (mathMinMaxNumberFast(args, is_max)) |value| return value;
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    return builtin_dispatch.hostResultToValue(ctx, preparedOpCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, if (is_max) 8 else 7, args));
+    return builtin_dispatch.hostResultToValue(ctx, preparedOpCall(ctx, global, if (is_max) 8 else 7, args));
 }
 
 /// qjs `js_math_min_max` restricted to arguments that
@@ -367,7 +367,7 @@ fn mathOpCall(
         std.debug.assert(realm.realm == host_call.ctx);
         break :blk realm.global;
     } else host_call.global.?; // both null returned above
-    return preparedOpCall(host_call.ctx, host_call.output, global, host_call.magic, host_call.args);
+    return preparedOpCall(host_call.ctx, global, host_call.magic, host_call.args);
 }
 
 /// Realm-path scalar `Math.*` computation (ids 1..36). Its two callers are
@@ -380,33 +380,33 @@ fn mathOpCall(
 /// `pub` for that opcode-helper contract, not for a current out-of-file caller.
 /// Always invoked with a realm `global`; the bare-runtime fallback stays in
 /// `mathOpCall`.
-fn preparedOpCall(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, id: u32, args: []const core.JSValue) HostError!core.JSValue {
+fn preparedOpCall(ctx: *core.JSContext, global: *core.Object, id: u32, args: []const core.JSValue) HostError!core.JSValue {
     const number = switch (id) {
-        1 => @abs(try mathArg(ctx, output, global, args, 0)),
-        2 => @floor(try mathArg(ctx, output, global, args, 0)),
-        3 => @ceil(try mathArg(ctx, output, global, args, 0)),
-        4 => mathRound(try mathArg(ctx, output, global, args, 0)),
-        5 => @sqrt(try mathArg(ctx, output, global, args, 0)),
-        6 => mathPow(try mathArg(ctx, output, global, args, 0), try mathArg(ctx, output, global, args, 1)),
-        7 => try mathMinMax(ctx, output, global, args, false),
-        8 => try mathMinMax(ctx, output, global, args, true),
+        1 => @abs(try mathArg(ctx, global, args, 0)),
+        2 => @floor(try mathArg(ctx, global, args, 0)),
+        3 => @ceil(try mathArg(ctx, global, args, 0)),
+        4 => mathRound(try mathArg(ctx, global, args, 0)),
+        5 => @sqrt(try mathArg(ctx, global, args, 0)),
+        6 => mathPow(try mathArg(ctx, global, args, 0), try mathArg(ctx, global, args, 1)),
+        7 => try mathMinMax(ctx, global, args, false),
+        8 => try mathMinMax(ctx, global, args, true),
         9 => mathRandom(ctx),
-        17 => std.math.atan2(try mathArg(ctx, output, global, args, 0), try mathArg(ctx, output, global, args, 1)),
-        24 => @as(f64, @floatFromInt(@clz(toUint32Number(try mathArg(ctx, output, global, args, 0))))),
-        29 => try mathHypot(ctx, output, global, args),
-        30 => @as(f64, @floatFromInt(mathImul(try mathArg(ctx, output, global, args, 0), try mathArg(ctx, output, global, args, 1)))),
-        else => if (isUnaryId(id)) mathUnaryInvoke(id, try mathArg(ctx, output, global, args, 0)) else return error.TypeError,
+        17 => std.math.atan2(try mathArg(ctx, global, args, 0), try mathArg(ctx, global, args, 1)),
+        24 => @as(f64, @floatFromInt(@clz(toUint32Number(try mathArg(ctx, global, args, 0))))),
+        29 => try mathHypot(ctx, global, args),
+        30 => @as(f64, @floatFromInt(mathImul(try mathArg(ctx, global, args, 0), try mathArg(ctx, global, args, 1)))),
+        else => if (isUnaryId(id)) mathUnaryInvoke(id, try mathArg(ctx, global, args, 0)) else return error.TypeError,
     };
     return value_ops.numberToValue(number);
 }
 
-fn mathArg(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, args: []const core.JSValue, index: usize) !f64 {
+fn mathArg(ctx: *core.JSContext, global: *core.Object, args: []const core.JSValue, index: usize) !f64 {
     if (index >= args.len) return std.math.nan(f64);
-    return toMathNumber(ctx, output, global, args[index]);
+    return toMathNumber(ctx, global, args[index]);
 }
 
-fn toMathNumber(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !f64 {
-    const primitive = try toPrimitiveForNumber(ctx, output, global, value);
+fn toMathNumber(ctx: *core.JSContext, global: *core.Object, value: core.JSValue) !f64 {
+    const primitive = try toPrimitiveForNumber(ctx, global, value);
     if (primitive.isBigInt()) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "cannot convert bigint to number");
         unreachable;
@@ -419,7 +419,7 @@ fn toMathNumber(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Obj
     return value_ops.numberValue(number_value).?;
 }
 
-fn mathMinMax(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, args: []const core.JSValue, is_max: bool) !f64 {
+fn mathMinMax(ctx: *core.JSContext, global: *core.Object, args: []const core.JSValue, is_max: bool) !f64 {
     if (args.len == 2) {
         const a_val = args[0];
         const b_val = args[1];
@@ -439,9 +439,9 @@ fn mathMinMax(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Objec
     }
     if (args.len == 0) return if (is_max) -std.math.inf(f64) else std.math.inf(f64);
     if (mathMinMaxPrimitiveFast(args, is_max)) |fast| return fast;
-    var result = try toMathNumber(ctx, output, global, args[0]);
+    var result = try toMathNumber(ctx, global, args[0]);
     for (args[1..]) |arg| {
-        const number = try toMathNumber(ctx, output, global, arg);
+        const number = try toMathNumber(ctx, global, arg);
         if (!std.math.isNan(result)) {
             result = if (std.math.isNan(number))
                 number
@@ -510,12 +510,12 @@ fn mathRound(a: f64) f64 {
     return @bitCast(bits);
 }
 
-fn mathHypot(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, args: []const core.JSValue) !f64 {
+fn mathHypot(ctx: *core.JSContext, global: *core.Object, args: []const core.JSValue) !f64 {
     if (args.len == 0) return 0;
-    var result = try toMathNumber(ctx, output, global, args[0]);
+    var result = try toMathNumber(ctx, global, args[0]);
     if (args.len == 1) return @abs(result);
     for (args[1..]) |arg| {
-        const number = try toMathNumber(ctx, output, global, arg);
+        const number = try toMathNumber(ctx, global, arg);
         result = core.number.hypot2(result, number);
     }
     return result;
@@ -544,24 +544,18 @@ fn mathSumPreciseCall(
     std.debug.assert(realm.realm == host_call.ctx);
     return mathSumPrecise(
         host_call.ctx,
-        host_call.output,
         realm.global,
         host_call.args,
-        builtin_dispatch.callerBytecode(host_call),
-        builtin_dispatch.callerFrame(host_call),
     );
 }
 
 fn mathSumPrecise(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) HostError!core.JSValue {
     if (args.len < 1) return exception_ops.throwTypeErrorMessage(ctx, global, "cannot read property 'Symbol.iterator' of undefined");
-    const iterator = try iterator_ops.getIterator(ctx, output, global, args[0], caller_function, caller_frame);
+    const iterator = try iterator_ops.getIterator(ctx, global, args[0]);
 
     var finite_values = std.ArrayList(f64).empty;
     defer finite_values.deinit(ctx.runtime.nativeAllocator());
@@ -572,10 +566,10 @@ fn mathSumPrecise(
     var saw_negative_zero = false;
 
     while (true) {
-        const step = try iterator_ops.iteratorStepValue(ctx, output, global, iterator);
+        const step = try iterator_ops.iteratorStepValue(ctx, global, iterator);
         if (step.done) break;
         const number = value_ops.numberValue(step.value) orelse {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, iterator.iterator);
+            try iterator_ops.iteratorCloseForThrow(ctx, global, iterator.iterator);
             return exception_ops.throwTypeErrorMessage(ctx, global, "not a number");
         };
         if (std.math.isNan(number)) {

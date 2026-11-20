@@ -210,7 +210,7 @@ pub fn retain(rt: *JSRuntime, identity: usize) void {
 
 /// Mirror of `retain`: releasing an object identity is a no-op because
 /// nothing was retained.
-pub fn release(rt: *JSRuntime, identity: usize) void {
+pub noinline fn release(rt: *JSRuntime, identity: usize) void {
     rt.atoms.releaseSymbolWeakRef(rt, Identity.symbolAtom(identity) orelse return);
 }
 

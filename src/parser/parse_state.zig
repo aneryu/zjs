@@ -1113,7 +1113,7 @@ pub const State = struct {
     /// scope. Also updates `function_def.scope_first` to the outer
     /// scope's first lexical var so subsequent lookups see the
     /// correct chain.
-    pub fn popScopeIdentity(self: *State) void {
+    pub noinline fn popScopeIdentity(self: *State) void {
         if (self.scope_level < 0) return;
         const parent = self.curFunc().scopes[@intCast(self.scope_level)].parent;
         self.scope_level = parent;
@@ -1260,7 +1260,7 @@ pub const State = struct {
     }
 
     /// Advance one token. Frees the payload of the consumed token.
-    pub fn advance(self: *State) Error!void {
+    pub noinline fn advance(self: *State) Error!void {
         // Native C-stack recursion guard. Every recursive-descent path
         // (parens, arrays, objects, nested statements) consumes tokens
         // through here, so a single check mirrors QuickJS guarding
@@ -1378,7 +1378,7 @@ pub const State = struct {
         return err;
     }
 
-    pub fn propagateFailureHere(self: *State, err: Error) Error {
+    pub noinline fn propagateFailureHere(self: *State, err: Error) Error {
         if (self.pending_diagnostic) |pending| {
             if (pending.err == err) return err;
         }

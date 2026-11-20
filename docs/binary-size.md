@@ -17,6 +17,51 @@ only. `ReleaseSmall` was not measured.
 later `ReleaseSmall` build does not overwrite the shipped CLI
 ([build/artifacts.zig](../build/artifacts.zig)).
 
+## 2026-11-20 update
+
+At the end of the same campaign the stripped ReleaseFast binary is
+3,113,392 B (handler island 158,060 B), 25.6% below the 4,184,832 B it
+started from, with production source down from 152,630 to 148,940 lines.
+Three further lenses produced the difference from the figure below:
+
+- **Automated outlining.** Each function with several inlined copies was
+  made `noinline` in turn and kept only if 35 JetStream cases stayed within
+  +0.10% total and +1.5% worst-case instructions; each batch was then timed,
+  because instruction counts do not see call/return cycle cost. Bodies under
+  about 100 bytes, and anything on allocation, shape, atom or dispatch paths,
+  fail the timing check.
+- **Function-execution coverage.** A counter in every function, collected
+  from the unit tests, the OOM tier, test262 and the benchmarks, lists what
+  never runs. The list is a lead, not a verdict: each deletion needs a
+  call-graph argument, and reachable entries get tests. Run the test
+  executables directly when collecting (`zig build test` does not forward
+  the output variable to the shards), and the counters cannot see `inline fn`.
+- **Largest symbols and generic families.** Aggregating `nm` sizes by
+  de-suffixed name found the typed-array sort instantiated once per element
+  type (42 KB).
+
+Two cautions from the same work. A cold path that retries a failed
+allocation is a recovery path, not a duplicate: removing one made a
+memory-limit test fail in about 2% of runs, which a single test run does
+not show. And timing differences of 1-3% on one case can come from where a
+hot function lands rather than from its code; compare instruction counts
+and front-end stall counts before attributing them to a change.
+
+## 2026-11-19 update
+
+The tables below are the 2026-09-21 snapshot and were not regenerated. At
+`d9af7c08` (Zig 0.17.1) the stripped ReleaseFast binary is 3,371,480 B:
+`.text` 2,785,028 B, handler island 180,384 B, `.rodata` 246,136 B, and no
+`.eh_frame` (release modules build with `unwind_tables = .none`; unstripped
+builds keep `.debug_frame`). The same tree before that work measured
+4,184,832 B, of which 228 KB was the default panic handler's symbolizer.
+
+The reduction inside the engine was found with an inlining census: summing
+`DW_TAG_inlined_subroutine` ranges per abstract origin in the unstripped
+binary gives the bytes each function costs as inlined copies. Mid-sized cold
+bodies copied into tens or hundreds of callers were the bulk; demoting every
+`inline fn` wholesale saved only 210 KB and cost 15% run time.
+
 ## Headline
 
 | | Bytes | |

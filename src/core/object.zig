@@ -40,6 +40,7 @@ const FunctionBytecode = function_bytecode_mod.FunctionBytecode;
 const array_list_erased = @import("array_list_erased.zig");
 const block_heap = @import("gc_block_heap.zig");
 const std = @import("std");
+const ByteList = @import("byte_list.zig").ByteList;
 const typed_array_names = @import("typed_array_names.zig");
 const builtin = @import("builtin");
 
@@ -402,8 +403,8 @@ pub const DenseArrayStorage = extern struct {
 /// Bytecode functions will use the same three-word budget for FB/var_refs/home.
 ///
 /// `ObjectFlags.class_payload_kind == .none` is intentionally tri-state: the
-/// object may have no payload, may carry an embedder-external or trailing-inline
-/// payload pointer in word 0, or may use a non-payload inline/dense union arm.
+/// object may have no payload, may carry an embedder-external payload pointer in
+/// word 0, or may use a non-payload inline/dense union arm.
 /// `externalClassPayload` owns the manual class/flag exclusion for the last
 /// case; a new inline/dense arm must join it before storing non-payload bytes.
 /// Payload-pointer objects must use `Object.initArmPayload`: it zeroes the
@@ -929,7 +930,7 @@ pub const Object = extern struct {
         );
     }
 
-    inline fn updateShapePropertyFlags(self: *Object, rt: *JSRuntime, index: usize, flags: property.Flags) void {
+    noinline fn updateShapePropertyFlags(self: *Object, rt: *JSRuntime, index: usize, flags: property.Flags) void {
         rt.shapes.updatePropertyFlags(self.shape_ref, index, flags.bits());
         self.syncTraceShapePropertyFlags(index, flags);
     }
@@ -1092,7 +1093,6 @@ pub const Object = extern struct {
         // Generator ids are standard: no pin traffic, so the by-value plan
         // avoids materializing a Construction across the fallible window.
         const definition = rt.classes.standardPlan(class_id);
-        std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
         std.debug.assert(definition.payload_kind == .generator);
 
         // The detached path knows the finalized operand-stack size and installs
@@ -1263,7 +1263,6 @@ pub const Object = extern struct {
             // The hardcoded layout facts below must stay in lockstep with the
             // registered array class definition the generic path consults.
             const definition = rt.classes.standardPlan(class.ids.array);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .none);
             std.debug.assert(!classHasExoticMethods(class.ids.array, definition.has_exotic));
         }
@@ -1339,7 +1338,6 @@ pub const Object = extern struct {
         std.debug.assert(!first.isHeapReference());
         if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class.ids.array);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .none);
             for (shape_ref.props()[0..3]) |prop| std.debug.assert(property.Flags.fromBits(prop.flags).kind == .data);
         }
@@ -1409,7 +1407,6 @@ pub const Object = extern struct {
             // The hardcoded layout facts below must stay in lockstep with the
             // registered object class definition the generic path consults.
             const definition = rt.classes.standardPlan(class.ids.object);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .ordinary);
             std.debug.assert(!payloadKindAllocates(definition.payload_kind));
             std.debug.assert(!classHasExoticMethods(class.ids.object, definition.has_exotic));
@@ -1477,7 +1474,6 @@ pub const Object = extern struct {
         std.debug.assert(entries.len == shape_ref.prop_count and entries.len != 0);
         if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class_id);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .function);
             std.debug.assert(!classHasExoticMethods(class_id, definition.has_exotic));
         }
@@ -1533,7 +1529,6 @@ pub const Object = extern struct {
         std.debug.assert(entries.len == shape_ref.prop_count and entries.len != 0);
         if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class_id);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .function);
             std.debug.assert(!definition.has_payload_finalizer);
             std.debug.assert(!classHasExoticMethods(class_id, definition.has_exotic));
@@ -1590,7 +1585,6 @@ pub const Object = extern struct {
     pub fn createPromiseShell(rt: *JSRuntime, prototype: ?*Object) !*Object {
         if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class.ids.promise);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .promise);
             std.debug.assert(!classHasExoticMethods(class.ids.promise, definition.has_exotic));
             std.debug.assert(rt.classes.destructionPlan(class.ids.promise).?.has_payload_finalizer == false);
@@ -1641,7 +1635,6 @@ pub const Object = extern struct {
     pub fn createIteratorShell(rt: *JSRuntime, comptime class_id: class.ClassId, prototype: ?*Object) !*Object {
         if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class_id);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .iterator);
             std.debug.assert(payloadKindIsTracerOwnedCell(definition.payload_kind));
             std.debug.assert(!classHasExoticMethods(class_id, definition.has_exotic));
@@ -1700,7 +1693,6 @@ pub const Object = extern struct {
         comptime std.debug.assert(capacity == inline_capacity_narrow or capacity == inline_capacity_wide);
         if (builtin.mode == .debug) {
             const definition = rt.classes.standardPlan(class.ids.object);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .ordinary);
             std.debug.assert(!payloadKindAllocates(definition.payload_kind));
             std.debug.assert(!classHasExoticMethods(class.ids.object, definition.has_exotic));
@@ -1877,7 +1869,6 @@ pub const Object = extern struct {
             // bound cell — the invariant apply's fully-bound window check
             // relies on to fall back to observable [[Get]].
             const definition = rt.classes.standardPlan(class_id);
-            std.debug.assert(inlineClassPayloadLayoutForDefinition(definition) == null);
             std.debug.assert(definition.payload_kind == .ordinary);
             std.debug.assert(!payloadKindAllocates(definition.payload_kind));
             std.debug.assert(!classHasExoticMethods(class_id, definition.has_exotic));
@@ -2043,8 +2034,7 @@ pub const Object = extern struct {
             rt.classes.standardPlan(class_id)
         else
             construction.definition;
-        const inline_layout = inlineClassPayloadLayoutForDefinition(definition);
-        const alloc_size = if (inline_layout) |layout| layout.object_size else objectBodyBytes(class_id, 0);
+        const alloc_size = objectBodyBytes(class_id, 0);
         // qjs shape model (faithful): start from the SHARED, transition-cacheable
         // empty root shape (qjs hash-consed shapes) so objects adding the same
         // properties converge on one shared shape via cached transitions, instead
@@ -2136,10 +2126,7 @@ pub const Object = extern struct {
         // initialization, ownership transfers and no-fail publication after it.
         // The helper publishes a reserved cache-miss Shape before entering the
         // reentrant boundary, then roots it exactly like a published hash hit.
-        const accounted_alloc_size = if (inline_layout == null)
-            prospectiveAccountedBodyBytes(alloc_size)
-        else
-            alloc_size;
+        const accounted_alloc_size = prospectiveAccountedBodyBytes(alloc_size);
         collectBeforeObjectAllocationPublishingShape(rt, shape_ref, accounted_alloc_size);
         // TGC S4-c: two bare cells are live-but-unrooted across the window
         // below, so the heap-limit retry has to precede the FIRST mint.
@@ -2154,28 +2141,14 @@ pub const Object = extern struct {
         if (deferred_cell_kind != .none) {
             class_payload = try allocClassPayloadCell(rt, deferred_cell_kind);
         }
-        const self = if (inline_layout) |layout|
-            @as(*Object, @ptrCast(@alignCast(try rt.gc.allocStandaloneObject(
-                layout.allocation_size,
-                layout.allocation_alignment,
-                layout.object_offset,
-                layout.object_size,
-            ))))
-        else
-            try allocCell(rt, class_id, 0);
+        const self = try allocCell(rt, class_id, 0);
         var initialized = false;
         errdefer {
             if (initialized) {
                 destroyFromHeader(rt, self.gcHeader());
-            } else if (inline_layout) |layout| {
-                rt.gc.freeStandaloneObject(self, layout.allocation_size, layout.allocation_alignment, layout.object_offset);
             } else {
                 freeRawCell(rt, self, class_id, 0);
             }
-        }
-        if (inline_layout) |layout| {
-            class_payload = inlineClassPayloadPtr(self, layout);
-            class_payload_kind = .none;
         }
         const has_exotic_methods = classHasExoticMethods(class_id, definition.has_exotic);
         // Reacquire by id after the complete fallible window and validate the
@@ -2220,7 +2193,6 @@ pub const Object = extern struct {
         if (property_template) |template| {
             @memcpy(self.propertyStorageEntries(template.entries.len), template.entries);
         }
-        if (inline_layout != null) self.initInlineClassPayloadGcPrefix();
         shape_owned = false;
         if (property_template != null) {
             self.refreshTraceShapeSummary();
@@ -2591,75 +2563,9 @@ pub const Object = extern struct {
         }
     }
 
-    const InlineClassPayloadLayout = struct {
-        object_offset: usize,
-        payload_offset: usize,
-        object_size: usize,
-        allocation_size: usize,
-        allocation_alignment: std.mem.Alignment,
-    };
-
-    fn inlineClassPayloadLayout(maybe_record: ?*const class.Record) ?InlineClassPayloadLayout {
-        const definition_view = maybe_record orelse return null;
-        return inlineClassPayloadLayoutFromScalars(definition_view.def.inline_payload_size, definition_view.def.inline_payload_align);
-    }
-
-    fn inlineClassPayloadLayoutForDefinition(definition: class.Table.DefinitionPlan) ?InlineClassPayloadLayout {
-        return inlineClassPayloadLayoutFromScalars(definition.inline_payload_size, definition.inline_payload_align);
-    }
-
-    /// Inline class payloads exist only for embedder-registered classes
-    /// (`binding.zig`), which never select slots2 or a wide union arm. Their
-    /// payload trails the resident property pointer in the fixed head and the
-    /// narrow class arm; neither may alias the inline payload. Asserted at every
-    /// consumer that also holds the class id.
-    pub const inline_payload_body_bytes: usize = @sizeOf(Object) + union_arm_min_bytes;
-
-    fn inlineClassPayloadLayoutFromScalars(inline_payload_size: u32, inline_payload_align: u16) ?InlineClassPayloadLayout {
-        if (inline_payload_size == 0) return null;
-        const payload_align = std.mem.Alignment.fromByteUnits(inline_payload_align);
-        const object_align = std.mem.Alignment.of(Object);
-        const allocation_alignment = if (payload_align.compare(.gt, object_align)) payload_align else object_align;
-        const object_offset = std.mem.alignForward(usize, 8, allocation_alignment.toByteUnits());
-        const payload_offset = std.mem.alignForward(usize, inline_payload_body_bytes, payload_align.toByteUnits());
-        const object_size = std.math.add(usize, payload_offset, inline_payload_size) catch return null;
-        const allocation_size = std.math.add(usize, object_offset, object_size) catch return null;
-        return .{
-            .object_offset = object_offset,
-            .payload_offset = payload_offset,
-            .object_size = object_size,
-            .allocation_size = allocation_size,
-            .allocation_alignment = allocation_alignment,
-        };
-    }
-
-    fn initInlineClassPayloadGcPrefix(self: *Object) void {
-        // Inline-payload objects live inside a raw aligned allocation (freed
-        // via freeObjectAllocation with the full layout), so their prefix is a
-        // standalone one: no slab class to stamp, size_class carries encoded
-        // heap bytes once registered.
-        const meta: *gc.Metadata = @ptrFromInt(@intFromPtr(self) - 8);
-        meta.* = .{ .alloc_info = .{ .standalone = true }, .flags = .{ .kind = .object } };
-    }
-
-    fn inlineClassPayloadPtr(self: *Object, layout: InlineClassPayloadLayout) *anyopaque {
-        const bytes: [*]u8 = @ptrCast(self);
-        return @ptrCast(bytes + layout.payload_offset);
-    }
-
-    /// Free the object's raw allocation from its immutable destruction plan.
-    /// Plain (non-inline-payload) objects — ~every object — go straight to the
-    /// typed slab free (the qjs `js_free_rt(rt, p)` tail of free_object,
-    /// quickjs.c); only inline-payload classes rederive the aligned
-    /// layout, in the cold outlined arm.
-    /// inline: without it LLVM outlines the three-caller body and the hot
-    /// destroy tail pays a call that ships the whole spilled DefinitionPlan by
-    /// pointer; inlined, the plain-object arm is the bare typed slab free and
-    /// only `inline_payload_size` stays live across the teardown calls.
-    inline fn freeObjectAllocation(rt: *JSRuntime, self: *Object, definition: class.Table.DefinitionPlan) void {
-        if (definition.inline_payload_size != 0) {
-            return freeInlinePayloadObjectAllocation(rt, self, definition);
-        }
+    /// Free the object's raw allocation: the typed slab free (the qjs
+    /// `js_free_rt(rt, p)` tail of free_object).
+    inline fn freeObjectAllocation(rt: *JSRuntime, self: *Object) void {
         // ③'s alloc/free size contract: both ends derive the tail from
         // `unionArmBytes(class_id)`, and `class_id` cannot change after
         // construction, so the free can never hand the allocator a size the
@@ -2676,35 +2582,13 @@ pub const Object = extern struct {
         rt.gc.destroyWithFam(Object, self, objectTailBytes(self.class_id, self.inlineCapacity()));
     }
 
-    noinline fn freeInlinePayloadObjectAllocation(rt: *JSRuntime, self: *Object, definition: class.Table.DefinitionPlan) void {
-        const layout = inlineClassPayloadLayoutForDefinition(definition).?;
-        rt.gc.freeStandaloneObject(self, layout.allocation_size, layout.allocation_alignment, layout.object_offset);
-    }
-
-    /// `InlineClassPayloadLayout.object_size` (== the byte count the register
-    /// side stored via `registerObjectWithBytes`) as a bare scalar: the payload
-    /// trails the Object struct at the payload's own alignment. The layout
-    /// helper's overflow arm cannot fire for a registered u32 size + u16
-    /// power-of-two alignment on a 64-bit target, so unlike
-    /// `inlineClassPayloadLayoutFromScalars` there is no failure path — and no
-    /// Alignment-enum round trip (rbit/clz) on the destroy hot path.
-    fn inlineClassObjectSize(definition: class.Table.DefinitionPlan) usize {
-        comptime std.debug.assert(@bitSizeOf(usize) == 64);
-        std.debug.assert(definition.inline_payload_size != 0);
-        std.debug.assert(std.math.isPowerOfTwo(definition.inline_payload_align));
-        const payload_offset = std.mem.alignForward(usize, inline_payload_body_bytes, definition.inline_payload_align);
-        return payload_offset + definition.inline_payload_size;
-    }
-
     pub fn allocationSize(self: *const Object, rt: *const JSRuntime) usize {
-        const physical_bytes = if (inlineClassPayloadLayout(rt.classes.recordPtr(self.class_id))) |layout| blk: {
-            std.debug.assert(unionArmBytes(self.class_id) == union_arm_min_bytes);
-            break :blk layout.object_size;
-        } else @sizeOf(Object) + objectTailBytes(self.class_id, self.inlineCapacity());
+        _ = rt;
+        const physical_bytes = @sizeOf(Object) + objectTailBytes(self.class_id, self.inlineCapacity());
         return self.accountedBodyBytesForPhysical(physical_bytes);
     }
 
-    pub fn createArray(rt: *JSRuntime, prototype: ?*Object) !*Object {
+    pub noinline fn createArray(rt: *JSRuntime, prototype: ?*Object) !*Object {
         if (context_registry.initialArrayShape(rt, prototype)) |initial_shape| {
             return createArrayFromShape(rt, initial_shape, &.{});
         }
@@ -3012,13 +2896,6 @@ pub const Object = extern struct {
         std.debug.assert(self.arrayArm().*.length == 0);
     }
 
-    /// NB2 §8.1: the opaque `self` of a `NativeObject`, or null when the
-    /// object is not one (or was disposed). One flag test + one load.
-    pub inline fn nativeSelf(self: *const Object) ?*anyopaque {
-        if (!self.flags.is_native_object) return null;
-        return self.payloadArm().*;
-    }
-
     /// K2 receiver unwrap after the caller matched `class_id` against the
     /// entry's NativeType id (design §4.3 step 2): the class check already
     /// proved the family, so this is the single load.
@@ -3048,8 +2925,7 @@ pub const Object = extern struct {
 
     pub fn externalClassPayload(self: *Object) ?*anyopaque {
         // `.none` is tri-state (ObjectStorage contract). This list excludes
-        // non-payload inline/dense arms; trailing-inline payload classes stay
-        // eligible because their word 0 really is the payload pointer. A new
+        // non-payload inline/dense arms. A new
         // inline/dense arm must join this exclusion before storing union data.
         if (self.hasInlineSlots() or self.isArray() or self.flags.fast_array or self.class_id == class.ids.mapped_arguments or class.isAsyncFunctionResumeClass(self.class_id) or self.flags.class_payload_kind != .none) return null;
         assertOnlyPayloadWordIsLive(self);
@@ -3102,7 +2978,7 @@ pub const Object = extern struct {
     /// remember the realm header: remembering `self` (the global object)
     /// would re-trace the global at the next minor, but a minor stops at an
     /// old, already-marked realm and never reaches the young value.
-    pub fn setCachedRealmValue(self: *Object, rt: *JSRuntime, slot: RealmValueSlot, next_value: ?JSValue) !void {
+    pub noinline fn setCachedRealmValue(self: *Object, rt: *JSRuntime, slot: RealmValueSlot, next_value: ?JSValue) !void {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return error.InvalidBuiltinRegistry;
         const cached = &ctx.cached_values[@backingInt(slot)];
         cached.* = next_value;
@@ -3203,7 +3079,7 @@ pub const Object = extern struct {
     /// operation with the rest of the block. That arm was the last thing
     /// standing between this batch and "an ordinary object's death costs a
     /// bit".
-    pub fn destroyFromHeader(rt: *JSRuntime, header: *gc.Header) align(16) void {
+    pub noinline fn destroyFromHeader(rt: *JSRuntime, header: *gc.Header) align(16) void {
         const self = fromHeader(header);
         if (comptime builtin.mode == .debug) auditNeedsFinalizerBit(rt, self);
         // TGC S4-d spec 2.4 deletion probe. The batch's whole claim is that an
@@ -3243,20 +3119,7 @@ pub const Object = extern struct {
         const definition = rt.classes.destructionPlan(destroying_class_id).?;
         // qjs free_object never derives a layout at teardown: the malloc block
         // header already carries what the free needs.
-        // The full InlineClassPayloadLayout (offsets + Alignment enum +
-        // overflow-checked adds) is only needed by the rare inline-payload
-        // free, so it is rederived inside `freeObjectAllocation`'s cold arm
-        // instead of being materialized (and spilled as a stack aggregate) on
-        // every plain-object destroy.
-        const has_inline_payload = definition.inline_payload_size != 0;
-        // Size for GC free-accounting must be bit-for-bit the value the
-        // register side stored (`layout.object_size` for inline-payload
-        // classes, else @sizeOf(Object)); `inlineClassObjectSize` computes
-        // exactly that scalar without the rest of the layout.
-        const alloc_size = if (has_inline_payload)
-            inlineClassObjectSize(definition)
-        else
-            @sizeOf(Object) + objectTailBytes(destroying_class_id, self.inlineCapacity());
+        const alloc_size = @sizeOf(Object) + objectTailBytes(destroying_class_id, self.inlineCapacity());
         const accounted_size = self.accountedBodyBytesForPhysical(alloc_size);
         // These intrusive/side-table links borrow storage owned by class
         // payloads, so detach them before that storage is destroyed. Heap-list
@@ -3288,7 +3151,7 @@ pub const Object = extern struct {
         // object. qjs runs this callback synchronously, before remove_gc_object
         // and before the raw allocation is freed.
         if (definition.has_payload_finalizer) {
-            self.finalizeClassPayload(rt, definition.generation, has_inline_payload);
+            self.finalizeClassPayload(rt, definition.generation);
         }
         // TGC S4-d spec 2.4: dense array elements are an `.array_storage` GC
         // cell (S4-b), so there is nothing to release -- the sweep returns the
@@ -3313,11 +3176,7 @@ pub const Object = extern struct {
             destroyDetachedClassPayload(rt, self.class_id, payload_kind, self.payloadArm());
             self.flags.class_payload_kind = .none;
         } else if (payloadKindNeedsFinalizer(destroying_class_id, payload_kind)) {
-            if (payload_kind == .function and class.isBytecodeFunctionClass(self.class_id)) {
-                self.clearBytecodeFunctionArm();
-            } else {
-                destroyDetachedClassPayload(rt, self.class_id, payload_kind, self.payloadArm());
-            }
+            destroyDetachedClassPayload(rt, self.class_id, payload_kind, self.payloadArm());
             self.flags.class_payload_kind = .none;
         }
         // TGC S4-e spec 2.5: hand the weak identity back HERE, in the resource
@@ -3351,11 +3210,11 @@ pub const Object = extern struct {
         // S2, on the same population -- `doomed & needs_finalizer` -- and with
         // the same per-cell debit S4-d deliberately kept for that half of the
         // condemned set.
-        freeObjectAllocation(rt, self, definition);
+        freeObjectAllocation(rt, self);
         rt.classes.releaseObjectDefinition(destroying_class_id, definition.generation);
     }
 
-    fn finalizeClassPayload(self: *Object, rt: *JSRuntime, generation: u64, inline_payload: bool) void {
+    fn finalizeClassPayload(self: *Object, rt: *JSRuntime, generation: u64) void {
         const payload_kind = self.flags.class_payload_kind;
         const payload_slot = self.payloadSlot();
         const finalized = rt.classes.runPayloadFinalizer(
@@ -3366,13 +3225,6 @@ pub const Object = extern struct {
             payload_slot,
         );
         std.debug.assert(finalized);
-        if (inline_payload) {
-            // The callback owns only the contents; the bytes are part of the
-            // Object allocation and are reclaimed by freeObjectAllocation.
-            payload_slot.* = null;
-            self.flags.class_payload_kind = .none;
-            return;
-        }
         var remaining_payload = payload_slot.*;
         payload_slot.* = null;
         self.flags.class_payload_kind = .none;
@@ -4100,14 +3952,6 @@ pub const Object = extern struct {
         payload.promise_resolving_reject = reject;
     }
 
-    pub fn setFunctionPromiseResolvingTarget(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
-        try self.setRareOptionalValue(rt, "promise_resolving_target", next_value);
-    }
-
-    pub fn setFunctionPromiseResolvingState(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
-        try self.setRareOptionalValue(rt, "promise_resolving_state", next_value);
-    }
-
     pub fn setFunctionPromiseCombinatorState(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
         try self.setRareOptionalValue(rt, "promise_combinator_state", next_value);
     }
@@ -4122,36 +3966,6 @@ pub const Object = extern struct {
 
     pub fn setFunctionPromiseFinallyConstructor(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
         try self.setRareOptionalValue(rt, "promise_finally_constructor", next_value);
-    }
-
-    // ===== var_ref* =====
-    pub fn setVarRefValue(self: *Object, rt: *JSRuntime, next_value: JSValue) !void {
-        const value_slot = self.varRefValueSlot();
-        value_slot.* = next_value;
-        // The slot lives in this object's own var_ref payload, so the object is
-        // the owner. (Not to be confused with `VarRef.setVarRefValue`, which
-        // stores into a cell and takes the barrier there.)
-        rt.gc.generationalBarrier(self.gcHeader(), next_value.cycleMarkHeader());
-    }
-
-    pub fn varRefValueSlot(self: *Object) *?JSValue {
-        return &payloadPresent(self.payloadOf(.var_ref)).value;
-    }
-
-    pub fn varRefValue(self: *const Object) ?JSValue {
-        return (self.payloadOf(.var_ref) orelse return null).value;
-    }
-
-    pub fn varRefIsConstSlot(self: *Object) *bool {
-        return &payloadPresent(self.payloadOf(.var_ref)).is_const;
-    }
-
-    pub fn varRefIsFunctionNameSlot(self: *Object) *bool {
-        return &payloadPresent(self.payloadOf(.var_ref)).is_function_name;
-    }
-
-    pub fn varRefIsDeletableSlot(self: *Object) *bool {
-        return &payloadPresent(self.payloadOf(.var_ref)).is_deletable;
     }
 
     // ===== typed* / byte storage =====
@@ -5730,10 +5544,6 @@ pub const Object = extern struct {
         return self.rareGet("promise_resolving_state", null);
     }
 
-    pub fn functionPromiseResolvingRejectSlot(self: *Object, rt: *JSRuntime) !*bool {
-        return &(try self.ensureFunctionRarePayload(rt)).promise_resolving_reject;
-    }
-
     pub fn functionPromiseResolvingReject(self: *const Object) bool {
         return self.rareGet("promise_resolving_reject", false);
     }
@@ -5808,14 +5618,6 @@ pub const Object = extern struct {
 
     pub fn functionAsyncContinuation(self: *const Object) ?JSValue {
         return self.rareGet("async_function_continuation", null);
-    }
-
-    pub fn functionAsyncContinuationRejectedSlot(self: *Object, rt: *JSRuntime) !*bool {
-        return &(try self.ensureFunctionRarePayload(rt)).async_function_rejected;
-    }
-
-    pub fn functionAsyncContinuationRejected(self: *const Object) bool {
-        return self.rareGet("async_function_rejected", false);
     }
 
     pub fn functionAsyncFromSyncUnwrapDoneSlot(self: *Object, rt: *JSRuntime) !*u8 {
@@ -6622,12 +6424,6 @@ pub const Object = extern struct {
 
     /// A bytecode function's captures, aux record and bytecode are GC cells
     /// the sweep returns; its destruction only drops the pointers.
-    fn clearBytecodeFunctionArm(self: *Object) void {
-        self.bytecodeArm().*.var_refs = BytecodeFunctionStorage.emptyVarRefs();
-        self.bytecodeArm().*.home_or_aux = null;
-        self.bytecodeArm().*.function_bytecode = null;
-    }
-
     // ===== visit* / GC trace =====
 
     // mirror of value_semantics.objectFromValue (kind check included), keep
@@ -6998,20 +6794,6 @@ pub const Object = extern struct {
                 if (visitor.err) |err| return err;
             }
         }
-    }
-
-    /// GC visitor name. The body is `traceChildEdgesFallible`; visitors that
-    /// cannot fail use `traceChildEdgesNoFail`.
-    pub inline fn traceChildEdges(self: *Object, rt: *JSRuntime, visitor: anytype) !void {
-        return self.traceChildEdgesFallible(rt, visitor);
-    }
-
-    pub inline fn traceChildEdgesNoFail(self: *Object, rt: *JSRuntime, visitor: anytype) void {
-        // Cycle marking and typed-payload trace tests instantiate this wrapper
-        // only with void-returning visit methods. Allocation-bearing graph
-        // visitors use traceChildEdgesFallible directly, so no error can reach
-        // this catch.
-        self.traceChildEdgesFallible(rt, visitor) catch unreachable;
     }
 
     /// Returns the weak identity for `stored`, registering objects in the
@@ -7577,34 +7359,6 @@ pub const Object = extern struct {
         );
     }
 
-    /// qjs `JS_DefinePropertyValue` → `JS_CreateProperty` data arm on a
-    /// known-new ordinary object:
-    /// `prop_flags = flags & JS_PROP_C_W_E`, `add_property`, then
-    /// `pr->u.value = JS_DupValue(ctx, val)` (the wrapper then frees `val`).
-    /// The caller hands over a freshly created value; this path consumes it
-    /// into the slot (dup+free of a temp is a no-op on the end state).
-    ///
-    /// `atom_id` must be a predefined non-index atom (`length` / `name`).
-    pub fn defineOwnDataValueAssumingNew(
-        self: *Object,
-        rt: *JSRuntime,
-        atom_id: atom.Atom,
-        data_value: JSValue,
-        flags: property.Flags,
-    ) !void {
-        std.debug.assert(!self.hasExoticMethods());
-        std.debug.assert(self.flags.extensible);
-        std.debug.assert(flags.kind == .data);
-        try self.appendPreparedPropertyEntryImpl(
-            true,
-            true,
-            rt,
-            atom_id,
-            flags,
-            .{ .data = data_value },
-        );
-    }
-
     pub fn getOwnDataPropertyValue(self: *const Object, atom_id: atom.Atom) ?JSValue {
         // A dense Array element is an own writable data property too; the
         // shape lookup below only sees elements already made sparse.
@@ -7655,14 +7409,6 @@ pub const Object = extern struct {
             return .{ .index = index, .value = stored };
         }
         return null;
-    }
-
-    pub fn getOwnDataPropertyValueAt(self: *const Object, index: usize, atom_id: atom.Atom) ?JSValue {
-        if (self.hasExoticMethods() or index >= self.shapeProps().len) return null;
-        const prop = self.shape_ref.props()[index];
-        const prop_flags = property.Flags.fromBits(prop.flags);
-        if (prop.atom_id != atom_id or prop_flags.deleted or prop_flags.kind != .data) return null;
-        return self.propertyEntry(index).*.slot.data;
     }
 
     pub fn getDenseArrayElementValue(self: *const Object, index: u32) ?JSValue {
@@ -9316,10 +9062,6 @@ pub const Object = extern struct {
         return self.arrayArm().*.values[@intCast(index)];
     }
 
-    fn hasDenseArrayElement(self: *const Object, index: u32) bool {
-        return self.isFastArrayIndexInBounds(index);
-    }
-
     fn setDenseArrayElement(self: *Object, rt: *JSRuntime, index: u32, new_value: JSValue) !bool {
         if (!self.flags.fast_array) return false;
         if (!self.setFastArrayElement(rt, index, new_value)) return false;
@@ -9604,7 +9346,7 @@ pub const Object = extern struct {
         );
     }
 
-    inline fn appendPreparedPropertyEntryWork(comptime named_put_no_index: bool, self: *Object, rt: *JSRuntime, atom_id: atom.Atom, entry_flags: property.Flags, slot: property.Slot) !void {
+    noinline fn appendPreparedPropertyEntryWork(comptime named_put_no_index: bool, self: *Object, rt: *JSRuntime, atom_id: atom.Atom, entry_flags: property.Flags, slot: property.Slot) !void {
         // qjs add_property invalidates the standard Array-prototype marker
         // before any fallible shape/property growth. The invalidation is
         // intentionally sticky even if the later allocation fails.
@@ -10445,7 +10187,7 @@ fn arrayLengthStringNumber(rt: *JSRuntime, value: JSValue) !f64 {
     var borrow = runtime_mod.NoGcScope{};
     borrow.activate(rt);
     defer borrow.deactivate();
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try bytes.ensureTotalCapacity(rt.nativeAllocator(), string.stringValueLenUnchecked(value));
     var iterator = string.StringValueIterator.init(value);

@@ -129,7 +129,7 @@ fn diagnosticTokenFromToken(found_token: *const tok.Token) DiagnosticToken {
     };
 }
 
-pub fn mapLookaheadLexerError(s: *State, err: lexer_mod.Error) Error {
+pub noinline fn mapLookaheadLexerError(s: *State, err: lexer_mod.Error) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => s.failWithMessage(.{
@@ -421,7 +421,7 @@ pub const ParserSnapshot = struct {
     last_token_col_num: u32,
 };
 
-pub fn takeParserSnapshot(s: *State) Error!ParserSnapshot {
+pub noinline fn takeParserSnapshot(s: *State) Error!ParserSnapshot {
     return .{
         .cursor = takeLexerCursorSnapshot(s),
         // qjs speculative scans restore via reparse_ident_token; retain
@@ -433,7 +433,7 @@ pub fn takeParserSnapshot(s: *State) Error!ParserSnapshot {
     };
 }
 
-pub fn restoreParserLexerSnapshot(s: *State, snapshot: ParserSnapshot) void {
+pub noinline fn restoreParserLexerSnapshot(s: *State, snapshot: ParserSnapshot) void {
     s.lex.freeToken(&s.token);
     restoreLexerCursorSnapshot(s, snapshot.cursor);
     s.token = snapshot.token;

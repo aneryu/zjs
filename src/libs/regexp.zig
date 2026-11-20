@@ -7,6 +7,7 @@
 //! few operand shapes that would otherwise index out of range even on
 //! well-formed input.
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const array_list_erased = @import("../core/array_list_erased.zig");
 const sort_erased = @import("../core/sort_erased.zig");
 const unicode = @import("unicode.zig");
@@ -1032,6 +1033,10 @@ const ExecState = struct {
     }
 };
 
+// align(32): this loop is where regexp-heavy code spends its time, and its
+// front-end stall count moves by a third with where the function lands
+// (measured on regexp-octane: 4.0e9 cycles at the default alignment in one
+// layout, 3.86e9 at 32 with identical instruction and branch-miss counts).
 fn lreExecBacktrack(
     comptime cbuf_type: CbufType,
     ctx: *REExecContext,
@@ -1040,7 +1045,7 @@ fn lreExecBacktrack(
     bytecode_end: usize,
     initial_pc: usize,
     initial_cptr: usize,
-) !bool {
+) align(32) !bool {
     var st = ExecState.init(ctx, capture, bytecode, bytecode_end, initial_pc, initial_cptr);
 
     main: while (true) {
@@ -1782,7 +1787,7 @@ fn parseGroupNameAt(pattern: []const u8, index: *usize) CompileError![]const u8 
     return name;
 }
 
-fn groupNamesEqual(lhs: []const u8, rhs: []const u8) bool {
+noinline fn groupNamesEqual(lhs: []const u8, rhs: []const u8) bool {
     var lhs_index: usize = 0;
     var rhs_index: usize = 0;
     while (lhs_index < lhs.len and rhs_index < rhs.len) {
@@ -1817,7 +1822,7 @@ fn decodePatternCodePoint(pattern: []const u8, index: *usize) CompileError!u21 {
     return @intCast(cp);
 }
 
-fn readGroupNameCodePoint(pattern: []const u8, index: *usize) CompileError!u21 {
+noinline fn readGroupNameCodePoint(pattern: []const u8, index: *usize) CompileError!u21 {
     if (index.* >= pattern.len) return error.InvalidPattern;
     if (pattern[index.*] == '\\') {
         const first = try readUnicodeEscapeCodePoint(pattern, index);
@@ -1888,7 +1893,7 @@ fn isRegExpGroupNameContinue(cp: u21) bool {
 
 const REParseState = struct {
     allocator: std.mem.Allocator,
-    byte_code: std.ArrayList(u8),
+    byte_code: ByteList,
     buf_ptr: usize = 0,
     buf_end: usize,
     buf_start: []const u8,
@@ -1905,7 +1910,7 @@ const REParseState = struct {
     saw_named_group: bool = false,
     host: Host = .{},
     /// One NUL-terminated name per capture group (empty when unnamed).
-    group_names: std.ArrayList(u8) = .empty,
+    group_names: ByteList = .empty,
     /// The alternative each capture group (index - 1) was parsed in.
     capture_alternatives: std.ArrayList(u32) = .empty,
     /// Every Alternative parsed so far, for MightBothParticipate.
@@ -3607,7 +3612,7 @@ const REParseState = struct {
         try self.byte_code.appendSlice(self.allocator, capture_indexes);
     }
 
-    fn reEmitOp(self: *REParseState, op: REOPCodeEnum) !void {
+    noinline fn reEmitOp(self: *REParseState, op: REOPCodeEnum) !void {
         try self.byte_code.append(self.allocator, opByte(op));
     }
 
@@ -3686,7 +3691,7 @@ const REParseState = struct {
         try self.byte_code.appendSlice(self.allocator, &buf);
     }
 
-    fn insertBytes(self: *REParseState, index: usize, count: usize) !void {
+    noinline fn insertBytes(self: *REParseState, index: usize, count: usize) !void {
         const old_len = self.byte_code.items.len;
         try self.byte_code.appendNTimes(self.allocator, 0, count);
         std.mem.copyBackwards(

@@ -841,18 +841,6 @@ pub fn parseUnary(s: *State, flags: ParseFlags) align(16) Error!void {
         const operator_line_num = s.token.line_num;
         const operator_col_num = s.token.col_num;
         try s.advance();
-        if (s.curFunc().use_short_opcodes and
-            s.peekKind() == .number and
-            !s.token.payload.num.is_bigint)
-        {
-            const value = s.token.payload.num.value;
-            if (value != 0 and identifiers.numberIsExactI32(value)) {
-                try s.advance();
-                try emitter.emitGrammarSource(s, .{ .line_num = operator_line_num, .col_num = operator_col_num });
-                try Emitter.opI32(s, opcode.op.push_i32, -@as(i32, @intFromFloat(value)));
-                return;
-            }
-        }
         try parseUnary(s, .{ .pow_allowed = false, .in_accepted = flags.in_accepted, .yield_forbidden = true });
         try Emitter.opAt(s, opcode.op.neg, operator_line_num, operator_col_num);
         return;
@@ -1169,7 +1157,7 @@ fn emitSuperThisAndHomeObject(s: *State) Error!void {
     try s.emitScopeGetVar(atom_home_object);
 }
 
-fn discardTrailingGetSuper(s: *State) Error!void {
+noinline fn discardTrailingGetSuper(s: *State) Error!void {
     const builder = s.activeBuilder();
     const pos = builder.last_opcode_pos orelse return Error.ParserInvariant;
     if (pos + 1 != builder.code_len or builder.code[pos] != opcode.op.get_super)

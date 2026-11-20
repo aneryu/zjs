@@ -303,7 +303,7 @@ test "json boundary quoting streams across rope leaves" {
         try right.set(rt, (try core.string.String.createUtf16(rt, units[split..])).value());
         const rope = try core.string.String.createRope(rt, try left.get(rt), try right.get(rt));
         try input.set(rt, rope.value());
-        var bytes = std.ArrayList(u8).empty;
+        var bytes = zjs.ByteList.empty;
         defer bytes.deinit(rt.nativeAllocator());
         const epoch = rt.gc.collection_epoch;
         rt.setMemoryLimit(0);
@@ -338,7 +338,7 @@ test "json boundary quoting unwinds native output allocation failures" {
         const native_before = rt.allocation_diagnostics.allocated_bytes;
         rt.setMemoryLimit(0);
         defer rt.setMemoryLimit(null);
-        var bytes = std.ArrayList(u8).empty;
+        var bytes = zjs.ByteList.empty;
         defer bytes.deinit(rt.nativeAllocator());
         failing.fail_index = failing.alloc_index + offset;
         // Force buffer growth through allocation so every growth point is

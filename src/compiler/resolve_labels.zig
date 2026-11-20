@@ -1107,7 +1107,7 @@ const Resolver = struct {
 
     /// qjs:34633 code_has_label. Side-table binds replace adjacent OP_label
     /// bytes; the immediately following goto case remains bytecode-native.
-    fn codeHasLabel(self: *const Resolver, position: u32, label_index: u32) Error!bool {
+    noinline fn codeHasLabel(self: *const Resolver, position: u32, label_index: u32) Error!bool {
         if (label_index >= self.product.label_len) return error.InvalidBytecode;
         const slot = self.product.label_slots[label_index];
         if (slot.flags.bound and slot.bound_offset == position) return true;

@@ -11,11 +11,6 @@ pub const large_min_bytes: usize = 64 * 1024;
 
 pub const min_class_bytes: usize = 16;
 
-/// Coverage target used to freeze `measured_max_small_payload`. Linear classes
-/// through 128 always remain; geometric classes are kept only when this
-/// percentile of sub-64 KiB publications sits above 128.
-pub const coverage_hundredths: usize = 99;
-
 /// Largest linear class. Below this the series is one class per 16 bytes; the
 /// geometric series (`nextGeometricClass`) takes over above it.
 pub const linear_max_bytes: usize = 128;
@@ -203,26 +198,4 @@ fn percentileOf(
     }
     if (seen + over_fine >= target) return large_min_bytes - 1;
     return large_min_bytes;
-}
-
-/// Smallest generated class that covers `hundredths` of sub-64 KiB publications,
-/// floored at the linear table (`linear_max_bytes`). This is how
-/// `measured_max_small_payload` is derived; the constant is frozen from a
-/// recorded mix, not 4 KiB.
-///
-/// The floor is the LINEAR table, not the current freeze: a rule that starts
-/// from `max_small_payload` can only ever return the frozen value back, which
-/// makes it useless both as a freeze procedure and as a test oracle. S2-f
-/// found it that way (the old freeze happened to equal `linear_max_bytes`, so
-/// the two floors coincided and the defect was invisible).
-pub fn cutoffForCoverage(hist: Histogram, hundredths: usize) usize {
-    const p = hist.percentilePayloadBelowLarge(hundredths);
-    const need = @max(linear_max_bytes, p);
-    var class = linear_max_bytes;
-    while (class < need) {
-        const next = nextGeometricClass(class);
-        if (block_bytes / (next + gc_representation.metadata_size) < min_cells_per_block) break;
-        class = next;
-    }
-    return class;
 }

@@ -317,7 +317,7 @@ inline fn requestGCForAllocationTotal(self: *JSRuntime, size: usize) usize {
     return total;
 }
 
-pub inline fn requestGCForAllocation(self: *JSRuntime, size: usize) void {
+pub noinline fn requestGCForAllocation(self: *JSRuntime, size: usize) void {
     _ = requestGCForAllocationTotal(self, size);
 }
 
@@ -326,7 +326,7 @@ pub inline fn requestGCForAllocation(self: *JSRuntime, size: usize) void {
 /// of merely leaving a pending request for post-registration service: a
 /// memory-limit check must be allowed to reuse space from reclaimable
 /// cycles before rejecting the replacement object.
-pub fn collectBeforeObjectAllocation(self: *JSRuntime, size: usize) align(64) void {
+pub noinline fn collectBeforeObjectAllocation(self: *JSRuntime, size: usize) align(64) void {
     const prospective = requestGCForAllocationTotal(self, size);
     // Scratch allocation can cross the threshold and queue a request, then
     // fall back below it before the next qjs-style object boundary. The

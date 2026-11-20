@@ -58,8 +58,7 @@ fn stringArgument(ctx: *core.JSContext, global: ?*core.Object, args: []const cor
     if (args.len == 0) return exception_ops.throwTypeErrorMessage(ctx, realm_global, function_name ++ ": 1 argument required");
     // ToString can run user code (toString/valueOf), which prints through the
     // active invocation's host writer.
-    const output = zjs.exec.builtin_dispatch.vmCallerView(ctx).output;
-    return zjs.exec.string_ops.toStringForAnnexB(ctx, output, realm_global, args[0], null, null);
+    return zjs.exec.string_ops.toStringForAnnexB(ctx, realm_global, args[0]);
 }
 
 fn globalBtoa(ctx: *core.JSContext, global: ?*core.Object, args: []const core.JSValue) !core.JSValue {

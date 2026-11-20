@@ -155,12 +155,10 @@ fn embedderErrorInfo(err: anyerror) exception_ops.ErrorInfo {
     return exception_ops.runtimeErrorInfo(err) orelse exception_ops.unknownErrorInfo(err);
 }
 
-/// What a native body needs from its VM caller without a per-call
-/// environment (NB2 §5.2 / §15 R5): the host output writer and the caller
-/// bytecode frame, read from the active invocation's top level (the frame
-/// that issued the call; natives push no level of their own). Outside any
-/// invocation (rooted host call) the environment, if published, is the
-/// source; otherwise there is no caller.
+/// What a native body needs from its VM caller: the published output writer
+/// and the caller bytecode frame, read from the active invocation's top level
+/// (the frame that issued the call; natives push no level of their own).
+/// Outside any invocation there is no caller frame.
 const VmCallerView = struct {
     output: ?*std.Io.Writer,
     caller_function: ?*const Bytecode,
@@ -170,12 +168,9 @@ const VmCallerView = struct {
 pub inline fn vmCallerView(ctx: *core.JSContext) VmCallerView {
     if (inline_calls.activeInvocation(ctx.runtime)) |invocation| {
         const level = invocation.machine.currentLevel();
-        return .{ .output = invocation.machine.output, .caller_function = level.function(), .caller_frame = level.frame };
+        return .{ .output = ctx.runtime.execution.output, .caller_function = level.function(), .caller_frame = level.frame };
     }
-    if (activeNativeEnvironment(ctx)) |env| {
-        return .{ .output = env.output, .caller_function = env.caller_function, .caller_frame = env.caller_frame };
-    }
-    return .{ .output = null, .caller_function = null, .caller_frame = null };
+    return .{ .output = ctx.runtime.execution.output, .caller_function = null, .caller_frame = null };
 }
 
 pub const Bytecode = bytecode.FunctionBytecode;
@@ -183,14 +178,11 @@ pub const Frame = frame_mod.Frame;
 
 pub const NativeCallEnvironment = struct {
     callable_realm: ?CallRealmView,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     globals: []core.global_slots.Slot,
     func_obj: ?*core.Object,
     is_constructor: bool,
     new_target: ?*core.Object,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 };
 
 /// Atomic execution authority for one observable callable invocation.  The
@@ -274,7 +266,6 @@ pub const NativeCall = struct {
     /// Non-null only for an observable JS callable invocation. Synthetic
     /// algorithmic record reuse has no callable carrier and keeps this null.
     callable_realm: ?CallRealmView,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     globals: []core.global_slots.Slot,
     func_obj: ?*core.Object,
@@ -283,8 +274,6 @@ pub const NativeCall = struct {
     magic: u16,
     is_constructor: bool,
     new_target: ?*core.Object,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 };
 
 pub inline fn activeNativeEnvironment(ctx: *core.JSContext) ?*const NativeCallEnvironment {
@@ -303,7 +292,6 @@ pub inline fn nativeCall(
     return .{
         .ctx = ctx,
         .callable_realm = env.callable_realm,
-        .output = env.output,
         .global = env.global,
         .globals = env.globals,
         .func_obj = env.func_obj,
@@ -312,8 +300,6 @@ pub inline fn nativeCall(
         .magic = @intCast(magic),
         .is_constructor = env.is_constructor,
         .new_target = env.new_target,
-        .caller_function = env.caller_function,
-        .caller_frame = env.caller_frame,
     };
 }
 
@@ -346,10 +332,10 @@ pub inline fn activeGlobalOrNull(call: NativeCall) HostError!?*core.Object {
 }
 
 /// `nativeCall` → `callableRealm` → realm assert → `body`.
-/// `body` is `(ctx, output, global, this, args, caller, frame)`.
+/// `body` is `(ctx, global, this, args, caller, frame)`.
 /// The wrapper is `NativeGenericFn` and passes magic 0.
 pub fn realmMethod(comptime body: anytype) core.host_function.NativeGenericFn {
-    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 7) @compileError("realmMethod body must take 7 parameters");
+    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 4) @compileError("realmMethod body must take 4 parameters");
     const Wrapper = struct {
         fn generic(
             native_ctx: *core.JSContext,
@@ -361,12 +347,9 @@ pub fn realmMethod(comptime body: anytype) core.host_function.NativeGenericFn {
             std.debug.assert(realm.realm == native_ctx);
             return body(
                 native_ctx,
-                host_call.output,
                 realm.global,
                 native_this,
                 native_args,
-                host_call.caller_function,
-                host_call.caller_frame,
             );
         }
     };
@@ -393,18 +376,17 @@ pub fn realmMethodManaged(comptime body: anytype) core.native_entry.ManagedFn {
             const args = argv[0..argc];
             if (func_obj == null) return hostResultToValue(ctx, record(ctx, this_value, args));
             const global = ctx.global orelse return hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-            const view = vmCallerView(ctx);
-            return hostResultToValue(ctx, body(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame));
+            return hostResultToValue(ctx, body(ctx, global, this_value, args));
         }
     }.thunk;
 }
 
 /// Environment-free (`InternalEntry.managed`) twin of a magic record whose
-/// ordinary-call body is `(ctx, output, global, args, caller, frame)`. A call
+/// ordinary-call body is `(ctx, global, args, caller, frame)`. A call
 /// without a function object is a synthetic record reuse and keeps `record`,
 /// which reads the environment its caller published.
 pub fn realmMagicMethodManaged(comptime body: anytype, comptime record: core.host_function.NativeGenericMagicFn) core.native_entry.ManagedFn {
-    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 6) @compileError("realmMagicMethodManaged body must take 6 parameters");
+    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 3) @compileError("realmMagicMethodManaged body must take 3 parameters");
     return &struct {
         fn thunk(
             ctx: *core.JSContext,
@@ -417,17 +399,16 @@ pub fn realmMagicMethodManaged(comptime body: anytype, comptime record: core.hos
             const args = argv[0..argc];
             if (func_obj == null) return hostResultToValue(ctx, record(ctx, this_value, args, entry.magic));
             const global = ctx.global orelse return hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-            const view = vmCallerView(ctx);
-            return hostResultToValue(ctx, body(ctx, view.output, global, args, view.caller_function, view.caller_frame));
+            return hostResultToValue(ctx, body(ctx, global, args));
         }
     }.thunk;
 }
 
 /// `nativeCall` → `callableRealm` → realm assert → `body`.
-/// `body` is `(ctx, output, global, args, caller, frame)` and omits `this`.
+/// `body` is `(ctx, global, args)` and omits `this`.
 /// The wrapper is `NativeGenericMagicFn` and forwards magic.
 pub fn realmMagicMethod(comptime body: anytype) core.host_function.NativeGenericMagicFn {
-    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 6) @compileError("realmMagicMethod body must take 6 parameters");
+    if (@typeInfo(@TypeOf(body)).@"fn".param_types.len != 3) @compileError("realmMagicMethod body must take 3 parameters");
     const Wrapper = struct {
         fn genericMagic(
             native_ctx: *core.JSContext,
@@ -440,11 +421,8 @@ pub fn realmMagicMethod(comptime body: anytype) core.host_function.NativeGeneric
             std.debug.assert(realm.realm == native_ctx);
             return body(
                 native_ctx,
-                host_call.output,
                 realm.global,
                 native_args,
-                host_call.caller_function,
-                host_call.caller_frame,
             );
         }
     };
@@ -636,18 +614,15 @@ pub fn materializeRuntimeError(ctx: *core.JSContext, global: ?*core.Object, err:
 /// that has not installed standard globals yet.
 pub fn callInternalRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     globals: []core.global_slots.Slot,
     func_obj: ?*core.Object,
     this_value: core.JSValue,
     native_ref: core.function.NativeBuiltinRef,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!?core.JSValue {
     const record = internal_builtins.lookup(native_ref.domain, native_ref.id) orelse return null;
-    return try callInternalRecordDirect(ctx, output, global, globals, func_obj, this_value, record, args, caller_function, caller_frame);
+    return try callInternalRecordDirect(ctx, global, globals, func_obj, this_value, record, args);
 }
 
 /// Invoke an already-resolved internal record WITHOUT the `internalBuiltinRecord`
@@ -658,19 +633,16 @@ pub fn callInternalRecord(
 /// resolved record always dispatches).
 pub inline fn callInternalRecordDirect(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     globals: []core.global_slots.Slot,
     func_obj: ?*core.Object,
     this_value: core.JSValue,
     record: *const core.NativeEntry,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!core.JSValue {
     try preflightCFunctionCall(ctx, global, func_obj, record.arity);
     const view = try finalCallEnvironment(ctx, global, globals, func_obj);
-    return callInternalRecordDirectWithEnvironment(view, output, func_obj, this_value, record, args, caller_function, caller_frame, null);
+    return callInternalRecordDirectWithEnvironment(view, func_obj, this_value, record, args, null);
 }
 
 /// Construct-path twin of `callInternalRecordDirect`: publishes
@@ -678,19 +650,16 @@ pub inline fn callInternalRecordDirect(
 /// and `Call.newTarget` reads.
 pub fn constructInternalRecordDirect(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     func_obj: *core.Object,
     this_value: core.JSValue,
     record: *const core.NativeEntry,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
     new_target: *core.Object,
 ) HostError!core.JSValue {
     try preflightCFunctionCall(ctx, global, func_obj, record.arity);
     const view = try finalCallEnvironment(ctx, global, &.{}, func_obj);
-    return callInternalRecordDirectWithEnvironment(view, output, func_obj, this_value, record, args, caller_function, caller_frame, new_target);
+    return callInternalRecordDirectWithEnvironment(view, func_obj, this_value, record, args, new_target);
 }
 
 /// Final C-function terminal for a dispatcher that already loaded the record
@@ -698,13 +667,10 @@ pub fn constructInternalRecordDirect(
 /// resolver or caller-global transport is consulted after this boundary.
 pub inline fn callInternalRecordDirectInRealm(
     view: CallRealmView,
-    output: ?*std.Io.Writer,
     func_obj: *core.Object,
     this_value: core.JSValue,
     record: *const core.NativeEntry,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!core.JSValue {
     if (func_obj.class_id != core.class.ids.c_function) return error.InvalidBuiltinRegistry;
     if (func_obj.nativeFunctionRealm() != view.realm) return error.InvalidBuiltinRegistry;
@@ -713,18 +679,15 @@ pub inline fn callInternalRecordDirectInRealm(
         .global = view.global,
         .globals = empty_realm_globals[0..],
         .callable_realm = view,
-    }, output, func_obj, this_value, record, args, caller_function, caller_frame, null);
+    }, func_obj, this_value, record, args, null);
 }
 
 inline fn callInternalRecordDirectWithEnvironment(
     view: FinalCallEnvironment,
-    output: ?*std.Io.Writer,
     func_obj: ?*core.Object,
     this_value: core.JSValue,
     record: *const core.NativeEntry,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
     new_target: ?*core.Object,
 ) HostError!core.JSValue {
     // QuickJS links a JSStackFrame around every C function call. Use the same
@@ -738,14 +701,11 @@ inline fn callInternalRecordDirectWithEnvironment(
 
     const native_env: NativeCallEnvironment = .{
         .callable_realm = view.callable_realm,
-        .output = output,
         .global = view.global,
         .globals = view.globals,
         .func_obj = func_obj,
         .is_constructor = new_target != null,
         .new_target = new_target,
-        .caller_function = caller_function,
-        .caller_frame = caller_frame,
     };
     const previous_native_call = view.ctx.runtime.execution.enterNativeCall(&native_env);
     defer view.ctx.runtime.execution.leaveNativeCall(previous_native_call);
@@ -765,15 +725,12 @@ inline fn callInternalRecordDirectWithEnvironment(
 /// from the dispatcher to the native body, like qjs `js_call_c_function`.
 pub inline fn callRecordFromVmInRealm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func_obj: *core.Object,
     record: *const core.NativeEntry,
     realm: *core.RealmContext,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) NativeBits {
     // Native stack preflight (qjs js_call_c_function's js_check_stack_overflow
     // with the arg_buf reservation): `length` is a u8, so the byte count
@@ -808,7 +765,7 @@ pub inline fn callRecordFromVmInRealm(
         };
         return nativeToBits(direct_result);
     }
-    return callRecordWithEnvironment(output, realm_global, func_obj, record, realm, this_value, args, caller_function, caller_frame);
+    return callRecordWithEnvironment(realm_global, func_obj, record, realm, this_value, args);
 }
 
 /// K0 inline arm (design §5.2): the call handler invokes a managed entry
@@ -905,26 +862,20 @@ pub inline fn callMethodManagedFromWindow(
 }
 
 noinline fn callRecordWithEnvironment(
-    output: ?*std.Io.Writer,
     realm_global: *core.Object,
     func_obj: *core.Object,
     record: *const core.NativeEntry,
     realm: *core.RealmContext,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) NativeBits {
     const native_env: NativeCallEnvironment = .{
         .callable_realm = .{ .realm = realm, .global = realm_global },
-        .output = output,
         .global = realm_global,
         .globals = empty_realm_globals[0..],
         .func_obj = func_obj,
         .is_constructor = false,
         .new_target = null,
-        .caller_function = caller_function,
-        .caller_frame = caller_frame,
     };
     const previous_native_call = realm.runtime.execution.enterNativeCall(&native_env);
     defer realm.runtime.execution.leaveNativeCall(previous_native_call);
@@ -1055,7 +1006,7 @@ inline fn marshalF64(val: core.JSValue) ?f64 {
 
 /// K2 typed leaf arm: class check + `self` load + the K1 marshal checks +
 /// direct C call + boxing. Null on a receiver miss or an argument tag miss.
-inline fn invokeNativeMethodLeafFast(entry: *const core.NativeEntry, this_value: core.JSValue, args: []const core.JSValue) ?core.JSValue {
+noinline fn invokeNativeMethodLeafFast(entry: *const core.NativeEntry, this_value: core.JSValue, args: []const core.JSValue) ?core.JSValue {
     const self_ptr = nativeReceiverSelf(this_value, entry) orelse return null;
     switch (entry.sig) {
         sig_self_i32_to_i32 => {
@@ -1184,17 +1135,14 @@ noinline fn throwTypedSetterValueTypeError(ctx: *core.JSContext, entry: *const c
 /// else (bytecode getter, bound function, ...), so the caller keeps its path.
 pub fn tryNativeAccessorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     accessor: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
     comptime expected_kind: core.native_entry.Kind,
 ) ?HostError!core.JSValue {
     const target = nativeAccessorTarget(accessor, expected_kind) orelse return null;
-    return callNativeAccessorTarget(ctx, output, global, target, receiver, args, caller_function, caller_frame, expected_kind);
+    return callNativeAccessorTarget(ctx, global, target, receiver, args, expected_kind);
 }
 
 /// A native accessor function object with its entry + realm, resolved from
@@ -1219,13 +1167,10 @@ pub inline fn nativeAccessorTarget(accessor: core.JSValue, comptime expected_kin
 
 pub fn callNativeAccessorTarget(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: NativeAccessorTarget,
     receiver: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
     comptime expected_kind: core.native_entry.Kind,
 ) HostError!core.JSValue {
     // Typed accessor: leaf contract (§4.7 K1/K2 row) -- no preflight, no
@@ -1238,7 +1183,7 @@ pub fn callNativeAccessorTarget(
             return invokeTypedSetter(target.realm, receiver, target.entry, new_value);
         }
     }
-    const bits = callRecordFromVmInRealm(ctx, output, global, target.func_obj, target.entry, target.realm, receiver, args, caller_function, caller_frame);
+    const bits = callRecordFromVmInRealm(ctx, global, target.func_obj, target.entry, target.realm, receiver, args);
     const result = nativeFromBits(bits);
     if (nativeIsExc(ctx, result)) return nativeHostError(ctx);
     return result;
@@ -1411,8 +1356,16 @@ noinline fn invokeLeafFallback(
     args: []const core.JSValue,
     func_obj: ?*core.Object,
 ) HostError!core.JSValue {
-    const fallback = entry.fallback orelse return error.TypeError;
+    const fallback = entry.fallback orelse return throwLeafArgumentTypeError(ctx);
     return sentinelToHost(ctx, fallback(ctx, this_value, args.ptr, @intCast(args.len), entry, func_obj));
+}
+
+/// A typed leaf without a managed fallback does not coerce: an argument whose
+/// tag misses the signature (or a missing one) is a TypeError.
+noinline fn throwLeafArgumentTypeError(ctx: *core.JSContext) HostError!core.JSValue {
+    const global = ctx.global orelse return error.TypeError;
+    _ = exception_ops.throwTypeErrorMessage(ctx, global, "argument type mismatch") catch |err| return @errorCast(err);
+    return error.TypeError;
 }
 
 /// Lenient `f64` marshal used ONLY by the two `f64`-returning K1 leaf arms
@@ -1449,16 +1402,13 @@ inline fn primitiveF64Arg(args: []const core.JSValue, index: usize) ?f64 {
 /// their result through the table with `func_obj == null`.
 pub fn callConstructRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     func_obj: ?*core.Object,
     native_ref: core.function.NativeBuiltinRef,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!?core.JSValue {
-    return callConstructRecordImpl(true, ctx, output, global, func_obj, native_ref, prototype, args, caller_function, caller_frame);
+    return callConstructRecordImpl(true, ctx, global, func_obj, native_ref, prototype, args);
 }
 
 /// Construct-record terminal used by a constructor dispatcher that already
@@ -1466,63 +1416,51 @@ pub fn callConstructRecord(
 /// Keeping the terminal in that same scope avoids duplicate native frames.
 pub fn callConstructRecordInNativeScope(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     func_obj: ?*core.Object,
     native_ref: core.function.NativeBuiltinRef,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!?core.JSValue {
-    return callConstructRecordImpl(false, ctx, output, global, func_obj, native_ref, prototype, args, caller_function, caller_frame);
+    return callConstructRecordImpl(false, ctx, global, func_obj, native_ref, prototype, args);
 }
 
 /// `callConstructRecord` for a ref known at compile time: the record is
 /// resolved then, instead of searching its domain's table per call.
 pub fn callConstructRecordComptime(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     func_obj: ?*core.Object,
     comptime native_ref: core.function.NativeBuiltinRef,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!?core.JSValue {
     const record = comptime internal_builtins.lookup(native_ref.domain, native_ref.id) orelse
         @compileError("no internal record for a comptime construct ref");
-    return callConstructRecordResolved(true, ctx, output, global, func_obj, record, prototype, args, caller_function, caller_frame);
+    return callConstructRecordResolved(true, ctx, global, func_obj, record, prototype, args);
 }
 
 fn callConstructRecordImpl(
     comptime push_native_frame: bool,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     func_obj: ?*core.Object,
     native_ref: core.function.NativeBuiltinRef,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!?core.JSValue {
     const record = internal_builtins.lookup(native_ref.domain, native_ref.id) orelse return null;
-    return callConstructRecordResolved(push_native_frame, ctx, output, global, func_obj, record, prototype, args, caller_function, caller_frame);
+    return callConstructRecordResolved(push_native_frame, ctx, global, func_obj, record, prototype, args);
 }
 
 inline fn callConstructRecordResolved(
     comptime push_native_frame: bool,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     func_obj: ?*core.Object,
     record: *const core.NativeEntry,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const Bytecode,
-    caller_frame: ?*Frame,
 ) HostError!?core.JSValue {
     // Only construct-capable records honor the construct environment; a plain
     // record at this id (e.g. a
@@ -1539,14 +1477,11 @@ inline fn callConstructRecordResolved(
 
     const native_env: NativeCallEnvironment = .{
         .callable_realm = view.callable_realm,
-        .output = output,
         .global = view.global,
         .globals = view.globals,
         .func_obj = func_obj,
         .is_constructor = true,
         .new_target = prototype,
-        .caller_function = caller_function,
-        .caller_frame = caller_frame,
     };
     const previous_native_call = view.ctx.runtime.execution.enterNativeCall(&native_env);
     defer view.ctx.runtime.execution.leaveNativeCall(previous_native_call);
@@ -1567,24 +1502,15 @@ pub fn isConstructRecordRef(native_ref: core.function.NativeBuiltinRef) bool {
     return record.isConstructor();
 }
 
-/// Recover the typed VM caller bytecode from a native call.
-pub fn callerBytecode(call: NativeCall) ?*const Bytecode {
-    return call.caller_function;
-}
-
-/// Recover the typed VM caller frame from a native call.
-pub fn callerFrame(call: NativeCall) ?*Frame {
-    return call.caller_frame;
-}
-
 /// True when the instruction the VM caller will execute on return is `drop`,
 /// i.e. the call result is discarded. Native operation domains use this to take the
 /// result-free mutation fast path (e.g. `Map.prototype.set`/`Set.prototype.add`
 /// in statement position) without importing `src/bytecode.zig` for the opcode
 /// constant.
-pub fn callerResultIsDropped(caller_function: ?*const Bytecode, caller_frame: ?*Frame) bool {
-    const function = caller_function orelse return false;
-    const frame = caller_frame orelse return false;
+pub fn callerResultIsDropped(ctx: *core.JSContext) bool {
+    const caller = vmCallerView(ctx);
+    const function = caller.caller_function orelse return false;
+    const frame = caller.caller_frame orelse return false;
     return frame.pc < function.byteCode().len and function.byteCode()[frame.pc] == bytecode.opcode.op.drop;
 }
 
@@ -1680,23 +1606,6 @@ fn getterMagicThunk(comptime body: core.host_function.NativeGetterMagicFn) core.
     }.thunk;
 }
 
-fn setterThunk(comptime body: core.host_function.NativeSetterFn) core.native_entry.SetterFn {
-    return &struct {
-        fn thunk(ctx: *core.JSContext, this: JSValue, new_value: JSValue, entry: *const NativeEntry) callconv(.c) JSValue {
-            _ = entry;
-            return hostResultToValue(ctx, body(ctx, this, new_value));
-        }
-    }.thunk;
-}
-
-fn setterMagicThunk(comptime body: core.host_function.NativeSetterMagicFn) core.native_entry.SetterFn {
-    return &struct {
-        fn thunk(ctx: *core.JSContext, this: JSValue, new_value: JSValue, entry: *const NativeEntry) callconv(.c) JSValue {
-            return hostResultToValue(ctx, body(ctx, this, new_value, @intCast(entry.magic)));
-        }
-    }.thunk;
-}
-
 fn leafF64(comptime body: core.host_function.NativeF64Fn) LeafF64ToF64 {
     return &struct {
         fn thunk(x: f64) callconv(.c) f64 {
@@ -1771,14 +1680,6 @@ pub fn entryFromInternal(comptime e: InternalEntry) NativeEntry {
         .getter_magic => {
             entry.target = NativeEntry.code(getterMagicThunk(native.getter_magic));
             entry.kind = .getter;
-        },
-        .setter => {
-            entry.target = NativeEntry.code(setterThunk(native.setter));
-            entry.kind = .setter;
-        },
-        .setter_magic => {
-            entry.target = NativeEntry.code(setterMagicThunk(native.setter_magic));
-            entry.kind = .setter;
         },
         .f_f => {
             entry.target = NativeEntry.code(leafF64(native.f_f));

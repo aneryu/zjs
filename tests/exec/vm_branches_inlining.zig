@@ -102,7 +102,7 @@ test "reflect construct roots argument list while resolving prototype" {
     defer rt.gc.heap_budget.restoreProbe(saved_trigger_fn);
 
     const reflect_args = [_]core.JSValue{ target, args_object.value(), new_target };
-    _ = try engine.exec.reflect_ops.reflectConstructCall(ctx, null, realm_global, &reflect_args, null, null);
+    _ = try engine.exec.reflect_ops.reflectConstructCall(ctx, realm_global, &reflect_args);
     var result_alive = true;
 
     try std.testing.expect(!probe.trace_failed);

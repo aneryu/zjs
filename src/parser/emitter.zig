@@ -31,7 +31,7 @@ const State = parse_state.State;
 
 /// Record the (line,col) authority for the next emitted opcode.
 /// The Builder ignores non-positive coordinates.
-fn builderAddSourceMarker(s: *State, line_num: u32, col_num: u32) Error!void {
+noinline fn builderAddSourceMarker(s: *State, line_num: u32, col_num: u32) Error!void {
     const v2b = s.activeBuilder();
     if (v2b.source_len != 0) {
         const previous = v2b.source_slots[v2b.source_len - 1];
@@ -57,7 +57,7 @@ fn builderBindLabel(s: *State, label: compiler.LabelId) Error!void {
 /// Bind the identity analogue of a physical parser `OP_label`.
 /// Besides invalidating last-opcode provenance, this preserves the
 /// sequential-peephole barrier after the label loses all references.
-fn builderBindParserLabel(s: *State, label: compiler.LabelId) Error!void {
+noinline fn builderBindParserLabel(s: *State, label: compiler.LabelId) Error!void {
     const v2b = s.activeBuilder();
     try v2b.bindLabelMatchBarrier(label);
     v2b.invalidateLastOpcode();
@@ -100,7 +100,7 @@ pub const Emitter = struct {
     pub fn bindRaw(s: *State, label: compiler.LabelId) Error!void {
         try s.activeBuilder().bindLabel(label);
     }
-    pub fn bindParser(s: *State, label: compiler.LabelId) Error!void {
+    pub noinline fn bindParser(s: *State, label: compiler.LabelId) Error!void {
         try builderBindParserLabel(s, label);
     }
     pub fn bindParserRaw(s: *State, label: compiler.LabelId) Error!void {
@@ -123,7 +123,7 @@ pub const Emitter = struct {
         try builderAddSourceMarker(s, line_num, col_num);
         return op(s, op_id);
     }
-    pub fn opU8(s: *State, op_id: u8, val: u8) Error!void {
+    pub noinline fn opU8(s: *State, op_id: u8, val: u8) Error!void {
         try s.activeBuilder().emitOpU8(op_id, val);
     }
     /// Cold-plane carrier opcode plus its sub byte; the demoted opcode had
@@ -158,7 +158,7 @@ pub const Emitter = struct {
         try s.activeBuilder().emitOpU32(op_id, val);
     }
     /// QuickJS emits the signed literal payload directly after OP_push_i32
-    pub fn opI32(s: *State, op_id: u8, val: i32) Error!void {
+    pub noinline fn opI32(s: *State, op_id: u8, val: i32) Error!void {
         try s.activeBuilder().emitOpI32(op_id, val);
     }
     pub fn opAtom(s: *State, op_id: u8, atom_id: Atom) Error!void {
@@ -218,7 +218,7 @@ pub const Emitter = struct {
 
 /// The parser's direct counterpart of QuickJS `emit_source_pos()`. Plain
 /// emitters never infer a location; only grammar sites call this helper.
-pub fn emitGrammarSource(s: *State, source: SourcePosition) Error!void {
+pub noinline fn emitGrammarSource(s: *State, source: SourcePosition) Error!void {
     try Emitter.addSourceMarker(s, source.line_num, source.col_num);
 }
 
@@ -542,7 +542,7 @@ pub fn enterReturnFinallyFunctionBoundary(s: *State) ReturnFinallyBoundary {
     return saved;
 }
 
-pub fn leaveReturnFinallyFunctionBoundary(s: *State, saved: *const ReturnFinallyBoundary) void {
+pub noinline fn leaveReturnFinallyFunctionBoundary(s: *State, saved: *const ReturnFinallyBoundary) void {
     s.return_finally_frames.deinit(s.scratch);
     s.return_finally_frames = saved.frames;
     s.finally_body_control_frames.deinit(s.scratch);

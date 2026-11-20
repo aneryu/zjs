@@ -352,7 +352,7 @@ pub const JSRuntime = struct {
     }
 
     /// Host entry points check the owner thread in every build mode.
-    pub fn assertOwnerThread(self: *const JSRuntime) void {
+    pub noinline fn assertOwnerThread(self: *const JSRuntime) void {
         if (!self.isOwnerThread()) @panic("JSRuntime mutation from non-owner thread");
     }
 
@@ -504,12 +504,6 @@ pub const JSRuntime = struct {
     pub fn unregisterRootProvider(self: *JSRuntime, provider: RootProvider) void {
         self.assertOwnerThread();
         self.roots.unregister(self, provider);
-    }
-
-    /// Collections since this runtime started. `core.Local` compares against
-    /// it to decide whether a native-held reference is still current.
-    pub inline fn collectionEpoch(self: *const JSRuntime) u64 {
-        return self.gc.collection_epoch;
     }
 
     /// Every strong root of this Runtime, in one trace window: stack frames,

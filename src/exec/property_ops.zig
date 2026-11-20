@@ -9,6 +9,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const core = @import("../core/root.zig");
 const value_ops = @import("value_ops.zig");
 const frame_mod = @import("frame.zig");
@@ -70,7 +71,7 @@ pub fn propertyKeyAtom(rt: *core.JSRuntime, value: core.JSValue) !core.Atom {
             else => |other| other,
         };
     }
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try value_ops.appendValueString(rt, &bytes, value);
     return rt.internAtom(bytes.items);
@@ -508,7 +509,6 @@ pub fn execSetArg(
 
 pub fn execGetVarRefMaybeTdz(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     function: *const bytecode.FunctionBytecode,
     frame: *frame_mod.Frame,
     stack: *stack_mod.Stack,
@@ -531,7 +531,7 @@ pub fn execGetVarRefMaybeTdz(
             if (globalLexicalValueForGlobal(ctx, global, atom_id)) |lexical_value| {
                 if (lexical_value.is(.uninitialized)) {
                     const err = throwTdzReferenceError(ctx, atom_id);
-                    if (try handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) {
+                    if (try handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) {
                         return true;
                     }
                     return err;
@@ -557,7 +557,7 @@ pub fn execGetVarRefMaybeTdz(
         if (cell.varRefIsDeletableSlot().*) {
             const name = if (idx < function.varRefNamesLen()) function.varRefName(idx) else core.atom.null_atom;
             const err = if (exception_ops.throwReferenceErrorNotDefined(ctx, global, name)) |_| unreachable else |e| e;
-            if (try handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) {
+            if (try handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) {
                 return true;
             }
             return err;
@@ -569,7 +569,7 @@ pub fn execGetVarRefMaybeTdz(
             _ = exception_ops.throwReferenceErrorMessage(ctx, global, exception_ops.msg_derived_this_uninitialized) catch |err| break :blk err;
             unreachable;
         } else throwTdzReferenceError(ctx, if (idx < function.varRefNamesLen()) function.varRefName(idx) else core.atom.null_atom);
-        if (try handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) {
+        if (try handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) {
             return true;
         }
         return err;

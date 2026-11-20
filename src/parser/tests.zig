@@ -1,6 +1,7 @@
 //! Exercises lexer/parser semantics and emitted bytecode invariants.
 const runtime_owner = @import("../runtime.zig");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const zjs = @import("zjs");
 const engine = zjs;
 const core = zjs.core;
@@ -30,7 +31,7 @@ test "scope proof cache bounds ancestor scans across sibling functions" {
     defer realm.destroy();
 
     const sibling_count = 32;
-    var source: std.ArrayList(u8) = .empty;
+    var source: ByteList = .empty;
     defer source.deinit(std.testing.allocator);
     try source.appendSlice(std.testing.allocator, "function outer(x) { return [");
     for (0..sibling_count) |_| {
@@ -1520,7 +1521,7 @@ test "parser accepts binding and assignment patterns nested past 256 levels" {
         .{ "let a; (", "{x:", "}", " = s);" },
         .{ "for (const ", "[", "]", " of s);" },
     }) |shape| {
-        var source: std.ArrayList(u8) = .empty;
+        var source: ByteList = .empty;
         defer source.deinit(std.testing.allocator);
         try source.appendSlice(std.testing.allocator, shape[0]);
         for (0..300) |_| try source.appendSlice(std.testing.allocator, shape[1]);
@@ -3503,7 +3504,7 @@ test "prop-site cache: every final field instruction carries a cache_idx and the
 test "prop-site cache: sites past the 255-slot budget carry the no-cache index" {
     var env = try ParserTestEnv.init();
     defer env.deinit();
-    var source = std.ArrayList(u8).empty;
+    var source = ByteList.empty;
     defer source.deinit(std.testing.allocator);
     try source.appendSlice(std.testing.allocator, "(function f(o) { var s = 0;");
     var n: usize = 0;
@@ -7417,7 +7418,7 @@ fn compilePaddedDeclarationIndexCase(
     tail: []const u8,
     filename: []const u8,
 ) !bool {
-    var source: std.ArrayList(u8) = .empty;
+    var source: ByteList = .empty;
     defer source.deinit(std.testing.allocator);
     try source.appendSlice(std.testing.allocator, "function indexedDeclarations(){");
     var declaration_buffer: [64]u8 = undefined;
@@ -8013,7 +8014,7 @@ test "F10.1b Nested function: cur_func stack management" {
 
 test "nested function declarations fit the QuickJS native parser stack budget" {
     const depth = 250;
-    var source: std.ArrayList(u8) = .empty;
+    var source: ByteList = .empty;
     defer source.deinit(std.testing.allocator);
     try source.ensureTotalCapacity(std.testing.allocator, depth * ("function f(){".len + 1) + "return 1;".len);
     for (0..depth) |_| try source.appendSlice(std.testing.allocator, "function f(){");
@@ -8034,7 +8035,7 @@ test "nested function declarations fit the QuickJS native parser stack budget" {
 }
 
 test "function expressions preserve closure operands across constant index 255" {
-    var source: std.ArrayList(u8) = .empty;
+    var source: ByteList = .empty;
     defer source.deinit(std.testing.allocator);
     try source.appendSlice(std.testing.allocator, "const functions = [");
     for (0..257) |index| {
@@ -8887,7 +8888,7 @@ test "direct eval capture hints preserve the former parameter flag bit as scope 
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
 
-    var source = std.ArrayList(u8).empty;
+    var source = ByteList.empty;
     defer source.deinit(std.testing.allocator);
     for (0..0x4000) |_| try source.appendSlice(std.testing.allocator, "{}");
     try source.appendSlice(

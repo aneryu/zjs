@@ -75,7 +75,7 @@ const ExceptionInfo = struct {
             }
         }
 
-        var temp_list = std.ArrayList(u8).empty;
+        var temp_list = zjs.ByteList.empty;
         defer temp_list.deinit(rt.nativeAllocator());
         try exec.value_ops.appendValueString(rt, &temp_list, value);
         return try allocator.dupe(u8, temp_list.items);
@@ -87,7 +87,7 @@ fn getPropertyString(rt: *core.JSRuntime, obj: *core.Object, name: []const u8, a
     const val = try obj.getProperty(key);
     if (!val.isString()) return null;
 
-    var temp_list = std.ArrayList(u8).empty;
+    var temp_list = zjs.ByteList.empty;
     defer temp_list.deinit(rt.nativeAllocator());
     try exec.value_ops.appendRawString(rt, &temp_list, val);
     return try allocator.dupe(u8, temp_list.items);

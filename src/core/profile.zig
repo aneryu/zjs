@@ -112,14 +112,6 @@ pub fn activate(profile: ?*OpcodeProfile) ?*OpcodeProfile {
     return previous;
 }
 
-pub fn active() ?*OpcodeProfile {
-    return active_profile;
-}
-
-pub fn recordValueDup() void {
-    if (active_profile) |profile| profile.recordValueDup();
-}
-
 pub fn recordPropLookup(is_global: bool) void {
     if (active_profile) |profile| profile.recordPropLookup(is_global);
 }

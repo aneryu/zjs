@@ -349,10 +349,6 @@ pub const ExternalMemoryToken = struct {
         self.bytes = 0;
         registry.releaseExternalToken(id, bytes);
     }
-
-    pub fn deinit(self: *ExternalMemoryToken) void {
-        self.release();
-    }
 };
 
 /// 6.2 GcKind definition
@@ -1523,8 +1519,6 @@ pub const Registry = struct {
     };
 
     // GC allocation operates on this Registry's budget and cell storage.
-    pub const allocStandaloneObject = allocation.allocStandaloneObject;
-    pub const freeStandaloneObject = allocation.freeStandaloneObject;
     pub const createObjectConstFamNoTrigger = allocation.createObjectConstFamNoTrigger;
     pub const createObjectWithFamNoTrigger = allocation.createObjectWithFamNoTrigger;
     pub const createCell = allocation.create;
@@ -1537,7 +1531,6 @@ pub const Registry = struct {
     pub const destroyCell = allocation.destroy;
     pub const destroyConstFam = allocation.destroyConstFam;
     pub const createWithFam = allocation.createWithFam;
-    pub const createWithFamComptime = allocation.createWithFamComptime;
     pub const destroyWithFam = allocation.destroyWithFam;
     pub const createStringCell = allocation.createStringCell;
     pub const createStringCellAccounted = allocation.createStringCellAccounted;
@@ -2244,7 +2237,7 @@ pub const Registry = struct {
     /// window between this call and the owner's install is covered by the
     /// conservative stack scan resolving the caller's local to the cell
     /// itself (S4 spec 5 (4)).
-    pub fn createStorageCellPublished(
+    pub noinline fn createStorageCellPublished(
         self: *Registry,
         kind_tag: u8,
         total_bytes: usize,
@@ -3216,7 +3209,7 @@ pub const Registry = struct {
     /// out never to reach here on splay/raytrace/earley-boyer at all -- block
     /// cells are reclaimed by the bitmap sweep, so the detach traffic is the
     /// list carriers, `.shape` and `.var_ref` (§9.5).
-    pub inline fn forgetGenerationalOwner(self: *Registry, header: *Header) void {
+    pub noinline fn forgetGenerationalOwner(self: *Registry, header: *Header) void {
         const summary = &header.meta().lifetime.object_shape_summary;
         if (summary.* & trace_remembered_mask == 0) {
             self.generation.forgetUnremembered(header);

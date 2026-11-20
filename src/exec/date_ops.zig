@@ -14,7 +14,6 @@ const builtin = @import("builtin");
 const bytecode = @import("../bytecode.zig");
 const builtin_dispatch = @import("builtin_dispatch.zig");
 const core = @import("../core/root.zig");
-const frame_mod = @import("frame.zig");
 const value_ops = @import("value_ops.zig");
 const call_runtime = @import("call_runtime.zig");
 const exception_ops = @import("exception_ops.zig");
@@ -33,7 +32,7 @@ pub fn callDateBody(
     args: []const core.JSValue,
 ) !core.JSValue {
     const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @backingInt(method) };
-    return (try builtin_dispatch.callInternalRecord(ctx, null, null, &.{}, null, this_value, native_ref, args, null, null)) orelse error.TypeError;
+    return (try builtin_dispatch.callInternalRecord(ctx, null, &.{}, null, this_value, native_ref, args)) orelse error.TypeError;
 }
 
 /// Route a Date static-method body (`Date.UTC`/`Date.parse`/`Date.now`) through
@@ -44,7 +43,7 @@ fn callDateStaticBody(
     args: []const core.JSValue,
 ) !core.JSValue {
     const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @backingInt(method) };
-    return (try builtin_dispatch.callInternalRecord(ctx, null, null, &.{}, null, core.JSValue.undefinedValue(), native_ref, args, null, null)) orelse error.TypeError;
+    return (try builtin_dispatch.callInternalRecord(ctx, null, &.{}, null, core.JSValue.undefinedValue(), native_ref, args)) orelse error.TypeError;
 }
 
 const DateToPrimitiveHint = enum {
@@ -54,7 +53,6 @@ const DateToPrimitiveHint = enum {
 
 pub fn dateSetYear(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
@@ -69,14 +67,13 @@ pub fn dateSetYear(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     const captured_ms = try dateValue(object_ops.objectFromValue(values[1]).?);
-    const year_value = try value_ops.toNumberRejectingBigInt(ctx, output, object_ops.objectFromValue(values[0]).?, values[2]);
+    const year_value = try value_ops.toNumberRejectingBigInt(ctx, object_ops.objectFromValue(values[0]).?, values[2]);
     const year_number = value_ops.numberValue(year_value) orelse std.math.nan(f64);
     return try setYearNumber(values[1], captured_ms, year_number);
 }
 
 pub fn dateSetTime(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
@@ -90,14 +87,13 @@ pub fn dateSetTime(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    const time_value = try value_ops.toNumberRejectingBigInt(ctx, output, object_ops.objectFromValue(values[0]).?, values[2]);
+    const time_value = try value_ops.toNumberRejectingBigInt(ctx, object_ops.objectFromValue(values[0]).?, values[2]);
     return try callDateBody(ctx, values[1], .set_time, &.{time_value});
 }
 
 /// `Date.UTC`: coerce the arguments, then run the table body.
 pub fn dateUtcCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
@@ -111,18 +107,15 @@ pub fn dateUtcCall(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     for (values[1..][0..count]) |*slot| {
-        slot.* = try value_ops.toNumberRejectingBigInt(ctx, output, object_ops.objectFromValue(values[0]).?, slot.*);
+        slot.* = try value_ops.toNumberRejectingBigInt(ctx, object_ops.objectFromValue(values[0]).?, slot.*);
     }
     return try callDateStaticBody(ctx, .utc, values[1..][0..count]);
 }
 
 pub fn dateToJsonCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // Step 1: O = ? ToObject(this value); toISOString is invoked on O.
     if (this_value.is(.null_value) or this_value.is(.undefined_value))
@@ -137,26 +130,23 @@ pub fn dateToJsonCall(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    const primitive = try value_ops.toPrimitiveForNumber(ctx, output, object_ops.objectFromValue(values[0]).?, values[1]);
+    const primitive = try value_ops.toPrimitiveForNumber(ctx, object_ops.objectFromValue(values[0]).?, values[1]);
     if (primitive.isNumber()) {
         const number = value_ops.numberValue(primitive) orelse std.math.nan(f64);
         if (!std.math.isFinite(number)) return core.JSValue.nullValue();
     }
 
     const key = core.atom.ids.toISOString;
-    values[2] = try object_ops.getValueProperty(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], key, caller_function, caller_frame);
+    values[2] = try object_ops.getValueProperty(ctx, object_ops.objectFromValue(values[0]).?, values[1], key);
     if (!call_runtime.isCallableValue(values[2])) return error.NotAFunction;
-    return try call_runtime.callValueOrBytecodeRoot(ctx, output, object_ops.objectFromValue(values[0]).?, values[1], values[2], &.{}, caller_function, caller_frame);
+    return try call_runtime.callValueOrBytecodeRoot(ctx, object_ops.objectFromValue(values[0]).?, values[1], values[2], &.{});
 }
 
 pub fn dateToPrimitiveCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!this_value.is(.object)) return exception_ops.throwTypeErrorMessage(ctx, global, "not an object");
 
@@ -164,8 +154,8 @@ pub fn dateToPrimitiveCall(
     const hint = dateToPrimitiveHint(hint_value) orelse
         return exception_ops.throwTypeErrorMessage(ctx, global, "invalid hint");
     return switch (hint) {
-        .string => try value_ops.ordinaryToPrimitive(ctx, output, global, this_value, true, caller_function, caller_frame),
-        .number => try value_ops.ordinaryToPrimitive(ctx, output, global, this_value, false, caller_function, caller_frame),
+        .string => try value_ops.ordinaryToPrimitive(ctx, global, this_value, true),
+        .number => try value_ops.ordinaryToPrimitive(ctx, global, this_value, false),
     };
 }
 
@@ -316,7 +306,7 @@ noinline fn dateStaticDirect(
         return utc(fields) catch unreachable;
     }
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    return builtin_dispatch.hostResultToValue(ctx, dateUtcCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, args));
+    return builtin_dispatch.hostResultToValue(ctx, dateUtcCall(ctx, global, args));
 }
 
 fn dateEntry(comptime name: []const u8, comptime length: u8, comptime id: u32) core.host_function.InternalEntry {
@@ -391,19 +381,16 @@ fn dateConstructorCall(host_call: builtin_dispatch.NativeCall) HostError!core.JS
 
 fn dateStaticOrPrototypeCall(host_call: builtin_dispatch.NativeCall, callable_global: ?*core.Object) HostError!core.JSValue {
     const ctx = host_call.ctx;
-    const output = host_call.output;
     const id: u32 = host_call.magic;
     const args = host_call.args;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
 
     if (id == @backingInt(PrototypeMethod.to_primitive)) {
         const active_global = callable_global orelse return error.InvalidBuiltinRegistry;
-        return dateToPrimitiveCall(ctx, output, active_global, host_call.this_value, args, caller_function, caller_frame);
+        return dateToPrimitiveCall(ctx, active_global, host_call.this_value, args);
     }
     if (id == @backingInt(StaticMethod.utc)) {
         const active_global = callable_global orelse return error.InvalidBuiltinRegistry;
-        return dateUtcCall(ctx, output, active_global, args);
+        return dateUtcCall(ctx, active_global, args);
     }
     if (id == @backingInt(StaticMethod.parse)) {
         // js_Date_parse ToString-coerces its argument (never
@@ -411,15 +398,15 @@ fn dateStaticOrPrototypeCall(host_call: builtin_dispatch.NativeCall, callable_gl
         // user `toString`/`Symbol.toPrimitive` executes with the caller frame.
         const active_global = callable_global orelse return error.InvalidBuiltinRegistry;
         const input = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-        const string_value = try string_ops.toStringForAnnexB(ctx, output, active_global, input, caller_function, caller_frame);
+        const string_value = try string_ops.toStringForAnnexB(ctx, active_global, input);
         return core.JSValue.float64(parseDateString(string_value));
     }
     if (std.enums.fromInt(PrototypeMethod, id)) |method| {
         const active_global = callable_global orelse return error.InvalidBuiltinRegistry;
         if (isBuiltinsLocalMethod(method)) {
-            return dateExtendedPrototypeCall(ctx, output, active_global, host_call.this_value, method, args);
+            return dateExtendedPrototypeCall(ctx, active_global, host_call.this_value, method, args);
         }
-        return object_ops.datePrototypeMethod(ctx, output, active_global, host_call.this_value, method, args, caller_function, caller_frame);
+        return object_ops.datePrototypeMethod(ctx, active_global, host_call.this_value, method, args);
     }
     const static_method = std.enums.fromInt(StaticMethod, id) orelse return error.TypeError;
     return staticCall(ctx.runtime, static_method, args);
@@ -462,7 +449,6 @@ fn dateInternalBodyCall(rt: *core.JSRuntime, id: u32, this_value: core.JSValue, 
 /// `get_date_string` bodies take no arguments.
 pub fn dateExtendedPrototypeCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method: PrototypeMethod,
@@ -485,7 +471,7 @@ pub fn dateExtendedPrototypeCall(
         roots.activate(rt);
         defer roots.deactivate(rt);
         for (values[2..][0..coerce_count]) |*slot| {
-            slot.* = try value_ops.toNumberRejectingBigInt(ctx, output, object_ops.objectFromValue(values[0]).?, slot.*);
+            slot.* = try value_ops.toNumberRejectingBigInt(ctx, object_ops.objectFromValue(values[0]).?, slot.*);
         }
         return setDateFieldBody(object_ops.objectFromValue(values[1]).?, captured_ms, values[2..][0..coerce_count], args.len, span);
     }
@@ -615,7 +601,9 @@ pub fn methodCallArgs(rt: *core.JSRuntime, object_value: core.JSValue, method: P
         .to_locale_string => try getDateStringValue(rt, ms, 0x33),
         .to_locale_date_string => try getDateStringValue(rt, ms, 0x31),
         .to_locale_time_string => try getDateStringValue(rt, ms, 0x32),
-        .set_year => try setYear(object, ms, args),
+        // `datePrototypeMethod` runs setYear for a Date receiver; any other
+        // receiver was rejected above.
+        .set_year => error.TypeError,
         // js_date_getTimezoneOffset.
         .get_timezone_offset => if (std.math.isNan(ms))
             core.JSValue.float64(std.math.nan(f64))
@@ -697,11 +685,6 @@ fn setDateFieldBody(object: *core.Object, captured_ms: f64, args: []const core.J
 
     setDateValue(object, d);
     return core.JSValue.number(d);
-}
-
-fn setYear(object: *core.Object, ms: f64, args: []const core.JSValue) !core.JSValue {
-    const year_number = if (args.len >= 1) (toNumber(args[0]) orelse return error.TypeError) else std.math.nan(f64);
-    return setYearNumberOnObject(object, ms, year_number);
 }
 
 fn setYearNumber(object_value: core.JSValue, captured_ms: f64, year_number: f64) !core.JSValue {
@@ -855,7 +838,7 @@ threadlocal var offset_cache: OffsetCache = .{};
 /// LocalTZA(t, true) (§21.4.1.20): local time minus UTC, in ms, at UTC
 /// instant `time_ms`. Whole seconds: historical local-mean-time offsets
 /// (New York before 1883 is -4:56:02) keep their seconds.
-fn localOffsetMs(time_ms: i64) i64 {
+noinline fn localOffsetMs(time_ms: i64) i64 {
     const seconds = @divFloor(time_ms, 1000);
     if (offset_cache.lookup(seconds)) |cached| return cached;
     const offset_ms = hostLocalOffsetMs(seconds);
@@ -1344,7 +1327,7 @@ const Cursor = struct {
 
     /// A run of `min_digits..max_digits` decimal digits (`max_digits == 0`:
     /// no maximum, but at most nine digits are accepted).
-    fn digits(self: *Cursor, min_digits: usize, max_digits: usize) ?i32 {
+    noinline fn digits(self: *Cursor, min_digits: usize, max_digits: usize) ?i32 {
         var value: i32 = 0;
         var p = self.pos;
         while (true) {

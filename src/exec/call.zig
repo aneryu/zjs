@@ -12,8 +12,6 @@
 const core = @import("../core/root.zig");
 const bytecode = @import("../bytecode.zig");
 
-const frame_mod = @import("frame.zig");
-const globals_mod = core.global_slots;
 const property_ops = @import("property_ops.zig");
 const value_ops = @import("value_ops.zig");
 const call_runtime = @import("call_runtime.zig");
@@ -25,6 +23,7 @@ const exception_ops = @import("exception_ops.zig");
 const object_ops = @import("object_ops.zig");
 const unicode = @import("../libs/unicode.zig");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const HostError = exception_ops.HostError;
 
 // Construct ref for the String wrapper boxing path (`primitiveWrapper`). The
@@ -110,30 +109,24 @@ fn installTestStandardRealm(ctx: *core.JSContext) !*core.Object {
 
 pub fn callNativeFunctionRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     this_value: core.JSValue,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!?core.JSValue {
     if (function_object.nativeEntry()) |record| {
         return try builtin_dispatch.callInternalRecordDirect(
             ctx,
-            output,
             global,
             &.{},
             function_object,
             this_value,
             record,
             args,
-            caller_function,
-            caller_frame,
         );
     }
     const native_ref = core.function.decodeNativeBuiltinId(function_object.nativeFunctionId()) orelse return null;
-    if (try builtin_dispatch.callInternalRecord(ctx, output, global, &.{}, function_object, this_value, native_ref, args, caller_function, caller_frame)) |value| return value;
+    if (try builtin_dispatch.callInternalRecord(ctx, global, &.{}, function_object, this_value, native_ref, args)) |value| return value;
     return switch (native_ref.domain) {
         // Migrated to the internal record table (internal_builtins.table);
         // reaching here means the id is not installed, which only happens
@@ -186,7 +179,6 @@ fn callSiteReceiverError(ctx: *core.JSContext, global: *core.Object) HostError!c
 /// in-file tests); the `.function` domain record handler delegates here.
 pub fn functionBindCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
@@ -194,7 +186,7 @@ pub fn functionBindCall(
     if (thisObject(this_value) == null or !call_runtime.isCallableValue(this_value)) return error.NotAFunction;
     const bound_this = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const bound_args = if (args.len >= 1) args[1..] else args[0..0];
-    return createBoundFunction(ctx, output, global, this_value, bound_this, bound_args);
+    return createBoundFunction(ctx, global, this_value, bound_this, bound_args);
 }
 
 pub fn createRealmObject(parent: *core.JSContext) HostError!core.JSValue {
@@ -234,7 +226,7 @@ pub fn primitiveWrapper(ctx: *core.JSContext, class_id: core.class.ClassId, prim
         // through the String construct record (Phase 6b-3 STEP 6) instead of
         // naming `string_ops.constructWithPrototype`: the record's
         // construct branch forwards `args`/`new_target` straight to that body.
-        return (try builtin_dispatch.callConstructRecordComptime(ctx, null, null, null, string_construct_ref, thisObject(values[1]), values[0..1], null, null)) orelse error.TypeError;
+        return (try builtin_dispatch.callConstructRecordComptime(ctx, null, null, string_construct_ref, thisObject(values[1]), values[0..1])) orelse error.TypeError;
     }
     values[2] = (try core.Object.create(rt, class_id, thisObject(values[1]))).value();
     const object = thisObject(values[2]).?;
@@ -285,7 +277,6 @@ fn boundFunctionLengthValue(target_length: core.JSValue, bound_arg_count: usize)
 
 fn createBoundFunction(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     target: core.JSValue,
     bound_this: core.JSValue,
@@ -313,14 +304,14 @@ fn createBoundFunction(
     // BoundFunctionCreate step 1, ? Target.[[GetPrototypeOf]](), precedes the
     // `length` and `name` reads (Function.prototype.bind steps 3-8).
     const realm_global = global orelse ctx.global orelse return error.InvalidBuiltinRegistry;
-    if (try object_ops.objectGetPrototypeOfStep(ctx, output, realm_global, target_object, null, null)) |prototype| {
+    if (try object_ops.objectGetPrototypeOfStep(ctx, realm_global, target_object)) |prototype| {
         rooted_prototype = prototype.value();
     }
-    const length_value = if (try object_ops.proxyAwareOwnPropertyDescriptor(ctx, output, realm_global, target_object, core.atom.ids.length, null, null) != null) blk: {
-        const target_length = try object_ops.getValueProperty(ctx, output, realm_global, rooted_target, core.atom.ids.length, null, null);
+    const length_value = if (try object_ops.proxyAwareOwnPropertyDescriptor(ctx, realm_global, target_object, core.atom.ids.length) != null) blk: {
+        const target_length = try object_ops.getValueProperty(ctx, realm_global, rooted_target, core.atom.ids.length);
         break :blk boundFunctionLengthValue(target_length, rooted_bound_args.len);
     } else core.JSValue.int32(0);
-    const target_name = try object_ops.getValueProperty(ctx, output, realm_global, rooted_target, core.atom.ids.name, null, null);
+    const target_name = try object_ops.getValueProperty(ctx, realm_global, rooted_target, core.atom.ids.name);
     var name_value = try boundFunctionNameValue(rt, target_name);
     var name_roots = core.runtime.rootValues(.{&name_value});
     name_roots.activate(rt);
@@ -393,7 +384,6 @@ test "createBoundFunction roots bound this and args while creating function" {
     const bound_value = try createBoundFunction(
         ctx,
         null,
-        null,
         target,
         this_value,
         &bound_args,
@@ -428,7 +418,6 @@ test "callValueOrBytecodeRoot roots inline args before bound argument merge" {
     const bound_value = try createBoundFunction(
         ctx,
         null,
-        null,
         target,
         core.JSValue.undefinedValue(),
         &bound_args,
@@ -461,13 +450,10 @@ test "callValueOrBytecodeRoot roots inline args before bound argument merge" {
 
     _ = try call_runtime.callValueOrBytecodeRoot(
         ctx,
-        null,
         global,
         core.JSValue.undefinedValue(),
         bound_value,
         &args,
-        null,
-        null,
     );
     rt.gc.heap_budget.restoreProbe(saved_trigger_fn);
 
@@ -549,13 +535,10 @@ test "callValueOrBytecodeRoot roots overflow args across the copy allocation" {
 
     const result = try call_runtime.callValueOrBytecodeRoot(
         ctx,
-        null,
         global,
         core.JSValue.undefinedValue(),
         callee,
         args[0..],
-        null,
-        null,
     );
     rt.gc.heap_budget.restoreProbe(saved_trigger_fn);
 
@@ -608,7 +591,7 @@ pub fn nativeFunctionNameForVm(rt: *core.JSRuntime, function_object: *core.Objec
         }
     }
     const name_value = (try call_runtime.nativeFunctionName(rt, function_object)) orelse return error.TypeError;
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     errdefer buffer.deinit(rt.nativeAllocator());
     try value_ops.appendRawString(rt, &buffer, name_value);
     return buffer.toOwnedSlice(rt.nativeAllocator());
@@ -633,7 +616,7 @@ fn functionBytecodeToStringValue(
 }
 
 fn nativeFunctionSourceValue(rt: *core.JSRuntime, object: ?*core.Object) !core.JSValue {
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     try buffer.appendSlice(rt.nativeAllocator(), "function");
     if (object) |function_object| {
@@ -645,8 +628,8 @@ fn nativeFunctionSourceValue(rt: *core.JSRuntime, object: ?*core.Object) !core.J
     return value_ops.createStringValue(rt, buffer.items);
 }
 
-fn appendNativeFunctionSourceName(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), stored_name: core.JSValue) !void {
-    var name_buffer = std.ArrayList(u8).empty;
+fn appendNativeFunctionSourceName(rt: *core.JSRuntime, buffer: *ByteList, stored_name: core.JSValue) !void {
+    var name_buffer = ByteList.empty;
     defer name_buffer.deinit(rt.nativeAllocator());
     try value_ops.appendRawString(rt, &name_buffer, stored_name);
 

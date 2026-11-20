@@ -8,13 +8,13 @@
 //! `js_function_proto_funcs`.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const zjs_vm = @import("zjs_vm.zig");
 const runWithCallEnv = zjs_vm.runWithCallEnv;
 const stack_mod = @import("stack.zig");
 const object_ops = @import("object_ops.zig");
 const parser = @import("../parser.zig");
 const string_ops = @import("string_ops.zig");
-const frame_mod = @import("frame.zig");
 const bytecode = @import("../bytecode.zig");
 
 const core = @import("../core/root.zig");
@@ -128,10 +128,9 @@ fn directEntry(comptime body: anytype) fn (*core.JSContext, core.JSValue, [*]con
             _: ?*core.Object,
         ) callconv(.c) core.JSValue {
             const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-            const caller = builtin_dispatch.vmCallerView(ctx);
             return builtin_dispatch.hostResultToValue(
                 ctx,
-                body(ctx, caller.output, global, this_value, argv[0..argc], caller.caller_function, caller.caller_frame),
+                body(ctx, global, this_value, argv[0..argc]),
             );
         }
     }.entry;
@@ -154,12 +153,9 @@ fn functionHasInstance(
     std.debug.assert(realm.realm == host_call.ctx);
     return call_runtime.functionHasInstanceCall(
         host_call.ctx,
-        host_call.output,
         realm.global,
         host_call.this_value,
         host_call.args,
-        builtin_dispatch.callerBytecode(host_call),
-        builtin_dispatch.callerFrame(host_call),
     );
 }
 
@@ -196,7 +192,7 @@ noinline fn functionRecordDirect(
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
     return builtin_dispatch.hostResultToValue(ctx, switch (entry.magic) {
         @backingInt(PrototypeMethod.to_string) => call.functionToStringValue(ctx.runtime, this_value),
-        @backingInt(PrototypeMethod.bind) => call.functionBindCall(ctx, builtin_dispatch.vmCallerView(ctx).output, global, this_value, args),
+        @backingInt(PrototypeMethod.bind) => call.functionBindCall(ctx, global, this_value, args),
         else => error.TypeError,
     });
 }
@@ -330,12 +326,12 @@ fn functionCall(
         @backingInt(PrototypeMethod.bind) => {
             const realm = try builtin_dispatch.callableRealm(host_call);
             std.debug.assert(realm.realm == ctx);
-            return call.functionBindCall(ctx, host_call.output, realm.global, host_call.this_value, host_call.args);
+            return call.functionBindCall(ctx, realm.global, host_call.this_value, host_call.args);
         },
         @backingInt(IntrinsicMethod.function_prototype) => core.JSValue.undefinedValue(),
         @backingInt(IntrinsicMethod.eval) => {
             const realm = try builtin_dispatch.callableRealm(host_call);
-            return call_runtime.indirectEval(realm.realm, host_call.output, realm.global, host_call.args, builtin_dispatch.callerBytecode(host_call));
+            return call_runtime.indirectEval(realm.realm, realm.global, host_call.args);
         },
         else => error.TypeError,
     };
@@ -355,12 +351,9 @@ fn functionApplyRecord(
     std.debug.assert(realm.realm == host_call.ctx);
     return call_runtime.functionApplyCall(
         host_call.ctx,
-        host_call.output,
         realm.global,
         host_call.this_value,
         host_call.args,
-        builtin_dispatch.callerBytecode(host_call),
-        builtin_dispatch.callerFrame(host_call),
     );
 }
 
@@ -375,12 +368,9 @@ fn functionCallRecord(
     std.debug.assert(realm.realm == host_call.ctx);
     return call_runtime.functionCallCall(
         host_call.ctx,
-        host_call.output,
         realm.global,
         host_call.this_value,
         host_call.args,
-        builtin_dispatch.callerBytecode(host_call),
-        builtin_dispatch.callerFrame(host_call),
     );
 }
 
@@ -407,32 +397,29 @@ fn isSingleDynamicFunction(root: *const bytecode.FunctionBytecode, expected_sour
 
 pub fn constructDynamicFunctionFromSource(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor: core.JSValue,
     new_target: core.JSValue,
     args: []const core.JSValue,
     kind: DynamicFunctionKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    var params = std.ArrayList(u8).empty;
+    var params = ByteList.empty;
     defer params.deinit(ctx.runtime.nativeAllocator());
-    var body = std.ArrayList(u8).empty;
+    var body = ByteList.empty;
     defer body.deinit(ctx.runtime.nativeAllocator());
 
     if (args.len > 0) {
         for (args[0 .. args.len - 1], 0..) |arg, idx| {
             if (idx != 0) try params.append(ctx.runtime.nativeAllocator(), ',');
-            const string_value = try string_ops.toStringForAnnexB(ctx, output, global, arg, caller_function, caller_frame);
+            const string_value = try string_ops.toStringForAnnexB(ctx, global, arg);
             try string_ops.appendSourceStringUtf8(ctx.runtime, &params, string_value);
         }
-        const body_value = try string_ops.toStringForAnnexB(ctx, output, global, args[args.len - 1], caller_function, caller_frame);
+        const body_value = try string_ops.toStringForAnnexB(ctx, global, args[args.len - 1]);
         try string_ops.appendSourceStringUtf8(ctx.runtime, &body, body_value);
     }
     const compile_realm = try call_runtime.functionRealmContext(ctx, constructor);
     const function_global = compile_realm.global orelse return error.InvalidBuiltinRegistry;
-    var source = std.ArrayList(u8).empty;
+    var source = ByteList.empty;
     defer source.deinit(ctx.runtime.nativeAllocator());
     const prefix = switch (kind) {
         .normal => "(function anonymous(",
@@ -454,7 +441,7 @@ pub fn constructDynamicFunctionFromSource(
     };
     // CreateDynamicFunction: [[ScriptOrModule]] is the active one, so a
     // dynamic import() in the body resolves against the calling module.
-    const script_or_module = if (caller_function) |outer_function| outer_function.scriptOrModule() else null;
+    const script_or_module = if (builtin_dispatch.vmCallerView(ctx).caller_function) |outer_function| outer_function.scriptOrModule() else null;
     var compiled = try parser.compile(.{ .realm = compile_realm }, source.items, .{ .mode = .eval_direct, .filename = filename, .script_or_module = script_or_module, .strict = false });
     defer compiled.deinit();
     if (compiled.syntax_error) |*parse_error| {
@@ -471,7 +458,7 @@ pub fn constructDynamicFunctionFromSource(
     // construction: require the parameters to parse alone and the whole text
     // to be exactly one function expression.
     {
-        var params_source = std.ArrayList(u8).empty;
+        var params_source = ByteList.empty;
         defer params_source.deinit(ctx.runtime.nativeAllocator());
         try params_source.appendSlice(ctx.runtime.nativeAllocator(), prefix);
         try params_source.appendSlice(ctx.runtime.nativeAllocator(), params.items);
@@ -515,7 +502,7 @@ pub fn constructDynamicFunctionFromSource(
         .function = function,
         .initial_this_value = function_global.value(),
         .var_refs = root_function_object.functionCaptures(),
-        .output = output,
+        .output = ctx.runtime.execution.output,
         .global = function_global,
         .current_function_value = root_function_value,
         .is_eval_code = true,
@@ -531,7 +518,7 @@ pub fn constructDynamicFunctionFromSource(
     }
     nested_stack.setLen(0);
     if (object_ops.functionObjectFromValue(result)) |function_object| {
-        const prototype = try object_ops.dynamicFunctionNewTargetPrototype(ctx, output, global, new_target, kind, caller_function, caller_frame);
+        const prototype = try object_ops.dynamicFunctionNewTargetPrototype(ctx, global, new_target, kind);
         try function_object.setPrototype(ctx.runtime, prototype);
     }
     return result;
@@ -541,74 +528,59 @@ pub fn constructDynamicFunctionFromSource(
 
 fn constructIteratorWithNewTarget(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) !core.JSValue {
     if (new_target.sameValue(constructor)) return exception_ops.throwTypeErrorMessage(ctx, global, "Iterator is an abstract class");
-    const prototype = try reflectConstructPrototypeVm(ctx, output, global, "Iterator", new_target, caller_function, caller_frame);
+    const prototype = try reflectConstructPrototypeVm(ctx, global, "Iterator", new_target);
     const instance = try core.Object.create(ctx.runtime, core.class.ids.object, prototype);
     return instance.value();
 }
 
 fn numberConstructWithNewTarget(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) !core.JSValue {
-    const primitive = try builtin_glue.numberFunctionCall(ctx, output, global, args);
-    const prototype = try reflectConstructPrototypeVm(ctx, output, global, "Number", new_target, caller_function, caller_frame);
+    const primitive = try builtin_glue.numberFunctionCall(ctx, global, args);
+    const prototype = try reflectConstructPrototypeVm(ctx, global, "Number", new_target);
     return try constructPrimitiveWrapperWithPrototype(ctx.runtime, core.class.ids.number, prototype, primitive);
 }
 
 fn booleanConstructWithNewTarget(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) !core.JSValue {
     const primitive = core.JSValue.boolean(args.len >= 1 and valueTruthy(args[0]));
-    const prototype = try reflectConstructPrototypeVm(ctx, output, global, "Boolean", new_target, caller_function, caller_frame);
+    const prototype = try reflectConstructPrototypeVm(ctx, global, "Boolean", new_target);
     return try constructPrimitiveWrapperWithPrototype(ctx.runtime, core.class.ids.boolean, prototype, primitive);
 }
 
 fn weakRefConstructWithNewTarget(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) !core.JSValue {
     const target = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     if (!canBeHeldWeakly(ctx.runtime, target)) return exception_ops.throwTypeErrorMessage(ctx, global, "invalid target");
-    const prototype = try reflectConstructPrototypeVm(ctx, output, global, "WeakRef", new_target, caller_function, caller_frame);
+    const prototype = try reflectConstructPrototypeVm(ctx, global, "WeakRef", new_target);
     return try constructWeakRefWithPrototype(ctx.runtime, target, prototype);
 }
 
 fn finalizationRegistryConstructWithNewTarget(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) !core.JSValue {
     const cleanup_callback = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     if (!isCallableValue(cleanup_callback)) return error.NotAFunction;
-    const prototype = try reflectConstructPrototypeVm(ctx, output, global, "FinalizationRegistry", new_target, caller_function, caller_frame);
+    const prototype = try reflectConstructPrototypeVm(ctx, global, "FinalizationRegistry", new_target);
     return try constructFinalizationRegistryWithPrototype(ctx, cleanup_callback, prototype);
 }
 
@@ -617,13 +589,10 @@ fn finalizationRegistryConstructWithNewTarget(
 /// alike. Null for `.none`: the caller continues with its own dispatch.
 pub fn constructBuiltin(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor: *core.Object,
     kind: core.host_function.NativeConstructorKind,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) !?core.JSValue {
     const name = kind.name();
@@ -634,34 +603,34 @@ pub fn constructBuiltin(
         .bigint => return try exception_ops.throwTypeErrorMessage(ctx, global, "BigInt is not a constructor"),
         // §23.2.1.1: the abstract constructor throws before reading newTarget.
         .typed_array => return try exception_ops.throwTypeErrorMessage(ctx, global, "abstract class TypedArray not directly constructable"),
-        .iterator => return try constructIteratorWithNewTarget(ctx, output, global, constructor_value, caller_function, caller_frame, new_target),
-        .function => return try constructDynamicFunctionFromSource(ctx, output, global, constructor_value, new_target, args, .normal, caller_function, caller_frame),
-        .async_function => return try constructDynamicFunctionFromSource(ctx, output, global, constructor_value, new_target, args, .async_function, caller_function, caller_frame),
-        .generator_function => return try constructDynamicFunctionFromSource(ctx, output, global, constructor_value, new_target, args, .generator, caller_function, caller_frame),
-        .async_generator_function => return try constructDynamicFunctionFromSource(ctx, output, global, constructor_value, new_target, args, .async_generator, caller_function, caller_frame),
+        .iterator => return try constructIteratorWithNewTarget(ctx, global, constructor_value, new_target),
+        .function => return try constructDynamicFunctionFromSource(ctx, global, constructor_value, new_target, args, .normal),
+        .async_function => return try constructDynamicFunctionFromSource(ctx, global, constructor_value, new_target, args, .async_function),
+        .generator_function => return try constructDynamicFunctionFromSource(ctx, global, constructor_value, new_target, args, .generator),
+        .async_generator_function => return try constructDynamicFunctionFromSource(ctx, global, constructor_value, new_target, args, .async_generator),
         .array_buffer, .shared_array_buffer => {
             const byte_length = if (args.len >= 1)
-                try typedArrayConstructToIndex(ctx, output, global, args[0])
+                try typedArrayConstructToIndex(ctx, global, args[0])
             else
                 @as(usize, 0);
-            const max_byte_length = try arrayBufferMaxByteLengthOption(ctx, output, global, args, byte_length);
-            const prototype = try reflectConstructPrototypeVm(ctx, output, global, name, new_target, caller_function, caller_frame);
+            const max_byte_length = try arrayBufferMaxByteLengthOption(ctx, global, args, byte_length);
+            const prototype = try reflectConstructPrototypeVm(ctx, global, name, new_target);
             if (kind == .shared_array_buffer) {
                 return try core.typed_array.sharedArrayBufferConstructLength(ctx.runtime, byte_length, max_byte_length, prototype);
             }
             return try core.typed_array.arrayBufferConstructLength(ctx.runtime, byte_length, max_byte_length, prototype);
         },
         .data_view => {
-            const coerced = try dataViewConstructorArgs(ctx, output, global, args);
-            const prototype = try reflectConstructPrototypeVm(ctx, output, global, name, new_target, caller_function, caller_frame);
+            const coerced = try dataViewConstructorArgs(ctx, global, args);
+            const prototype = try reflectConstructPrototypeVm(ctx, global, name, new_target);
             return try dataViewConstructWithPrototype(ctx.runtime, args[0], coerced, prototype);
         },
-        .regexp => return try regExpConstructCall(ctx, output, global, constructor, new_target, args, caller_function, caller_frame),
-        .promise => return try constructPromiseNativeVm(ctx, output, global, constructor, new_target, args, caller_function, caller_frame),
-        .number => return try numberConstructWithNewTarget(ctx, output, global, args, caller_function, caller_frame, new_target),
-        .boolean => return try booleanConstructWithNewTarget(ctx, output, global, args, caller_function, caller_frame, new_target),
-        .weak_ref => return try weakRefConstructWithNewTarget(ctx, output, global, args, caller_function, caller_frame, new_target),
-        .finalization_registry => return try finalizationRegistryConstructWithNewTarget(ctx, output, global, args, caller_function, caller_frame, new_target),
+        .regexp => return try regExpConstructCall(ctx, global, constructor, new_target, args),
+        .promise => return try constructPromiseNativeVm(ctx, global, constructor, new_target, args),
+        .number => return try numberConstructWithNewTarget(ctx, global, args, new_target),
+        .boolean => return try booleanConstructWithNewTarget(ctx, global, args, new_target),
+        .weak_ref => return try weakRefConstructWithNewTarget(ctx, global, args, new_target),
+        .finalization_registry => return try finalizationRegistryConstructWithNewTarget(ctx, global, args, new_target),
         .int8_array,
         .uint8_array,
         .uint8_clamped_array,
@@ -674,7 +643,7 @@ pub fn constructBuiltin(
         .float64_array,
         .bigint64_array,
         .biguint64_array,
-        => return array_ops.typedArrayConstructVm(ctx, output, global, new_target, constructor, args, caller_function, caller_frame) catch |err| switch (err) {
+        => return array_ops.typedArrayConstructVm(ctx, global, new_target, constructor, args) catch |err| switch (err) {
             // Name a bare RangeError; keep one that already has a message.
             error.RangeError => if (ctx.hasException()) return err else return try exception_ops.throwRangeErrorMessage(ctx, global, "invalid array index"),
             else => return err,
@@ -692,9 +661,9 @@ pub fn constructBuiltin(
         .string, .date => {
             const native_ref = core.function.decodeNativeBuiltinId(constructor.nativeFunctionId()) orelse return error.InvalidBuiltinRegistry;
             return if (kind == .string)
-                try call_runtime.constructNativeInScope(call_runtime.constructStringBuiltinNativeInScope, ctx, output, global, constructor, native_ref, new_target, args, caller_function, caller_frame)
+                try call_runtime.constructNativeInScope(call_runtime.constructStringBuiltinNativeInScope, ctx, global, constructor, native_ref, new_target, args)
             else
-                try call_runtime.constructNativeInScope(call_runtime.constructDateBuiltinNativeInScope, ctx, output, global, constructor, native_ref, new_target, args, caller_function, caller_frame);
+                try call_runtime.constructNativeInScope(call_runtime.constructDateBuiltinNativeInScope, ctx, global, constructor, native_ref, new_target, args);
         },
         .object,
         .array,
@@ -717,18 +686,18 @@ pub fn constructBuiltin(
         => {},
     }
 
-    const prototype = try reflectConstructPrototypeVm(ctx, output, global, name, new_target, caller_function, caller_frame);
+    const prototype = try reflectConstructPrototypeVm(ctx, global, name, new_target);
     switch (kind) {
         .object => {
             const instance = try core.Object.create(ctx.runtime, core.class.ids.object, prototype);
             return instance.value();
         },
-        .array => return try call_runtime.constructArrayNativeRecordVm(ctx, output, global, constructor, prototype, args, caller_function, caller_frame),
+        .array => return try call_runtime.constructArrayNativeRecordVm(ctx, global, constructor, prototype, args),
         .aggregate_error => {
             const constructor_global = objectRealmGlobal(constructor) orelse global;
-            return try aggregateErrorConstructWithPrototype(ctx, output, constructor_global, prototype, args, caller_function, caller_frame);
+            return try aggregateErrorConstructWithPrototype(ctx, constructor_global, prototype, args);
         },
-        .suppressed_error => return try suppressedErrorConstructWithPrototype(ctx, output, global, prototype, args, caller_function, caller_frame),
+        .suppressed_error => return try suppressedErrorConstructWithPrototype(ctx, global, prototype, args),
         .error_,
         .eval_error,
         .range_error,
@@ -737,10 +706,10 @@ pub fn constructBuiltin(
         .type_error,
         .uri_error,
         .internal_error,
-        => return try errorConstructWithPrototype(ctx, output, global, prototype, args, caller_function, caller_frame),
+        => return try errorConstructWithPrototype(ctx, global, prototype, args),
         .disposable_stack => return try disposableStackConstructWithPrototype(ctx, prototype),
         .async_disposable_stack => return try asyncDisposableStackConstructWithPrototype(ctx, global, prototype),
-        .map, .set, .weak_map, .weak_set => return try constructCollectionWithPrototypeFromVm(ctx, output, global, collectionConstructorId(kind), args, prototype),
+        .map, .set, .weak_map, .weak_set => return try constructCollectionWithPrototypeFromVm(ctx, global, collectionConstructorId(kind), args, prototype),
         else => unreachable,
     }
 }
@@ -763,20 +732,17 @@ fn collectionConstructorId(kind: core.host_function.NativeConstructorKind) u32 {
 /// (an accessor or Proxy `newTarget.prototype`) inside the Promise native frame.
 fn constructPromiseNativeVm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     new_target: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     try builtin_dispatch.preflightCFunctionCall(ctx, global, function_object, 1);
     var native_scope = builtin_dispatch.NativeBacktraceScope.init(ctx, function_object);
     native_scope.push();
     defer native_scope.deinit();
 
-    return constructPromiseInScope(ctx, output, global, new_target, args, caller_function, caller_frame) catch |err| {
+    return constructPromiseInScope(ctx, global, new_target, args) catch |err| {
         try builtin_dispatch.materializeRuntimeError(ctx, global, err);
         return err;
     };
@@ -784,12 +750,9 @@ fn constructPromiseNativeVm(
 
 fn constructPromiseInScope(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     new_target: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const executor = if (args.len >= 1)
         args[0]
@@ -797,6 +760,6 @@ fn constructPromiseInScope(
         return exception_ops.throwTypeErrorMessage(ctx, global, "not a function");
     if (!isCallableValue(executor)) return exception_ops.throwTypeErrorMessage(ctx, global, "not a function");
 
-    const prototype = try reflectConstructPrototypeVm(ctx, output, global, "Promise", new_target, caller_function, caller_frame);
-    return promiseConstructWithPrototype(ctx, output, global, prototype, args, caller_function, caller_frame);
+    const prototype = try reflectConstructPrototypeVm(ctx, global, "Promise", new_target);
+    return promiseConstructWithPrototype(ctx, global, prototype, args);
 }

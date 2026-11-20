@@ -691,19 +691,6 @@ fn takeStrongEntry(object: *core.Object, index: usize) ?core.object.CollectionEn
     return entry;
 }
 
-pub fn clearWeakEntries(rt: *core.JSRuntime, object: *core.Object) void {
-    const entries_slot = object.weakCollectionEntriesSlot();
-    while (entries_slot.items.len != 0) {
-        const index = entries_slot.items.len - 1;
-        const entry = entries_slot.items[index];
-        entries_slot.items = entries_slot.items.ptr[0..index];
-        entry.destroy(rt);
-    }
-    const heads = object.collectionBucketHeadsSlot();
-    if (heads.*.len != 0) @memset(heads.*, collection_no_entry);
-    object.pruneBorrowedReferenceHolderIfEmpty(rt);
-}
-
 // === Weak-key identity resolution ===
 
 /// Returns the weak identity for a WeakMap/WeakSet key, registering objects

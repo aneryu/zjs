@@ -75,7 +75,7 @@ pub const AtomListBuilder = struct {
         freeAtomList(rt, old);
     }
 
-    pub fn append(self: *AtomListBuilder, rt: *JSRuntime, atom_id: Atom) !void {
+    pub noinline fn append(self: *AtomListBuilder, rt: *JSRuntime, atom_id: Atom) !void {
         if (self.items.len == self.buffer.len) {
             try self.ensureTotalCapacity(rt, @max(8, self.buffer.len * 2));
         }

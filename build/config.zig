@@ -121,6 +121,19 @@ pub fn addHost(ctx: Ctx, engine: *std.Build.Module) *std.Build.Module {
         .target = ctx.target,
         .optimize = ctx.optimize,
         .link_libc = true,
+        .unwind_tables = unwindTables(ctx.optimize),
         .imports = &.{.{ .name = "zjs", .module = engine }},
     });
+}
+
+/// Nothing unwinds a shipped binary: Zig has no exceptions and the release
+/// panic handler prints a message only. `.eh_frame` is loaded-segment data
+/// that survives `strip`; without it LLVM puts the same call-frame info in
+/// `.debug_frame`, so unstripped release builds still unwind under gdb/perf.
+/// Debug and ReleaseSafe keep the tables the trace-printing handler reads.
+pub fn unwindTables(optimize: std.builtin.Optimize) ?std.builtin.UnwindTables {
+    return switch (optimize) {
+        .fast, .small => .none,
+        .debug, .safe => null,
+    };
 }

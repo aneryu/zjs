@@ -73,10 +73,6 @@ pub const Flags = packed struct(u6) {
         };
     }
 
-    pub fn attributes(self: Flags) Attrs {
-        return .{ .writable = self.writable, .enumerable = self.enumerable, .configurable = self.configurable };
-    }
-
     /// Reproject these flags onto a new kind, clearing the deleted bit.
     pub fn withKind(self: Flags, kind: Kind) Flags {
         var next = self;

@@ -428,7 +428,7 @@ const Resolver = struct {
         kind: opcode.dyn_env.ProbeKind,
         label_done: u32,
     ) Error!void {
-        const accessor_size = rules.evalVarObjectProbeAccessorSize(self.ctx, probe);
+        const accessor_size = rules.evalVarObjectProbeAccessorSize(probe);
         const probe_size = opcode.sizeOf(op.dyn_env_probe);
         if (probe_size != 10) return error.InvalidBytecode;
         const code_need = std.math.add(usize, accessor_size, probe_size) catch
@@ -437,7 +437,7 @@ const Resolver = struct {
         defer self.finishLegacyWrite(w.idx, w.atom_idx);
 
         const output = w.code;
-        try rules.writeEvalVarObjectProbeAccessor(self.ctx, output, &w.idx, probe);
+        try rules.writeEvalVarObjectProbeAccessor(output, &w.idx, probe);
         if (w.idx != accessor_size or w.idx + probe_size > output.len)
             return error.InvalidBytecode;
         output[w.idx] = op.dyn_env_probe;
@@ -2697,7 +2697,6 @@ test "compiler.resolve_variables: local scope_get_var matches the pinned QuickJS
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const x = try harness.rt.atoms.internString("qcp1-s3-local-x");
     _ = try harness.fd.appendScope(-1);
@@ -2709,8 +2708,8 @@ test "compiler.resolve_variables: local scope_get_var matches the pinned QuickJS
 
     var product = try harness.resolve();
     defer product.deinitUncommitted();
-    try std.testing.expectEqual(op.get_loc0, product.code[0]);
-    try expectProductCode(&product, &.{ op.get_loc0, op.return_undef });
+    try std.testing.expectEqual(op.get_loc, product.code[0]);
+    try expectProductCode(&product, &.{ op.get_loc, 0, 0, op.return_undef });
     try snapshot.expectUnchanged(harness.input());
     try expectOwnedAtomRelease(&harness, &product, x);
 }
@@ -2719,7 +2718,6 @@ test "compiler.resolve_variables: argument scope_get_var matches the pinned Quic
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const argument = try harness.rt.atoms.internString("qcp1-s3-argument-a");
     _ = try harness.fd.appendScope(-1);
@@ -2735,8 +2733,8 @@ test "compiler.resolve_variables: argument scope_get_var matches the pinned Quic
 
     var product = try harness.resolve();
     defer product.deinitUncommitted();
-    try std.testing.expectEqual(op.get_arg0, product.code[0]);
-    try expectProductCode(&product, &.{ op.get_arg0, op.return_undef });
+    try std.testing.expectEqual(op.get_arg, product.code[0]);
+    try expectProductCode(&product, &.{ op.get_arg, 0, 0, op.return_undef });
     try snapshot.expectUnchanged(harness.input());
     try expectOwnedAtomRelease(&harness, &product, argument);
 }
@@ -2745,7 +2743,6 @@ test "compiler.resolve_variables: lexical TDZ get and put match the pinned Quick
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const lexical = try harness.rt.atoms.internString("qcp1-s3-lexical-tdz");
     _ = try harness.fd.appendScope(-1);
@@ -2781,7 +2778,6 @@ test "compiler.resolve_variables: const scope_put_var checks the TDZ before the 
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const constant = try harness.rt.atoms.internString("qcp1-s3-const");
     _ = try harness.fd.appendScope(-1);
@@ -2814,7 +2810,6 @@ test "compiler.resolve_variables: lexical scope_put_var_init matches the pinned 
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const lexical = try harness.rt.atoms.internString("qcp1-s3-lexical-init");
     _ = try harness.fd.appendScope(-1);
@@ -2830,8 +2825,8 @@ test "compiler.resolve_variables: lexical scope_put_var_init matches the pinned 
 
     var product = try harness.resolve();
     defer product.deinitUncommitted();
-    try std.testing.expectEqual(op.put_loc0, product.code[0]);
-    try expectProductCode(&product, &.{ op.put_loc0, op.return_undef });
+    try std.testing.expectEqual(op.put_loc, product.code[0]);
+    try expectProductCode(&product, &.{ op.put_loc, 0, 0, op.return_undef });
     try snapshot.expectUnchanged(harness.input());
     try expectOwnedAtomRelease(&harness, &product, lexical);
 }
@@ -2928,7 +2923,6 @@ test "compiler.resolve_variables: local scope_make_ref fold matches the pinned Q
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const local = try harness.rt.atoms.internString("qcp1-s3-make-ref-fold");
     _ = try harness.fd.appendScope(-1);
@@ -2950,8 +2944,8 @@ test "compiler.resolve_variables: local scope_make_ref fold matches the pinned Q
 
     var product = try harness.resolve();
     defer product.deinitUncommitted();
-    try expectProductCode(&product, &.{ op.get_loc0, op.put_loc0, op.return_undef });
-    try expectProductLabel(&product, tail, 0, 1);
+    try expectProductCode(&product, &.{ op.get_loc, 0, 0, op.put_loc, 0, 0, op.return_undef });
+    try expectProductLabel(&product, tail, 0, 3);
     try std.testing.expect(!harness.fd.vars[0].is_captured);
     try snapshot.expectUnchanged(harness.input());
     try expectOwnedAtomRelease(&harness, &product, local);
@@ -2961,7 +2955,6 @@ test "compiler.resolve_variables: local scope_make_ref non-fold matches the pinn
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const local = try harness.rt.atoms.internString("qcp1-s3-make-ref-live");
     _ = try harness.fd.appendScope(-1);
@@ -2995,7 +2988,6 @@ test "compiler.resolve_variables: dynamic environment probe uses product label" 
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const dynamic_name = try harness.rt.atoms.internString("qcp1-s3-dynamic-name");
     _ = try harness.fd.appendScope(-1);
@@ -3016,20 +3008,20 @@ test "compiler.resolve_variables: dynamic environment probe uses product label" 
 
     var product = try harness.resolve();
     defer product.deinitUncommitted();
-    try std.testing.expectEqual(op.get_loc0, product.code[0]);
-    try std.testing.expectEqual(op.dyn_env_probe, product.code[1]);
+    try std.testing.expectEqual(op.get_loc, product.code[0]);
+    try std.testing.expectEqual(op.dyn_env_probe, product.code[3]);
     try std.testing.expectEqual(
         dynamic_name.raw(),
-        std.mem.readInt(u32, product.code[2..6], .little),
+        std.mem.readInt(u32, product.code[4..8], .little),
     );
-    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, product.code[6..10], .little));
-    try std.testing.expectEqual(@as(u8, 0), product.code[10]);
-    try std.testing.expectEqual(op.get_var, product.code[11]);
-    try std.testing.expectEqual(op.return_undef, product.code[14]);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, product.code[8..12], .little));
+    try std.testing.expectEqual(@as(u8, 0), product.code[12]);
+    try std.testing.expectEqual(op.get_var, product.code[13]);
+    try std.testing.expectEqual(op.return_undef, product.code[16]);
     try std.testing.expectEqual(@as(u32, 1), product.jump_size);
     try std.testing.expectEqual(@as(u32, 1), product.atom_len);
     try std.testing.expectEqual(dynamic_name, product.atom_operands[0]);
-    try expectProductLabel(&product, @fromBackingInt(@intCast(0)), 1, 14);
+    try expectProductLabel(&product, @fromBackingInt(@intCast(0)), 1, 16);
     try snapshot.expectUnchanged(harness.input());
     try expectOwnedAtomRelease(&harness, &product, dynamic_name);
 }
@@ -3079,7 +3071,6 @@ test "compiler.resolve_variables: private field resolution matches the pinned Qu
     var harness: ResolveTestHarness = undefined;
     try harness.init(std.testing.allocator);
     defer harness.deinit();
-    harness.fd.use_short_opcodes = true;
 
     const private_name = try harness.rt.atoms.internString("#qcp1-s3-private");
     _ = try harness.fd.appendScope(-1);
@@ -3095,9 +3086,9 @@ test "compiler.resolve_variables: private field resolution matches the pinned Qu
 
     var product = try harness.resolve();
     defer product.deinitUncommitted();
-    try std.testing.expectEqual(op.get_loc0, product.code[0]);
-    try std.testing.expectEqual(op.get_private_field, product.code[1]);
-    try expectProductCode(&product, &.{ op.get_loc0, op.get_private_field, op.return_undef });
+    try std.testing.expectEqual(op.get_loc, product.code[0]);
+    try std.testing.expectEqual(op.get_private_field, product.code[3]);
+    try expectProductCode(&product, &.{ op.get_loc, 0, 0, op.get_private_field, op.return_undef });
     try snapshot.expectUnchanged(harness.input());
     try expectOwnedAtomRelease(&harness, &product, private_name);
 }

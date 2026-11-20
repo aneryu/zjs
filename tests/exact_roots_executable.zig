@@ -287,7 +287,7 @@ fn verifyBulkDescriptorResultRoots() !void {
                 probe.incoming = try rt.registerWeakObjectIdentity(incoming);
                 break :setup source.get();
             };
-            const result = zjs.exec.object_ops.getOwnPropertyDescriptorsCall(ctx, null, global, &.{input}, null, null);
+            const result = zjs.exec.object_ops.getOwnPropertyDescriptorsCall(ctx, global, &.{input});
             if (probe.lost) return error.LostBulkDescriptorResultRoot;
             try require(rt.active_value_roots == null);
             if (fail) {
@@ -406,7 +406,7 @@ fn verifyObjectGroupByRoots() !void {
                 defer fixture.deinit();
                 const pair = core.Object.fromHeader(fixture.get().refHeader().?);
                 const args = [_]core.JSValue{ try pair.getProperty(core.Atom.taggedInt(0)), try pair.getProperty(core.Atom.taggedInt(1)) };
-                const result = zjs.exec.object_ops.objectGroupByCall(ctx, null, global, &args, null, null);
+                const result = zjs.exec.object_ops.objectGroupByCall(ctx, global, &args);
                 if (probe.lost) return error.LostObjectGroupByItem;
                 try require(rt.active_value_roots == null);
                 // IteratorStepValue failures (next/done/value, stages 2-4) do
@@ -487,7 +487,7 @@ fn verifyFromEntriesRoots() !void {
                     \\})()
                 , .{}));
                 defer source.deinit();
-                const result = zjs.exec.object_ops.objectFromEntriesCall(ctx, null, global, &.{source.get()}, null, null);
+                const result = zjs.exec.object_ops.objectFromEntriesCall(ctx, global, &.{source.get()});
                 try require(rt.active_value_roots == null);
                 // IteratorStepValue failures (next/done/value, stages 2-4) do
                 // not close the iterator; later consumer failures do.
@@ -565,11 +565,11 @@ fn verifyOwnPropertyKeyConversionRoots() !void {
                     break :setup [_]core.JSValue{ values[0], values[1], values[2] };
                 };
                 const result = switch (mode) {
-                    0 => ops.objectHasOwnCall(ctx, null, global, inputs[0..2], null, null),
-                    1, 2 => ops.objectPrototypeOwnPropertyCall(ctx, null, global, inputs[0], @backingInt(if (mode == 1) ops.PrototypeMethod.has_own_property else ops.PrototypeMethod.property_is_enumerable), inputs[1..2], null, null),
-                    3, 4 => ops.objectPrototypeDefineAccessorCall(ctx, null, global, inputs[0], inputs[1..3], mode == 3, null, null),
-                    7 => ops.getOwnPropertyDescriptorCall(ctx, null, global, inputs[0..2], null, null),
-                    else => ops.objectPrototypeLookupAccessorCall(ctx, null, global, inputs[0], inputs[1..2], mode == 5, null, null),
+                    0 => ops.objectHasOwnCall(ctx, global, inputs[0..2]),
+                    1, 2 => ops.objectPrototypeOwnPropertyCall(ctx, global, inputs[0], @backingInt(if (mode == 1) ops.PrototypeMethod.has_own_property else ops.PrototypeMethod.property_is_enumerable), inputs[1..2]),
+                    3, 4 => ops.objectPrototypeDefineAccessorCall(ctx, global, inputs[0], inputs[1..3], mode == 3),
+                    7 => ops.getOwnPropertyDescriptorCall(ctx, global, inputs[0..2]),
+                    else => ops.objectPrototypeLookupAccessorCall(ctx, global, inputs[0], inputs[1..2], mode == 5),
                 };
                 if (probe.lost) return error.LostOwnPropertyConversionRoot;
                 try require(probe.calls == 1 and rt.active_value_roots == null);
@@ -645,9 +645,9 @@ fn verifyObjectAssignRoots() !void {
                 };
                 const result: anyerror!void = if (direct) direct_call: {
                     const keys = [_]core.Atom{ core.atom.ids.name, probe.key };
-                    break :direct_call zjs.exec.object_ops.objectAssignKeys(ctx, null, global, inputs[0], inputs[1], core.Object.fromHeader(inputs[1].refHeader().?), &keys, null, null, null);
+                    break :direct_call zjs.exec.object_ops.objectAssignKeys(ctx, global, inputs[0], inputs[1], core.Object.fromHeader(inputs[1].refHeader().?), &keys, null);
                 } else assign_call: {
-                    _ = zjs.exec.object_ops.objectAssignCall(ctx, null, global, &inputs, null, null) catch |err| break :assign_call err;
+                    _ = zjs.exec.object_ops.objectAssignCall(ctx, global, &inputs) catch |err| break :assign_call err;
                     break :assign_call {};
                 };
                 if (probe.lost) return error.LostObjectAssignRoot;
@@ -726,7 +726,7 @@ fn verifyArrayLengthConversionRoots() !void {
                 _ = try core.string.String.createAscii(rt, &@as([8192]u8, @splat('x')));
                 if (budget != 0) rt.setMemoryLimit(if (budget == 1) 0 else rt.gc.heap_budget.bytes);
                 if (budget == 3) rt.gc.heap_budget.retry_override = .{ .context = &probe, .collect = Probe.retry };
-                const result = zjs.exec.array_ops.arrayLengthDefineValue(ctx, null, global, source.value());
+                const result = zjs.exec.array_ops.arrayLengthDefineValue(ctx, global, source.value());
                 rt.gc.heap_budget.retry_override = null;
                 rt.setMemoryLimit(null);
                 if (probe.minor_error) |err| return err;
@@ -797,7 +797,7 @@ fn verifyBulkDescriptorRoots() !void {
                 probe.incoming = try rt.registerWeakObjectIdentity(core.Object.fromHeader(values[3].refHeader().?));
                 break :setup [_]core.JSValue{ values[0], values[1] };
             };
-            const result = zjs.exec.call_runtime.definePropertiesOnTarget(ctx, null, global, core.Object.fromHeader(inputs[0].refHeader().?), inputs[1], null, null);
+            const result = zjs.exec.call_runtime.definePropertiesOnTarget(ctx, global, core.Object.fromHeader(inputs[0].refHeader().?), inputs[1]);
             if (probe.lost) return error.LostBulkDescriptorRoot;
             try require(probe.calls == 1 and rt.active_value_roots == null);
             const target = rt.liveObjectFromWeakIdentity(probe.target) orelse return error.LostBulkDescriptorTarget;
@@ -859,7 +859,7 @@ fn verifyDescriptorConversionRoots() !void {
                 };
                 try core.Object.fromHeader(descriptor.get().refHeader().?).defineOwnProperty(rt, probe.field, core.Descriptor.data(incoming, .all));
                 try core.Object.fromHeader(descriptor.get().refHeader().?).defineModuleAutoInitPropertyForFixture(rt, if (accessor) core.atom.ids.set else core.atom.ids.writable, core.property.Flags.data(.all), ctx, &probe.owner);
-                const result = zjs.exec.object_ops.descriptorFromObject(ctx, null, global, descriptor.get(), core.Object.fromHeader(descriptor.get().refHeader().?), core.Object.fromHeader(target.get().refHeader().?), core.atom.ids.name, null, null);
+                const result = zjs.exec.object_ops.descriptorFromObject(ctx, global, descriptor.get(), core.Object.fromHeader(descriptor.get().refHeader().?), core.Object.fromHeader(target.get().refHeader().?), core.atom.ids.name);
                 if (probe.lost) return error.LostDescriptorConversionValue;
                 try require(probe.calls == 1 and rt.active_value_roots == null);
                 if (fail) {
@@ -1429,16 +1429,16 @@ fn verifyIteratorFromRoots() !void {
                 var source = try core.JSValueHandle.init(rt, try context.eval("({get [Symbol.iterator]() {fromBoundaryGc(1); return function() {fromBoundaryGc(2); return {marker:42, get next() {fromBoundaryGc(0,this); fromBoundaryGc(3); return function() {fromBoundaryGc(5); return {value:this.marker,done:false};};}, get return() {fromBoundaryGc(4); return function() {return {value:this.marker,done:true};};}};};}})", .{}));
                 defer source.deinit();
                 const result: anyerror!void = exercise: {
-                    const value = zjs.exec.iterator_ops.iteratorFromCall(ctx, null, global, &.{source.get()}, null, null) catch |err| break :exercise err;
+                    const value = zjs.exec.iterator_ops.iteratorFromCall(ctx, global, &.{source.get()}) catch |err| break :exercise err;
                     var wrapper = core.JSValueHandle.init(rt, value) catch |err| break :exercise err;
                     defer wrapper.deinit();
                     rt.setGCThreshold(std.math.maxInt(usize));
                     const owner = core.Object.fromHeader(wrapper.get().refHeader().?);
                     const target = rt.liveObjectFromWeakIdentity(probe.iterator.?) orelse break :exercise error.LostIteratorFromTarget;
                     try require(owner.iteratorTargetSlot().*.?.same(target.value()));
-                    const next = zjs.exec.iterator_ops.iteratorWrapMethodCall(ctx, null, global, wrapper.get(), .next, null, null) catch |err| break :exercise err;
+                    const next = zjs.exec.iterator_ops.iteratorWrapMethodCall(ctx, global, wrapper.get(), .next) catch |err| break :exercise err;
                     try require((try core.Object.fromHeader(next.refHeader().?).getProperty(core.atom.ids.value)).same(core.JSValue.int32(42)));
-                    const returned = zjs.exec.iterator_ops.iteratorWrapMethodCall(ctx, null, global, wrapper.get(), .return_, null, null) catch |err| break :exercise err;
+                    const returned = zjs.exec.iterator_ops.iteratorWrapMethodCall(ctx, global, wrapper.get(), .return_) catch |err| break :exercise err;
                     try require((try core.Object.fromHeader(returned.refHeader().?).getProperty(core.atom.ids.value)).same(core.JSValue.int32(42)));
                     break :exercise {};
                 };
@@ -1470,7 +1470,7 @@ fn verifySpreadDenseRoots() !void {
             const identity = try rt.registerWeakObjectIdentity(target);
             const start: i32 = if (alias) 128 else 0;
             rt.setGCThreshold(0);
-            const index = try zjs.exec.call_runtime.appendSpreadValuesEnumerate(ctx, null, global, target, source.get(), start);
+            const index = try zjs.exec.call_runtime.appendSpreadValuesEnumerate(ctx, global, target, source.get(), start);
             rt.setGCThreshold(std.math.maxInt(usize));
             try require(index == start + 128);
             var kept = try core.JSValueHandle.init(rt, (rt.liveObjectFromWeakIdentity(identity) orelse return error.LostSpreadDenseTarget).value());
@@ -1533,7 +1533,7 @@ fn verifyIteratorAppendRoots() !void {
                 const target = try core.Object.createArray(rt, null);
                 try target.defineOwnProperty(rt, core.Atom.taggedInt(0), core.Descriptor.data(core.JSValue.int32(99), .all));
                 probe.target = try rt.registerWeakObjectIdentity(target);
-                const result = zjs.exec.call_runtime.appendSpreadValuesEnumerate(ctx, null, global, target, source.get(), 1);
+                const result = zjs.exec.call_runtime.appendSpreadValuesEnumerate(ctx, global, target, source.get(), 1);
                 if (probe.lost) return error.LostIteratorAppendTarget;
                 if (failure != 0) {
                     if (result) |_| return error.ExpectedIteratorAppendFailure else |err| try require(err == error.OutOfMemory or err == error.JSException);
@@ -1613,8 +1613,8 @@ fn verifyIteratorStepRoots() !void {
                     // Boundary 1 (the `next` getter) runs when the Iterator Record
                     // is made; the step argument exists only after that.
                     const result: anyerror!zjs.exec.iterator_ops.IteratorStep = blk: {
-                        const iterator_record = zjs.exec.iterator_ops.getIteratorDirect(ctx, null, global, iterator.get(), null, null) catch |err| break :blk err;
-                        break :blk zjs.exec.iterator_ops.iteratorStepValue(ctx, null, global, iterator_record);
+                        const iterator_record = zjs.exec.iterator_ops.getIteratorDirect(ctx, global, iterator.get()) catch |err| break :blk err;
+                        break :blk zjs.exec.iterator_ops.iteratorStepValue(ctx, global, iterator_record);
                     };
                     if (probe.lost) return error.LostIteratorStepRoot;
                     if (failure != 0) {
@@ -1697,7 +1697,7 @@ fn verifyZipCollectionRoots() !void {
                     const array = core.Object.fromHeader(bundle.get().refHeader().?);
                     break :setup [_]core.JSValue{ try array.getProperty(core.Atom.taggedInt(0)), try array.getProperty(core.Atom.taggedInt(1)) };
                 };
-                const result = zjs.exec.iterator_ops.iteratorZipCall(ctx, null, global, &args, keyed, null, null);
+                const result = zjs.exec.iterator_ops.iteratorZipCall(ctx, global, &args, keyed);
                 if (failure == 0) _ = result catch |err| {
                     std.debug.print("zip collection failed: nursery={} keyed={} stages={x} error={s}\n", .{ nursery, keyed, probe.seen, @errorName(err) });
                     return err;
@@ -1709,7 +1709,7 @@ fn verifyZipCollectionRoots() !void {
                     var helper = try core.JSValueHandle.init(rt, try result);
                     defer helper.deinit();
                     _ = try rt.collectFull();
-                    const step = try zjs.exec.iterator_ops.iteratorHelperNext(ctx, null, global, helper.get(), null, null);
+                    const step = try zjs.exec.iterator_ops.iteratorHelperNext(ctx, global, helper.get());
                     const row = core.Object.fromHeader((try core.Object.fromHeader(step.refHeader().?).getProperty(core.atom.ids.value)).refHeader().?);
                     const first = try row.getProperty(if (keyed) try rt.internAtom("a") else core.Atom.taggedInt(0));
                     try require((try core.Object.fromHeader(first.refHeader().?).getProperty(try rt.internAtom("n"))).as(.int).? == 101);
@@ -1725,7 +1725,7 @@ fn verifyZipCollectionRoots() !void {
 
 fn verifyConcatCreationRoots() !void {
     const Probe = struct {
-        fn getMethod(ctx: *core.JSContext, _: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !core.JSValue {
+        fn getMethod(ctx: *core.JSContext, global: *core.Object, value: core.JSValue) !core.JSValue {
             const fail = (try core.Object.fromHeader(value.refHeader().?).getProperty(core.atom.ids.done)).same(core.JSValue.boolean(true));
             _ = try ctx.runtime.collectFull();
             if (fail) return error.OutOfMemory;
@@ -1751,7 +1751,7 @@ fn verifyConcatCreationRoots() !void {
                 value.* = input.value();
                 identity.* = try rt.registerWeakObjectIdentity(input);
             }
-            const result = zjs.exec.iterator_ops.iteratorConcatCall(ctx, null, global, &args, zjs.exec.array_ops.arrayPrototypeFromGlobal, Probe.getMethod, zjs.exec.call_runtime.isCallableValue);
+            const result = zjs.exec.iterator_ops.iteratorConcatCall(ctx, global, &args, zjs.exec.array_ops.arrayPrototypeFromGlobal, Probe.getMethod, zjs.exec.call_runtime.isCallableValue);
             if (fail) {
                 if (result) |_| return error.ExpectedConcatGetterFailure else |err| try require(err == error.OutOfMemory);
                 try require(rt.active_value_roots == null);
@@ -1881,7 +1881,7 @@ fn verifyZipCallbackRoots() !void {
                 else
                     "Iterator.zip([{ next() { return { get done() { zipBoundaryGc(); return false; }, value: {n: 11} }; }, return() { zipBoundaryGc(); return {}; } }, { next() { return { get done() { zipBoundaryGc(); return false; }, value: {n: 22} }; }, return() { zipBoundaryGc(); return {}; } }])", .{}));
                 defer helper.deinit();
-                const result = zjs.exec.iterator_ops.iteratorHelperNext(ctx, null, global, helper.get(), null, null);
+                const result = zjs.exec.iterator_ops.iteratorHelperNext(ctx, global, helper.get());
                 if (fail) {
                     if (result) |_| return error.ExpectedZipGetterFailure else |err| try require(err == error.OutOfMemory or err == error.JSException);
                     try require(probe.calls == 3);
@@ -1895,7 +1895,7 @@ fn verifyZipCallbackRoots() !void {
                         try require((try core.Object.fromHeader(value.refHeader().?).getProperty(try rt.internAtom("n"))).as(.int).? == expected);
                     }
                     try require(probe.calls == 2);
-                    const closed = try zjs.exec.iterator_ops.iteratorHelperReturn(ctx, null, global, helper.get(), null, null);
+                    const closed = try zjs.exec.iterator_ops.iteratorHelperReturn(ctx, global, helper.get());
                     try require((try core.Object.fromHeader(closed.refHeader().?).getProperty(core.atom.ids.done)).same(core.JSValue.boolean(true)));
                     try require(probe.calls == 4);
                     try require(core.Object.fromHeader(helper.get().refHeader().?).iteratorTargetSlot().* == null);
@@ -1948,7 +1948,7 @@ fn verifyFlatMapInnerPublication() !void {
                 defer helper.deinit();
                 _ = try rt.collectFull();
                 try require(!helper.get().refHeader().?.metaConst().flags.young);
-                const result = zjs.exec.iterator_ops.iteratorHelperNext(ctx, null, global, helper.get(), null, null);
+                const result = zjs.exec.iterator_ops.iteratorHelperNext(ctx, global, helper.get());
                 try require(!core.Object.fromHeader(helper.get().refHeader().?).generatorExecuting());
                 if (fail) {
                     if (result) |_| return error.ExpectedFlatMapGetterFailure else |err| try require(err == error.OutOfMemory or err == error.JSException);
@@ -1962,7 +1962,7 @@ fn verifyFlatMapInnerPublication() !void {
                     const owner = core.Object.fromHeader(helper.get().refHeader().?);
                     try require(owner.iteratorData().?.same((rt.liveObjectFromWeakIdentity(inner_id) orelse return error.LostFlatMapInner).value()));
                     try require(owner.iteratorInnerNext().?.same((rt.liveObjectFromWeakIdentity(next_id) orelse return error.LostFlatMapNext).value()));
-                    const again = try zjs.exec.iterator_ops.iteratorHelperNext(ctx, null, global, helper.get(), null, null);
+                    const again = try zjs.exec.iterator_ops.iteratorHelperNext(ctx, global, helper.get());
                     try require((try core.Object.fromHeader(again.refHeader().?).getProperty(core.atom.ids.value)).as(.int).? == 42);
                     try require(probe.calls == 4);
                 }
@@ -2041,7 +2041,7 @@ fn verifyIteratorHelperCreationMethod(comptime method: core.host_function.builti
                     break :setup [_]core.JSValue{ try receiver.get(rt), try argument.get(rt) };
                 };
                 rt.setGCThreshold(0);
-                const result = zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], inputs[1..], @backingInt(method), null, null);
+                const result = zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, global, inputs[0], inputs[1..], @backingInt(method));
                 rt.setMemoryLimit(null);
                 if (probe.lost) return error.LostIteratorHelperInput;
                 try require(probe.calls == 1);
@@ -2135,13 +2135,13 @@ fn verifyIteratorCloseExceptionMode(comptime mode: enum { single, all, normal })
                 break :setup [_]core.JSValue{ try object.get(rt), try collection.get(rt), try extra.get(rt) };
             };
             const err = switch (mode) {
-                .single => zjs.exec.iterator_ops.iteratorCloseWithCompletionAndPropagate(ctx, null, global, inputs[0], error.JSException, null, null),
-                .all => zjs.exec.iterator_ops.iteratorZipCloseAllAndPropagate(ctx, null, global, core.Object.fromHeader(inputs[1].refHeader().?), 2, error.JSException, inputs[2], null, null),
+                .single => zjs.exec.iterator_ops.iteratorCloseWithCompletionAndPropagate(ctx, global, inputs[0], error.JSException),
+                .all => zjs.exec.iterator_ops.iteratorZipCloseAllAndPropagate(ctx, global, core.Object.fromHeader(inputs[1].refHeader().?), 2, error.JSException, inputs[2]),
                 .normal => normal: {
                     var completion = zjs.exec.iterator_ops.IteratorCloseCompletion.initNormal();
                     completion.activateRoots(rt);
                     defer completion.deinit(rt);
-                    try zjs.exec.iterator_ops.iteratorZipCloseAllWithCompletion(ctx, null, global, &completion, core.Object.fromHeader(inputs[1].refHeader().?), 2, null, null);
+                    try zjs.exec.iterator_ops.iteratorZipCloseAllWithCompletion(ctx, global, &completion, core.Object.fromHeader(inputs[1].refHeader().?), 2);
                     completion.restore(ctx);
                     break :normal completion.err orelse return error.MissingIteratorCloseException;
                 },
@@ -2252,11 +2252,11 @@ fn verifyIteratorTerminalRoots(comptime method: core.host_function.builtin_metho
                 break :setup [_]core.JSValue{ try iterator.get(rt), try reducer.get(rt) };
             };
             var result: anyerror!?core.JSValue = if (method == .filter) helper: {
-                var kept = try core.JSValueHandle.init(rt, (try zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], &.{inputs[1]}, @backingInt(method), null, null)).?);
+                var kept = try core.JSValueHandle.init(rt, (try zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, global, inputs[0], &.{inputs[1]}, @backingInt(method))).?);
                 defer kept.deinit();
-                const next_result = zjs.exec.iterator_ops.iteratorHelperNext(ctx, null, global, kept.get(), null, null) catch |err| break :helper err;
+                const next_result = zjs.exec.iterator_ops.iteratorHelperNext(ctx, global, kept.get()) catch |err| break :helper err;
                 break :helper try core.Object.fromHeader(next_result.refHeader().?).getProperty(core.atom.ids.value);
-            } else zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, null, global, inputs[0], &.{ inputs[1], core.JSValue.int32(0) }, @backingInt(method), null, null);
+            } else zjs.exec.iterator_ops.iteratorPrototypeMethodCall(ctx, global, inputs[0], &.{ inputs[1], core.JSValue.int32(0) }, @backingInt(method));
             if (probe.lost) return error.LostIteratorAccumulator;
             try require(probe.next_calls == (if (method == .find or method == .filter) @as(usize, 1) else 2));
             try require(probe.closes == (if (method == .find or (method == .filter and fail)) @as(usize, 1) else 0));
@@ -2321,9 +2321,9 @@ fn verifyCallSiteLifetimeRoute(comptime bytecode_route: bool, comptime internal_
         core.Object.fromHeader(callee.get().refHeader().?).installNativeEntry(entry);
     }
     var site = if (internal_site)
-        zjs.exec.call_site.CallSite.initInternal(ctx, null, global, receiver.get(), callee.get(), null, null)
+        zjs.exec.call_site.CallSite.initInternal(ctx, global, receiver.get(), callee.get())
     else
-        try zjs.exec.call_site.CallSite.init(ctx, null, global, receiver.get(), callee.get());
+        try zjs.exec.call_site.CallSite.init(ctx, global, receiver.get(), callee.get());
     if (internal_site) site.activateRoots();
     defer site.deinit();
     try require((site.route == .bytecode) == bytecode_route);
@@ -2408,21 +2408,21 @@ fn verifyCallEntryRootsMode(comptime mode: enum { root, site, site_this, interna
                 .stop = case % 2 != 0,
             };
             var site = if (mode == .site or mode == .site_this)
-                try zjs.exec.call_site.CallSite.init(ctx, null, global, inputs[0], inputs[1])
+                try zjs.exec.call_site.CallSite.init(ctx, global, inputs[0], inputs[1])
             else
-                zjs.exec.call_site.CallSite.initInternal(ctx, null, global, inputs[0], inputs[1], null, null);
+                zjs.exec.call_site.CallSite.initInternal(ctx, global, inputs[0], inputs[1]);
             if (mode == .internal_site or mode == .internal_this) site.activateRoots();
             defer site.deinit();
             runtime.setInterruptHandler(&Probe.poll, &probe);
             defer runtime.setInterruptHandler(null, null);
             ctx.interrupt_counter = 1;
             const result: anyerror!core.JSValue = switch (mode) {
-                .root => zjs.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, inputs[0], inputs[1], args[0..argc], null, null),
+                .root => zjs.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, inputs[0], inputs[1], args[0..argc]),
                 .site, .internal_site => site.call(args[0..argc]),
                 .site_this, .internal_this => site.callWithThis(inputs[0], args[0..argc]),
                 .once => once: {
                     var out: core.JSValue = undefined;
-                    zjs.exec.call_site.callOnceInto(ctx, null, global, inputs[0], inputs[1], args[0..argc], null, null, &out) catch |err| break :once err;
+                    zjs.exec.call_site.callOnceInto(ctx, global, inputs[0], inputs[1], args[0..argc], &out) catch |err| break :once err;
                     break :once out;
                 },
             };
@@ -2935,7 +2935,7 @@ fn verifyConstructorKindDispatch() !void {
             const before = rt.active_value_roots;
             const global = try zjs.exec.zjs_vm.contextGlobal(ctx);
             const parse_float = try global.getProperty(comptime core.atom.predefinedId("parseFloat", .string).?);
-            const nested = try zjs.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), parse_float, &.{core.JSValue.int32(42)}, null, null);
+            const nested = try zjs.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), parse_float, &.{core.JSValue.int32(42)});
             try require(nested.as(.int).? == 42);
             try require(rt.active_value_roots == before);
             // Reuse the dead name's cell before the constructor resumes its
@@ -3006,7 +3006,7 @@ fn verifyConstructorKindDispatch() !void {
                 core.Object.fromHeader((try callback.get(rt)).refHeader().?).installNativeEntry(entry);
                 try core.Object.fromHeader((try input.get(rt)).refHeader().?).defineOwnProperty(rt, core.atom.ids.valueOf, core.Descriptor.data(try callback.get(rt), .all));
                 const before = rt.active_value_roots;
-                const result = zjs.exec.call_runtime.constructValueOrBytecodeWithNewTarget(ctx, null, try zjs.exec.zjs_vm.contextGlobal(ctx), try constructor.get(rt), &.{try input.get(rt)}, null, null, try target.get(rt));
+                const result = zjs.exec.call_runtime.constructValueOrBytecodeWithNewTarget(ctx, try zjs.exec.zjs_vm.contextGlobal(ctx), try constructor.get(rt), &.{try input.get(rt)}, try target.get(rt));
                 if (fail) {
                     // The managed callback seam represents OOM as a pending
                     // JavaScript exception; only the host boundary restores it.
@@ -3236,7 +3236,7 @@ fn verifyNumberAndIndexCoercionRoots(comptime index_read: bool) !void {
                 const before = rt.active_value_roots;
                 const global = try zjs.exec.zjs_vm.contextGlobal(ctx);
                 const parse_float = try global.getProperty(comptime core.atom.predefinedId("parseFloat", .string).?);
-                const nested = try zjs.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, core.JSValue.undefinedValue(), parse_float, &.{core.JSValue.int32(42)}, null, null);
+                const nested = try zjs.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), parse_float, &.{core.JSValue.int32(42)});
                 try require(nested.as(.int).? == 42);
                 try require(rt.active_value_roots == before);
                 self.reentries += 1;
@@ -3301,7 +3301,7 @@ fn verifyNumberAndIndexCoercionRoots(comptime index_read: bool) !void {
                     try core.Object.fromHeader((try radix.get(rt)).cycleMarkHeader().?).defineOwnProperty(rt, core.atom.ids.valueOf, core.Descriptor.data(try callback.get(rt), .all));
                     break :setup [_]core.JSValue{ try input.get(rt), try radix.get(rt) };
                 };
-                const result = zjs.exec.call_runtime.callValueOrBytecodeRoot(ctx, null, global, if (index_read) inputs[0] else core.JSValue.undefinedValue(), callable, if (index_read) inputs[1..] else &inputs, null, null);
+                const result = zjs.exec.call_runtime.callValueOrBytecodeRoot(ctx, global, if (index_read) inputs[0] else core.JSValue.undefinedValue(), callable, if (index_read) inputs[1..] else &inputs);
                 if (probe.lost) return if (index_read) error.LostStringIndexConvertedString else error.LostParseIntConvertedString;
                 if (fail_at == 0) {
                     try require((try result).as(.int).? == (if (index_read) @as(i32, '2') else 123));
@@ -3498,7 +3498,7 @@ fn verifyJsonStringifyAutoInitRoots() !void {
                     break :setup [_]core.JSValue{ try value.get(rt), try replacer.get(rt), try space.get(rt) };
                 };
                 if (fail_once) {
-                    const first = zjs.exec.json_ops.jsonStringifyCall(ctx, null, global, &inputs, null, null);
+                    const first = zjs.exec.json_ops.jsonStringifyCall(ctx, global, &inputs);
                     if (probe.collection_failure) |err| return err;
                     if (probe.lost) return error.LostJsonAutoInitInput;
                     if (first) |_| return error.ExpectedJsonAutoInitReferenceError else |err| try require(err == error.ReferenceError);
@@ -3507,7 +3507,7 @@ fn verifyJsonStringifyAutoInitRoots() !void {
                     // rope carriers retain stable addresses in this collector.
                     inputs[0] = (rt.liveObjectFromWeakIdentity(probe.target) orelse return error.LostJsonAutoInitInput).value();
                 }
-                const result = try zjs.exec.json_ops.jsonStringifyCall(ctx, null, global, &inputs, null, null);
+                const result = try zjs.exec.json_ops.jsonStringifyCall(ctx, global, &inputs);
                 if (probe.collection_failure) |err| return err;
                 if (probe.lost) return error.LostJsonAutoInitInput;
                 try require(core.string.asFlat(result).?.eqlBytes(if (property_list) "{\n  \"value\": 9\n}" else "{\n  \"value\": {\n    \"value\": 9\n  }\n}"));
@@ -3588,7 +3588,7 @@ fn verifyJsonStringifyOwnKeysRoots() !void {
                         }
                         break :setup try parent.get(rt);
                     };
-                    const result = zjs.exec.json_ops.jsonStringifyCall(ctx, null, global, &.{input}, null, null);
+                    const result = zjs.exec.json_ops.jsonStringifyCall(ctx, global, &.{input});
                     if (probe.failure) |err| return err;
                     if (probe.lost) return error.LostJsonOwnKeysInput;
                     try require(!probe.skipped and probe.calls == 1);
@@ -3632,7 +3632,7 @@ fn verifyJsonStringifyGetterRoots() !void {
             self.calls += 1;
             // Reenter the serializer with its own cycle stack while the
             // outer getter/toJSON and enumeration frames remain active.
-            const nested = try zjs.exec.json_ops.jsonStringifyCall(ctx, null, try zjs.exec.zjs_vm.contextGlobal(ctx), &.{core.JSValue.int32(42)}, null, null);
+            const nested = try zjs.exec.json_ops.jsonStringifyCall(ctx, try zjs.exec.zjs_vm.contextGlobal(ctx), &.{core.JSValue.int32(42)});
             try require(core.string.asFlat(nested).?.eqlBytes("42"));
             self.reentries += 1;
             const current = rt.liveObjectFromWeakIdentity(identity) orelse return error.InvalidStringifyGetterReceiver;
@@ -3696,7 +3696,7 @@ fn verifyJsonStringifyGetterRoots() !void {
                     }
                     break :setup try value.get(rt);
                 };
-                const result = zjs.exec.json_ops.jsonStringifyCall(ctx, null, global, &.{input}, null, null);
+                const result = zjs.exec.json_ops.jsonStringifyCall(ctx, global, &.{input});
                 if (probe.invalid_receiver) return error.InvalidStringifyGetterReceiver;
                 if (fail_at == 0) {
                     try require(core.string.asFlat(try result).?.eqlBytes(if (delete_later) "{\"a\":1}" else "{\"a\":1,\"json-boundary-later\":2}"));
@@ -3788,7 +3788,7 @@ fn verifyJsonStringifyCallbackRoots() !void {
                         core.Object.fromHeader((try replacer.get(rt)).cycleMarkHeader().?).installNativeEntry(entry);
                         break :setup [_]core.JSValue{ try value.get(rt), try replacer.get(rt) };
                     };
-                    const result = zjs.exec.json_ops.jsonStringifyCall(ctx, null, global, &inputs, null, null);
+                    const result = zjs.exec.json_ops.jsonStringifyCall(ctx, global, &inputs);
                     if (probe.invalid_receiver) return error.InvalidStringifyReceiver;
                     if (fail) {
                         if (result) |_| return error.ExpectedStringifyCallbackFailure else |err| try require(err == error.OutOfMemory or err == error.JSException);
@@ -3853,7 +3853,7 @@ fn verifyJsonGapReadWindows() !void {
             const epoch = rt.gc.collection_epoch;
             failing.fail_index = failing.alloc_index + offset;
             failing.resize_fail_index = failing.resize_index;
-            const result = zjs.exec.json_ops.jsonStringifyGap(ctx, null, global, input, null, null);
+            const result = zjs.exec.json_ops.jsonStringifyGap(ctx, global, input);
             failing.fail_index = std.math.maxInt(usize);
             failing.resize_fail_index = std.math.maxInt(usize);
             if (result) |bytes| {
@@ -3950,7 +3950,7 @@ fn verifyJsonStringifyOptionRoots() !void {
                 };
                 break :setup [_]core.JSValue{ try target.get(rt), try replacer.get(rt), try space.get(rt) };
             };
-            const result = zjs.exec.json_ops.jsonStringifyCall(ctx, null, global, &inputs, null, null);
+            const result = zjs.exec.json_ops.jsonStringifyCall(ctx, global, &inputs);
             if (probe.lost) return error.LostStringifyOptionRoot;
             if (fail_call == 0) {
                 try require(core.string.asFlat(try result).?.eqlBytes("{}"));
@@ -3995,7 +3995,7 @@ fn verifyJsonQuoteReadWindows() !void {
             rt.setGCThreshold(0);
             if (fail) failing.fail_index = failing.alloc_index;
             const epoch = rt.gc.collection_epoch;
-            var bytes = std.ArrayList(u8).empty;
+            var bytes = zjs.ByteList.empty;
             defer bytes.deinit(rt.nativeAllocator());
             const result = core.json.appendJsonStringValue(rt, &bytes, input);
             failing.fail_index = std.math.maxInt(usize);
@@ -4103,7 +4103,7 @@ fn verifyJsonReviverRoots() !void {
                     core.Object.fromHeader((try reviver.get(rt)).cycleMarkHeader().?).installNativeEntry(entry);
                     break :setup [_]core.JSValue{ try source.get(rt), try reviver.get(rt) };
                 };
-                const result = zjs.exec.json_ops.jsonParseCall(ctx, null, global, &inputs, null, null);
+                const result = zjs.exec.json_ops.jsonParseCall(ctx, global, &inputs);
                 if (probe.invalid_holder) return error.InvalidReviverHolder;
                 if (fail_call == 0) {
                     const object = core.Object.fromHeader((try result).cycleMarkHeader().?);
@@ -4282,12 +4282,12 @@ fn verifyDateCoercionRoots() !void {
                 const later_identity = try rt.registerWeakObjectIdentity(core.Object.fromHeader(inputs[2].cycleMarkHeader().?));
                 probe = .{ .receiver = inputs[0].cycleMarkHeader().?, .later_identity = later_identity, .check_receiver = mode < 4, .check_later = mode >= 2, .fail = fail };
                 const result = switch (mode) {
-                    0 => zjs.exec.date_ops.dateSetTime(ctx, null, global, inputs[0], inputs[1..3]),
-                    1 => zjs.exec.date_ops.dateSetYear(ctx, null, global, inputs[0], inputs[1..3]),
-                    2 => optionalValueResult(zjs.exec.date_ops.dateExtendedPrototypeCall(ctx, null, global, inputs[0], .set_hours, inputs[1..3])),
-                    3 => zjs.exec.builtin_dispatch.callInternalRecord(ctx, null, global, &.{}, null, inputs[0], .{ .domain = .date, .id = @backingInt(zjs.exec.date_ops.PrototypeMethod.set_utc_hours) }, inputs[1..3], null, null),
-                    4 => optionalValueResult(zjs.exec.date_ops.dateUtcCall(ctx, null, global, inputs[1..3])),
-                    else => optionalValueResult(zjs.exec.call_runtime.constructValueOrBytecodeWithNewTarget(ctx, null, global, try global.getProperty(try rt.internAtom("Date")), inputs[1..@as(usize, if (mode == 5) 2 else 3)], null, null, inputs[3])),
+                    0 => zjs.exec.date_ops.dateSetTime(ctx, global, inputs[0], inputs[1..3]),
+                    1 => zjs.exec.date_ops.dateSetYear(ctx, global, inputs[0], inputs[1..3]),
+                    2 => optionalValueResult(zjs.exec.date_ops.dateExtendedPrototypeCall(ctx, global, inputs[0], .set_hours, inputs[1..3])),
+                    3 => zjs.exec.builtin_dispatch.callInternalRecord(ctx, global, &.{}, null, inputs[0], .{ .domain = .date, .id = @backingInt(zjs.exec.date_ops.PrototypeMethod.set_utc_hours) }, inputs[1..3]),
+                    4 => optionalValueResult(zjs.exec.date_ops.dateUtcCall(ctx, global, inputs[1..3])),
+                    else => optionalValueResult(zjs.exec.call_runtime.constructValueOrBytecodeWithNewTarget(ctx, global, try global.getProperty(try rt.internAtom("Date")), inputs[1..@as(usize, if (mode == 5) 2 else 3)], inputs[3])),
                 };
                 try require(!probe.lost);
                 if (fail) {
@@ -4422,13 +4422,13 @@ fn verifyDateCallbackChains() !void {
                     break :setup [_]core.JSValue{ try receiver.get(rt), try hint.get(rt) };
                 };
                 const result = switch (mode) {
-                    0 => optionalValueResult(zjs.exec.date_ops.dateToJsonCall(ctx, null, global, inputs[0], null, null)),
+                    0 => optionalValueResult(zjs.exec.date_ops.dateToJsonCall(ctx, global, inputs[0])),
                     4, 5, 7 => blk: {
                         const date_constructor = try global.getProperty(try rt.internAtom("Date"));
-                        break :blk optionalValueResult(zjs.exec.call_runtime.constructValueOrBytecodeWithNewTarget(ctx, null, global, date_constructor, inputs[0..1], null, null, date_constructor));
+                        break :blk optionalValueResult(zjs.exec.call_runtime.constructValueOrBytecodeWithNewTarget(ctx, global, date_constructor, inputs[0..1], date_constructor));
                     },
-                    6 => optionalValueResult(zjs.exec.value_ops.toPrimitiveForNumber(ctx, null, global, inputs[0])),
-                    else => optionalValueResult(zjs.exec.date_ops.dateToPrimitiveCall(ctx, null, global, inputs[0], inputs[1..], null, null)),
+                    6 => optionalValueResult(zjs.exec.value_ops.toPrimitiveForNumber(ctx, global, inputs[0])),
+                    else => optionalValueResult(zjs.exec.date_ops.dateToPrimitiveCall(ctx, global, inputs[0], inputs[1..])),
                 };
                 if (probe.stale) {
                     std.debug.print("Date callback stale receiver: mode={d} nursery={} fail_stage={d} sequence={d}\n", .{ mode, nursery, fail_stage, probe.sequence });
@@ -5020,7 +5020,7 @@ fn verifyRegExpExecutionRoots(rt: *core.JSRuntime) !void {
                     if (err != error.OutOfMemory) return err;
                 }
             } else {
-                if (zjs.exec.regexp_ops.regExpExecResult(ctx.core, null, global, inputs[0], core.value_semantics.objectFromValue(inputs[0]).?, inputs[1], true, null, null)) |_| return error.ExpectedRegExpInputOom else |err| {
+                if (zjs.exec.regexp_ops.regExpExecResult(ctx.core, global, inputs[0], core.value_semantics.objectFromValue(inputs[0]).?, inputs[1], true)) |_| return error.ExpectedRegExpInputOom else |err| {
                     if (err != error.OutOfMemory) return err;
                 }
             }
@@ -5034,9 +5034,9 @@ fn verifyRegExpExecutionRoots(rt: *core.JSRuntime) !void {
             rt.setGCThreshold(0);
             const retry_epoch = rt.gc.collection_epoch;
             const result = if (mode == 0)
-                try zjs.exec.regexp_ops.regExpTestMethod(ctx.core, null, global, inputs[0], &.{inputs[1]}, null, null)
+                try zjs.exec.regexp_ops.regExpTestMethod(ctx.core, global, inputs[0], &.{inputs[1]})
             else
-                try zjs.exec.regexp_ops.regExpExecMethod(ctx.core, null, global, inputs[0], &.{inputs[1]}, null, null);
+                try zjs.exec.regexp_ops.regExpExecMethod(ctx.core, global, inputs[0], &.{inputs[1]});
             try require(rt.gc.collection_epoch > retry_epoch);
             try require(rt.active_value_roots == before);
             if (mode == 0) {
@@ -5168,7 +5168,7 @@ fn verifyRegExpCompileRoots(rt: *core.JSRuntime) !void {
         const epoch = rt.gc.collection_epoch;
         rt.gc.scheduler.host_quiescent = true;
         rt.setGCThreshold(0);
-        const result = (try zjs.exec.regexp_ops.regExpCompile(ctx.core, null, global, values[0], &.{ values[1], values[2] }, null, null)).?;
+        const result = (try zjs.exec.regexp_ops.regExpCompile(ctx.core, global, values[0], &.{ values[1], values[2] })).?;
         try require(rt.gc.collection_epoch > epoch);
         try require(rt.active_value_roots == before);
         const object = core.value_semantics.objectFromValue(result).?;
@@ -5298,7 +5298,7 @@ fn verifyRegExpEscapeBorrow(rt: *core.JSRuntime) !void {
         const result = try zjs.exec.regexp_ops.escape(rt, &.{input});
         try require(rt.gc.collection_epoch > epoch);
         try require(rt.active_value_roots == before);
-        var bytes = std.ArrayList(u8).empty;
+        var bytes = zjs.ByteList.empty;
         defer bytes.deinit(rt.nativeAllocator());
         try zjs.exec.string_ops.appendSourceStringUtf8(rt, &bytes, result);
         const expected = [_][]const u8{ "\\x61\\+b", "\\x61\\x2db", "\\x61\\.\xf0\x9f\x98\x80\\ud800\\x2d\\x20" };
@@ -5774,9 +5774,9 @@ fn verifyStringConversionChains(rt: *core.JSRuntime) !void {
         const epoch = rt.gc.collection_epoch;
         const before = rt.active_value_roots;
         const result = switch (mode) {
-            0 => try zjs.exec.string_ops.stringNormalize(ctx.core, null, global, source.value(), &.{argument}, null, null),
-            1 => try zjs.exec.string_ops.stringLocaleCompare(ctx.core, null, global, source.value(), &.{argument}, null, null),
-            else => try zjs.exec.string_ops.stringSearchPositionMethod(ctx.core, null, global, source.value(), 4, &.{argument}, null, null),
+            0 => try zjs.exec.string_ops.stringNormalize(ctx.core, global, source.value(), &.{argument}),
+            1 => try zjs.exec.string_ops.stringLocaleCompare(ctx.core, global, source.value(), &.{argument}),
+            else => try zjs.exec.string_ops.stringSearchPositionMethod(ctx.core, global, source.value(), 4, &.{argument}),
         };
         try require(rt.gc.collection_epoch > epoch);
         try require(rt.active_value_roots == before);
@@ -5819,7 +5819,7 @@ fn verifyGenericReplace(rt: *core.JSRuntime) !void {
     const epoch = rt.gc.collection_epoch;
     const pin_count = rt.gc.pins.headers().len;
     const active_roots = rt.active_value_roots;
-    const result = try zjs.exec.string_ops.regExpSymbolReplaceGeneric(ctx.core, null, global, try rx.get(rt), try source.get(rt), try replacer.get(rt), null, null);
+    const result = try zjs.exec.string_ops.regExpSymbolReplaceGeneric(ctx.core, global, try rx.get(rt), try source.get(rt), try replacer.get(rt));
     try require(rt.gc.collection_epoch > epoch);
     try require(rt.gc.pins.headers().len == pin_count);
     try require(rt.active_value_roots == active_roots);
@@ -5836,7 +5836,7 @@ fn verifyStringMatchAll(rt: *core.JSRuntime) !void {
     rt.gc.scheduler.host_quiescent = true;
     rt.setGCThreshold(0);
     const epoch = rt.gc.collection_epoch;
-    const result = try zjs.exec.string_ops.stringMatchAll(ctx.core, null, global, source.value(), &.{}, null, null);
+    const result = try zjs.exec.string_ops.stringMatchAll(ctx.core, global, source.value(), &.{});
     try require(rt.gc.collection_epoch > epoch);
     const iterator = core.value_semantics.objectFromValue(result).?;
     try require(iterator.class_id == core.class.ids.regexp_string_iterator);
@@ -5875,7 +5875,7 @@ fn verifyRegExpMatchAll(rt: *core.JSRuntime) !void {
     rt.gc.scheduler.host_quiescent = true;
     rt.setGCThreshold(0);
     const epoch = rt.gc.collection_epoch;
-    const result = try zjs.exec.string_ops.regExpSymbolMatchAll(ctx.core, null, global, rx, &arguments, null, null);
+    const result = try zjs.exec.string_ops.regExpSymbolMatchAll(ctx.core, global, rx, &arguments);
     try require(rt.gc.collection_epoch > epoch);
     var roots = core.runtime.ExactValueRoots(1){};
     try roots.activate(rt);
@@ -5905,9 +5905,9 @@ fn verifyRegExpMatchSearch(rt: *core.JSRuntime) !void {
         rt.setGCThreshold(0);
         const epoch = rt.gc.collection_epoch;
         const result = if (match)
-            try zjs.exec.string_ops.regExpSymbolMatchGeneric(ctx.core, null, global, rx, source.value(), null, null)
+            try zjs.exec.string_ops.regExpSymbolMatchGeneric(ctx.core, global, rx, source.value())
         else
-            try zjs.exec.string_ops.regExpSymbolSearchGeneric(ctx.core, null, global, rx, source.value(), null, null);
+            try zjs.exec.string_ops.regExpSymbolSearchGeneric(ctx.core, global, rx, source.value());
         try require(rt.gc.collection_epoch > epoch);
         try require(rt.gc.containsHeader(source.header()));
         if (match) {
@@ -5929,7 +5929,7 @@ fn verifyRegExpSplitEntry(rt: *core.JSRuntime) !void {
     rt.gc.scheduler.host_quiescent = true;
     rt.setGCThreshold(0);
     const epoch = rt.gc.collection_epoch;
-    const result = try zjs.exec.string_ops.regExpSymbolSplit(ctx.core, null, global, rx, &arguments, null, null);
+    const result = try zjs.exec.string_ops.regExpSymbolSplit(ctx.core, global, rx, &arguments);
     try require(rt.gc.collection_epoch > epoch);
     const array = core.value_semantics.objectFromValue(result).?;
     const part = try array.getProperty(core.Atom.taggedInt(0));
@@ -5967,7 +5967,7 @@ fn verifyRegExpSplit(rt: *core.JSRuntime) !void {
     rt.gc.scheduler.host_quiescent = true;
     rt.setGCThreshold(0);
     const epoch = rt.gc.collection_epoch;
-    const result = try zjs.exec.string_ops.regExpSymbolSplitGeneric(ctx.core, null, global, splitter, source.value(), 20, true, null, null);
+    const result = try zjs.exec.string_ops.regExpSymbolSplitGeneric(ctx.core, global, splitter, source.value(), 20, true);
     try require(rt.gc.collection_epoch > epoch);
     try require(!source.isLinearized());
     const array = core.value_semantics.objectFromValue(result).?;
@@ -5988,7 +5988,7 @@ fn verifyRegExpReplace(rt: *core.JSRuntime) !void {
     rt.gc.scheduler.host_quiescent = true;
     rt.setGCThreshold(0);
     const epoch = rt.gc.collection_epoch;
-    const result = (try zjs.exec.string_ops.regExpReplaceFast(ctx.core, null, global, rx, source.value(), replacement.value(), null, null)) orelse return error.ExpectedFastReplace;
+    const result = (try zjs.exec.string_ops.regExpReplaceFast(ctx.core, global, rx, source.value(), replacement.value())) orelse return error.ExpectedFastReplace;
     try require(rt.gc.collection_epoch > epoch);
     try require(result.asStringBodyRaw().?.eqlBytes("bab"));
 }
@@ -6042,7 +6042,7 @@ fn verifyConcat(rt: *core.JSRuntime) !void {
     defer rt.setGCThreshold(threshold);
     rt.setGCThreshold(0);
     const epoch = rt.gc.collection_epoch;
-    const joined = try zjs.exec.string_ops.stringConcat(ctx, null, global, parts[0], parts[1..], null, null);
+    const joined = try zjs.exec.string_ops.stringConcat(ctx, global, parts[0], parts[1..]);
     try require(rt.gc.collection_epoch > epoch);
     try require(core.string.asFlat(joined).?.eqlBytes("leftright-2147483648"));
     rt.setGCThreshold(0);
@@ -6067,16 +6067,16 @@ fn verifyPadding(rt: *core.JSRuntime) !void {
     rt.setMemoryLimit(0);
     defer rt.setMemoryLimit(null);
     const epoch = rt.gc.collection_epoch;
-    const unchanged = try zjs.exec.string_ops.stringPad(ctx, null, global, try input.get(rt), 34, &.{core.JSValue.int32(0)}, null, null);
+    const unchanged = try zjs.exec.string_ops.stringPad(ctx, global, try input.get(rt), 34, &.{core.JSValue.int32(0)});
     try require(unchanged.bits == (try input.get(rt)).bits);
     try require(rt.gc.collection_epoch == epoch);
-    if (zjs.exec.string_ops.stringPad(ctx, null, global, try input.get(rt), 35, &.{ core.JSValue.int32(7), try input.get(rt) }, null, null)) |_| return error.ExpectedPaddingOom else |err| {
+    if (zjs.exec.string_ops.stringPad(ctx, global, try input.get(rt), 35, &.{ core.JSValue.int32(7), try input.get(rt) })) |_| return error.ExpectedPaddingOom else |err| {
         if (err != error.OutOfMemory) return err;
     }
     try require(rt.gc.collection_epoch > epoch);
     try require(!(try input.get(rt)).ropeBody().?.isLinearized());
     rt.setMemoryLimit(null);
-    const padded = try zjs.exec.string_ops.stringPad(ctx, null, global, try input.get(rt), 35, &.{ core.JSValue.int32(7), try input.get(rt) }, null, null);
+    const padded = try zjs.exec.string_ops.stringPad(ctx, global, try input.get(rt), 35, &.{ core.JSValue.int32(7), try input.get(rt) });
     try require(core.string.asFlat(padded).?.eqlBytes("abababa"));
     try require(!(try input.get(rt)).ropeBody().?.isLinearized());
 }
@@ -6095,7 +6095,7 @@ fn verifyStreamingConversions(rt: *core.JSRuntime) !void {
     const epoch = rt.gc.collection_epoch;
     rt.setMemoryLimit(0);
     defer rt.setMemoryLimit(null);
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = zjs.ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.string.appendValueUtf8(rt, &bytes, try input.get(rt));
     try require(std.mem.eql(u8, bytes.items, "123"));

@@ -9,6 +9,7 @@
 
 const runtime_owner = @import("../runtime.zig");
 const std = @import("std");
+const ByteList = @import("byte_list.zig").ByteList;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const gc = @import("gc.zig");
@@ -35,10 +36,6 @@ pub const Atom = enum(u32) {
 
     pub inline fn fromRaw(n: u32) Atom {
         return @fromBackingInt(@intCast(n));
-    }
-
-    pub inline fn isEmpty(self: Atom) bool {
-        return self == .empty;
     }
 
     pub inline fn isConst(self: Atom) bool {
@@ -283,7 +280,7 @@ fn joinSplitSurrogatePairs(allocator: std.mem.Allocator, bytes: []const u8) !?[]
         }
     }
     const start = first orelse return null;
-    var out = try std.ArrayList(u8).initCapacity(allocator, bytes.len);
+    var out = try ByteList.initCapacity(allocator, bytes.len);
     errdefer out.deinit(allocator);
     out.appendSliceAssumeCapacity(bytes[0..start]);
     var i = start;
@@ -1068,7 +1065,7 @@ pub const AtomTable = struct {
 
     /// §2.5 host pin (`pinForHost` / `unpinForHost`): the only count
     /// left in the table, and the only liveness an embedder can assert.
-    pub fn pinForHost(self: *AtomTable, id: Atom) void {
+    pub noinline fn pinForHost(self: *AtomTable, id: Atom) void {
         if (id.isConst() or id.isTaggedInt()) return;
         const entry = self.findDynamic(id) orelse return;
         entry.host_pins +|= 1;
@@ -1158,7 +1155,7 @@ pub const AtomTable = struct {
     /// A major sweep frees it once nothing holds `atom`, so copy it before
     /// any GC allocation unless the id is rooted, pinned, or held by a live
     /// owner.
-    pub fn name(self: *const AtomTable, atom: Atom) ?[]const u8 {
+    pub noinline fn name(self: *const AtomTable, atom: Atom) ?[]const u8 {
         if (atom == null_atom) return null;
         if (atom.isTaggedInt()) return null;
         if (predefinedById(atom)) |entry| return entry.name;
@@ -1215,7 +1212,7 @@ pub const AtomTable = struct {
         return parseHighArrayIndex(entry.bytes) != null;
     }
 
-    pub fn kind(self: *const AtomTable, atom: Atom) ?AtomKind {
+    pub noinline fn kind(self: *const AtomTable, atom: Atom) ?AtomKind {
         if (atom == null_atom) return null;
         if (atom.isTaggedInt()) return .string;
         if (predefinedById(atom)) |entry| return entry.kind;

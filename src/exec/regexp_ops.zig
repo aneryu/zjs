@@ -11,10 +11,9 @@ const core = @import("../core/root.zig");
 const regexp_lib = @import("../libs/regexp.zig");
 const unicode = @import("../libs/unicode.zig");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const builtin_dispatch = @import("builtin_dispatch.zig");
-const bytecode_mod = @import("../bytecode.zig");
 const method_ids = core.host_function.builtin_method_ids;
-const frame_mod = @import("frame.zig");
 const call_runtime = @import("call_runtime.zig");
 
 const string_ops = @import("string_ops.zig");
@@ -162,8 +161,7 @@ noinline fn regexpRecordDirect(
     // environment `regexpCall` reads.
     const function_object = func_obj orelse return builtin_dispatch.hostResultToValue(ctx, regexpCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
-    return builtin_dispatch.hostResultToValue(ctx, regexpRecordBody(ctx, view.output, global, this_value, function_object, entry.magic, args, view.caller_function, view.caller_frame));
+    return builtin_dispatch.hostResultToValue(ctx, regexpRecordBody(ctx, global, this_value, function_object, entry.magic, args));
 }
 
 fn regexpGenericEntry(
@@ -240,12 +238,9 @@ fn regexpCall(
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const ctx = host_call.ctx;
     const callable_global = try builtin_dispatch.activeGlobalOrNull(host_call);
-    const output = host_call.output;
     const id: u32 = host_call.magic;
     const args = host_call.args;
     const this_value = host_call.this_value;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
 
     if (id == @backingInt(ConstructorMethod.construct)) {
         // `new RegExp(pattern, flags)` arrives through the construct record
@@ -267,42 +262,39 @@ fn regexpCall(
             return constructWithPrototypeInRealm(rt, active_global, pattern, flags, host_call.new_target);
         }
         const active_global = callable_global orelse return error.TypeError;
-        return regExpFunctionCall(ctx, output, active_global, host_call.func_obj, args, caller_function, caller_frame);
+        return regExpFunctionCall(ctx, active_global, host_call.func_obj, args);
     }
 
     const function_object = host_call.func_obj orelse return error.TypeError;
     // A function object means callable_global came from its realm.
-    return regexpRecordBody(ctx, output, callable_global.?, this_value, function_object, id, args, caller_function, caller_frame);
+    return regexpRecordBody(ctx, callable_global.?, this_value, function_object, id, args);
 }
 
 /// The RegExp record methods called with a function object: the body both
 /// `regexpCall` and the environment-free `regexpRecordDirect` end in.
-inline fn regexpRecordBody(
+noinline fn regexpRecordBody(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     active_global: *core.Object,
     this_value: core.JSValue,
     function_object: *core.Object,
     id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     if (id == @backingInt(StaticMethod.escape)) return escape(ctx.runtime, args);
     if (legacyAccessorMethodFromId(id)) |method| {
-        return regExpLegacyAccessor(ctx, output, active_global, this_value, function_object, method, args, caller_function, caller_frame);
+        return regExpLegacyAccessor(ctx, active_global, this_value, function_object, method, args);
     }
     const method = std.enums.fromInt(PrototypeMethod, id) orelse return error.TypeError;
     return switch (method) {
-        .compile => (try regExpCompile(ctx, output, active_global, this_value, args, caller_function, caller_frame)) orelse error.IncompatibleReceiver,
-        .to_string => string_ops.regExpToString(ctx, output, active_global, this_value, caller_function, caller_frame),
-        .test_ => try regExpTestMethod(ctx, output, active_global, this_value, args, caller_function, caller_frame),
-        .exec => try regExpExecMethod(ctx, output, active_global, this_value, args, caller_function, caller_frame),
-        .symbol_search => try string_ops.regExpSymbolSearch(ctx, output, active_global, this_value, args, caller_function, caller_frame),
-        .symbol_match => try string_ops.regExpSymbolMatch(ctx, output, active_global, this_value, args, caller_function, caller_frame),
-        .symbol_match_all => try string_ops.regExpSymbolMatchAll(ctx, output, active_global, this_value, args, caller_function, caller_frame),
-        .symbol_replace => try string_ops.regExpSymbolReplace(ctx, output, active_global, this_value, args, caller_function, caller_frame),
-        .symbol_split => try string_ops.regExpSymbolSplit(ctx, output, active_global, this_value, args, caller_function, caller_frame),
+        .compile => (try regExpCompile(ctx, active_global, this_value, args)) orelse error.IncompatibleReceiver,
+        .to_string => string_ops.regExpToString(ctx, active_global, this_value),
+        .test_ => try regExpTestMethod(ctx, active_global, this_value, args),
+        .exec => try regExpExecMethod(ctx, active_global, this_value, args),
+        .symbol_search => try string_ops.regExpSymbolSearch(ctx, active_global, this_value, args),
+        .symbol_match => try string_ops.regExpSymbolMatch(ctx, active_global, this_value, args),
+        .symbol_match_all => try string_ops.regExpSymbolMatchAll(ctx, active_global, this_value, args),
+        .symbol_replace => try string_ops.regExpSymbolReplace(ctx, active_global, this_value, args),
+        .symbol_split => try string_ops.regExpSymbolSplit(ctx, active_global, this_value, args),
     };
 }
 
@@ -334,12 +326,9 @@ fn regexpFlagsAccessorCall(
     for (flag_atoms, flag_chars) |flag_atom, flag_char| {
         const value = try object_ops.getValueProperty(
             native_ctx,
-            host_call.output,
             active_global,
             native_this,
             flag_atom,
-            host_call.caller_function,
-            host_call.caller_frame,
         );
         if (value_ops.valueTruthy(value)) {
             str[count] = flag_char;
@@ -441,7 +430,7 @@ fn constructWithPrototypeInRealm(rt: *core.JSRuntime, realm_global: ?*core.Objec
 
 fn regExpStringValue(rt: *core.JSRuntime, value: core.JSValue) !core.JSValue {
     if (value.isString()) return value;
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try appendValueString(rt, &bytes, value);
     return try createStringValue(rt, bytes.items);
@@ -582,12 +571,12 @@ pub fn accessor(rt: *core.JSRuntime, object_value: core.JSValue, name: []const u
 
 fn escapedSource(rt: *core.JSRuntime, source: core.JSValue) !core.JSValue {
     if (regexpSourceCanReturnRaw(source)) return source;
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try appendValueString(rt, &bytes, source);
     if (bytes.items.len == 0) return createStringValue(rt, "(?:)");
 
-    var escaped = std.ArrayList(u8).empty;
+    var escaped = ByteList.empty;
     defer escaped.deinit(rt.nativeAllocator());
     var in_class = false;
     var index: usize = 0;
@@ -696,7 +685,7 @@ pub fn escape(rt: *core.JSRuntime, args: []const core.JSValue) !core.JSValue {
     if (args.len < 1 or !args[0].isString()) return error.NotAString;
 
     const input = args[0];
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     var borrow = core.runtime.NoGcScope{};
     borrow.activate(rt);
@@ -735,7 +724,7 @@ pub fn escape(rt: *core.JSRuntime, args: []const core.JSValue) !core.JSValue {
 }
 
 fn canonicalFlagsValue(rt: *core.JSRuntime, flags: Flags) !core.JSValue {
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     try appendCanonicalFlags(rt.nativeAllocator(), &buffer, flags);
     return createStringValue(rt, buffer.items);
@@ -779,7 +768,7 @@ const flag_by_accessor_name = std.StaticStringMap(std.meta.FieldEnum(Flags)).ini
     .{ "unicodeSets", .unicode_sets },
 });
 
-fn appendEscapedCodeUnit(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), unit: u16, is_first: bool) !void {
+fn appendEscapedCodeUnit(rt: *core.JSRuntime, buffer: *ByteList, unit: u16, is_first: bool) !void {
     if (unit <= 0x7f) {
         const byte: u8 = @intCast(unit);
         if (is_first and unicode.isAsciiAlphanumericByte(byte)) return appendHexEscape(rt, buffer, byte);
@@ -805,18 +794,18 @@ fn appendEscapedCodeUnit(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), unit: 
     try unicode.appendUtf8CodePoint(rt.nativeAllocator(), buffer, unit);
 }
 
-fn appendHexEscape(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), byte: u8) !void {
+fn appendHexEscape(rt: *core.JSRuntime, buffer: *ByteList, byte: u8) !void {
     try buffer.appendSlice(rt.nativeAllocator(), "\\x");
     try appendHexByte(rt, buffer, byte);
 }
 
-fn appendUnicodeEscape(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), unit: u16) !void {
+fn appendUnicodeEscape(rt: *core.JSRuntime, buffer: *ByteList, unit: u16) !void {
     try buffer.appendSlice(rt.nativeAllocator(), "\\u");
     try appendHexByte(rt, buffer, @intCast(unit >> 8));
     try appendHexByte(rt, buffer, @intCast(unit & 0xff));
 }
 
-fn appendHexByte(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), byte: u8) !void {
+fn appendHexByte(rt: *core.JSRuntime, buffer: *ByteList, byte: u8) !void {
     try buffer.append(rt.nativeAllocator(), unicode.asciiLowerHexDigitChar(byte >> 4));
     try buffer.append(rt.nativeAllocator(), unicode.asciiLowerHexDigitChar(byte & 0x0f));
 }
@@ -855,7 +844,7 @@ fn surrogateCodePoint(high: u16, low: u16) u32 {
 }
 
 /// This file's policy for the shared bare-runtime ToString owner.
-fn appendValueString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) AppendStringError!void {
+fn appendValueString(rt: *core.JSRuntime, buffer: *ByteList, value: core.JSValue) AppendStringError!void {
     return core.value_string.appendValueString(rt, buffer, value, .{ .unsupported = .type_error });
 }
 
@@ -982,7 +971,7 @@ pub fn flagsFromBytecode(bytecode: []const u8) Flags {
 
 /// The `flags` getter's canonical spelling: alphabetical, `u` suppressed
 /// under `v`.
-pub fn appendCanonicalFlags(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), flags: Flags) !void {
+pub fn appendCanonicalFlags(allocator: std.mem.Allocator, buffer: *ByteList, flags: Flags) !void {
     const order = [_]struct { byte: u8, field: std.meta.FieldEnum(Flags) }{
         .{ .byte = 'd', .field = .indices },
         .{ .byte = 'g', .field = .global },
@@ -1000,7 +989,7 @@ pub fn appendCanonicalFlags(allocator: std.mem.Allocator, buffer: *std.ArrayList
 }
 
 pub fn flagsStringValueFromBytecode(rt: *core.JSRuntime, bytecode: []const u8) !core.JSValue {
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     try appendCanonicalFlags(rt.nativeAllocator(), &buffer, flagsFromBytecode(bytecode));
     return (try core.string.String.createAscii(rt, buffer.items)).value();
@@ -1042,17 +1031,14 @@ const regexp_construct_ref = core.function.NativeBuiltinRef{
 };
 fn constructRegExpRecordInNativeScope(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor: ?*core.Object,
     prototype: ?*core.Object,
     pattern: core.JSValue,
     flags: core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const args = [_]core.JSValue{ pattern, flags };
-    return (try builtin_dispatch.callConstructRecordInNativeScope(ctx, output, global, constructor, regexp_construct_ref, prototype, &args, caller_function, caller_frame)) orelse error.TypeError;
+    return (try builtin_dispatch.callConstructRecordInNativeScope(ctx, global, constructor, regexp_construct_ref, prototype, &args)) orelse error.TypeError;
 }
 
 // Shared exec helpers.
@@ -1087,27 +1073,24 @@ const toStringForAnnexB = string_ops.toStringForAnnexB;
 const valueTruthy = value_ops.valueTruthy;
 fn regExpFunctionCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const input_pattern = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const input_flags = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
-    const pattern_is_regexp = try isRegExpObservable(ctx, output, global, input_pattern, caller_function, caller_frame);
+    const pattern_is_regexp = try isRegExpObservable(ctx, global, input_pattern);
     if (pattern_is_regexp and input_flags.is(.undefined_value)) {
-        const pattern_constructor = try getValueProperty(ctx, output, global, input_pattern, core.atom.ids.constructor, caller_function, caller_frame);
+        const pattern_constructor = try getValueProperty(ctx, global, input_pattern, core.atom.ids.constructor);
         // Step 4.b compares against newTarget, which for a call is the active
         // function, not whatever the global `RegExp` binding now holds.
         const regexp_ctor = if (constructor) |active| active.value() else try regExpConstructorFromGlobal(ctx.runtime, global);
         if (sameObjectIdentity(pattern_constructor, regexp_ctor)) return input_pattern;
     }
 
-    var operands = try regExpConstructorOperands(ctx, output, global, input_pattern, input_flags, pattern_is_regexp, caller_function, caller_frame);
-    try operands.initialize(ctx, output, global, caller_function, caller_frame);
-    return constructRegExpRecordInNativeScope(ctx, output, global, constructor, ctx.classPrototypeObject(core.class.ids.regexp), operands.pattern, operands.flags, caller_function, caller_frame);
+    var operands = try regExpConstructorOperands(ctx, global, input_pattern, input_flags, pattern_is_regexp);
+    try operands.initialize(ctx, global);
+    return constructRegExpRecordInNativeScope(ctx, global, constructor, ctx.classPrototypeObject(core.class.ids.regexp), operands.pattern, operands.flags);
 }
 
 /// RegExp constructor steps 4-6: the source P and flags F of `pattern`.
@@ -1120,31 +1103,25 @@ const RegExpOperands = struct {
     fn initialize(
         self: *RegExpOperands,
         ctx: *core.JSContext,
-        output: ?*std.Io.Writer,
         global: *core.Object,
-        caller_function: ?*const bytecode_mod.FunctionBytecode,
-        caller_frame: ?*frame_mod.Frame,
     ) !void {
         if (self.pattern.is(.undefined_value)) {
             self.pattern = try value_ops.createStringValue(ctx.runtime, "");
         } else if (!self.pattern.isString()) {
-            self.pattern = try toStringForAnnexB(ctx, output, global, self.pattern, caller_function, caller_frame);
+            self.pattern = try toStringForAnnexB(ctx, global, self.pattern);
         }
         if (!self.flags.is(.undefined_value) and !self.flags.isString()) {
-            self.flags = try toStringForAnnexB(ctx, output, global, self.flags, caller_function, caller_frame);
+            self.flags = try toStringForAnnexB(ctx, global, self.flags);
         }
     }
 };
 
 fn regExpConstructorOperands(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     pattern: core.JSValue,
     flags: core.JSValue,
     pattern_is_regexp: bool,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !RegExpOperands {
     if (objectFromValue(pattern)) |pattern_object| {
         // A RegExp object supplies its [[OriginalSource]]/[[OriginalFlags]]
@@ -1154,11 +1131,11 @@ fn regExpConstructorOperands(
             .flags = if (flags.is(.undefined_value)) try regexpInternalStringValue(ctx.runtime, pattern_object, false) else flags,
         };
         if (pattern_is_regexp) {
-            const source = try getValueProperty(ctx, output, global, pattern, core.atom.ids.source, caller_function, caller_frame);
+            const source = try getValueProperty(ctx, global, pattern, core.atom.ids.source);
             const flags_key = comptime core.atom.predefinedId("flags", .string).?;
             return .{
                 .pattern = source,
-                .flags = if (flags.is(.undefined_value)) try getValueProperty(ctx, output, global, pattern, flags_key, caller_function, caller_frame) else flags,
+                .flags = if (flags.is(.undefined_value)) try getValueProperty(ctx, global, pattern, flags_key) else flags,
             };
         }
     }
@@ -1167,20 +1144,17 @@ fn regExpConstructorOperands(
 
 pub fn regExpConstructCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor: ?*core.Object,
     new_target: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     try builtin_dispatch.preflightInternalRecordCFunction(ctx, global, constructor, regexp_construct_ref);
     var native_scope = builtin_dispatch.NativeBacktraceScope.init(ctx, constructor);
     native_scope.push();
     defer native_scope.deinit();
 
-    return regExpConstructCallInNativeScope(ctx, output, global, constructor, new_target, args, caller_function, caller_frame) catch |err| {
+    return regExpConstructCallInNativeScope(ctx, global, constructor, new_target, args) catch |err| {
         try builtin_dispatch.materializeRuntimeError(ctx, global, err);
         return err;
     };
@@ -1188,13 +1162,10 @@ pub fn regExpConstructCall(
 
 fn regExpConstructCallInNativeScope(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor: ?*core.Object,
     new_target: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const input_pattern = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const input_flags = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
@@ -1207,24 +1178,21 @@ fn regExpConstructCallInNativeScope(
         // borrowed-Latin1 fast path produced an identical object for these
         // inputs and is subsumed here now that the construct logic is owned by
         // the record.)
-        const prototype = try reflectConstructPrototypeVm(ctx, output, global, "RegExp", new_target, caller_function, caller_frame);
-        return constructRegExpRecordInNativeScope(ctx, output, global, constructor, prototype, input_pattern, input_flags, caller_function, caller_frame);
+        const prototype = try reflectConstructPrototypeVm(ctx, global, "RegExp", new_target);
+        return constructRegExpRecordInNativeScope(ctx, global, constructor, prototype, input_pattern, input_flags);
     }
-    const pattern_is_regexp = try isRegExpObservable(ctx, output, global, input_pattern, caller_function, caller_frame);
-    var operands = try regExpConstructorOperands(ctx, output, global, input_pattern, input_flags, pattern_is_regexp, caller_function, caller_frame);
-    const prototype = try reflectConstructPrototypeVm(ctx, output, global, "RegExp", new_target, caller_function, caller_frame);
-    try operands.initialize(ctx, output, global, caller_function, caller_frame);
-    return constructRegExpRecordInNativeScope(ctx, output, global, constructor, prototype, operands.pattern, operands.flags, caller_function, caller_frame);
+    const pattern_is_regexp = try isRegExpObservable(ctx, global, input_pattern);
+    var operands = try regExpConstructorOperands(ctx, global, input_pattern, input_flags, pattern_is_regexp);
+    const prototype = try reflectConstructPrototypeVm(ctx, global, "RegExp", new_target);
+    try operands.initialize(ctx, global);
+    return constructRegExpRecordInNativeScope(ctx, global, constructor, prototype, operands.pattern, operands.flags);
 }
 
-pub inline fn regExpExecMethod(
+pub noinline fn regExpExecMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // [3] holds the compiled program once the fast path below takes it.
     var values = [_]core.JSValue{ global.value(), this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
@@ -1239,7 +1207,7 @@ pub inline fn regExpExecMethod(
     if (regexp_object.class_id != core.class.ids.regexp) {
         return try throwTypeErrorMessage(ctx, global, "RegExp object expected");
     }
-    if (!values[2].isString()) values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+    if (!values[2].isString()) values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
     // A flat input and an int32 lastIndex: flattening and ToLength(lastIndex)
     // are identities, so step straight into the compiled match.
     if (core.string.asFlat(values[2])) |flat| {
@@ -1257,24 +1225,21 @@ pub inline fn regExpExecMethod(
                             // The compiled program stays rooted in this frame
                             // even if the match replaces the regexp's program.
                             values[3] = bytecode_value;
-                            return (try regExpExecCompiledResult(ctx, output, objectFromValue(values[0]).?, values[1], receiver, values[2], flat.resolveData(), compiled, true, flags, start_index, caller_function, caller_frame)) orelse error.TypeError;
+                            return (try regExpExecCompiledResult(ctx, objectFromValue(values[0]).?, values[1], receiver, values[2], flat.resolveData(), compiled, true, flags, start_index)) orelse error.TypeError;
                         }
                     }
                 }
             }
         }
     }
-    return (try regExpExecResult(ctx, output, objectFromValue(values[0]).?, values[1], objectFromValue(values[1]).?, values[2], true, caller_function, caller_frame)) orelse error.TypeError;
+    return (try regExpExecResult(ctx, objectFromValue(values[0]).?, values[1], objectFromValue(values[1]).?, values[2], true)) orelse error.TypeError;
 }
 
 pub fn regExpTestMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue() };
     const slots: []core.JSValue = &values;
@@ -1285,16 +1250,16 @@ pub fn regExpTestMethod(
     if (core.value_semantics.objectFromValue(this_value) == null) {
         return throwTypeErrorMessage(ctx, global, "RegExp object expected");
     }
-    if (!values[2].isString()) values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+    if (!values[2].isString()) values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
     if (object_ops.regExpExecIsDefault(ctx.runtime, objectFromValue(values[1]).?)) {
         if (try regExpTestFastNoResult(ctx, objectFromValue(values[0]).?, objectFromValue(values[1]).?, values[2])) |matched| {
             return core.JSValue.boolean(matched);
         }
-        const result = try regExpExecResult(ctx, output, objectFromValue(values[0]).?, values[1], objectFromValue(values[1]).?, values[2], true, caller_function, caller_frame) orelse return core.JSValue.boolean(false);
+        const result = try regExpExecResult(ctx, objectFromValue(values[0]).?, values[1], objectFromValue(values[1]).?, values[2], true) orelse return core.JSValue.boolean(false);
         return core.JSValue.boolean(!result.is(.null_value));
     }
 
-    const result = try regExpExecGeneric(ctx, output, objectFromValue(values[0]).?, values[1], values[2], caller_function, caller_frame);
+    const result = try regExpExecGeneric(ctx, objectFromValue(values[0]).?, values[1], values[2]);
     return core.JSValue.boolean(!result.is(.null_value));
 }
 
@@ -1536,12 +1501,9 @@ pub fn regExpLastIndexCanSkipCoercion(object: *core.Object) bool {
 
 pub fn regExpCompile(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     // Conversion may run JavaScript. Keep both inputs and intermediate strings
     // in writable root slots, and reacquire heap pointers after every safepoint.
@@ -1568,7 +1530,7 @@ pub fn regExpCompile(
 
                 try objectFromValue(values[0]).?.setRegexpProgram(ctx.runtime, values[4], compiled_bytecode);
 
-                try setValuePropertyStrict(ctx, output, objectFromValue(values[1]).?, values[0], core.atom.ids.lastIndex, core.JSValue.int32(0), caller_function, caller_frame);
+                try setValuePropertyStrict(ctx, objectFromValue(values[1]).?, values[0], core.atom.ids.lastIndex, core.JSValue.int32(0));
                 return values[0];
             }
         }
@@ -1582,7 +1544,7 @@ pub fn regExpCompile(
             }
         }
         if (values[2].is(.undefined_value)) break :blk try value_ops.createStringValue(ctx.runtime, "");
-        break :blk try toStringForAnnexB(ctx, output, objectFromValue(values[1]).?, values[2], caller_function, caller_frame);
+        break :blk try toStringForAnnexB(ctx, objectFromValue(values[1]).?, values[2]);
     };
 
     values[5] = blk: {
@@ -1592,13 +1554,13 @@ pub fn regExpCompile(
             }
         }
         if (values[3].is(.undefined_value)) break :blk try value_ops.createStringValue(ctx.runtime, "");
-        break :blk try toStringForAnnexB(ctx, output, objectFromValue(values[1]).?, values[3], caller_function, caller_frame);
+        break :blk try toStringForAnnexB(ctx, objectFromValue(values[1]).?, values[3]);
     };
 
-    var source_bytes = std.ArrayList(u8).empty;
+    var source_bytes = ByteList.empty;
     defer source_bytes.deinit(ctx.runtime.nativeAllocator());
     try value_ops.appendValueString(ctx.runtime, &source_bytes, values[4]);
-    var flag_bytes = std.ArrayList(u8).empty;
+    var flag_bytes = ByteList.empty;
     defer flag_bytes.deinit(ctx.runtime.nativeAllocator());
     try value_ops.appendValueString(ctx.runtime, &flag_bytes, values[5]);
     var compiled = compileWithRuntime(ctx.runtime, source_bytes.items, flag_bytes.items) catch |err| switch (err) {
@@ -1609,20 +1571,17 @@ pub fn regExpCompile(
 
     try objectFromValue(values[0]).?.setRegexpProgram(ctx.runtime, values[4], compiled.bytecode);
 
-    try setValuePropertyStrict(ctx, output, objectFromValue(values[1]).?, values[0], core.atom.ids.lastIndex, core.JSValue.int32(0), caller_function, caller_frame);
+    try setValuePropertyStrict(ctx, objectFromValue(values[1]).?, values[0], core.atom.ids.lastIndex, core.JSValue.int32(0));
     return values[0];
 }
 
 pub fn regExpSpeciesConstructor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const default_constructor = try regExpConstructorFromGlobal(ctx.runtime, global);
-    return object_ops.speciesConstructor(ctx, output, global, rx, default_constructor, caller_function, caller_frame);
+    return object_ops.speciesConstructor(ctx, global, rx, default_constructor);
 }
 
 pub fn regExpFlagsAreFullUnicode(rt: *core.JSRuntime, flags_string: core.JSValue) !bool {
@@ -1642,14 +1601,11 @@ pub fn setRegExpLastIndexZero(rt: *core.JSRuntime, regexp_object: *core.Object) 
 
 pub fn appendNamedCaptureSubstitution(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     named_captures: core.JSValue,
     replacement: []const u16,
     index: *usize,
     out: *std.ArrayList(u16),
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     if (named_captures.is(.undefined_value)) return false;
     var values = [_]core.JSValue{ global.value(), named_captures, core.JSValue.undefinedValue() };
@@ -1660,7 +1616,7 @@ pub fn appendNamedCaptureSubstitution(
     defer roots.deactivate(ctx.runtime);
     const name_start = index.* + 2;
     const name_end = std.mem.indexOfScalarPos(u16, replacement, name_start, '>') orelse return false;
-    var name = std.ArrayList(u8).empty;
+    var name = ByteList.empty;
     defer name.deinit(ctx.runtime.nativeAllocator());
     try appendUtf16UnitsAsUtf8(ctx.runtime, &name, replacement[name_start..name_end]);
     const atom = try ctx.runtime.internAtom(name.items);
@@ -1669,9 +1625,9 @@ pub fn appendNamedCaptureSubstitution(
     var group_atom_roots = core.runtime.rootAtoms(.{&atom});
     group_atom_roots.activate(ctx.runtime);
     defer group_atom_roots.deactivate(ctx.runtime);
-    values[2] = try getValueProperty(ctx, output, core.value_semantics.objectFromValue(values[0]).?, values[1], atom, caller_function, caller_frame);
+    values[2] = try getValueProperty(ctx, core.value_semantics.objectFromValue(values[0]).?, values[1], atom);
     if (!values[2].is(.undefined_value)) {
-        values[2] = try toStringForAnnexB(ctx, output, core.value_semantics.objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+        values[2] = try toStringForAnnexB(ctx, core.value_semantics.objectFromValue(values[0]).?, values[2]);
         try appendStringValueUnits(ctx.runtime, out, values[2]);
     }
     index.* = name_end;
@@ -1680,19 +1636,16 @@ pub fn appendNamedCaptureSubstitution(
 
 pub fn regExpExecGeneric(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const exec_atom = comptime core.atom.predefinedId("exec", .string).?;
     // `exec` resolving to the built-in through data slots: the Get observes
     // nothing and the Call is RegExpBuiltinExec itself.
     if (objectFromValue(rx)) |rx_object| {
         if (rx_object.class_id == core.class.ids.regexp and object_ops.regExpExecIsDefault(ctx.runtime, rx_object)) {
-            return try regExpExecMethod(ctx, output, global, rx, &.{string_value}, caller_function, caller_frame);
+            return try regExpExecMethod(ctx, global, rx, &.{string_value});
         }
     }
     // Reading `exec` can run a getter. Keep the actual argument slots visible
@@ -1703,7 +1656,7 @@ pub fn regExpExecGeneric(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    values[3] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[1], exec_atom, caller_function, caller_frame);
+    values[3] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[1], exec_atom);
     const exec_method = values[3];
     if (!exec_method.is(.undefined_value) and !exec_method.is(.null_value)) {
         if (isCallableValue(exec_method)) {
@@ -1712,15 +1665,12 @@ pub fn regExpExecGeneric(
             // eligible bytecode override can execute on the active Machine;
             // non-eligible targets retain the authoritative root-call path.
             const call_args = [_]core.JSValue{values[2]};
-            const result = try call_runtime.callValueOrBytecodeSyncInternalOutlined(
+            const result = try call_runtime.callValueOrBytecodeSyncInternal(
                 ctx,
-                output,
                 objectFromValue(values[0]).?,
                 values[1],
                 exec_method,
                 &call_args,
-                caller_function,
-                caller_frame,
             );
             if (!result.is(.null_value) and !result.is(.object)) return error.InvalidExecResult;
             return result;
@@ -1728,19 +1678,16 @@ pub fn regExpExecGeneric(
         const rx_object = objectFromValue(values[1]) orelse return error.NotARegExp;
         if (rx_object.class_id != core.class.ids.regexp) return error.NotARegExp;
     }
-    return try regExpExecMethod(ctx, output, objectFromValue(values[0]).?, values[1], &.{values[2]}, caller_function, caller_frame);
+    return try regExpExecMethod(ctx, objectFromValue(values[0]).?, values[1], &.{values[2]});
 }
 
 fn regExpLegacyAccessor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     function_object: *core.Object,
     method: method_ids.regexp.LegacyAccessorMethod,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const owner_global = function_object.nativeFunctionRealmGlobalPtr() orelse global;
     const regexp_ctor_value = try regExpConstructorFromGlobal(ctx.runtime, owner_global);
@@ -1753,7 +1700,7 @@ fn regExpLegacyAccessor(
         .set_input => {
             try materializeRegExpLegacyNoCaptureSlots(ctx.runtime, owner_global, legacy);
             const input = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-            const string_value = try toStringForAnnexB(ctx, output, owner_global, input, caller_function, caller_frame);
+            const string_value = try toStringForAnnexB(ctx, owner_global, input);
             try replaceRegExpLegacySlot(ctx.runtime, owner_global, &legacy.input, string_value);
             return core.JSValue.undefinedValue();
         },
@@ -1841,31 +1788,25 @@ pub fn clearRegExpLegacySlot(slot: *?core.JSValue) void {
 
 fn getRegExpLastIndexLength(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     regexp_value: core.JSValue,
     regexp_object: *core.Object,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !usize {
     if (objectFromValue(regexp_value) == regexp_object) {
         if (regexp_object.regexpLastIndex()) |stored| {
             if (fastToLengthIndex(stored)) |index| return index;
         }
     }
-    const last_index_value = try getValueProperty(ctx, output, global, regexp_value, core.atom.ids.lastIndex, caller_function, caller_frame);
-    return try toLengthIndexSlow(ctx, output, global, last_index_value);
+    const last_index_value = try getValueProperty(ctx, global, regexp_value, core.atom.ids.lastIndex);
+    return try toLengthIndexSlow(ctx, global, last_index_value);
 }
 
 pub fn setRegExpLastIndexStrict(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     regexp_value: core.JSValue,
     regexp_object: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     if (objectFromValue(regexp_value) == regexp_object and regexp_object.regexpLastIndex() != null) {
         if (!regexp_object.regexpLastIndexWritable()) return error.ReadOnly;
@@ -1873,19 +1814,16 @@ pub fn setRegExpLastIndexStrict(
         slot.* = value;
         return;
     }
-    try setValuePropertyStrict(ctx, output, global, regexp_value, core.atom.ids.lastIndex, value, caller_function, caller_frame);
+    try setValuePropertyStrict(ctx, global, regexp_value, core.atom.ids.lastIndex, value);
 }
 
 pub fn regExpExecResult(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     regexp_value: core.JSValue,
     regexp_object: *core.Object,
     string_value: core.JSValue,
     use_last_index: bool,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     if (!string_value.isString()) return null;
     var values = [_]core.JSValue{ global.value(), regexp_value, regexp_object.value(), string_value, core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
@@ -1897,7 +1835,7 @@ pub fn regExpExecResult(
     values[4] = try flatRegExpInput(ctx.runtime, values[3]);
     const input_len = core.string.stringValueLenUnchecked(values[4]);
     const initial_last_index = if (use_last_index)
-        try getRegExpLastIndexLength(ctx, output, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, caller_function, caller_frame)
+        try getRegExpLastIndexLength(ctx, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?)
     else
         0;
 
@@ -1912,11 +1850,11 @@ pub fn regExpExecResult(
         const start_index = if (use_last_index and (flags.global or flags.sticky)) initial_last_index else 0;
         if (start_index > input_len) {
             // A nonzero start_index means lastIndex is in use.
-            try setRegExpLastIndexStrict(ctx, output, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, core.JSValue.int32(0), caller_function, caller_frame);
+            try setRegExpLastIndexStrict(ctx, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, core.JSValue.int32(0));
             return core.JSValue.nullValue();
         }
         const string_data = core.string.asFlat(values[4]).?.resolveData();
-        return try regExpExecCompiledResult(ctx, output, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, values[3], string_data, compiled, use_last_index, flags, start_index, caller_function, caller_frame);
+        return try regExpExecCompiledResult(ctx, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, values[3], string_data, compiled, use_last_index, flags, start_index);
     }
 
     return null;
@@ -1924,7 +1862,6 @@ pub fn regExpExecResult(
 
 inline fn regExpExecCompiledResult(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     regexp_value: core.JSValue,
     regexp_object: *core.Object,
@@ -1934,8 +1871,6 @@ inline fn regExpExecCompiledResult(
     use_last_index: bool,
     flags: Flags,
     start_index: usize,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const rt = ctx.runtime;
     // The caller retains the exact compiled/flat backing snapshots, including
@@ -1967,7 +1902,7 @@ inline fn regExpExecCompiledResult(
                     core.JSValue.int32(@intCast(next_index))
                 else
                     core.JSValue.float64(@floatFromInt(next_index));
-                try setRegExpLastIndexStrict(ctx, output, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, next_value, caller_function, caller_frame);
+                try setRegExpLastIndexStrict(ctx, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, next_value);
             }
 
             const total_capture_count = compiled.captureCount();
@@ -1983,7 +1918,7 @@ inline fn regExpExecCompiledResult(
         },
         .no_match, .out_of_range => {
             if (use_last_index and (flags.global or flags.sticky)) {
-                try setRegExpLastIndexStrict(ctx, output, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, core.JSValue.int32(0), caller_function, caller_frame);
+                try setRegExpLastIndexStrict(ctx, objectFromValue(values[0]).?, values[1], objectFromValue(values[2]).?, core.JSValue.int32(0));
             }
             return core.JSValue.nullValue();
         },
@@ -1998,11 +1933,8 @@ fn isRegExpValue(value: core.JSValue) bool {
 
 pub fn isRegExpObservable(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode_mod.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     if (!value.is(.object)) return false;
     var values = [_]core.JSValue{ global.value(), value };
@@ -2012,7 +1944,7 @@ pub fn isRegExpObservable(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     const match_atom = comptime core.atom.predefinedId("Symbol.match", .symbol).?;
-    const matcher = try getValueProperty(ctx, output, core.value_semantics.objectFromValue(values[0]).?, values[1], match_atom, caller_function, caller_frame);
+    const matcher = try getValueProperty(ctx, core.value_semantics.objectFromValue(values[0]).?, values[1], match_atom);
     if (!matcher.is(.undefined_value)) return valueTruthy(matcher);
     return isRegExpValue(values[1]);
 }
@@ -2041,11 +1973,11 @@ pub fn createRegExpIndexPair(rt: *core.JSRuntime, global: *core.Object, start: u
     return values[0];
 }
 
-fn appendRegExpNameCodePoint(allocator: std.mem.Allocator, out: *std.ArrayList(u8), cp: u21) !void {
+fn appendRegExpNameCodePoint(allocator: std.mem.Allocator, out: *ByteList, cp: u21) !void {
     return @import("../libs/unicode.zig").appendUtf8CodePoint(allocator, out, cp);
 }
 
-pub fn appendDecodedRegExpGroupName(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) !void {
+pub fn appendDecodedRegExpGroupName(allocator: std.mem.Allocator, out: *ByteList, name: []const u8) !void {
     var index: usize = 0;
     while (index < name.len) {
         if (name[index] == '\\' and index + 1 < name.len and name[index + 1] == 'u') {

@@ -234,6 +234,34 @@ const typescript_runtime_cases = [_][]const u8{
     \\interface Accessors { get ["x"](): number; set [Symbol.iterator](v: number); }
     \\type AccessorLiteral = { get [Symbol.iterator](): number };
     ,
+    // constant-folded enum initializers, signature and mapped members, an import alias,
+    // a parameter shadowing an enum name (expected values from bun)
+    \\enum E { A = 1 << 2, B = A | 1, C = "xy".length, D = -A, E2 = ~B, F = (A + B) * 2, G = A % 3, H = `t`.length, I = A >> 1, J = A >>> 1, K = A ^ B, L = A & B, M = A ** 2, N = A / 2, O = A - 1 }
+    \\const enum CE { X = 1, Y = X * 2 }
+    \\interface I { (a: number): void; new (x: string): I; m?(a: number, ...r: string[]): void; [k: string]: any; readonly [i: number]: string; get g(): number; set s(v: number); }
+    \\type M<T> = { readonly [K in keyof T]?: T[K] }; type M2<T> = { -readonly [K in keyof T as `x${string & K}`]-?: T[K] };
+    \\namespace N { export namespace inner { export const v = 1 } }
+    \\import alias = N.inner;
+    \\function sh(E: number) { enum E3 { Q = 7 } return E + E3.Q }
+    \\abstract class AB { abstract x: number; protected abstract m(): void; declare y: string; static { } override toString() { return "ab" } }
+    \\function ov(a: number): void; function ov(a: string): void; function ov(a: any) {}
+    \\let v = <T,>(x: T) => x; let tup: [a: number, b?: string, ...rest: boolean[]] = [1];
+    \\function asrt(x: unknown): asserts x is string {} function isS(x: unknown): x is string { return true }
+    \\let u = E.F satisfies number; type Cond<T> = T extends infer U extends string ? U : never;
+    \\assert.sameValue([E.A, E.B, E.C, E.D, E.E2, E.F, E.G, E.H, E.I, E.J, E.K, E.L, E.M, E.N, E.O, CE.Y, alias.v, sh(3), v(1), u, tup.length, isS(1)].join(), "4,5,2,-4,-6,18,1,1,2,2,1,4,16,2,3,2,1,10,1,18,1,true");
+    , // ambient enums and literal initializers, type-only import-equals and
+    // re-exports, templates inside skipped type groups: all erased
+    \\declare const enum CE2 { A, B = `x`.length }
+    \\declare enum DE2 { A = 1 }
+    \\declare const av: number = 1, aw = `plain`, neg = -1, as2 = "s", big = 10n, yes = true;
+    \\import type Legacy = require("legacy-types");
+    \\import type Other = Some.Qualified.Name
+    \\export type { Missing } from "./nowhere.js";
+    \\export type * as Types from "./nowhere-else.js" with { type: "json" };
+    \\export type * from "./third.js";
+    \\type WithTemplate = { a: `n${`inner${string}`}` }; interface Sk { m(a: [`p${number}`]): void }
+    \\assert.sameValue([typeof CE2, typeof DE2, typeof av, typeof Legacy, typeof Types].join(), "undefined,undefined,undefined,undefined,undefined");
+    ,
 };
 
 test "TypeScript grammar: runtime behaviour of erased and lowered syntax" {

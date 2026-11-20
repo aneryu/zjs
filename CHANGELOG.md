@@ -5,6 +5,62 @@ roadmaps, plans, and measurement snapshots are available in Git history.
 
 ## Unreleased
 
+- **Embedding (breaking):** `class.Definition.inline_payload_size` /
+  `inline_payload_align` are removed. No engine code, test or known embedder
+  registered a class with an inline payload; classes keep their payload behind
+  the payload pointer (`payload_kind`) or as a native `self`.
+- **Embedding:** a typed leaf native function (`NativeEntry.kind = .leaf` /
+  `.method_leaf` with no managed fallback) called with an argument whose tag
+  misses its signature now throws `TypeError: argument type mismatch`; the
+  TypeError used to carry an empty message. Every typed leaf signature and the
+  typed native-class getter/setter arms are now covered by embedding tests.
+- **Compiler:** the never-enabled short-opcode mode of variable resolution is
+  removed; emitted bytecode is unchanged.
+- **Typed arrays:** `%TypedArray%.prototype.sort` without a comparator sorts
+  the storage as unsigned keys of the element width (one sort per width
+  instead of one per element type): 42 KB smaller, and Float64Array /
+  Float32Array sorts are about 1.7x faster.
+- **Internals:** code that no test, test262 case or benchmark executed and
+  that the call graph proves unreachable is deleted (the driver's
+  returned-continuation routine, frame-window heap fallbacks, the Number
+  record handler, the setter builtin prototypes, error-only cold opcode
+  twins, and smaller items). Reachable paths that nothing executed gained
+  tests instead.
+- **Internals:** native operations no longer receive a `(caller_function,
+  caller_frame)` pair. The dozen places that need the calling bytecode frame
+  (CreateDynamicFunction and indirect eval for [[ScriptOrModule]], the
+  failed-[[Set]] strictness test, the private-brand error's realm, the
+  dropped-result check of Map/Set mutators) read it from
+  `builtin_dispatch.vmCallerView(ctx)`. About 480 signatures and 1,330 call
+  sites lose the two arguments (net -1,395 lines); `NativeCall`,
+  `NativeCallEnvironment` and `CallSite` lose the two fields.
+- **Internals:** the writer user code prints through is runtime state
+  (`rt.execution.output`), published by each entry for its extent
+  (`core.execution.OutputScope`): `eval`, script and module evaluation, root
+  runs, the event loop, `Context.runJobs`, the dynamic-import state, and API
+  calls given an explicit `output`. Exec functions no longer take an
+  `output` argument (about 760 signatures; net -937 lines), and
+  `Microtasks.output` is gone. Host callback contracts
+  (`DynamicImportCallback`, the import job runner, `HostScheduler.poll`) keep
+  their `output` parameter and receive the published writer.
+- **Interpreter:** the armed stop-boundary dispatch mode is removed. A
+  frame asked to stop before a pc is parked before its first dispatch (the
+  only case production uses: a fresh async function at pc 0), so
+  `Vm.local_fast_blocked`, the all-cold dispatch route, `maybeStop` and the
+  publishing arms of several cold handlers are gone, and 26 opcodes whose
+  handler cannot miss have one handler instead of a fast and a cold one.
+  Eight fast paths that no workload entered, and 33 functions no build
+  configuration referenced, are deleted.
+- **Binary size:** a stripped ReleaseFast `zjs` is 3.11 MB (was 4.18 MB);
+  the opcode-handler island is 158 KB (was 254 KB). JetStream 25-case geomean
+  1.00 against the build before this work, with 0.9% fewer instructions. Release builds (ReleaseFast,
+  ReleaseSmall) print panic messages without a symbolized trace and carry no
+  `.eh_frame`; the call-frame information of an unstripped build is in
+  `.debug_frame`. Debug and ReleaseSafe are unchanged. The engine-side
+  reduction comes from slow paths that were copied into every caller and now
+  exist once: the cold opcode tail, error construction, the general call
+  body, the native-to-JS call walk, parser/compiler side-table helpers, and
+  byte-buffer growth (`core.ByteList`).
 - **Toolchain:** the engine builds with Zig 0.17.1 (was 0.16.0). The build
   script follows the configure/make split: `test-fast` takes its substring
   as a repeatable `-Dtest-filter=<substring>` (arguments after `--` no longer reach the

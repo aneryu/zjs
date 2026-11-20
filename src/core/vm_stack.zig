@@ -240,7 +240,7 @@ pub const VmStackArena = struct {
     /// Carve `n` slots from the arena. Returns null when the request cannot
     /// be served (oversized window or arena exhausted); callers fall back to
     /// heap storage.
-    pub fn carve(self: *VmStackArena, rt: *JSRuntime, n: usize) ?[]JSValue {
+    pub noinline fn carve(self: *VmStackArena, rt: *JSRuntime, n: usize) ?[]JSValue {
         if (n == 0) return self.chunks[0][0..0];
         if (n > chunk_slots) return null;
         if (self.chunk_count != 0) {

@@ -44,94 +44,6 @@ fn globalVarAtom(function: *const bytecode.FunctionBytecode, idx: u16) ?core.Ato
     return function.varRefName(idx);
 }
 
-fn varRefReadableBorrowed(frame: *const frame_mod.Frame, idx: u16) ?core.JSValue {
-    if (idx >= frame.var_refs.len) return null;
-    // Slot is a cell by type (phase D); its value is plain by the terminal
-    // invariant (guard #7 retired — the direct-eval const view pvalue-aliases
-    // its target instead of nesting).
-    const cell = property_ops.varRefSlotCell(frame, idx);
-    // Deleted binding = cell parked at UNINITIALIZED; the check below covers it.
-    const value = cell.varRefValue();
-    if (value.is(.uninitialized)) return null;
-    return value;
-}
-
-fn fastInstalledGlobalDataValue(
-    ctx: *core.JSContext,
-    function: *const bytecode.FunctionBytecode,
-    global: *core.Object,
-    frame: *frame_mod.Frame,
-    atom_id: core.Atom,
-) ?core.JSValue {
-    if (!canUseInstalledGlobalDataIc(ctx, function, atom_id, frame)) return null;
-    if (functionFrameBindingShadowsGlobal(ctx.runtime, function, frame, atom_id)) return null;
-    if (call_runtime.globalLexicalValueForGlobal(ctx, global, atom_id)) |_| {
-        return null;
-    }
-    return globalOwnDataPropertyValue(global, atom_id);
-}
-
-/// Whether `atom_id` may be read or written as a global without a dynamic
-/// lookup: it is not `undefined`/`arguments` and no closure binding of the
-/// frame captures it.
-fn canUseFastGlobalVarLookup(
-    function: *const bytecode.FunctionBytecode,
-    atom_id: core.Atom,
-    frame: *const frame_mod.Frame,
-) bool {
-    return atom_id != core.atom.ids.undefined_ and
-        atom_id != core.atom.ids.arguments and
-        !frameHasVarRefBinding(function, frame, atom_id);
-}
-
-fn canUseInstalledGlobalDataIc(
-    ctx: *core.JSContext,
-    function: *const bytecode.FunctionBytecode,
-    atom_id: core.Atom,
-    frame: *const frame_mod.Frame,
-) bool {
-    if (!canUseFastGlobalVarLookup(function, atom_id, frame)) return false;
-    if (ctx.lexicals) |env| {
-        if (env.hasOwnProperty(atom_id)) return false;
-    }
-    return true;
-}
-
-fn functionFrameBindingShadowsGlobal(rt: *core.JSRuntime, function: *const bytecode.FunctionBytecode, frame: *const frame_mod.Frame, atom_id: core.Atom) bool {
-    if (call_runtime.atomIdOrNameEql(rt, function.funcName(), atom_id)) return true;
-    if (functionHasDynamicScopeBindings(function, frame)) return true;
-    if (functionLocalOrArgBindingShadowsGlobal(rt, function, frame, atom_id)) return true;
-    return false;
-}
-
-fn functionHasDynamicScopeBindings(function: *const bytecode.FunctionBytecode, frame: *const frame_mod.Frame) bool {
-    if (frame.var_refs.len != 0) {
-        std.debug.assert(frame.var_refs.len == function.closureVar().len);
-    }
-    return function.varRefNamesLen() != 0 or frame.var_refs.len != 0;
-}
-
-fn functionLocalOrArgBindingShadowsGlobal(rt: *core.JSRuntime, function: *const bytecode.FunctionBytecode, frame: *const frame_mod.Frame, atom_id: core.Atom) bool {
-    const arg_count = @min(function.argVarDefs().len, frame.args.len);
-    for (function.argVarDefs()[0..arg_count]) |arg| {
-        if (call_runtime.atomIdOrNameEql(rt, arg.var_name, atom_id)) return true;
-    }
-    const local_count = @min(function.varDefs().len, frame.locals.len);
-    for (function.varDefs()[0..local_count]) |vd| {
-        if (call_runtime.atomIdOrNameEql(rt, vd.var_name, atom_id)) return true;
-    }
-    return false;
-}
-
-fn frameHasVarRefBinding(function: *const bytecode.FunctionBytecode, frame: *const frame_mod.Frame, atom_id: core.Atom) bool {
-    const count = @min(frame.var_refs.len, function.varRefNamesLen());
-    for (0..count) |idx| {
-        const name = function.varRefName(idx);
-        if (name == atom_id) return true;
-    }
-    return false;
-}
-
 pub fn fastDenseArrayElementValue(value: core.JSValue, key: core.JSValue) ?core.JSValue {
     const index_i32 = key.as(.int) orelse return null;
     if (index_i32 < 0) return null;
@@ -277,35 +189,29 @@ const atom_byte_length = core.atom.predefinedId("byteLength", .string).?;
 const atom_byte_offset = core.atom.predefinedId("byteOffset", .string).?;
 fn toPropKey(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) !void {
     const value = try stack.pop();
-    const key = try object_ops.toPropertyKeyValue(ctx, output, global, value, function, frame);
+    const key = try object_ops.toPropertyKeyValue(ctx, global, value);
     try stack.pushOwned(key);
 }
 
 pub noinline fn toPropKeyVm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
 ) !void {
-    toPropKey(ctx, output, global, stack, function, frame) catch |err| {
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+    toPropKey(ctx, global, stack) catch |err| {
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
         return err;
     };
 }
 
 pub noinline fn setName(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -330,7 +236,7 @@ pub noinline fn setName(
             const key = stack.values[stack.len() - 2];
             if (value.is(.object)) {
                 const object = try property_ops.expectObject(value);
-                const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, key, function, frame);
+                const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, key);
                 const name_value = try call_runtime.functionNameValueFromAtom(ctx.runtime, atom_id, null);
                 try object_ops.defineFunctionNameProperty(ctx.runtime, object, name_value);
             }
@@ -381,9 +287,9 @@ pub noinline fn inOrInstanceof(vm: *Vm, opc: u8) HostError!void {
         }
     }
     const err = if (opc == op.in)
-        call_runtime.inOp(vm.ctx, vm.stack, vm.output, vm.global, vm.function, vm.frame)
+        call_runtime.inOp(vm.ctx, vm.stack, vm.global)
     else
-        call_runtime.instanceofOp(vm.ctx, vm.stack, vm.output, vm.global, vm.function, vm.frame);
+        call_runtime.instanceofOp(vm.ctx, vm.stack, vm.global);
     err catch |runtime_err| return catchVmError(vm, runtime_err);
 }
 
@@ -406,7 +312,6 @@ inline fn coldFieldProbe(rt: *core.JSRuntime, receiver: core.JSValue, atom_id: c
 
 pub noinline fn field(vm: *Vm, opc: u8) align(16) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
@@ -428,9 +333,9 @@ pub noinline fn field(vm: *Vm, opc: u8) align(16) HostError!void {
             }
             stack.setLen(top_index);
             const obj = receiver;
-            const value = object_ops.getValueProperty(ctx, output, global, obj, atom_id, function, frame) catch |err| {
-                try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, output, global, stack);
-                if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+            const value = object_ops.getValueProperty(ctx, global, obj, atom_id) catch |err| {
+                try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, global, stack);
+                if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
                 return err;
             };
             stack.pushAssumeCapacity(value);
@@ -441,9 +346,9 @@ pub noinline fn field(vm: *Vm, opc: u8) align(16) HostError!void {
                 stack.pushAssumeCapacity(value);
                 return;
             }
-            const value = object_ops.getValueProperty(ctx, output, global, obj, atom_id, function, frame) catch |err| {
-                try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, output, global, stack);
-                if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+            const value = object_ops.getValueProperty(ctx, global, obj, atom_id) catch |err| {
+                try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, global, stack);
+                if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
                 return err;
             };
             try stack.pushOwned(value);
@@ -473,9 +378,9 @@ pub noinline fn field(vm: *Vm, opc: u8) align(16) HostError!void {
                     .slow => {},
                 }
             }
-            _ = object_ops.setValueProperty(ctx, output, global, obj, atom_id, value, function, frame) catch |err| {
-                try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, output, global, stack);
-                if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+            _ = object_ops.setValueProperty(ctx, global, obj, atom_id, value) catch |err| {
+                try forof_ops.closeStackTopForOfIteratorForPendingError(ctx, global, stack);
+                if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
                 return err;
             };
         },
@@ -1104,7 +1009,7 @@ inline fn primitivePrototypePropertyForFastPath(
 /// result. Class-specific exotics and primitive index/length cases remain on
 /// the general resolver. Returned data/getter values are borrowed from their
 /// holder and must be duplicated before the caller releases the receiver.
-pub inline fn atomPropertyValueForFastPath(
+pub noinline fn atomPropertyValueForFastPath(
     rt: *core.JSRuntime,
     global: *core.Object,
     receiver: core.JSValue,
@@ -1200,7 +1105,7 @@ fn uninternedStringKeyAtom(rt: *core.JSRuntime, key: core.JSValue) ?core.Atom {
 /// ToPropertyKey/string conversion. Both returned ids
 /// are borrowed from the still-live key value; a caller that can re-enter must
 /// retain the atom first.
-pub inline fn existingPropertyKeyAtomForFastPath(value: core.JSValue) ?core.Atom {
+pub noinline fn existingPropertyKeyAtomForFastPath(value: core.JSValue) ?core.Atom {
     if (value.asSymbolAtom()) |atom_id| return atom_id;
     return string_ops.stringAtomId(value);
 }
@@ -1277,11 +1182,8 @@ fn setArrayLengthForPutFieldFastPath(
 /// get/put opcode switch.
 pub fn putArrayElementAfterFastMiss(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
-    const function = vm.function;
-    const frame = vm.frame;
     const value = try stack.pop();
     const key = try stack.pop();
     const obj = try stack.pop();
@@ -1344,7 +1246,7 @@ pub fn putArrayElementAfterFastMiss(vm: *Vm) HostError!void {
             const receiver = objectFromValue(obj).?;
             if (try receiver.setPlainObjectIndexFast(ctx.runtime, atom_id, value)) return;
             if (try receiver.setPlainArrayIndexFast(ctx.runtime, atom_id, value)) return;
-            _ = try object_ops.setValueProperty(ctx, output, global, obj, atom_id, value, function, frame);
+            _ = try object_ops.setValueProperty(ctx, global, obj, atom_id, value);
             return;
         }
     }
@@ -1354,7 +1256,7 @@ pub fn putArrayElementAfterFastMiss(vm: *Vm) HostError!void {
         _ = try object_ops.throwNullishComputedPropertyTypeError(ctx, global, obj, key, .set);
         unreachable;
     }
-    const key_value = try object_ops.toPropertyKeyValue(ctx, output, global, key, function, frame);
+    const key_value = try object_ops.toPropertyKeyValue(ctx, global, key);
     if (!int_object_fast_miss) {
         switch (array_ops.putDenseArrayElementFast(ctx.runtime, obj, key_value, value)) {
             .handled => return,
@@ -1363,16 +1265,13 @@ pub fn putArrayElementAfterFastMiss(vm: *Vm) HostError!void {
         }
     }
     const atom_id = try property_ops.propertyKeyAtom(ctx.runtime, key_value);
-    _ = try object_ops.setValueProperty(ctx, output, global, obj, atom_id, value, function, frame);
+    _ = try object_ops.setValueProperty(ctx, global, obj, atom_id, value);
 }
 
 pub noinline fn getArrayElement(vm: *Vm, opc: u8) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
-    const function = vm.function;
-    const frame = vm.frame;
     switch (opc) {
         op.get_array_el => {
             const key = try stack.pop();
@@ -1404,7 +1303,7 @@ pub noinline fn getArrayElement(vm: *Vm, opc: u8) HostError!void {
                 // A Proxy/getter can re-enter. `get_window` roots the key, and a
                 // live string body pins its cached atom (a symbol body carries
                 // its own), so atom_id stays valid across the whole lookup.
-                const value = object_ops.getValueProperty(ctx, output, global, obj, atom_id, function, frame) catch |err| return catchVmError(vm, err);
+                const value = object_ops.getValueProperty(ctx, global, obj, atom_id) catch |err| return catchVmError(vm, err);
                 try stack.pushOwned(value);
                 return;
             }
@@ -1420,8 +1319,8 @@ pub noinline fn getArrayElement(vm: *Vm, opc: u8) HostError!void {
                 try stack.pushOwned(value);
                 return;
             }
-            const atom_id = object_ops.toPropertyKeyAtom(ctx, output, global, key, function, frame) catch |err| return catchVmError(vm, err);
-            const value = object_ops.getValueProperty(ctx, output, global, obj, atom_id, function, frame) catch |err| return catchVmError(vm, err);
+            const atom_id = object_ops.toPropertyKeyAtom(ctx, global, key) catch |err| return catchVmError(vm, err);
+            const value = object_ops.getValueProperty(ctx, global, obj, atom_id) catch |err| return catchVmError(vm, err);
             try stack.pushOwned(value);
         },
         op.get_array_el2, op.get_array_el3 => {
@@ -1445,9 +1344,9 @@ pub noinline fn getArrayElement(vm: *Vm, opc: u8) HostError!void {
                 }
                 return;
             }
-            const key_value = object_ops.toPropertyKeyValue(ctx, output, global, key, function, frame) catch |err| return catchVmError(vm, err);
+            const key_value = object_ops.toPropertyKeyValue(ctx, global, key) catch |err| return catchVmError(vm, err);
             const atom_id = try property_ops.propertyKeyAtom(ctx.runtime, key_value);
-            const value = object_ops.getValueProperty(ctx, output, global, obj, atom_id, function, frame) catch |err| return catchVmError(vm, err);
+            const value = object_ops.getValueProperty(ctx, global, obj, atom_id) catch |err| return catchVmError(vm, err);
             if (replace_top) {
                 stack.values[stack.len() - 1] = value;
             } else {
@@ -1526,22 +1425,6 @@ pub fn putTypedArrayElementFast(rt: *core.JSRuntime, obj: core.JSValue, key: cor
     const width = payload.element_size;
     if (width == 0) return .not_typed_array;
     const index: u32 = @intCast(key_int);
-
-    // qjs's integer typed-array arms keep an existing int32 entirely in the
-    // JS_SetPropertyValue switch: conversion is infallible/non-observable, then
-    // the post-conversion bounds check and sized store happen directly. Avoid
-    // routing that dominant case through an error-union call, an 8-byte scratch
-    // buffer, and a second runtime kind switch. Since int32 conversion cannot
-    // run user code, reading the live pair here is equivalent to qjs's required
-    // post-conversion recheck; every other value keeps the canonical order below.
-    if (core.typed_array.isIntegerNumericKind(kind)) {
-        if (value.as(.int)) |integer| {
-            if (index >= payload.live_length) return .handled;
-            const data = payload.data orelse return .handled;
-            const off = @as(usize, index) * @as(usize, width);
-            if (core.typed_array.writeInt32NumericElement(kind, data + off, integer)) return .handled;
-        }
-    }
 
     var scratch: [8]u8 = undefined;
     try core.typed_array.writeNumericElement(rt, kind, scratch[0..width], value); // coerce FIRST
@@ -2117,14 +2000,13 @@ inline fn closureVarAt(function: *const bytecode.FunctionBytecode, idx: u16) ?by
 fn throwGlobalTdzReferenceError(
     ctx: *core.JSContext,
     name: core.Atom,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
 ) HostError!void {
     const err = exception_ops.throwTdzReferenceError(ctx, name);
-    if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+    if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
     return err;
 }
 
@@ -2134,14 +2016,13 @@ fn throwGlobalTdzReferenceError(
 fn throwReadOnlyNamedBinding(
     ctx: *core.JSContext,
     name: core.Atom,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
 ) HostError!void {
     _ = call_runtime.throwSetFailureTypeError(ctx, global, name, error.ReadOnly) catch |err| {
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
         return err;
     };
     unreachable;
@@ -2155,10 +2036,8 @@ fn throwReadOnlyNamedBinding(
 /// (typeof) yields undefined (qjs `opcode - OP_get_var_undef` throw flag).
 fn getVarFromGlobalObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
     opc: u8,
@@ -2169,7 +2048,7 @@ fn getVarFromGlobalObject(
         // first: a global `let`/`const`/`class` shadows the global object in
         // sloppy and strict code alike, and throws during its TDZ.
         if (call_runtime.globalLexicalValueForGlobal(ctx, global, atom_id)) |lexical_value| {
-            if (lexical_value.is(.uninitialized)) return try throwGlobalTdzReferenceError(ctx, atom_id, output, global, stack, frame, catch_target);
+            if (lexical_value.is(.uninitialized)) return try throwGlobalTdzReferenceError(ctx, atom_id, global, stack, frame, catch_target);
             break :value lexical_value;
         }
         if (global.getOwnDataPropertyValue(atom_id)) |global_data_value| {
@@ -2179,26 +2058,25 @@ fn getVarFromGlobalObject(
         // ResolveBinding asks the global object HasProperty (a proxy in its
         // prototype chain sees `has`); an unresolvable name is a
         // ReferenceError, or undefined for `typeof` (`get_var_undef`).
-        const has_global_binding = object_ops.hasValueProperty(ctx, output, global, global, atom_id, function, frame) catch |err| {
-            if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+        const has_global_binding = object_ops.hasValueProperty(ctx, global, global, atom_id) catch |err| {
+            if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
             return err;
         };
         if (!has_global_binding) {
             if (opc != op.get_var) break :value core.JSValue.undefinedValue();
             _ = exception_ops.throwReferenceErrorNotDefined(ctx, global, atom_id) catch |err| {
-                if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+                if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
                 return err;
             };
             unreachable;
         }
-        break :value try object_ops.getValueProperty(ctx, output, global, global_value, atom_id, function, frame);
+        break :value try object_ops.getValueProperty(ctx, global, global_value, atom_id);
     };
     try stack.pushOwned(value);
 }
 
 pub noinline fn getVar(vm: *Vm, opc: u8) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
@@ -2232,34 +2110,23 @@ pub noinline fn getVar(vm: *Vm, opc: u8) HostError!void {
                 // object).
                 const cv_is_lexical = if (closureVarAt(function, ref_idx)) |cv| cv.isLexical() else false;
                 if (cv_is_lexical and !cell.varRefIsDeletableSlot().*) {
-                    return try throwGlobalTdzReferenceError(ctx, atom_id, output, global, stack, frame, catch_target);
+                    return try throwGlobalTdzReferenceError(ctx, atom_id, global, stack, frame, catch_target);
                 }
-                return try getVarFromGlobalObject(ctx, output, global, stack, function, frame, catch_target, opc, atom_id);
+                return try getVarFromGlobalObject(ctx, global, stack, frame, catch_target, opc, atom_id);
             }
         }
     } else if (closureVarAt(function, ref_idx)) |cv| {
-        if (cv.isLexical()) return try throwGlobalTdzReferenceError(ctx, atom_id, output, global, stack, frame, catch_target);
+        if (cv.isLexical()) return try throwGlobalTdzReferenceError(ctx, atom_id, global, stack, frame, catch_target);
     }
     const opcode_profile = ctx.runtime.opcode_profile;
     if (opcode_profile != null) {
         core.profile.recordGlobalLookup();
     }
-    if (atom_id == core.atom.ids.undefined_ and canUseFastGlobalUndefinedLookup(function, frame)) {
-        if (call_runtime.globalLexicalValueForGlobal(ctx, global, atom_id)) |_| {} else {
-            try stack.pushOwned(core.JSValue.undefinedValue());
-            return;
-        }
-    }
-    if (fastInstalledGlobalDataValue(ctx, function, global, frame, atom_id)) |value| {
-        try stack.push(value);
-        return;
-    }
-    return getVarFromGlobalObject(ctx, output, global, stack, function, frame, catch_target, opc, atom_id);
+    return getVarFromGlobalObject(ctx, global, stack, frame, catch_target, opc, atom_id);
 }
 
 pub noinline fn putVar(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
@@ -2290,10 +2157,10 @@ pub noinline fn putVar(vm: *Vm) HostError!void {
             if (current.is(.uninitialized) or cell.varRefIsConstSlot().*) {
                 if (cell.is_lexical and core.VarRef.fromValue(current) == null) {
                     if (current.is(.uninitialized)) {
-                        return try throwGlobalTdzReferenceError(ctx, atom_id, output, global, stack, frame, catch_target);
+                        return try throwGlobalTdzReferenceError(ctx, atom_id, global, stack, frame, catch_target);
                     }
                     // qjs JS_ThrowTypeErrorReadOnly.
-                    return try throwReadOnlyNamedBinding(ctx, atom_id, output, global, stack, frame, catch_target);
+                    return try throwReadOnlyNamedBinding(ctx, atom_id, global, stack, frame, catch_target);
                 }
                 // Non-lexical cell: fall to the global-object set below.
             } else if (core.VarRef.fromValue(current) == null and
@@ -2305,20 +2172,12 @@ pub noinline fn putVar(vm: *Vm) HostError!void {
         }
     } else if (closureVarAt(function, ref_idx)) |cv| {
         if (cv.isLexical()) {
-            return try throwGlobalTdzReferenceError(ctx, atom_id, output, global, stack, frame, catch_target);
+            return try throwGlobalTdzReferenceError(ctx, atom_id, global, stack, frame, catch_target);
         }
     }
     const opcode_profile = ctx.runtime.opcode_profile;
     if (opcode_profile != null) core.profile.recordGlobalLookup();
     const runtime_strict = function.isStrictMode() or function.runtimeStrictMode();
-    if (canUseFastGlobalVarWrite(ctx, function, atom_id, frame)) {
-        if (try call_runtime.setGlobalLexicalValueForFastPathOwned(ctx, atom_id, value)) {
-            return;
-        }
-        if (setGlobalWritableDataProperty(ctx.runtime, ctx.lexicals, global, atom_id, value)) {
-            return;
-        }
-    }
     const updated_global_lexical = call_runtime.setGlobalLexicalValueForGlobal(ctx, global, atom_id, value) catch |err| return catchVmError(vm, err);
     if (updated_global_lexical) {
         return;
@@ -2328,7 +2187,7 @@ pub noinline fn putVar(vm: *Vm) HostError!void {
         // before its SetProperty slow leg. Only the
         // missing-binding throw is strict-only; skipping HasProperty in sloppy
         // mode loses observable Proxy/exotic-global `has` traps.
-        const has_global_binding = object_ops.hasValueProperty(ctx, output, global, global, atom_id, function, frame) catch |err| return catchVmError(vm, err);
+        const has_global_binding = object_ops.hasValueProperty(ctx, global, global, atom_id) catch |err| return catchVmError(vm, err);
         if (!has_global_binding and (runtime_strict or strict_unresolved_get_var)) {
             _ = exception_ops.throwReferenceErrorNotDefined(ctx, global, atom_id) catch |err| return catchVmError(vm, err);
             unreachable;
@@ -2351,7 +2210,7 @@ pub noinline fn putVar(vm: *Vm) HostError!void {
         return;
     }
     const global_value = global.value();
-    _ = object_ops.setValueProperty(ctx, output, global, global_value, atom_id, value, function, frame) catch |err| return catchVmError(vm, err);
+    _ = object_ops.setValueProperty(ctx, global, global_value, atom_id, value) catch |err| return catchVmError(vm, err);
 }
 
 fn globalOwnRejectedNonStrictSet(global: *core.Object, atom_id: core.Atom) bool {
@@ -2365,25 +2224,6 @@ fn globalOwnRejectedNonStrictSet(global: *core.Object, atom_id: core.Atom) bool 
         .data => !prop_flags.writable,
         .var_ref, .auto_init, .accessor => false,
     };
-}
-
-fn canUseFastGlobalVarWrite(
-    ctx: *core.JSContext,
-    function: *const bytecode.FunctionBytecode,
-    atom_id: core.Atom,
-    frame: *const frame_mod.Frame,
-) bool {
-    if (!canUseFastGlobalVarLookup(function, atom_id, frame)) return false;
-    if (functionFrameBindingShadowsGlobal(ctx.runtime, function, frame, atom_id)) return false;
-    return true;
-}
-
-fn canUseFastGlobalUndefinedLookup(
-    function: *const bytecode.FunctionBytecode,
-    frame: *const frame_mod.Frame,
-) bool {
-    if (frameHasVarRefBinding(function, frame, core.atom.ids.undefined_)) return false;
-    return true;
 }
 
 fn evalFunctionDeclaresGlobalVar(rt: *core.JSRuntime, function: *const bytecode.FunctionBytecode, atom_id: core.Atom) bool {
@@ -2589,7 +2429,6 @@ pub fn getArgShort(vm: *Vm, opc: u8) HostError!void {
 
 pub noinline fn checkedLocVm(vm: *Vm, opc: u8) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const function = vm.function;
     const global = vm.global;
     const frame = vm.frame;
@@ -2615,7 +2454,7 @@ pub noinline fn checkedLocVm(vm: *Vm, opc: u8) HostError!void {
                     _ = exception_ops.throwReferenceErrorMessage(ctx, global, exception_ops.msg_derived_this_uninitialized) catch |err| break :blk err;
                     unreachable;
                 } else exception_ops.throwTdzReferenceError(ctx, localName(function, idx));
-                if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+                if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
                 return err;
             }
             try stack.push(frame.locals[idx]);
@@ -2633,19 +2472,19 @@ pub noinline fn checkedLocVm(vm: *Vm, opc: u8) HostError!void {
         op.put_loc_check => {
             if (frame.locals[idx].is(.uninitialized)) {
                 const err = exception_ops.throwTdzReferenceError(ctx, localName(function, idx));
-                if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+                if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
                 return err;
             }
             const value = try stack.pop();
             if (idx < function.varDefs().len and function.varDefs()[idx].isConst()) {
-                return try throwReadOnlyNamedBinding(ctx, localName(function, idx), output, global, stack, frame, catch_target);
+                return try throwReadOnlyNamedBinding(ctx, localName(function, idx), global, stack, frame, catch_target);
             }
             frame.locals[idx] = value;
         },
         op.set_loc_check => {
             if (frame.locals[idx].is(.uninitialized)) {
                 const err = exception_ops.throwTdzReferenceError(ctx, localName(function, idx));
-                if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return;
+                if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return;
                 return err;
             }
             const value = stack.peek() orelse return error.StackUnderflow;
@@ -2673,7 +2512,6 @@ pub noinline fn checkedLocVm(vm: *Vm, opc: u8) HostError!void {
 
 pub fn varRef(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     function: *const bytecode.FunctionBytecode,
     global: *core.Object,
     frame: *frame_mod.Frame,
@@ -2686,8 +2524,7 @@ pub fn varRef(
             // A missing operand is corrupt bytecode, not a user TypeError.
             if (frame.pc + 2 > function.byteCode().len) return error.InvalidBytecode;
             const idx = readInt(u16, function.byteCode()[frame.pc..][0..2]);
-            if (try tryFastDirectVarRefGet(function, frame, stack, idx, 2)) return;
-            if (try property_ops.execGetVarRefMaybeTdz(ctx, output, function, frame, stack, idx, 2, catch_target, global)) return;
+            if (try property_ops.execGetVarRefMaybeTdz(ctx, function, frame, stack, idx, 2, catch_target, global)) return;
         },
         op.put_var_ref, op.put_var_ref_check, op.put_var_ref_check_init => {
             if (frame.pc + 2 > function.byteCode().len) return error.InvalidBytecode;
@@ -2700,20 +2537,16 @@ pub fn varRef(
         },
 
         op.get_var_ref0 => {
-            if (try tryFastDirectVarRefGet(function, frame, stack, 0, 0)) return;
-            if (try property_ops.execGetVarRefMaybeTdz(ctx, output, function, frame, stack, 0, 0, catch_target, global)) return;
+            if (try property_ops.execGetVarRefMaybeTdz(ctx, function, frame, stack, 0, 0, catch_target, global)) return;
         },
         op.get_var_ref1 => {
-            if (try tryFastDirectVarRefGet(function, frame, stack, 1, 0)) return;
-            if (try property_ops.execGetVarRefMaybeTdz(ctx, output, function, frame, stack, 1, 0, catch_target, global)) return;
+            if (try property_ops.execGetVarRefMaybeTdz(ctx, function, frame, stack, 1, 0, catch_target, global)) return;
         },
         op.get_var_ref2 => {
-            if (try tryFastDirectVarRefGet(function, frame, stack, 2, 0)) return;
-            if (try property_ops.execGetVarRefMaybeTdz(ctx, output, function, frame, stack, 2, 0, catch_target, global)) return;
+            if (try property_ops.execGetVarRefMaybeTdz(ctx, function, frame, stack, 2, 0, catch_target, global)) return;
         },
         op.get_var_ref3 => {
-            if (try tryFastDirectVarRefGet(function, frame, stack, 3, 0)) return;
-            if (try property_ops.execGetVarRefMaybeTdz(ctx, output, function, frame, stack, 3, 0, catch_target, global)) return;
+            if (try property_ops.execGetVarRefMaybeTdz(ctx, function, frame, stack, 3, 0, catch_target, global)) return;
         },
         op.put_var_ref0 => try property_ops.execPutVarRef(ctx, function, global, frame, stack, 0, 0, opc),
         op.put_var_ref1 => try property_ops.execPutVarRef(ctx, function, global, frame, stack, 1, 0, opc),
@@ -2729,15 +2562,7 @@ pub fn varRef(
 }
 
 pub noinline fn varRefVm(vm: *Vm, opc: u8) HostError!void {
-    varRef(vm.ctx, vm.output, vm.function, vm.global, vm.frame, vm.stack, opc, vm.catch_target) catch |err| return catchVmError(vm, err);
-}
-
-fn tryFastDirectVarRefGet(function: *const bytecode.FunctionBytecode, frame: *frame_mod.Frame, stack: *stack_mod.Stack, idx: u16, consume: u8) !bool {
-    if (call_runtime.closureVarIsNonLexicalGlobalSentinel(function, idx)) return false;
-    const value = varRefReadableBorrowed(frame, idx) orelse return false;
-    frame.pc += consume;
-    try stack.push(value);
-    return true;
+    varRef(vm.ctx, vm.function, vm.global, vm.frame, vm.stack, opc, vm.catch_target) catch |err| return catchVmError(vm, err);
 }
 
 pub noinline fn closeLoc(vm: *Vm) HostError!void {
@@ -2785,7 +2610,7 @@ pub noinline fn getPrivateFieldVm(vm: *Vm) HostError!void {
             return;
         }
     }
-    const value = try object_ops.getValueProperty(vm.ctx, vm.output, vm.global, obj, atom_id, vm.function, vm.frame);
+    const value = try object_ops.getValueProperty(vm.ctx, vm.global, obj, atom_id);
     try vm.stack.pushOwned(value);
 }
 
@@ -2799,7 +2624,7 @@ pub noinline fn putPrivateFieldVm(vm: *Vm) HostError!void {
     if (object_ops.objectFromValue(obj)) |object| {
         if (try object.setOwnWritableDataProperty(vm.ctx.runtime, atom_id, value)) return;
     }
-    _ = try object_ops.setValueProperty(vm.ctx, vm.output, vm.global, obj, atom_id, value, vm.function, vm.frame);
+    _ = try object_ops.setValueProperty(vm.ctx, vm.global, obj, atom_id, value);
 }
 
 pub noinline fn definePrivateFieldVm(vm: *Vm) HostError!void {
@@ -2808,7 +2633,7 @@ pub noinline fn definePrivateFieldVm(vm: *Vm) HostError!void {
     const obj = vm.stack.peek() orelse return error.StackUnderflow;
     const atom_id = try privateFieldAtom(vm.ctx, vm.global, vm.frame, obj, key);
     const object = try property_ops.expectObject(obj);
-    try object_ops.requirePrivateElementTargetExtensible(vm.ctx, vm.output, vm.global, object, vm.function, vm.frame);
+    try object_ops.requirePrivateElementTargetExtensible(vm.ctx, vm.global, object);
     try object_ops.defineClassFieldDataProperty(vm.ctx.runtime, object, atom_id, value);
 }
 
@@ -2819,14 +2644,13 @@ pub noinline fn dynEnvProbe(vm: *Vm) HostError!void {
     const flags = bytecode.opcode.dyn_env.decode(vm.function.byteCode()[vm.frame.pc + 8]) orelse
         return error.InvalidBytecode;
     return switch (flags.kind) {
-        .put => dynEnvProbeStore(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame, flags.is_with),
-        else => dynEnvProbeAccess(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame, flags),
+        .put => dynEnvProbeStore(vm.ctx, vm.global, vm.stack, vm.function, vm.frame, flags.is_with),
+        else => dynEnvProbeAccess(vm.ctx, vm.global, vm.stack, vm.function, vm.frame, flags),
     };
 }
 
 fn dynEnvProbeAccess(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -2843,9 +2667,9 @@ fn dynEnvProbeAccess(
         _ = try stack.pop();
         return;
     };
-    const has_binding = try object_ops.hasPropertyForWith(ctx, output, global, obj_value, atom_id, function, frame);
+    const has_binding = try object_ops.hasPropertyForWith(ctx, global, obj_value, atom_id);
     const blocked = if (is_with and has_binding)
-        try call_runtime.isBlockedByUnscopables(ctx, output, global, obj_value, atom_id, function, frame)
+        try call_runtime.isBlockedByUnscopables(ctx, global, obj_value, atom_id)
     else
         false;
     if (!has_binding or blocked) {
@@ -2853,7 +2677,7 @@ fn dynEnvProbeAccess(
         return;
     }
     const still_has_binding = if (flags.kind == .read or flags.kind == .get_ref)
-        try object_ops.hasPropertyForWith(ctx, output, global, obj_value, atom_id, function, frame)
+        try object_ops.hasPropertyForWith(ctx, global, obj_value, atom_id)
     else
         true;
     if (flags.kind == .read and !still_has_binding and (function.isStrictMode() or function.runtimeStrictMode())) {
@@ -2863,7 +2687,7 @@ fn dynEnvProbeAccess(
     switch (flags.kind) {
         .read => {
             const value = if (still_has_binding)
-                try object_ops.getValueProperty(ctx, output, global, obj_value, atom_id, function, frame)
+                try object_ops.getValueProperty(ctx, global, obj_value, atom_id)
             else
                 core.JSValue.undefinedValue();
             _ = try stack.pop();
@@ -2884,7 +2708,7 @@ fn dynEnvProbeAccess(
             }
             // A `with` object may be a proxy: its deleteProperty trap decides.
             const deleted = if (is_with and object.proxyTarget() != null)
-                try object_ops.deleteValueProperty(ctx, output, global, object, atom_id, function, frame)
+                try object_ops.deleteValueProperty(ctx, global, object, atom_id)
             else
                 try object.deleteProperty(ctx.runtime, atom_id);
             if (deleted and has_deleted_cell) {
@@ -2903,7 +2727,7 @@ fn dynEnvProbeAccess(
         },
         .get_ref => {
             const value = if (still_has_binding)
-                try object_ops.getValueProperty(ctx, output, global, obj_value, atom_id, function, frame)
+                try object_ops.getValueProperty(ctx, global, obj_value, atom_id)
             else
                 core.JSValue.undefinedValue();
             try stack.pushOwned(value);
@@ -2947,7 +2771,6 @@ pub noinline fn makeSlotRef(vm: *Vm, opc: u8) HostError!void {
 
 pub noinline fn makeVarRefVm(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
@@ -2976,7 +2799,7 @@ pub noinline fn makeVarRefVm(vm: *Vm) HostError!void {
                 }
             }
         }
-        const has_global_binding = try object_ops.hasValueProperty(ctx, output, global, global, atom_id, function, frame);
+        const has_global_binding = try object_ops.hasValueProperty(ctx, global, global, atom_id);
         break :object_value if (has_global_binding) global_value else core.JSValue.undefinedValue();
     };
     const key_value = try ctx.runtime.atoms.toStringValue(ctx.runtime, atom_id);
@@ -2986,33 +2809,31 @@ pub noinline fn makeVarRefVm(vm: *Vm) HostError!void {
 
 pub noinline fn getRefValueVm(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
-    const frame = vm.frame;
     if (stack.len() < 2) return error.StackUnderflow;
     const obj = stack.values[stack.len() - 2];
     const key = stack.values[stack.len() - 1];
     if (obj.is(.undefined_value)) {
         // qjs OP_get_ref_value: the atom is resolved first,
         // then the undefined base reports the identifier.
-        const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, key, function, frame);
+        const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, key);
         _ = try exception_ops.throwReferenceErrorNotDefined(ctx, global, atom_id);
         unreachable;
     }
     if (varRefCellFromValue(obj) != null) {
         const value = property_ops.adapterValueBorrow(obj);
         if (value.is(.uninitialized)) {
-            const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, key, function, frame);
+            const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, key);
             return exception_ops.throwTdzReferenceError(ctx, atom_id);
         }
         try stack.pushOwned(value);
         return;
     }
-    const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, key, function, frame);
+    const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, key);
     const object = try property_ops.expectObject(obj);
-    const still_exists = try object_ops.hasValueProperty(ctx, output, global, object, atom_id, function, frame);
+    const still_exists = try object_ops.hasValueProperty(ctx, global, object, atom_id);
     if (!still_exists) {
         if (function.isStrictMode() or function.runtimeStrictMode()) {
             _ = try exception_ops.throwReferenceErrorNotDefined(ctx, global, atom_id);
@@ -3021,17 +2842,15 @@ pub noinline fn getRefValueVm(vm: *Vm) HostError!void {
         try stack.push(core.JSValue.undefinedValue());
         return;
     }
-    const value = try object_ops.getValueProperty(ctx, output, global, obj, atom_id, function, frame);
+    const value = try object_ops.getValueProperty(ctx, global, obj, atom_id);
     try stack.pushOwned(value);
 }
 
 pub noinline fn putRefValueVm(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
-    const frame = vm.frame;
     const value = try stack.pop();
     const key = try stack.pop();
     var obj = try stack.pop();
@@ -3040,7 +2859,7 @@ pub noinline fn putRefValueVm(vm: *Vm) HostError!void {
     if (obj.is(.undefined_value)) {
         if (runtime_strict) {
             // qjs OP_put_ref_value.
-            const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, key, function, frame);
+            const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, key);
             _ = try exception_ops.throwReferenceErrorNotDefined(ctx, global, atom_id);
             unreachable;
         }
@@ -3057,7 +2876,7 @@ pub noinline fn putRefValueVm(vm: *Vm) HostError!void {
         // SetMutableBinding on an uninitialized binding (a `let` in its TDZ
         // reached through a `with` reference) throws.
         if (property_ops.adapterValueBorrow(obj).is(.uninitialized)) {
-            const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, key, function, frame);
+            const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, key);
             return exception_ops.throwTdzReferenceError(ctx, atom_id);
         }
         if (cell.varRefIsConstSlot().*) {
@@ -3067,19 +2886,18 @@ pub noinline fn putRefValueVm(vm: *Vm) HostError!void {
         property_ops.replaceAdapterOwned(ctx, &ref_slot, value);
         return;
     }
-    const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, key, function, frame);
+    const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, key);
     const object = try property_ops.expectObject(obj);
-    const still_exists = try object_ops.hasValueProperty(ctx, output, global, object, atom_id, function, frame);
+    const still_exists = try object_ops.hasValueProperty(ctx, global, object, atom_id);
     if (!still_exists and runtime_strict) {
         _ = try exception_ops.throwReferenceErrorNotDefined(ctx, global, atom_id);
         unreachable;
     }
-    _ = try object_ops.setValueProperty(ctx, output, global, obj, atom_id, value, function, frame);
+    _ = try object_ops.setValueProperty(ctx, global, obj, atom_id, value);
 }
 
 fn dynEnvProbeStore(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -3093,20 +2911,20 @@ fn dynEnvProbeStore(
     const obj = try stack.pop();
     if (obj.is(.undefined_value)) return;
     {
-        const has_binding = try object_ops.hasPropertyForWith(ctx, output, global, obj, atom_id, function, frame);
+        const has_binding = try object_ops.hasPropertyForWith(ctx, global, obj, atom_id);
         if (!has_binding) return;
         if (is_with) {
-            const blocked = try call_runtime.isBlockedByUnscopables(ctx, output, global, obj, atom_id, function, frame);
+            const blocked = try call_runtime.isBlockedByUnscopables(ctx, global, obj, atom_id);
             if (blocked) return;
         }
     }
-    const still_exists = try object_ops.hasPropertyForWith(ctx, output, global, obj, atom_id, function, frame);
+    const still_exists = try object_ops.hasPropertyForWith(ctx, global, obj, atom_id);
     if (!still_exists and (function.isStrictMode() or function.runtimeStrictMode())) {
         _ = try exception_ops.throwReferenceErrorNotDefined(ctx, global, atom_id);
         unreachable;
     }
     const value = try stack.pop();
-    _ = try object_ops.setValueProperty(ctx, output, global, obj, atom_id, value, function, frame);
+    _ = try object_ops.setValueProperty(ctx, global, obj, atom_id, value);
     frame.pc = @intCast(@as(i64, @intCast(operand_pc + 4)) + diff);
 }
 
@@ -3121,7 +2939,7 @@ pub noinline fn deleteVar(vm: *Vm) HostError!void {
     // and an unresolvable name deletes as true.
     const deleted = if (call_runtime.globalLexicalHasForGlobal(vm.ctx, global, atom_id))
         false
-    else if (try object_ops.hasValueProperty(vm.ctx, vm.output, global, global, atom_id, vm.function, vm.frame))
+    else if (try object_ops.hasValueProperty(vm.ctx, global, global, atom_id))
         try global.deleteProperty(vm.ctx.runtime, atom_id)
     else
         true;
@@ -3130,10 +2948,8 @@ pub noinline fn deleteVar(vm: *Vm) HostError!void {
 
 pub noinline fn deletePropertyVm(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
-    const frame = vm.frame;
     const prop = try stack.pop();
     const obj = try stack.pop();
     // delete (§13.5.1.2): ToObject(base) runs before ToPropertyKey, so a
@@ -3142,7 +2958,7 @@ pub noinline fn deletePropertyVm(vm: *Vm) HostError!void {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "cannot convert to object");
         unreachable;
     }
-    const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, prop, vm.function, frame);
+    const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, prop);
     // The key may be a fresh atom held by nothing; boxing allocates.
     var key_roots = core.runtime.rootAtoms(.{&atom_id});
     key_roots.activate(ctx.runtime);
@@ -3152,7 +2968,7 @@ pub noinline fn deletePropertyVm(vm: *Vm) HostError!void {
     // props (indices, .length) report false and strict mode throws.
     const obj_value = if (obj.is(.object)) obj else try object_ops.primitiveObjectForAccess(ctx.runtime, global, obj);
     const object = try property_ops.expectObject(obj_value);
-    const deleted = try object_ops.deleteValueProperty(ctx, output, global, object, atom_id, vm.function, frame);
+    const deleted = try object_ops.deleteValueProperty(ctx, global, object, atom_id);
     if (!deleted and vm.function.isStrictMode()) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "could not delete property");
         unreachable;

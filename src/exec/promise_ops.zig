@@ -9,6 +9,7 @@
 //! §27.2 (Promise Objects).
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const builtin = @import("builtin");
 const bytecode = @import("../bytecode.zig");
 const core = @import("../core/root.zig");
@@ -16,7 +17,6 @@ const IntrinsicMethod = core.host_function.builtin_method_ids.iterator.Intrinsic
 const atomics_ops = @import("atomics_ops.zig");
 const builtin_dispatch = @import("builtin_dispatch.zig");
 const jobs_mod = core.jobs;
-const frame_mod = @import("frame.zig");
 const property_ops = @import("property_ops.zig");
 const zjs_vm = @import("zjs_vm.zig");
 const vm_opcodes = @import("vm_opcodes.zig");
@@ -159,35 +159,26 @@ pub inline fn defineAsyncGeneratorDataMethod(
 
 pub fn defaultPromiseCapability(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !PromiseCapabilityVm {
     const promise_constructor = try promiseDefaultConstructor(ctx, global);
-    return promiseCapability(ctx, output, global, promise_constructor, caller_function, caller_frame);
+    return promiseCapability(ctx, global, promise_constructor);
 }
 
 pub fn promiseResolveCapability(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     resolve_value: core.JSValue,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
-    _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), resolve_value, &.{value}, caller_function, caller_frame);
+    _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), resolve_value, &.{value});
 }
 
 pub fn promiseConstructWithPrototype(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const executor = if (args.len >= 1) args[0] else return throwTypeErrorMessage(ctx, global, "not a function");
     if (!isCallableValue(executor)) return throwTypeErrorMessage(ctx, global, "not a function");
@@ -196,13 +187,13 @@ pub fn promiseConstructWithPrototype(
     const resolving = try createPromiseResolvingPair(ctx.runtime, global, promise);
     const resolve = resolving.resolve;
     const reject = resolving.reject;
-    _ = call_runtime.callValueOrBytecodeSyncInternalOutlined(ctx, output, global, core.JSValue.undefinedValue(), executor, &.{ resolve, reject }, caller_function, caller_frame) catch |err| {
+    _ = call_runtime.callValueOrBytecodeSyncInternal(ctx, global, core.JSValue.undefinedValue(), executor, &.{ resolve, reject }) catch |err| {
         const reason = try promiseRejectionReason(ctx, global, err);
         // Abrupt executor completion must invoke the REJECT resolving function
         // (qjs js_promise_constructor: JS_Call(resolving_funcs[1], ...)), which
         // honors the [[AlreadyResolved]] once-guard, instead of settling the
         // promise directly (which would override a prior resolve()).
-        _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), reject, &.{reason.value}, caller_function, caller_frame);
+        _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), reject, &.{reason.value});
         reason.commit(ctx);
         return promise;
     };
@@ -451,11 +442,11 @@ test "no-proto Promise then/catch dispatch by nativeFunctionIdSlot" {
     );
     try std.testing.expect(catch_function.nativeEntry() == null);
 
-    const then_result = try callValueOrBytecodeRoot(ctx, null, global, promise_value, then_value, &.{}, null, null);
+    const then_result = try callValueOrBytecodeRoot(ctx, global, promise_value, then_value, &.{});
     const then_promise = objectFromValue(then_result) orelse return error.TypeError;
     try std.testing.expectEqual(core.class.ids.promise, then_promise.class_id);
 
-    const catch_result = try callValueOrBytecodeRoot(ctx, null, global, promise_value, catch_value, &.{}, null, null);
+    const catch_result = try callValueOrBytecodeRoot(ctx, global, promise_value, catch_value, &.{});
     const catch_promise = objectFromValue(catch_result) orelse return error.TypeError;
     try std.testing.expectEqual(core.class.ids.promise, catch_promise.class_id);
 }
@@ -962,12 +953,9 @@ fn publishPromiseResolution(
 
 pub fn promiseResolvingFunctionCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!?core.JSValue {
     const target_value = function_object.functionPromiseResolvingTarget() orelse return null;
     const target = objectFromValue(target_value) orelse return core.JSValue.undefinedValue();
@@ -976,15 +964,12 @@ pub fn promiseResolvingFunctionCall(
     const state = objectFromValue(state_value) orelse return error.TypeError;
     return try resolvePromiseWithState(
         ctx,
-        output,
         global,
         target,
         state,
         if (args.len >= 1) args[0] else core.JSValue.undefinedValue(),
         function_object.functionPromiseResolvingReject(),
         function_object,
-        caller_function,
-        caller_frame,
     );
 }
 
@@ -995,15 +980,12 @@ pub fn promiseResolvingFunctionCall(
 /// A function origin is needed only for a public resolver's self-error realm.
 fn resolvePromiseWithState(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: *core.Object,
     state: ?*core.Object,
     value: core.JSValue,
     reject: bool,
     resolving_function: ?*core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     const target_value = target.value();
     if (target.promiseResult() != null) return core.JSValue.undefinedValue();
@@ -1048,7 +1030,7 @@ fn resolvePromiseWithState(
     defer if (thenable_slot_reserved) ctx.runtime.job_queue.releaseReservedEntries(1);
 
     if (state) |shared| (try shared.promiseAlreadyResolvedSlot(ctx.runtime)).* = true;
-    const then_value = getValueProperty(ctx, output, global, value, then_key, caller_function, caller_frame) catch |err| {
+    const then_value = getValueProperty(ctx, global, value, then_key) catch |err| {
         const reason = try promiseErrorValue(ctx, global, err);
         try settlePromiseResolutionWithReservedOwner(ctx, target, reason, true, &thenable_slot_reserved);
         return core.JSValue.undefinedValue();
@@ -1170,12 +1152,9 @@ test "Promise executor recursive OOM rejects with preallocated reason" {
     // silently substitute `undefined` or invoke the executor again.
     const promise = try promiseConstructWithPrototype(
         ctx,
-        null,
         global,
         null,
         &.{executor},
-        null,
-        null,
     );
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     const promise_object = objectFromValue(promise) orelse return error.TypeError;
@@ -1209,12 +1188,9 @@ test "direct Promise resolve OOM is owned by FIFO after resolving pair collectio
     rt.setNativeBytesLimitForTest(rt.allocation_diagnostics.allocated_bytes);
     _ = (try promiseResolvingFunctionCall(
         ctx,
-        null,
         global,
         resolve_object,
         &.{core.JSValue.int32(41)},
-        null,
-        null,
     )).?;
     try std.testing.expect(target.promiseResult() == null);
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
@@ -1224,23 +1200,20 @@ test "direct Promise resolve OOM is owned by FIFO after resolving pair collectio
     // position; the once-guard makes it a no-op.
     _ = (try promiseResolvingFunctionCall(
         ctx,
-        null,
         global,
         reject_object,
         &.{core.JSValue.int32(99)},
-        null,
-        null,
     )).?;
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
 
     _ = try rt.collectForTest();
 
     rt.setNativeBytesLimitForTest(null);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(?i32, 41), target.promiseResult().?.as(.int));
     try std.testing.expect(!target.promiseIsRejected());
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
 }
 
 test "custom Promise reaction capability bare error becomes runOne exception exactly once" {
@@ -1269,15 +1242,15 @@ test "custom Promise reaction capability bare error becomes runOne exception exa
     };
     try rt.job_queue.enqueueFunc(ctx, TailJob.run, &.{});
 
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.exception, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.exception, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(ctx.hasException());
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
     _ = ctx.takeException();
 
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.empty, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.empty, try drainOnePendingJob(ctx));
 }
 
 test "Promise reaction OOM transfers internal settle to FIFO without invoking handler twice" {
@@ -1305,7 +1278,7 @@ test "Promise reaction OOM transfers internal settle to FIFO without invoking ha
     );
     try rt.job_queue.enqueuePromiseReaction(ctx, reaction, core.JSValue.int32(1), false);
 
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(target.promiseResult() == null);
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
@@ -1313,11 +1286,11 @@ test "Promise reaction OOM transfers internal settle to FIFO without invoking ha
     try std.testing.expectEqual(@as(?i32, 77), rt.job_queue.jobs[0].payload.promise_settlement.completion.as(.int));
 
     rt.setNativeBytesLimitForTest(null);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expectEqual(@as(?i32, 77), target.promiseResult().?.as(.int));
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
 }
 
 test "Promise resolving OOM keeps FIFO owner after then getter and resolver collection" {
@@ -1345,7 +1318,7 @@ test "Promise resolving OOM keeps FIFO owner after then getter and resolver coll
         core.Descriptor.accessor(getter, core.JSValue.undefinedValue(), .{ .enumerable = true, .configurable = true }),
     );
 
-    _ = (try promiseResolvingFunctionCall(ctx, null, global, resolve_object, &.{thenable.value()}, null, null)).?;
+    _ = (try promiseResolvingFunctionCall(ctx, global, resolve_object, &.{thenable.value()})).?;
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(state.promiseAlreadyResolved());
     try std.testing.expect(target.promiseResult() == null);
@@ -1355,11 +1328,11 @@ test "Promise resolving OOM keeps FIFO owner after then getter and resolver coll
     _ = try rt.collectForTest();
 
     rt.setNativeBytesLimitForTest(null);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(target.promiseResult().?.same(thenable.value()));
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
 }
 
 test "Promise resolving getter throw plus settle OOM rejects once after resolver collection" {
@@ -1386,7 +1359,7 @@ test "Promise resolving getter throw plus settle OOM rejects once after resolver
         core.Descriptor.accessor(getter, core.JSValue.undefinedValue(), .{ .enumerable = true, .configurable = true }),
     );
 
-    _ = (try promiseResolvingFunctionCall(ctx, null, global, resolve_object, &.{thenable.value()}, null, null)).?;
+    _ = (try promiseResolvingFunctionCall(ctx, global, resolve_object, &.{thenable.value()})).?;
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(target.promiseResult() == null);
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
@@ -1396,12 +1369,12 @@ test "Promise resolving getter throw plus settle OOM rejects once after resolver
     _ = try rt.collectForTest();
 
     rt.setNativeBytesLimitForTest(null);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(target.promiseResult() != null);
     try std.testing.expect(target.promiseIsRejected());
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
 }
 
 test "Promise thenable OOM resumes rejection without invoking then twice" {
@@ -1421,7 +1394,7 @@ test "Promise thenable OOM resumes rejection without invoking then twice" {
     const then_function = try promiseJobOomProbeFunction(ctx, &probe, "thenableOomProbe");
     try rt.job_queue.enqueuePromiseThenable(ctx, target.value(), thenable.value(), then_function);
 
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(target.promiseResult() == null);
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
@@ -1429,12 +1402,12 @@ test "Promise thenable OOM resumes rejection without invoking then twice" {
     try std.testing.expect(rt.job_queue.jobs[0].payload.promise_settlement.rejected);
 
     rt.setNativeBytesLimitForTest(null);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(target.promiseResult() != null);
     try std.testing.expect(target.promiseIsRejected());
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
 }
 
 test "Job.initPromiseThenable roots direct function bytecode then callback while creating job" {
@@ -1477,11 +1450,8 @@ test "Job.initPromiseThenable roots direct function bytecode then callback while
 
 pub fn promiseThenableJobCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     payload: *jobs_mod.PromiseThenablePayload,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     if (payload.phase == .prepare) {
         // Preparation is the only phase that may be retried from its start:
@@ -1499,13 +1469,10 @@ pub fn promiseThenableJobCall(
         if (payload.phase == .invoke) {
             _ = callValueOrBytecodeRoot(
                 ctx,
-                output,
                 global,
                 payload.thenable,
                 payload.then_function,
                 &.{ payload.resolving_resolve, payload.resolving_reject },
-                caller_function,
-                caller_frame,
             ) catch |err| {
                 // From this point onward the then callback must never run again:
                 // it may already have called resolve/reject or performed arbitrary
@@ -1523,13 +1490,10 @@ pub fn promiseThenableJobCall(
     std.debug.assert(payload.phase == .reject);
     _ = try callValueOrBytecodeRoot(
         ctx,
-        output,
         global,
         core.JSValue.undefinedValue(),
         payload.resolving_reject,
         &.{payload.completion},
-        caller_function,
-        caller_frame,
     );
     return core.JSValue.undefinedValue();
 }
@@ -1550,11 +1514,8 @@ fn promiseSettlementJobCall(
 
 pub fn promiseReactionJobCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     payload: *jobs_mod.PromiseReactionPayload,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     const reaction = objectFromValue(payload.reaction) orelse return error.TypeError;
     const intrinsic = reaction.promiseReactionIntrinsicCapability();
@@ -1580,13 +1541,10 @@ pub fn promiseReactionJobCall(
             // the argument for the whole call.
             const callback_result = call_site.callOnce(
                 ctx,
-                output,
                 global,
                 core.JSValue.undefinedValue(),
                 handler,
                 @as(*const [1]core.JSValue, &payload.value),
-                caller_function,
-                caller_frame,
             ) catch |err| {
                 // The handler has run and may have observable side effects. Store
                 // its abrupt completion before attempting the capability reject,
@@ -1612,7 +1570,7 @@ pub fn promiseReactionJobCall(
             objectFromValue(capability.self_error_global).?
         else
             global;
-        _ = try resolvePromiseWithState(ctx, output, resolve_global, target, null, payload.value, rejected, null, caller_function, caller_frame);
+        _ = try resolvePromiseWithState(ctx, resolve_global, target, null, payload.value, rejected, null);
         reaction.clearPromiseReactionIntrinsicCapability();
         if (comptime builtin.is_test) ThenCapabilityTestStorage.metrics.intrinsic_settle += 1;
         return core.JSValue.undefinedValue();
@@ -1630,13 +1588,10 @@ pub fn promiseReactionJobCall(
     if (settle.is(.undefined_value)) return core.JSValue.undefinedValue();
     _ = callValueOrBytecodeRoot(
         ctx,
-        output,
         global,
         core.JSValue.undefinedValue(),
         settle,
         &.{payload.value},
-        caller_function,
-        caller_frame,
     ) catch |err| {
         // A custom species capability can be an arbitrary host callable. Its
         // bare host error is still an abrupt ECMAScript job completion: make
@@ -1732,13 +1687,10 @@ fn intrinsicPromisePrototype(rt: *core.JSRuntime, global: *core.Object, construc
 /// share (`state == null`) and self-resolution cannot occur.
 fn settleFreshIntrinsicPromise(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     prototype: *core.Object,
     completion: core.JSValue,
     rejected: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     var promise = core.JSValue.undefinedValue();
     var rooted_completion = completion;
@@ -1746,21 +1698,21 @@ fn settleFreshIntrinsicPromise(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     promise = try core.promise.constructWithPrototype(ctx, prototype);
-    _ = try resolvePromiseWithState(ctx, output, global, objectFromValue(promise).?, null, rooted_completion, rejected, null, caller_function, caller_frame);
+    _ = try resolvePromiseWithState(ctx, global, objectFromValue(promise).?, null, rooted_completion, rejected, null);
     return promise;
 }
 
 /// Called only after SpeciesConstructor, so its observable Gets are never
 /// skipped or replayed. The cached intrinsic's own data prototype also avoids
 /// consulting a replaced globalThis.Promise binding.
-fn thenCapability(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, constructor: core.JSValue, caller_function: ?*const bytecode.FunctionBytecode, caller_frame: ?*frame_mod.Frame) HostError!ThenCapability {
+fn thenCapability(ctx: *core.JSContext, global: *core.Object, constructor: core.JSValue) HostError!ThenCapability {
     if (intrinsicPromisePrototype(ctx.runtime, global, constructor)) |prototype| {
         if (comptime builtin.is_test) ThenCapabilityTestStorage.metrics.intrinsic_prepare += 1;
         const promise = try core.promise.constructWithPrototype(ctx, prototype);
         if (comptime builtin.is_test) ThenCapabilityTestStorage.metrics.intrinsic += 1;
         return .{ .promise = promise, .intrinsic_global = global.value() };
     }
-    const capability = try promiseCapability(ctx, output, global, constructor, caller_function, caller_frame);
+    const capability = try promiseCapability(ctx, global, constructor);
     if (comptime builtin.is_test) ThenCapabilityTestStorage.metrics.fallback += 1;
     return .{ .promise = capability.promise, .resolve = capability.resolve, .reject = capability.reject };
 }
@@ -1800,12 +1752,9 @@ pub fn promiseCapabilityExecutorCall(ctx: *core.JSContext, function_object: *cor
 
 pub fn promiseCombinatorElementCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const mode: PromiseCombinatorCallbackMode = switch (function_object.functionPromiseCombinatorMode()) {
         0 => return null,
@@ -1865,18 +1814,18 @@ pub fn promiseCombinatorElementCall(
         .all_resolve, .all_settled_fulfill, .all_settled_reject => {
             // `? Call(resolve)`: an abrupt resolve belongs to this element
             // function's caller, not to the capability's reject.
-            _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), resolve_value, &.{values_value}, caller_function, caller_frame);
+            _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), resolve_value, &.{values_value});
         },
         .all_keyed_resolve, .all_settled_keyed_fulfill, .all_settled_keyed_reject => {
             const keys_value = state.promiseCombinatorKeys() orelse return error.TypeError;
             const keys = objectFromValue(keys_value) orelse return error.TypeError;
             const keyed_result = try promiseKeyedResult(ctx.runtime, keys, values);
-            _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), resolve_value, &.{keyed_result}, caller_function, caller_frame);
+            _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), resolve_value, &.{keyed_result});
         },
         .any_reject => {
             const reject_value = state.promiseCombinatorReject() orelse return error.TypeError;
             const aggregate_error = try promiseAggregateError(ctx, global, values);
-            _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), reject_value, &.{aggregate_error}, caller_function, caller_frame);
+            _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), reject_value, &.{aggregate_error});
         },
     }
     return core.JSValue.undefinedValue();
@@ -1884,11 +1833,8 @@ pub fn promiseCombinatorElementCall(
 
 pub fn promiseCapability(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !PromiseCapabilityVm {
     var slot_value = core.JSValue.undefinedValue();
     var executor_value = core.JSValue.undefinedValue();
@@ -1932,7 +1878,7 @@ pub fn promiseCapability(
     executor_value = executor_object.value();
     try executor_object.setFunctionPromiseCapabilitySlot(ctx.runtime, slot_value);
 
-    promise_value = try constructValueOrBytecode(ctx, output, global, constructor_value, &.{executor_value}, caller_function, caller_frame);
+    promise_value = try constructValueOrBytecode(ctx, global, constructor_value, &.{executor_value});
 
     resolve_value = slot.promiseCapabilityResolve() orelse core.JSValue.undefinedValue();
     reject_value = slot.promiseCapabilityReject() orelse core.JSValue.undefinedValue();
@@ -2142,27 +2088,21 @@ pub fn promiseCombinatorCallback(
 
 pub fn promiseRejectCapability(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     reject_value: core.JSValue,
     reason: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
-    _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), reject_value, &.{reason}, caller_function, caller_frame);
+    _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), reject_value, &.{reason});
 }
 
 pub noinline fn promiseRejectCapabilityForError(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     reject_value: core.JSValue,
     err: HostError,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     const reason = try promiseErrorValue(ctx, global, err);
-    try promiseRejectCapability(ctx, output, global, reject_value, reason, caller_function, caller_frame);
+    try promiseRejectCapability(ctx, global, reject_value, reason);
 }
 
 /// Promise combinators turn most abrupt completions into a rejection of the
@@ -2172,25 +2112,19 @@ pub noinline fn promiseRejectCapabilityForError(
 /// operation in the combinator loop.
 noinline fn rejectCombinator(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     capability: *const PromiseCapabilityVm,
     err: HostError,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    try promiseRejectCapabilityForError(ctx, output, global, capability.reject, err, caller_function, caller_frame);
+    try promiseRejectCapabilityForError(ctx, global, capability.reject, err);
     return capability.promise;
 }
 
 pub fn promiseResolveIdentity(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_value: core.JSValue,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const promise_object = objectFromValue(value) orelse return null;
     if (promise_object.class_id != core.class.ids.promise) return null;
@@ -2198,7 +2132,7 @@ pub fn promiseResolveIdentity(
         if (constructor.sameValue(constructor_value)) return value;
         return null;
     }
-    const constructor = try getValueProperty(ctx, output, global, value, core.atom.ids.constructor, caller_function, caller_frame);
+    const constructor = try getValueProperty(ctx, global, value, core.atom.ids.constructor);
     if (constructor.sameValue(constructor_value)) return value;
     return null;
 }
@@ -2246,17 +2180,14 @@ fn throwPromiseTypeError(ctx: *core.JSContext, global: *core.Object, message: []
 
 pub fn promiseSpeciesConstructor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const default_constructor = try promiseDefaultConstructor(ctx, global);
     if (objectFromValue(receiver)) |object| {
         if (object.class_id == core.class.ids.promise and object_ops.speciesIsDefault(object, default_constructor)) return default_constructor;
     }
-    return object_ops.speciesConstructor(ctx, output, global, receiver, default_constructor, caller_function, caller_frame);
+    return object_ops.speciesConstructor(ctx, global, receiver, default_constructor);
 }
 
 pub fn promiseConstructorRealmGlobal(constructor_value: core.JSValue, fallback_global: *core.Object) *core.Object {
@@ -2268,15 +2199,12 @@ pub fn promiseConstructorRealmGlobal(constructor_value: core.JSValue, fallback_g
 
 fn combinatorInvokeThen(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_value: core.JSValue,
     promise_resolve: core.JSValue,
     value: core.JSValue,
     on_fulfilled: core.JSValue,
     on_rejected: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!void {
     // `promiseResolve.call(C, value)`. When both are this realm's intrinsics
     // and the value is a primitive or one of C's own promises, the record's
@@ -2294,11 +2222,11 @@ fn combinatorInvokeThen(
                     try exception_ops.pollInterrupt(ctx, global);
                     try builtin_dispatch.preflightCFunctionCall(ctx, global, resolve_function, 1);
                     if (own_promise) break :resolved value;
-                    break :resolved try settleFreshIntrinsicPromise(ctx, output, global, prototype, value, false, caller_function, caller_frame);
+                    break :resolved try settleFreshIntrinsicPromise(ctx, global, prototype, value, false);
                 }
             }
         }
-        break :resolved try callValueOrBytecodeRoot(ctx, output, global, constructor_value, promise_resolve, &.{value}, caller_function, caller_frame);
+        break :resolved try callValueOrBytecodeRoot(ctx, global, constructor_value, promise_resolve, &.{value});
     };
     // `Get(nextPromise, "then")` is a slot read when the chain holds it as
     // plain data; the intrinsic `then` on a promise whose species is the
@@ -2306,7 +2234,7 @@ fn combinatorInvokeThen(
     const next_object = objectFromValue(next_promise);
     const native_promise = if (next_object) |object| object.class_id == core.class.ids.promise else false;
     const then_value = (if (native_promise) plainDataValueForFastPath(next_object.?, core.atom.ids.then) else null) orelse
-        try getValueProperty(ctx, output, global, next_promise, core.atom.ids.then, caller_function, caller_frame);
+        try getValueProperty(ctx, global, next_promise, core.atom.ids.then);
     if (!isCallableValue(then_value)) return error.NotAFunction;
     if (native_promise) {
         if (intrinsicPromiseMethod(ctx, global, then_value, @backingInt(PrototypeMethod.then))) |then_function| {
@@ -2314,12 +2242,12 @@ fn combinatorInvokeThen(
             if (object_ops.speciesIsDefault(next_object.?, default_constructor)) {
                 try exception_ops.pollInterrupt(ctx, global);
                 try builtin_dispatch.preflightCFunctionCall(ctx, global, then_function, 2);
-                _ = try promiseThenWithSpecies(ctx, output, global, next_object.?, default_constructor, &.{ on_fulfilled, on_rejected }, caller_function, caller_frame);
+                _ = try promiseThenWithSpecies(ctx, global, next_object.?, default_constructor, &.{ on_fulfilled, on_rejected });
                 return;
             }
         }
     }
-    _ = try callValueOrBytecodeRoot(ctx, output, global, next_promise, then_value, &.{ on_fulfilled, on_rejected }, caller_function, caller_frame);
+    _ = try callValueOrBytecodeRoot(ctx, global, next_promise, then_value, &.{ on_fulfilled, on_rejected });
 }
 
 /// `value` as this realm's own Promise record with builtin id `method`
@@ -2343,30 +2271,27 @@ const CombinatorIteratorStep = struct {
 /// IteratorStep for a combinator. One `catch` at the call rejects the capability.
 fn combinatorIteratorStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
     iterator_next: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !CombinatorIteratorStep {
     // A pristine builtin iterator (an array's, most of the time) steps
     // natively, with no result object. The native-loop poll stands in for
     // the call's own; a `next` that is called still polls as a call.
     try exception_ops.pollNativeLoop(ctx, global);
-    if (try iterator_ops.builtinIteratorStep(ctx, output, global, iterator_value, iterator_next)) |step| {
+    if (try iterator_ops.builtinIteratorStep(ctx, global, iterator_value, iterator_next)) |step| {
         return .{ .done = step.done, .value = step.value };
     }
-    const next_result_value = try callValueOrBytecodeRoot(ctx, output, global, iterator_value, iterator_next, &.{}, caller_function, caller_frame);
+    const next_result_value = try callValueOrBytecodeRoot(ctx, global, iterator_value, iterator_next, &.{});
     const next_result = try property_ops.expectObject(next_result_value);
     // A builtin iterator's result holds both as plain data: two slot reads.
     const done_value = plainDataValueForFastPath(next_result, core.atom.ids.done) orelse
-        try getValueProperty(ctx, output, global, next_result_value, core.atom.ids.done, null, null);
+        try getValueProperty(ctx, global, next_result_value, core.atom.ids.done);
     if (value_ops.isTruthy(done_value)) return .{ .done = true, .value = core.JSValue.undefinedValue() };
     return .{
         .done = false,
         .value = plainDataValueForFastPath(next_result, core.atom.ids.value) orelse
-            try getValueProperty(ctx, output, global, next_result_value, core.atom.ids.value, null, null),
+            try getValueProperty(ctx, global, next_result_value, core.atom.ids.value),
     };
 }
 
@@ -2385,43 +2310,40 @@ fn combinatorDrainRemaining(rt: *core.JSRuntime, state: *core.Object) !bool {
 
 pub fn promiseCombinatorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_value: core.JSValue,
     args: []const core.JSValue,
     mode: PromiseCombinatorMode,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // `promiseStaticCall` has already checked that `constructor_value` is a
     // constructor object.
-    const capability = try promiseCapability(ctx, output, global, constructor_value, caller_function, caller_frame);
-    const promise_resolve = getValueProperty(ctx, output, global, constructor_value, core.atom.ids.resolve, caller_function, caller_frame) catch |err| {
-        return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+    const capability = try promiseCapability(ctx, global, constructor_value);
+    const promise_resolve = getValueProperty(ctx, global, constructor_value, core.atom.ids.resolve) catch |err| {
+        return rejectCombinator(ctx, global, &capability, err);
     };
     if (!isCallableValue(promise_resolve)) {
-        return rejectCombinator(ctx, output, global, &capability, error.NotAFunction, caller_function, caller_frame);
+        return rejectCombinator(ctx, global, &capability, error.NotAFunction);
     }
 
     const iterable = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-    const iterator_method = getIteratorMethod(ctx, output, global, iterable) catch |err| {
-        return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+    const iterator_method = getIteratorMethod(ctx, global, iterable) catch |err| {
+        return rejectCombinator(ctx, global, &capability, err);
     };
     if (!isCallableValue(iterator_method)) {
-        return rejectCombinator(ctx, output, global, &capability, error.NotIterable, caller_function, caller_frame);
+        return rejectCombinator(ctx, global, &capability, error.NotIterable);
     }
-    const iterator_value = iterator_ops.callIteratorMethod(ctx, output, global, iterable, iterator_method, caller_function, caller_frame) catch |err| {
-        return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+    const iterator_value = iterator_ops.callIteratorMethod(ctx, global, iterable, iterator_method) catch |err| {
+        return rejectCombinator(ctx, global, &capability, err);
     };
     _ = property_ops.expectObject(iterator_value) catch |err| {
-        return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+        return rejectCombinator(ctx, global, &capability, err);
     };
     const next_key = core.atom.ids.next;
-    const iterator_next = getValueProperty(ctx, output, global, iterator_value, next_key, caller_function, caller_frame) catch |err| {
-        return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+    const iterator_next = getValueProperty(ctx, global, iterator_value, next_key) catch |err| {
+        return rejectCombinator(ctx, global, &capability, err);
     };
     if (!isCallableValue(iterator_next)) {
-        return rejectCombinator(ctx, output, global, &capability, error.NotAFunction, caller_function, caller_frame);
+        return rejectCombinator(ctx, global, &capability, error.NotAFunction);
     }
     // The combinator result array (Promise.all/allSettled) and the Promise.any
     // errors array (reuses this `values`) must carry %Array.prototype% so
@@ -2432,8 +2354,8 @@ pub fn promiseCombinatorCall(
 
     var index: u32 = 0;
     while (true) {
-        const step = combinatorIteratorStep(ctx, output, global, iterator_value, iterator_next, caller_function, caller_frame) catch |err| {
-            return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+        const step = combinatorIteratorStep(ctx, global, iterator_value, iterator_next) catch |err| {
+            return rejectCombinator(ctx, global, &capability, err);
         };
         if (step.done) break;
 
@@ -2450,9 +2372,9 @@ pub fn promiseCombinatorCall(
             .any => try promiseCombinatorCallback(ctx.runtime, global, .any_reject, state.?, index),
             .race => capability.reject,
         };
-        combinatorInvokeThen(ctx, output, global, constructor_value, promise_resolve, step.value, on_fulfilled, on_rejected, caller_function, caller_frame) catch |err| {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, iterator_value);
-            return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+        combinatorInvokeThen(ctx, global, constructor_value, promise_resolve, step.value, on_fulfilled, on_rejected) catch |err| {
+            try iterator_ops.iteratorCloseForThrow(ctx, global, iterator_value);
+            return rejectCombinator(ctx, global, &capability, err);
         };
         index += 1;
     }
@@ -2461,13 +2383,13 @@ pub fn promiseCombinatorCall(
         if (try combinatorDrainRemaining(ctx.runtime, state_object)) {
             switch (mode) {
                 .all, .all_settled => {
-                    _ = callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), capability.resolve, &.{values.?.value()}, caller_function, caller_frame) catch |err| {
-                        return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+                    _ = callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), capability.resolve, &.{values.?.value()}) catch |err| {
+                        return rejectCombinator(ctx, global, &capability, err);
                     };
                 },
                 .any => {
                     const aggregate_error = try promiseAggregateError(ctx, global, values.?);
-                    _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), capability.reject, &.{aggregate_error}, caller_function, caller_frame);
+                    _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), capability.reject, &.{aggregate_error});
                 },
                 .race => {},
             }
@@ -2479,31 +2401,28 @@ pub fn promiseCombinatorCall(
 
 pub fn promiseKeyedCombinatorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_value: core.JSValue,
     args: []const core.JSValue,
     all_settled: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // `promiseStaticCall` has already checked that `constructor_value` is a
     // constructor object.
-    const capability = try promiseCapability(ctx, output, global, constructor_value, caller_function, caller_frame);
-    const promise_resolve = getValueProperty(ctx, output, global, constructor_value, core.atom.ids.resolve, caller_function, caller_frame) catch |err| {
-        return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+    const capability = try promiseCapability(ctx, global, constructor_value);
+    const promise_resolve = getValueProperty(ctx, global, constructor_value, core.atom.ids.resolve) catch |err| {
+        return rejectCombinator(ctx, global, &capability, err);
     };
     if (!isCallableValue(promise_resolve)) {
-        return rejectCombinator(ctx, output, global, &capability, error.NotAFunction, caller_function, caller_frame);
+        return rejectCombinator(ctx, global, &capability, error.NotAFunction);
     }
 
     const promises_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const promises = objectFromValue(promises_value) orelse {
-        return rejectCombinator(ctx, output, global, &capability, error.NotAnObject, caller_function, caller_frame);
+        return rejectCombinator(ctx, global, &capability, error.NotAnObject);
     };
 
-    const own_keys = objectRestOwnKeys(ctx, output, global, promises) catch |err| {
-        return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+    const own_keys = objectRestOwnKeys(ctx, global, promises) catch |err| {
+        return rejectCombinator(ctx, global, &capability, err);
     };
     defer core.Object.freeKeys(ctx.runtime, own_keys);
     // A Proxy ownKeys result lives only in this native list across the
@@ -2518,17 +2437,17 @@ pub fn promiseKeyedCombinatorCall(
 
     var index: u32 = 0;
     for (own_keys) |key| {
-        const desc = proxyAwareOwnPropertyDescriptor(ctx, output, global, promises, key, caller_function, caller_frame) catch |err| {
-            return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+        const desc = proxyAwareOwnPropertyDescriptor(ctx, global, promises, key) catch |err| {
+            return rejectCombinator(ctx, global, &capability, err);
         } orelse continue;
         if (desc.enumerable != true) continue;
 
-        const step_value = getValueProperty(ctx, output, global, promises_value, key, caller_function, caller_frame) catch |err| {
-            return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+        const step_value = getValueProperty(ctx, global, promises_value, key) catch |err| {
+            return rejectCombinator(ctx, global, &capability, err);
         };
 
         const key_value = proxyTrapKeyValue(ctx.runtime, key) catch |err| {
-            return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+            return rejectCombinator(ctx, global, &capability, err);
         };
         try promiseSetArrayIndex(ctx.runtime, keys, index, key_value);
 
@@ -2542,16 +2461,16 @@ pub fn promiseKeyedCombinatorCall(
             try promiseCombinatorCallback(ctx.runtime, global, .all_settled_keyed_reject, state, index)
         else
             capability.reject;
-        combinatorInvokeThen(ctx, output, global, constructor_value, promise_resolve, step_value, on_fulfilled, on_rejected, caller_function, caller_frame) catch |err| {
-            return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+        combinatorInvokeThen(ctx, global, constructor_value, promise_resolve, step_value, on_fulfilled, on_rejected) catch |err| {
+            return rejectCombinator(ctx, global, &capability, err);
         };
         index += 1;
     }
 
     if (try combinatorDrainRemaining(ctx.runtime, state)) {
         const keyed_result = try promiseKeyedResult(ctx.runtime, keys, values);
-        _ = callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), capability.resolve, &.{keyed_result}, caller_function, caller_frame) catch |err| {
-            return rejectCombinator(ctx, output, global, &capability, err, caller_function, caller_frame);
+        _ = callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), capability.resolve, &.{keyed_result}) catch |err| {
+            return rejectCombinator(ctx, global, &capability, err);
         };
     }
 
@@ -2564,12 +2483,9 @@ pub fn promiseKeyedCombinatorCall(
 /// frame and register pressure of `promiseStaticCall`.
 pub fn promiseResolveStaticCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!constructor_value.is(.object)) return throwPromiseTypeError(ctx, global, "not an object");
 
@@ -2580,62 +2496,59 @@ pub fn promiseResolveStaticCall(
     // getter/error order, this keeps the overwhelmingly common
     // `Promise.resolve(existingPromise)` path out of capability validation.
     const payload = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-    if (try promiseResolveIdentity(ctx, output, global, constructor_value, payload, caller_function, caller_frame)) |same_promise| {
+    if (try promiseResolveIdentity(ctx, global, constructor_value, payload)) |same_promise| {
         return same_promise;
     }
 
     if (intrinsicPromisePrototype(ctx.runtime, global, constructor_value)) |prototype| {
-        return settleFreshIntrinsicPromise(ctx, output, global, prototype, payload, false, caller_function, caller_frame);
+        return settleFreshIntrinsicPromise(ctx, global, prototype, payload, false);
     }
     if (!isConstructorLike(constructor_value)) return throwPromiseTypeError(ctx, global, "not a constructor");
-    const capability = try promiseCapability(ctx, output, global, constructor_value, caller_function, caller_frame);
-    _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), capability.resolve, &.{payload}, caller_function, caller_frame);
+    const capability = try promiseCapability(ctx, global, constructor_value);
+    _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), capability.resolve, &.{payload});
     return capability.promise;
 }
 
 pub fn promiseStaticCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_value: core.JSValue,
     args: []const core.JSValue,
     mode: PromiseStaticMode,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!constructor_value.is(.object)) return throwPromiseTypeError(ctx, global, "not an object");
     if (!isConstructorLike(constructor_value)) return throwPromiseTypeError(ctx, global, "not a constructor");
 
     switch (mode) {
-        .all => return promiseCombinatorCall(ctx, output, global, constructor_value, args, .all, caller_function, caller_frame),
-        .all_keyed => return promiseKeyedCombinatorCall(ctx, output, global, constructor_value, args, false, caller_function, caller_frame),
-        .race => return promiseCombinatorCall(ctx, output, global, constructor_value, args, .race, caller_function, caller_frame),
-        .all_settled => return promiseCombinatorCall(ctx, output, global, constructor_value, args, .all_settled, caller_function, caller_frame),
-        .all_settled_keyed => return promiseKeyedCombinatorCall(ctx, output, global, constructor_value, args, true, caller_function, caller_frame),
-        .any => return promiseCombinatorCall(ctx, output, global, constructor_value, args, .any, caller_function, caller_frame),
+        .all => return promiseCombinatorCall(ctx, global, constructor_value, args, .all),
+        .all_keyed => return promiseKeyedCombinatorCall(ctx, global, constructor_value, args, false),
+        .race => return promiseCombinatorCall(ctx, global, constructor_value, args, .race),
+        .all_settled => return promiseCombinatorCall(ctx, global, constructor_value, args, .all_settled),
+        .all_settled_keyed => return promiseKeyedCombinatorCall(ctx, global, constructor_value, args, true),
+        .any => return promiseCombinatorCall(ctx, global, constructor_value, args, .any),
         .reject => {
             const reason = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
             if (intrinsicPromisePrototype(ctx.runtime, global, constructor_value)) |prototype| {
-                return settleFreshIntrinsicPromise(ctx, output, global, prototype, reason, true, caller_function, caller_frame);
+                return settleFreshIntrinsicPromise(ctx, global, prototype, reason, true);
             }
-            const capability = try promiseCapability(ctx, output, global, constructor_value, caller_function, caller_frame);
-            _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), capability.reject, &.{reason}, caller_function, caller_frame);
+            const capability = try promiseCapability(ctx, global, constructor_value);
+            _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), capability.reject, &.{reason});
             return capability.promise;
         },
         .try_ => {
             const callback = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
             const callback_args = if (args.len >= 1) args[1..] else args[0..0];
-            const capability = try promiseCapability(ctx, output, global, constructor_value, caller_function, caller_frame);
-            const callback_result = callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), callback, callback_args, caller_function, caller_frame) catch |err| {
+            const capability = try promiseCapability(ctx, global, constructor_value);
+            const callback_result = callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), callback, callback_args) catch |err| {
                 const reason = try promiseErrorValue(ctx, global, err);
-                _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), capability.reject, &.{reason}, caller_function, caller_frame);
+                _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), capability.reject, &.{reason});
                 return capability.promise;
             };
-            _ = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), capability.resolve, &.{callback_result}, caller_function, caller_frame);
+            _ = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), capability.resolve, &.{callback_result});
             return capability.promise;
         },
         .with_resolvers => {
-            const capability = try promiseCapability(ctx, output, global, constructor_value, caller_function, caller_frame);
+            const capability = try promiseCapability(ctx, global, constructor_value);
             const result = try core.Object.create(ctx.runtime, core.class.ids.object, objectPrototypeFromGlobal(ctx.runtime, global));
             errdefer core.Object.destroyFromHeader(ctx.runtime, result.gcHeader());
             try defineValueProperty(ctx.runtime, result, core.atom.ids.promise, capability.promise);
@@ -2702,7 +2615,6 @@ pub fn asyncFunctionStart(
     this_value: core.JSValue,
     args: []const core.JSValue,
     var_refs: []const *core.VarRef,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     call_entry_ctx: *core.JSContext,
     call_entry_global: *core.Object,
@@ -2716,7 +2628,6 @@ pub fn asyncFunctionStart(
         this_value,
         args,
         var_refs,
-        output,
         global,
         false,
         false,
@@ -2728,7 +2639,6 @@ pub fn asyncFunctionStart(
 
     try asyncFunctionRunAndSettle(
         call_entry_ctx,
-        output,
         call_entry_global,
         continuation,
         null,
@@ -2739,7 +2649,6 @@ pub fn asyncFunctionStart(
 
 pub fn asyncFunctionRunState(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     continuation: *core.Object,
     resume_value: ?core.JSValue,
@@ -2771,7 +2680,6 @@ pub fn asyncFunctionRunState(
         return zjs_vm.resumeParkedAsyncFunction(
             ctx,
             caller_global,
-            output,
             continuation,
             fb,
             current_function_value,
@@ -2786,7 +2694,7 @@ pub fn asyncFunctionRunState(
         .initial_this_value = continuation.generatorThis() orelse core.JSValue.undefinedValue(),
         .args = continuation.generatorArgs(),
         .var_refs = continuation.generatorCaptures(),
-        .output = output,
+        .output = ctx.runtime.execution.output,
         .global = caller_global,
         .strict_unresolved_get_var = fb_runtime_strict,
         .generator_state = continuation,
@@ -2799,7 +2707,6 @@ pub fn asyncFunctionRunState(
 
 pub fn asyncFunctionRunAndSettle(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     continuation: *core.Object,
     resume_value: ?core.JSValue,
@@ -2810,14 +2717,14 @@ pub fn asyncFunctionRunAndSettle(
     var rejected = resume_rejected;
     while (true) {
         const failure = failure: {
-            const result = asyncFunctionRunState(ctx, output, async_global, continuation, value, rejected) catch |err| break :failure err;
+            const result = asyncFunctionRunState(ctx, async_global, continuation, value, rejected) catch |err| break :failure err;
             if (!continuation.generatorJustYielded() or continuation.generatorDone()) {
                 continuation.completeGeneratorExecution(ctx.runtime);
-                try asyncFunctionSettle(ctx, output, async_global, continuation, result, false);
+                try asyncFunctionSettle(ctx, async_global, continuation, result, false);
                 asyncFunctionClearPromise(ctx.runtime, continuation);
                 return;
             }
-            asyncFunctionAwait(ctx, output, async_global, continuation, result) catch |err| {
+            asyncFunctionAwait(ctx, async_global, continuation, result) catch |err| {
                 // Await step 2 (`? PromiseResolve`) throws at the await
                 // point, where the function's own handlers can catch it.
                 if (!exception_ops.isCatchableError(ctx, err)) break :failure err;
@@ -2829,7 +2736,7 @@ pub fn asyncFunctionRunAndSettle(
         };
         continuation.completeGeneratorExecution(ctx.runtime);
         const reason = try promiseErrorValue(ctx, async_global, failure);
-        try asyncFunctionSettle(ctx, output, async_global, continuation, reason, true);
+        try asyncFunctionSettle(ctx, async_global, continuation, reason, true);
         clearHandledRejectionException(ctx);
         asyncFunctionClearPromise(ctx.runtime, continuation);
         return;
@@ -2863,12 +2770,9 @@ fn internalAwaitTargetValue(target: InternalAwaitTarget) core.JSValue {
 /// job; the other targets always attach reactions.
 pub fn awaitInternal(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     target: InternalAwaitTarget,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!void {
     var target_value = internalAwaitTargetValue(target);
     var awaited = value;
@@ -2879,7 +2783,7 @@ pub fn awaitInternal(
     defer roots.deactivate(ctx.runtime);
 
     const promise_constructor = try promiseDefaultConstructor(ctx, global);
-    awaited = try promiseResolveStaticCall(ctx, output, global, promise_constructor, &.{awaited}, caller_function, caller_frame);
+    awaited = try promiseResolveStaticCall(ctx, global, promise_constructor, &.{awaited});
     if (target == .async_function) {
         // PromiseResolve can run a constructor getter that settles its input.
         // Only the resulting fulfilled Promise has an immutable value ready for
@@ -2937,12 +2841,11 @@ fn attachInternalAwait(
 
 pub fn asyncFunctionAwait(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     continuation: *core.Object,
     awaited_value: core.JSValue,
 ) HostError!void {
-    try awaitInternal(ctx, output, global, awaited_value, .{ .async_function = continuation }, null, null);
+    try awaitInternal(ctx, global, awaited_value, .{ .async_function = continuation });
 }
 
 test "fulfilled await preparation OOM never publishes a partial FIFO job" {
@@ -2968,7 +2871,7 @@ test "fulfilled await preparation OOM never publishes a partial FIFO job" {
         defer rt.suppressLimitCollectionForTest(false);
         rt.setNativeBytesLimitForTest(rt.allocation_diagnostics.allocated_bytes + allowance);
         defer rt.setNativeBytesLimitForTest(null);
-        asyncFunctionAwait(ctx, null, global, try core.Object.expect(continuation), awaited) catch |err| {
+        asyncFunctionAwait(ctx, global, try core.Object.expect(continuation), awaited) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             try std.testing.expectEqual(@as(usize, 0), rt.job_queue.jobs.len);
             try std.testing.expectEqual(@as(usize, 0), rt.job_queue.reserved_entries);
@@ -3007,19 +2910,17 @@ pub fn asyncFunctionResumeCallback(
 
 fn asyncResumeJobCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     payload: *const jobs_mod.AsyncResumePayload,
 ) HostError!void {
     // No entry poll of its own: the resume path polls inside, where an
     // interrupt settles the function's promise instead of abandoning it.
     const continuation = objectFromValue(payload.continuation).?;
-    try asyncFunctionRunAndSettle(ctx, output, global, continuation, payload.value, false);
+    try asyncFunctionRunAndSettle(ctx, global, continuation, payload.value, false);
 }
 
 pub fn asyncFunctionResumeCallbackCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     args: []const core.JSValue,
@@ -3029,9 +2930,9 @@ pub fn asyncFunctionResumeCallbackCall(
     const resume_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     if (continuation.class_id == core.class.ids.async_generator) {
         const action: ResolveAction = @fromBackingInt(@intCast(function_object.asyncResumeAction()));
-        return asyncGeneratorResolve(ctx, output, global, continuation, action, rejected, resume_value);
+        return asyncGeneratorResolve(ctx, global, continuation, action, rejected, resume_value);
     }
-    try asyncFunctionRunAndSettle(ctx, output, objectRealmGlobal(continuation) orelse global, continuation, resume_value, rejected);
+    try asyncFunctionRunAndSettle(ctx, objectRealmGlobal(continuation) orelse global, continuation, resume_value, rejected);
     return core.JSValue.undefinedValue();
 }
 
@@ -3137,7 +3038,7 @@ test "async resume callback continuation barrier preserves young state" {
 }
 
 /// Settle a rooted ordinary-frame async result without a generator carrier.
-pub fn settleAsyncPromise(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, promise: core.JSValue, value: core.JSValue, rejected: bool) HostError!void {
+pub fn settleAsyncPromise(ctx: *core.JSContext, global: *core.Object, promise: core.JSValue, value: core.JSValue, rejected: bool) HostError!void {
     var rooted_promise = promise;
     var rooted_value = value;
     var roots = core.runtime.rootValues(.{ &rooted_promise, &rooted_value });
@@ -3147,12 +3048,11 @@ pub fn settleAsyncPromise(ctx: *core.JSContext, output: ?*std.Io.Writer, global:
     std.debug.assert(target.class_id == core.class.ids.promise);
     try exception_ops.pollInterrupt(ctx, global);
     const view = try builtin_dispatch.CallRealmView.caller(ctx);
-    _ = try resolvePromiseWithState(view.realm, output, view.global, target, null, rooted_value, rejected, null, null, null);
+    _ = try resolvePromiseWithState(view.realm, view.global, target, null, rooted_value, rejected, null);
 }
 
 pub fn asyncFunctionSettle(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     continuation: *core.Object,
     value: core.JSValue,
@@ -3175,7 +3075,7 @@ pub fn asyncFunctionSettle(
     // the eventual thenable job creates its own externally shared once state.
     try exception_ops.pollInterrupt(ctx, global);
     const view = try builtin_dispatch.CallRealmView.caller(ctx);
-    _ = try resolvePromiseWithState(view.realm, output, view.global, target, null, rooted_value, rejected, null, null, null);
+    _ = try resolvePromiseWithState(view.realm, view.global, target, null, rooted_value, rejected, null);
 }
 
 test "asyncFunctionSettle roots continuation target and result through interrupt GC" {
@@ -3217,7 +3117,7 @@ test "asyncFunctionSettle roots continuation target and result through interrupt
     rt.setInterruptHandler(Probe.run, &probe);
     defer rt.setInterruptHandler(null, null);
     ctx.interrupt_counter = 1;
-    try asyncFunctionSettle(ctx, null, global, continuation, result_value, false);
+    try asyncFunctionSettle(ctx, global, continuation, result_value, false);
 
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(rt.ownsObject(continuation));
@@ -3255,7 +3155,7 @@ test "asyncFunctionSettle needs no allocation for scalar completion" {
         // Keep this an allocation test; interrupt-triggered collection has
         // its own coverage and must not release memory to hide an allocation.
         ctx.interrupt_counter = core.JSContext.interrupt_counter_reset;
-        try asyncFunctionSettle(ctx, null, global, continuation, core.JSValue.int32(42), rejected);
+        try asyncFunctionSettle(ctx, global, continuation, core.JSValue.int32(42), rejected);
         const target = objectFromValue(promise_value).?;
         try std.testing.expectEqual(@as(?i32, 42), target.promiseResult().?.as(.int));
         try std.testing.expectEqual(rejected, target.promiseIsRejected());
@@ -3285,7 +3185,7 @@ test "asyncFunctionSettle fits the allocation budget of its shared state" {
     const allocated = rt.allocation_diagnostics.allocated_bytes;
     rt.setNativeBytesLimitForTest(allocated + 1024);
     defer rt.setNativeBytesLimitForTest(null);
-    try asyncFunctionSettle(ctx, null, global, continuation, core.JSValue.int32(42), false);
+    try asyncFunctionSettle(ctx, global, continuation, core.JSValue.int32(42), false);
     const target = objectFromValue(promise).?;
     try std.testing.expectEqual(@as(?i32, 42), target.promiseResult().?.as(.int));
     try std.testing.expect(!target.promiseIsRejected());
@@ -3317,7 +3217,7 @@ test "asyncFunctionSettle transfers getter OOM completion to FIFO exactly once" 
     const getter = try promiseJobOomProbeFunction(ctx, &probe, "asyncThenGetterOomProbe");
     try thenable.defineOwnProperty(rt, core.atom.ids.then, core.Descriptor.accessor(getter, core.JSValue.undefinedValue(), .{ .enumerable = true, .configurable = true }));
 
-    try asyncFunctionSettle(ctx, null, global, continuation, thenable_value, false);
+    try asyncFunctionSettle(ctx, global, continuation, thenable_value, false);
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(target.promiseResult() == null);
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
@@ -3328,12 +3228,12 @@ test "asyncFunctionSettle transfers getter OOM completion to FIFO exactly once" 
     thenable_value = core.JSValue.undefinedValue();
     _ = try rt.collectForTest();
     rt.setNativeBytesLimitForTest(null);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expect(target.promiseResult().?.sameValue(thenable.value()));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.empty, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.empty, try drainOnePendingJob(ctx));
 }
 
 test "asyncFunctionSettle roots direct symbol result before promise stores it" {
@@ -3354,7 +3254,7 @@ test "asyncFunctionSettle roots direct symbol result before promise stores it" {
     rt.setGCThreshold(0);
     defer rt.setGCThreshold(old_threshold);
     const settle_value = try rt.symbolValue(symbol_atom);
-    try asyncFunctionSettle(ctx, null, global, continuation, settle_value, false);
+    try asyncFunctionSettle(ctx, global, continuation, settle_value, false);
 
     try std.testing.expect(rt.atoms.name(symbol_atom) != null);
     const promise_object = objectFromValue(promise) orelse return error.TypeError;
@@ -3375,14 +3275,13 @@ pub fn asyncFunctionClearPromise(rt: *core.JSRuntime, continuation: *core.Object
 /// (js_async_generator_next).
 pub fn asyncGeneratorMethodCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
     completion: ResumeCompletion,
 ) HostError!core.JSValue {
     const generator = asyncGeneratorReceiver(receiver) orelse return asyncGeneratorRejectedTypeError(ctx, global);
-    return asyncGeneratorEnqueue(ctx, output, global, generator, args, completion);
+    return asyncGeneratorEnqueue(ctx, global, generator, args, completion);
 }
 
 pub fn asyncGeneratorReceiver(value: core.JSValue) ?*core.Object {
@@ -3402,21 +3301,18 @@ pub const AsyncFromSyncIteratorMethod = enum { next, return_, throw };
 
 pub fn asyncFromSyncIteratorMethodCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     method: AsyncFromSyncIteratorMethod,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const wrapper = objectFromValue(receiver) orelse return error.TypeError;
     if (wrapper.class_id != core.class.ids.async_from_sync_iterator) return error.TypeError;
     const sync_iterator = (wrapper.iteratorTargetSlot().*) orelse return error.TypeError;
     return switch (method) {
-        .next => try asyncFromSyncIteratorNext(ctx, output, global, wrapper, sync_iterator, args, caller_function, caller_frame),
-        .return_ => try asyncFromSyncIteratorReturn(ctx, output, global, sync_iterator, args, caller_function, caller_frame),
-        .throw => try asyncFromSyncIteratorThrow(ctx, output, global, sync_iterator, args, caller_function, caller_frame),
+        .next => try asyncFromSyncIteratorNext(ctx, global, wrapper, sync_iterator, args),
+        .return_ => try asyncFromSyncIteratorReturn(ctx, global, sync_iterator, args),
+        .throw => try asyncFromSyncIteratorThrow(ctx, global, sync_iterator, args),
     };
 }
 
@@ -3425,14 +3321,11 @@ pub fn asyncFromSyncIteratorMethodCall(
 /// present non-callable is GetMethod's TypeError and does not close.
 pub fn asyncFromSyncIteratorThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     sync_iterator: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    const throw_method = getValueProperty(ctx, output, global, sync_iterator, core.atom.ids.throw, caller_function, caller_frame) catch |err| {
+    const throw_method = getValueProperty(ctx, global, sync_iterator, core.atom.ids.throw) catch |err| {
         return rejectWithIntrinsicPromise(ctx, global, err);
     };
     if (throw_method.is(.undefined_value) or throw_method.is(.null_value)) {
@@ -3441,7 +3334,7 @@ pub fn asyncFromSyncIteratorThrow(
         // `return`: a missing `return` fulfills `{value, done: true}`
         // (§27.1.5.2.2 step 8). A present non-callable is GetMethod's
         // "not a function" and skips this close.
-        iterator_ops.iteratorClose(ctx, output, global, sync_iterator, caller_function, caller_frame) catch |err| {
+        iterator_ops.iteratorClose(ctx, global, sync_iterator) catch |err| {
             return rejectWithIntrinsicPromise(ctx, global, err);
         };
         const reason = try exception_ops.createNamedError(ctx, global, "TypeError", "throw is not a method");
@@ -3453,13 +3346,13 @@ pub fn asyncFromSyncIteratorThrow(
         return rejectWithIntrinsicPromise(ctx, global, error.NotAFunction);
     }
     const result = if (args.len > 0)
-        callValueOrBytecodeRoot(ctx, output, global, sync_iterator, throw_method, args[0..1], caller_function, caller_frame)
+        callValueOrBytecodeRoot(ctx, global, sync_iterator, throw_method, args[0..1])
     else
-        callValueOrBytecodeRoot(ctx, output, global, sync_iterator, throw_method, &.{}, caller_function, caller_frame);
+        callValueOrBytecodeRoot(ctx, global, sync_iterator, throw_method, &.{});
     const throw_result = result catch |err| {
         return rejectWithIntrinsicPromise(ctx, global, err);
     };
-    return asyncFromSyncIteratorContinuation(ctx, output, global, throw_result, sync_iterator, true, caller_function, caller_frame);
+    return asyncFromSyncIteratorContinuation(ctx, global, throw_result, sync_iterator, true);
 }
 
 /// The onRejected close-wrap reaction (js_async_from_sync_iterator_close_wrap,
@@ -3477,7 +3370,6 @@ pub fn asyncFromSyncIteratorCloseWrap(
 
 pub fn asyncFromSyncIteratorCloseWrapCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     args: []const core.JSValue,
@@ -3486,24 +3378,21 @@ pub fn asyncFromSyncIteratorCloseWrapCall(
     const reason = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     // JS_IteratorClose(…, TRUE): the close runs with the exception logically
     // pending — its own result and failures are discarded.
-    try iterator_ops.iteratorCloseForThrow(ctx, output, global, sync_iterator);
+    try iterator_ops.iteratorCloseForThrow(ctx, global, sync_iterator);
     _ = ctx.throwValue(reason);
     return error.JSException;
 }
 
 pub fn asyncFromSyncIteratorNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     wrapper: *core.Object,
     sync_iterator: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const next_method = if (wrapper.iteratorNext()) |stored| stored else blk: {
         const next_key = core.atom.ids.next;
-        const method = try getValueProperty(ctx, output, global, sync_iterator, next_key, caller_function, caller_frame);
+        const method = try getValueProperty(ctx, global, sync_iterator, next_key);
         if (!isCallableValue(method)) return error.TypeError;
         break :blk method;
     };
@@ -3513,37 +3402,37 @@ pub fn asyncFromSyncIteratorNext(
     if (args.len == 0 and isArrayIteratorWithIntrinsicNext(sync_iterator, next_method)) {
         // The capability first, as the specification orders it, so the
         // stepped value is never held across its allocation.
-        const capability = try asyncFromSyncCapability(ctx, output, global, caller_function, caller_frame);
+        const capability = try asyncFromSyncCapability(ctx, global);
         const fields: AsyncFromSyncIteratorFields = fields: {
             const native_step = native: {
                 exception_ops.pollNativeLoop(ctx, global) catch |err| break :native err;
-                break :native iterator_ops.builtinIteratorStep(ctx, output, global, sync_iterator, next_method);
+                break :native iterator_ops.builtinIteratorStep(ctx, global, sync_iterator, next_method);
             } catch |err| {
-                try capability.rejectForError(ctx, output, global, err, caller_function, caller_frame);
+                try capability.rejectForError(ctx, global, err);
                 return capability.promise;
             };
             if (native_step) |step| break :fields .{ .done = step.done, .value = step.value };
             // Not one the native step takes after all: the call and its
             // two reads, under the capability already made.
-            const called = callValueOrBytecodeRoot(ctx, output, global, sync_iterator, next_method, &.{}, caller_function, caller_frame) catch |err| {
-                try capability.rejectForError(ctx, output, global, err, caller_function, caller_frame);
+            const called = callValueOrBytecodeRoot(ctx, global, sync_iterator, next_method, &.{}) catch |err| {
+                try capability.rejectForError(ctx, global, err);
                 return capability.promise;
             };
-            break :fields asyncFromSyncIteratorFields(ctx, output, global, called, caller_function, caller_frame) catch |err| {
-                try capability.rejectForError(ctx, output, global, err, caller_function, caller_frame);
+            break :fields asyncFromSyncIteratorFields(ctx, global, called) catch |err| {
+                try capability.rejectForError(ctx, global, err);
                 return capability.promise;
             };
         };
-        return asyncFromSyncIteratorContinuationFields(ctx, output, global, &capability, fields, sync_iterator, true, caller_function, caller_frame);
+        return asyncFromSyncIteratorContinuationFields(ctx, global, &capability, fields, sync_iterator, true);
     }
     const result = if (args.len > 0)
-        callValueOrBytecodeRoot(ctx, output, global, sync_iterator, next_method, args[0..1], caller_function, caller_frame)
+        callValueOrBytecodeRoot(ctx, global, sync_iterator, next_method, args[0..1])
     else
-        callValueOrBytecodeRoot(ctx, output, global, sync_iterator, next_method, &.{}, caller_function, caller_frame);
+        callValueOrBytecodeRoot(ctx, global, sync_iterator, next_method, &.{});
     const next_result = result catch |err| {
         return rejectWithIntrinsicPromise(ctx, global, err);
     };
-    return asyncFromSyncIteratorContinuation(ctx, output, global, next_result, sync_iterator, true, caller_function, caller_frame);
+    return asyncFromSyncIteratorContinuation(ctx, global, next_result, sync_iterator, true);
 }
 
 /// An Array Iterator whose `next` is still the intrinsic one: what
@@ -3557,15 +3446,12 @@ fn isArrayIteratorWithIntrinsicNext(iterator_value: core.JSValue, next_method: c
 
 pub fn asyncFromSyncIteratorReturn(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     sync_iterator: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // GetMethod failures go through IfAbruptRejectPromise.
-    const return_method = getValueProperty(ctx, output, global, sync_iterator, core.atom.ids.return_, caller_function, caller_frame) catch |err| {
+    const return_method = getValueProperty(ctx, global, sync_iterator, core.atom.ids.return_) catch |err| {
         return rejectWithIntrinsicPromise(ctx, global, err);
     };
     if (return_method.is(.undefined_value) or return_method.is(.null_value)) {
@@ -3578,32 +3464,29 @@ pub fn asyncFromSyncIteratorReturn(
         return rejectWithIntrinsicPromise(ctx, global, error.NotAFunction);
     }
     const result = if (args.len > 0)
-        callValueOrBytecodeRoot(ctx, output, global, sync_iterator, return_method, args[0..1], caller_function, caller_frame)
+        callValueOrBytecodeRoot(ctx, global, sync_iterator, return_method, args[0..1])
     else
-        callValueOrBytecodeRoot(ctx, output, global, sync_iterator, return_method, &.{}, caller_function, caller_frame);
+        callValueOrBytecodeRoot(ctx, global, sync_iterator, return_method, &.{});
     const return_result = result catch |err| {
         return rejectWithIntrinsicPromise(ctx, global, err);
     };
-    return asyncFromSyncIteratorContinuation(ctx, output, global, return_result, sync_iterator, false, caller_function, caller_frame);
+    return asyncFromSyncIteratorContinuation(ctx, global, return_result, sync_iterator, false);
 }
 
 pub fn asyncFromSyncIteratorContinuation(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     result: core.JSValue,
     sync_iterator: core.JSValue,
     close_on_rejection: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    const capability = try asyncFromSyncCapability(ctx, output, global, caller_function, caller_frame);
+    const capability = try asyncFromSyncCapability(ctx, global);
 
-    const fields = asyncFromSyncIteratorFields(ctx, output, global, result, caller_function, caller_frame) catch |err| {
-        try capability.rejectForError(ctx, output, global, err, caller_function, caller_frame);
+    const fields = asyncFromSyncIteratorFields(ctx, global, result) catch |err| {
+        try capability.rejectForError(ctx, global, err);
         return capability.promise;
     };
-    return asyncFromSyncIteratorContinuationFields(ctx, output, global, &capability, fields, sync_iterator, close_on_rejection, caller_function, caller_frame);
+    return asyncFromSyncIteratorContinuationFields(ctx, global, &capability, fields, sync_iterator, close_on_rejection);
 }
 
 /// The promise an %AsyncFromSyncIteratorPrototype% method returns, with the
@@ -3620,30 +3503,24 @@ const AsyncFromSyncCapability = struct {
     fn rejectForError(
         self: *const AsyncFromSyncCapability,
         ctx: *core.JSContext,
-        output: ?*std.Io.Writer,
         global: *core.Object,
         err: HostError,
-        caller_function: ?*const bytecode.FunctionBytecode,
-        caller_frame: ?*frame_mod.Frame,
     ) !void {
-        if (self.generic) |generic| return promiseRejectCapabilityForError(ctx, output, global, generic.reject, err, caller_function, caller_frame);
+        if (self.generic) |generic| return promiseRejectCapabilityForError(ctx, global, generic.reject, err);
         const reason = try promiseErrorValue(ctx, global, err);
-        _ = try resolvePromiseWithState(ctx, output, global, objectFromValue(self.promise).?, null, reason, true, null, caller_function, caller_frame);
+        _ = try resolvePromiseWithState(ctx, global, objectFromValue(self.promise).?, null, reason, true, null);
     }
 };
 
 fn asyncFromSyncCapability(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !AsyncFromSyncCapability {
     const constructor = try promiseDefaultConstructor(ctx, global);
     if (intrinsicPromisePrototype(ctx.runtime, global, constructor)) |prototype| {
         return .{ .promise = try core.promise.constructWithPrototype(ctx, prototype) };
     }
-    const generic = try promiseCapability(ctx, output, global, constructor, caller_function, caller_frame);
+    const generic = try promiseCapability(ctx, global, constructor);
     return .{ .promise = generic.promise, .generic = generic };
 }
 
@@ -3651,23 +3528,20 @@ fn asyncFromSyncCapability(
 /// `done` and `value` are in hand and `capability` exists.
 fn asyncFromSyncIteratorContinuationFields(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     capability: *const AsyncFromSyncCapability,
     fields: AsyncFromSyncIteratorFields,
     sync_iterator: core.JSValue,
     close_on_rejection: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const promise_constructor = try promiseDefaultConstructor(ctx, global);
-    const value_wrapper_promise = promiseResolveStaticCall(ctx, output, global, promise_constructor, &.{fields.value}, caller_function, caller_frame) catch |err| {
+    const value_wrapper_promise = promiseResolveStaticCall(ctx, global, promise_constructor, &.{fields.value}) catch |err| {
         // PromiseResolve threw: close the sync iterator with the exception
         // pending, then reject.
         if (close_on_rejection and !fields.done) {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, sync_iterator);
+            try iterator_ops.iteratorCloseForThrow(ctx, global, sync_iterator);
         }
-        try capability.rejectForError(ctx, output, global, err, caller_function, caller_frame);
+        try capability.rejectForError(ctx, global, err);
         return capability.promise;
     };
 
@@ -3684,7 +3558,7 @@ fn asyncFromSyncIteratorContinuationFields(
     else
         performPromiseThenForIntrinsic(ctx, global, value_wrapper_promise, unwrap, close_wrap, capability.promise);
     then_result catch |err| {
-        try capability.rejectForError(ctx, output, global, err, caller_function, caller_frame);
+        try capability.rejectForError(ctx, global, err);
         return capability.promise;
     };
     return capability.promise;
@@ -3697,19 +3571,16 @@ const AsyncFromSyncIteratorFields = struct {
 
 fn asyncFromSyncIteratorFields(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     result: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !AsyncFromSyncIteratorFields {
     const result_object = try property_ops.expectObject(result);
     // Plain data on the result (what every builtin iterator returns) is a
     // slot read; anything else is the observable Get.
     const done_value = plainDataValueForFastPath(result_object, core.atom.ids.done) orelse
-        try getValueProperty(ctx, output, global, result, core.atom.ids.done, caller_function, caller_frame);
+        try getValueProperty(ctx, global, result, core.atom.ids.done);
     const value = plainDataValueForFastPath(result_object, core.atom.ids.value) orelse
-        try getValueProperty(ctx, output, global, result, core.atom.ids.value, caller_function, caller_frame);
+        try getValueProperty(ctx, global, result, core.atom.ids.value);
     return .{ .done = valueTruthy(done_value), .value = value };
 }
 
@@ -3772,8 +3643,8 @@ test "async-from-sync throw distinguishes a missing method from a non-callable o
             const promise = try core.Object.expect(promise_value);
             try std.testing.expect(promise.promiseIsRejected());
             const reason = promise.promiseResult() orelse return error.TypeError;
-            const message = try getValueProperty(ctx, null, global, reason, core.atom.ids.message, null, null);
-            var text = std.ArrayList(u8).empty;
+            const message = try getValueProperty(ctx, global, reason, core.atom.ids.message);
+            var text = ByteList.empty;
             errdefer text.deinit(rt.nativeAllocator());
             try value_ops.appendRawString(rt, &text, message);
             return try text.toOwnedSlice(rt.nativeAllocator());
@@ -3797,7 +3668,7 @@ test "async-from-sync throw distinguishes a missing method from a non-callable o
 
     const missing = try core.Object.createPlainObject(rt, null);
     try missing.defineOwnProperty(rt, core.atom.ids.return_, core.Descriptor.data(close_method, .all));
-    const missing_promise = try asyncFromSyncIteratorThrow(ctx, null, global, missing.value(), &.{}, null, null);
+    const missing_promise = try asyncFromSyncIteratorThrow(ctx, global, missing.value(), &.{});
     const missing_message = try Probe.rejectionMessage(rt, ctx, global, missing_promise);
     defer rt.nativeAllocator().free(missing_message);
     try std.testing.expect(missing_closed);
@@ -3814,7 +3685,7 @@ test "async-from-sync throw distinguishes a missing method from a non-callable o
     const bad = try core.Object.createPlainObject(rt, null);
     try bad.defineOwnProperty(rt, core.atom.ids.throw, core.Descriptor.data(core.JSValue.int32(1), .all));
     try bad.defineOwnProperty(rt, core.atom.ids.return_, core.Descriptor.data(bad_method, .all));
-    const bad_promise = try asyncFromSyncIteratorThrow(ctx, null, global, bad.value(), &.{}, null, null);
+    const bad_promise = try asyncFromSyncIteratorThrow(ctx, global, bad.value(), &.{});
     const bad_message = try Probe.rejectionMessage(rt, ctx, global, bad_promise);
     defer rt.nativeAllocator().free(bad_message);
     try std.testing.expect(!bad_closed);
@@ -3822,7 +3693,7 @@ test "async-from-sync throw distinguishes a missing method from a non-callable o
 
     const bad_return_iter = try core.Object.createPlainObject(rt, null);
     try bad_return_iter.defineOwnProperty(rt, core.atom.ids.return_, core.Descriptor.data(core.JSValue.int32(1), .all));
-    const bad_return = try asyncFromSyncIteratorReturn(ctx, null, global, bad_return_iter.value(), &.{}, null, null);
+    const bad_return = try asyncFromSyncIteratorReturn(ctx, global, bad_return_iter.value(), &.{});
     const return_message = try Probe.rejectionMessage(rt, ctx, global, bad_return);
     defer rt.nativeAllocator().free(return_message);
     try std.testing.expectEqualStrings("not a function", return_message);
@@ -3895,12 +3766,9 @@ test "promiseFinallyCallback roots direct symbol payload while allocating callba
 
 pub fn promiseFinallyCallbackCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const mode: PromiseFinallyCallbackMode = switch (function_object.functionPromiseFinallyMode()) {
         0 => return null,
@@ -3926,8 +3794,8 @@ pub fn promiseFinallyCallbackCall(
             const on_finally = function_object.functionPromiseFinallyCallback() orelse return error.TypeError;
             const constructor_value = function_object.functionPromiseFinallyConstructor() orelse return error.TypeError;
 
-            const callback_result = try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), on_finally, &.{}, caller_function, caller_frame);
-            const resolved = try promiseResolveStaticCall(ctx, output, global, constructor_value, &.{callback_result}, caller_function, caller_frame);
+            const callback_result = try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), on_finally, &.{});
+            const resolved = try promiseResolveStaticCall(ctx, global, constructor_value, &.{callback_result});
 
             const continuation = try promiseFinallyCallback(
                 ctx.runtime,
@@ -3939,25 +3807,22 @@ pub fn promiseFinallyCallbackCall(
             );
 
             const then_key = core.atom.ids.then;
-            const then_value = try getValueProperty(ctx, output, global, resolved, then_key, caller_function, caller_frame);
+            const then_value = try getValueProperty(ctx, global, resolved, then_key);
             if (!isCallableValue(then_value)) return throwPromiseTypeError(ctx, global, "not a function");
-            return try callValueOrBytecodeRoot(ctx, output, global, resolved, then_value, &.{continuation}, caller_function, caller_frame);
+            return try callValueOrBytecodeRoot(ctx, global, resolved, then_value, &.{continuation});
         },
     }
 }
 
 pub fn promiseFinally(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // §27.2.5.3 step 2: the receiver must be an Object (it need not be a promise).
     if (!receiver.is(.object)) return error.NotAnObject;
-    const constructor_value = try promiseSpeciesConstructor(ctx, output, global, receiver, caller_function, caller_frame);
+    const constructor_value = try promiseSpeciesConstructor(ctx, global, receiver);
 
     const on_finally = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const then_fulfilled = if (isCallableValue(on_finally))
@@ -3970,9 +3835,9 @@ pub fn promiseFinally(
         on_finally;
 
     const then_atom = core.atom.ids.then;
-    const then_value = try getValueProperty(ctx, output, global, receiver, then_atom, caller_function, caller_frame);
+    const then_value = try getValueProperty(ctx, global, receiver, then_atom);
     if (!isCallableValue(then_value)) return error.NotAFunction;
-    return callValueOrBytecodeRoot(ctx, output, global, receiver, then_value, &.{ then_fulfilled, then_rejected }, caller_function, caller_frame);
+    return callValueOrBytecodeRoot(ctx, global, receiver, then_value, &.{ then_fulfilled, then_rejected });
 }
 
 pub fn performPromiseThen(
@@ -4089,38 +3954,32 @@ test "already-rejected Promise remains tracked when then preparation OOMs" {
     try std.testing.expect(!ctx.hasUnhandledRejection());
     try std.testing.expect(!ctx.hasException());
     try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
-    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx, null));
+    try std.testing.expectEqual(jobs_mod.RunOneStatus.success, try drainOnePendingJob(ctx));
 }
 
 pub fn promiseThen(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const object = core.value_semantics.objectFromValue(receiver) orelse
         return throwPromiseTypeError(ctx, global, "Promise object expected");
     if (object.class_id != core.class.ids.promise) return throwPromiseTypeError(ctx, global, "Promise object expected");
-    const constructor_value = try promiseSpeciesConstructor(ctx, output, global, receiver, caller_function, caller_frame);
-    return promiseThenWithSpecies(ctx, output, global, object, constructor_value, args, caller_function, caller_frame);
+    const constructor_value = try promiseSpeciesConstructor(ctx, global, receiver);
+    return promiseThenWithSpecies(ctx, global, object, constructor_value, args);
 }
 
 /// `Promise.prototype.then` after SpeciesConstructor: `object` is the
 /// promise and `constructor_value` what SpeciesConstructor answered.
 fn promiseThenWithSpecies(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     constructor_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    var capability = try thenCapability(ctx, output, global, constructor_value, caller_function, caller_frame);
+    var capability = try thenCapability(ctx, global, constructor_value);
     var capability_roots = core.runtime.rootValues(.{ &capability.promise, &capability.resolve, &capability.reject, &capability.intrinsic_global });
     capability_roots.activate(ctx.runtime);
     defer capability_roots.deactivate(ctx.runtime);
@@ -4154,36 +4013,30 @@ fn promiseThenWithSpecies(
 
 pub fn promiseCatchGeneric(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
 ) !core.JSValue {
     const then_atom = core.atom.ids.then;
-    const then_value = try getValueProperty(ctx, output, global, receiver, then_atom, null, null);
+    const then_value = try getValueProperty(ctx, global, receiver, then_atom);
     if (!isCallableValue(then_value)) return error.NotAFunction;
     const on_rejected = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const catch_args = [_]core.JSValue{ core.JSValue.undefinedValue(), on_rejected };
-    return callValueOrBytecodeRoot(ctx, output, global, receiver, then_value, &catch_args, null, null);
+    return callValueOrBytecodeRoot(ctx, global, receiver, then_value, &catch_args);
 }
 
 pub fn drainPendingPromiseJobs(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
 ) HostError!void {
     _ = global;
-    const state = &ctx.runtime.microtasks;
-    const previous_output = state.output;
-    state.output = output;
-    defer state.output = previous_output;
     try ctx.runtime.runMicrotasks();
 }
 
 pub fn runRuntimeMicrotask(rt: *core.JSRuntime) HostError!jobs_mod.RunOneStatus {
     if (!rt.job_queue.hasJobs()) return .empty;
     const ctx = rt.job_queue.jobs[0].realm.borrow() orelse return error.InvalidBuiltinRegistry;
-    return drainOnePendingJob(ctx, rt.microtasks.output);
+    return drainOnePendingJob(ctx);
 }
 
 fn promiseReactionInternalSettleCanRetry(payload: *const jobs_mod.PromiseReactionPayload) bool {
@@ -4204,7 +4057,7 @@ fn promiseReactionInternalSettleCanRetry(payload: *const jobs_mod.PromiseReactio
 
 /// Execute exactly one typed ECMAScript FIFO entry. The host context selects
 /// the Runtime only; the entry's owned RealmRef selects the execution realm.
-pub fn drainOnePendingJob(ctx: *core.JSContext, output: ?*std.Io.Writer) HostError!jobs_mod.RunOneStatus {
+pub fn drainOnePendingJob(ctx: *core.JSContext) HostError!jobs_mod.RunOneStatus {
     const queue = &ctx.runtime.job_queue;
     if (!queue.hasJobs()) return .empty;
 
@@ -4228,17 +4081,17 @@ pub fn drainOnePendingJob(ctx: *core.JSContext, output: ?*std.Io.Writer) HostErr
             // undefined (WebIDL "invoke a callback function").
             const job = payload.value;
             if (isCallableValue(job)) {
-                result = callValueOrBytecodeRoot(job_ctx, output, job_global, core.JSValue.undefinedValue(), job, &.{}, null, null) catch |err| return jobFailure(job_ctx, err);
+                result = callValueOrBytecodeRoot(job_ctx, job_global, core.JSValue.undefinedValue(), job, &.{}) catch |err| return jobFailure(job_ctx, err);
             }
         },
         .promise_reaction => |*payload| {
             queue.reserveUnlinkedEntrySlot();
-            result = promiseReactionJobCall(job_ctx, output, job_global, payload, null, null) catch |err|
+            result = promiseReactionJobCall(job_ctx, job_global, payload) catch |err|
                 return retryOrFail(queue, &entry, &entry_owned, job_ctx, err, err == error.OutOfMemory and promiseReactionInternalSettleCanRetry(payload));
             queue.releaseUnlinkedEntrySlot();
         },
         .async_resume => |*payload| {
-            asyncResumeJobCall(job_ctx, output, job_global, payload) catch |err| {
+            asyncResumeJobCall(job_ctx, job_global, payload) catch |err| {
                 // An interrupt that escapes the resume path ends the drain
                 // like any job's; consuming it would hide it from the host.
                 if (err == error.Interrupted and job_ctx.exceptionIsUncatchable()) return err;
@@ -4250,7 +4103,7 @@ pub fn drainOnePendingJob(ctx: *core.JSContext, output: ?*std.Io.Writer) HostErr
         },
         .promise_thenable => |*payload| {
             queue.reserveUnlinkedEntrySlot();
-            result = promiseThenableJobCall(job_ctx, output, job_global, payload, null, null) catch |err|
+            result = promiseThenableJobCall(job_ctx, job_global, payload) catch |err|
                 return retryOrFail(queue, &entry, &entry_owned, job_ctx, err, err == error.OutOfMemory);
             queue.releaseUnlinkedEntrySlot();
         },
@@ -4262,7 +4115,7 @@ pub fn drainOnePendingJob(ctx: *core.JSContext, output: ?*std.Io.Writer) HostErr
         },
         .dynamic_import => |*payload| {
             queue.reserveUnlinkedEntrySlot();
-            result = payload.runner(job_ctx, output, payload) catch |err|
+            result = payload.runner(job_ctx, ctx.runtime.execution.output, payload) catch |err|
                 return retryOrFail(queue, &entry, &entry_owned, job_ctx, err, err == error.OutOfMemory);
             queue.releaseUnlinkedEntrySlot();
         },
@@ -4274,7 +4127,7 @@ pub fn drainOnePendingJob(ctx: *core.JSContext, output: ?*std.Io.Writer) HostErr
         .finalization => |*payload| {
             const registry = objectFromValue(payload.registry).?;
             if (!registry.takeQueuedFinalizationCell(job_ctx.runtime, payload.cell_id)) return .success;
-            result = callValueOrBytecodeRoot(job_ctx, output, job_global, core.JSValue.undefinedValue(), payload.callback, &.{payload.held_value}, null, null) catch |err| return jobFailure(job_ctx, err);
+            result = callValueOrBytecodeRoot(job_ctx, job_global, core.JSValue.undefinedValue(), payload.callback, &.{payload.held_value}) catch |err| return jobFailure(job_ctx, err);
         },
     }
     if (result) |value| {
@@ -4335,7 +4188,7 @@ test "promise enqueues reactions and executes jobs via engine" {
     promise_jobs = 0;
     try ctx.runtime.job_queue.enqueueFunc(ctx, countPromiseJob, &.{core.JSValue.int32(2)});
 
-    try drainPendingPromiseJobs(ctx, null, global);
+    try drainPendingPromiseJobs(ctx, global);
 
     try std.testing.expectEqual(@as(usize, 3), promise_jobs);
 }
@@ -4494,7 +4347,7 @@ test "P-Cap intrinsic construction OOM leaves no published reaction" {
     rt.setNativeBytesLimitForTest(0);
     defer rt.setNativeBytesLimitForTest(null);
     resetThenCapabilityTestMetrics();
-    try std.testing.expectError(error.OutOfMemory, thenCapability(ctx, null, global, constructor, null, null));
+    try std.testing.expectError(error.OutOfMemory, thenCapability(ctx, global, constructor));
     try std.testing.expectEqual(@as(usize, 1), thenCapabilityTestMetrics().intrinsic_prepare);
     try std.testing.expectEqual(@as(usize, 0), thenCapabilityTestMetrics().intrinsic);
     try std.testing.expectEqual(@as(usize, 0), thenCapabilityTestMetrics().fallback);
@@ -4529,7 +4382,7 @@ test "fulfilled await uses only its reserved FIFO slot" {
         defer rt.suppressLimitCollectionForTest(false);
         rt.setNativeBytesLimitForTest(before);
         defer rt.setNativeBytesLimitForTest(null);
-        try asyncFunctionAwait(ctx, null, global, try core.Object.expect(continuation), awaited);
+        try asyncFunctionAwait(ctx, global, try core.Object.expect(continuation), awaited);
         try std.testing.expectEqual(before, rt.allocation_diagnostics.allocated_bytes);
         try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
         try std.testing.expectEqual(@as(usize, 0), rt.job_queue.reserved_entries);
@@ -4621,12 +4474,10 @@ fn promisePrototypeCall(
 ) HostError!core.JSValue {
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const realm = try builtin_dispatch.callableRealm(host_call);
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
     return switch (host_call.magic) {
-        @backingInt(PrototypeMethod.then) => promiseThen(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args, caller_function, caller_frame),
-        @backingInt(PrototypeMethod.catch_) => promiseCatchGeneric(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args),
-        @backingInt(PrototypeMethod.finally) => promiseFinally(host_call.ctx, host_call.output, realm.global, host_call.this_value, host_call.args, caller_function, caller_frame),
+        @backingInt(PrototypeMethod.then) => promiseThen(host_call.ctx, realm.global, host_call.this_value, host_call.args),
+        @backingInt(PrototypeMethod.catch_) => promiseCatchGeneric(host_call.ctx, realm.global, host_call.this_value, host_call.args),
+        @backingInt(PrototypeMethod.finally) => promiseFinally(host_call.ctx, realm.global, host_call.this_value, host_call.args),
         else => error.TypeError,
     };
 }
@@ -4645,11 +4496,10 @@ noinline fn promisePrototypeDirect(
     const args = argv[0..argc];
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, promisePrototypeCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
     return builtin_dispatch.hostResultToValue(ctx, switch (entry.magic) {
-        @backingInt(PrototypeMethod.then) => promiseThen(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame),
-        @backingInt(PrototypeMethod.catch_) => promiseCatchGeneric(ctx, view.output, global, this_value, args),
-        @backingInt(PrototypeMethod.finally) => promiseFinally(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame),
+        @backingInt(PrototypeMethod.then) => promiseThen(ctx, global, this_value, args),
+        @backingInt(PrototypeMethod.catch_) => promiseCatchGeneric(ctx, global, this_value, args),
+        @backingInt(PrototypeMethod.finally) => promiseFinally(ctx, global, this_value, args),
         else => error.TypeError,
     });
 }
@@ -4665,8 +4515,7 @@ noinline fn promiseResolveDirect(
     const args = argv[0..argc];
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, promiseResolveCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
-    return builtin_dispatch.hostResultToValue(ctx, promiseResolveStaticCall(ctx, view.output, global, this_value, args, view.caller_function, view.caller_frame));
+    return builtin_dispatch.hostResultToValue(ctx, promiseResolveStaticCall(ctx, global, this_value, args));
 }
 
 noinline fn promiseStaticDirect(
@@ -4680,7 +4529,6 @@ noinline fn promiseStaticDirect(
     const args = argv[0..argc];
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, promiseStaticCallNative(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
     const mode: PromiseStaticMode = switch (entry.magic) {
         @backingInt(LegacyStaticMethod.all) => .all,
         @backingInt(LegacyStaticMethod.race) => .race,
@@ -4693,7 +4541,7 @@ noinline fn promiseStaticDirect(
         @backingInt(LegacyStaticMethod.all_settled_keyed) => .all_settled_keyed,
         else => return builtin_dispatch.hostErrorToValue(ctx, global, error.TypeError),
     };
-    return builtin_dispatch.hostResultToValue(ctx, promiseStaticCall(ctx, view.output, global, this_value, args, mode, view.caller_function, view.caller_frame));
+    return builtin_dispatch.hostResultToValue(ctx, promiseStaticCall(ctx, global, this_value, args, mode));
 }
 
 fn promiseResolveCall(
@@ -4707,12 +4555,9 @@ fn promiseResolveCall(
     std.debug.assert(realm.realm == host_call.ctx);
     return promiseResolveStaticCall(
         host_call.ctx,
-        host_call.output,
         realm.global,
         host_call.this_value,
         host_call.args,
-        builtin_dispatch.callerBytecode(host_call),
-        builtin_dispatch.callerFrame(host_call),
     );
 }
 
@@ -4739,13 +4584,10 @@ fn promiseStaticCallNative(
     };
     return promiseStaticCall(
         host_call.ctx,
-        host_call.output,
         realm.global,
         host_call.this_value,
         host_call.args,
         mode,
-        builtin_dispatch.callerBytecode(host_call),
-        builtin_dispatch.callerFrame(host_call),
     );
 }
 
@@ -4825,7 +4667,6 @@ fn takeHeadRequest(gen: *core.Object) ?AsyncGeneratorRequest {
 
 fn settleHead(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     result_value: core.JSValue,
@@ -4846,21 +4687,20 @@ fn settleHead(
     root_frame.activate(ctx.runtime);
     defer root_frame.deactivate(ctx.runtime);
     const settle_fn = if (is_reject) req.reject else req.resolve;
-    _ = try call_runtime.callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), settle_fn, &.{rooted_result}, null, null);
+    _ = try call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), settle_fn, &.{rooted_result});
 }
 
 /// resolve with a fresh {value, done} iterator result per request
 /// (js_async_generator_resolve, quickjs.c).
 fn resolveHead(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     value: core.JSValue,
     done: bool,
 ) HostError!void {
     const iterator_result = try iterator_ops.createIteratorResult(ctx.runtime, global, value, done);
-    try settleHead(ctx, output, global, gen, iterator_result, false);
+    try settleHead(ctx, global, gen, iterator_result, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -4897,13 +4737,12 @@ fn resolveFunction(
 
 fn asyncGeneratorAwait(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     value: core.JSValue,
     action: ResolveAction,
 ) HostError!void {
-    try awaitInternal(ctx, output, global, value, .{ .async_generator = .{ .gen = gen, .action = action } }, null, null);
+    try awaitInternal(ctx, global, value, .{ .async_generator = .{ .gen = gen, .action = action } });
 }
 
 /// Mirrors js_async_generator_completed_return, including
@@ -4911,13 +4750,12 @@ fn asyncGeneratorAwait(
 /// travels to the request promise as a rejection through the magic-3 path.
 fn completedReturn(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     value: core.JSValue,
 ) HostError!void {
     const promise_constructor = try promiseDefaultConstructor(ctx, global);
-    const promise = promiseResolveStaticCall(ctx, output, global, promise_constructor, &.{value}, null, null) catch |err| {
+    const promise = promiseResolveStaticCall(ctx, global, promise_constructor, &.{value}) catch |err| {
         switch (err) {
             error.OutOfMemory, error.ProcessExit, error.StackOverflow => return err,
             else => {},
@@ -4926,7 +4764,7 @@ fn completedReturn(
         // completes the request now; the caller's loop drains the queue.
         const reason = if (ctx.hasException()) ctx.takeException() else try exception_ops.promiseErrorValue(ctx, global, err);
         setState(gen, .completed);
-        return settleHead(ctx, output, global, gen, reason, true);
+        return settleHead(ctx, global, gen, reason, true);
     };
     var target_value = gen.value();
     var awaited = promise;
@@ -4964,7 +4802,6 @@ const ResumeArg = union(enum) {
 const ExecOutcome = enum { parked, settled };
 fn resumeBodyValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     resume_value: ?core.JSValue,
@@ -4984,7 +4821,6 @@ fn resumeBodyValue(
             return zjs_vm.resumeParkedGeneratorBody(
                 ctx,
                 caller_global,
-                output,
                 gen,
                 fb,
                 current_function_value,
@@ -5000,7 +4836,6 @@ fn resumeBodyValue(
         gen.generatorThis() orelse core.JSValue.undefinedValue(),
         gen.generatorArgs(),
         gen.generatorCaptures(),
-        output,
         global,
         .{
             .defer_generators = false,
@@ -5021,7 +4856,6 @@ fn resumeBodyValue(
 /// its head request rejects instead of the body's handlers seeing it.
 fn awaitSetupFailure(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     err: HostError,
@@ -5029,7 +4863,7 @@ fn awaitSetupFailure(
     if (!exception_ops.isCatchableError(ctx, err)) {
         const reason = try exception_ops.promiseErrorValue(ctx, global, err);
         complete(ctx, gen);
-        try settleHead(ctx, output, global, gen, reason, true);
+        try settleHead(ctx, global, gen, reason, true);
         return null;
     }
     return if (ctx.hasException()) ctx.takeException() else try exception_ops.promiseErrorValue(ctx, global, err);
@@ -5037,7 +4871,6 @@ fn awaitSetupFailure(
 
 fn execBody(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     arg: ResumeArg,
@@ -5068,7 +4901,7 @@ fn execBody(
                 resume_value = ys.value;
             },
         }
-        const result = resumeBodyValue(ctx, output, global, gen, resume_value) catch |err| {
+        const result = resumeBodyValue(ctx, global, gen, resume_value) catch |err| {
             switch (err) {
                 error.OutOfMemory, error.ProcessExit => return err,
                 else => {},
@@ -5077,27 +4910,27 @@ fn execBody(
             // exception
             const reason = try exception_ops.promiseErrorValue(ctx, global, err);
             complete(ctx, gen);
-            try settleHead(ctx, output, global, gen, reason, true);
+            try settleHead(ctx, global, gen, reason, true);
             return .settled;
         };
 
         const suspended = gen.generatorJustYielded() and !gen.generatorDone();
         if (!suspended) {
             complete(ctx, gen);
-            try resolveHead(ctx, output, global, gen, result, true);
+            try resolveHead(ctx, global, gen, result, true);
             return .settled;
         }
 
         switch (gen.generatorSuspendKind()) {
             .await_op => {
                 // FUNC_RET_AWAIT
-                asyncGeneratorAwait(ctx, output, global, gen, result, .await_resume) catch |err| {
+                asyncGeneratorAwait(ctx, global, gen, result, .await_resume) catch |err| {
                     switch (err) {
                         error.OutOfMemory, error.ProcessExit => return err,
                         else => {},
                     }
                     // qjs: throw_flag=TRUE; goto resume_exec
-                    current = .{ .throw_ = try awaitSetupFailure(ctx, output, global, gen, err) orelse return .settled };
+                    current = .{ .throw_ = try awaitSetupFailure(ctx, global, gen, err) orelse return .settled };
                     continue;
                 };
                 return .parked;
@@ -5106,12 +4939,12 @@ fn execBody(
                 // zjs adaptation of the compiler-emitted OP_await before OP_yield:
                 // await the yield operand; the fulfilled value
                 // settles the head request as {value, done:false}.
-                asyncGeneratorAwait(ctx, output, global, gen, result, .yield_operand) catch |err| {
+                asyncGeneratorAwait(ctx, global, gen, result, .yield_operand) catch |err| {
                     switch (err) {
                         error.OutOfMemory, error.ProcessExit => return err,
                         else => {},
                     }
-                    current = .{ .throw_ = try awaitSetupFailure(ctx, output, global, gen, err) orelse return .settled };
+                    current = .{ .throw_ = try awaitSetupFailure(ctx, global, gen, err) orelse return .settled };
                     continue;
                 };
                 return .parked;
@@ -5120,7 +4953,7 @@ fn execBody(
                 // FUNC_RET_YIELD_STAR: the value was
                 // already awaited by the compiled yield* loop; resolve directly.
                 setState(gen, .suspended_yield_star);
-                try resolveHead(ctx, output, global, gen, result, false);
+                try resolveHead(ctx, global, gen, result, false);
                 return .settled;
             },
             .none => {
@@ -5139,7 +4972,6 @@ fn execBody(
 
 pub fn resumeNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
 ) HostError!void {
@@ -5156,7 +4988,7 @@ pub fn resumeNext(
             .awaiting_return => return,
             .suspended_start => {
                 if (head_completion == .next) {
-                    switch (try execBody(ctx, output, global, gen, .start)) {
+                    switch (try execBody(ctx, global, gen, .start)) {
                         .parked => return,
                         .settled => continue,
                     }
@@ -5169,12 +5001,12 @@ pub fn resumeNext(
             },
             .completed => {
                 if (head_completion == .next) {
-                    try resolveHead(ctx, output, global, gen, core.JSValue.undefinedValue(), true);
+                    try resolveHead(ctx, global, gen, core.JSValue.undefinedValue(), true);
                 } else if (head_completion == .return_) {
                     setState(gen, .awaiting_return);
-                    try completedReturn(ctx, output, global, gen, head_result);
+                    try completedReturn(ctx, global, gen, head_result);
                 } else {
-                    try settleHead(ctx, output, global, gen, head_result, true);
+                    try settleHead(ctx, global, gen, head_result, true);
                 }
                 // AsyncGeneratorDrainQueue keeps settling queued requests;
                 // a `return` parks in awaiting_return and stops the loop.
@@ -5184,17 +5016,17 @@ pub fn resumeNext(
             },
             .suspended_yield => {
                 if (head_completion == .throw) {
-                    switch (try execBody(ctx, output, global, gen, .{ .throw_ = head_result })) {
+                    switch (try execBody(ctx, global, gen, .{ .throw_ = head_result })) {
                         .parked => return,
                         .settled => continue,
                     }
                 } else if (head_completion == .return_) {
-                    switch (try execBody(ctx, output, global, gen, .{ .return_ = head_result })) {
+                    switch (try execBody(ctx, global, gen, .{ .return_ = head_result })) {
                         .parked => return,
                         .settled => continue,
                     }
                 } else {
-                    switch (try execBody(ctx, output, global, gen, .{ .next = head_result })) {
+                    switch (try execBody(ctx, global, gen, .{ .next = head_result })) {
                         .parked => return,
                         .settled => continue,
                     }
@@ -5203,7 +5035,7 @@ pub fn resumeNext(
             .suspended_yield_star => {
                 // All three completions resume the compiled yield* loop with
                 // the two-slot (value, completion) push.
-                switch (try execBody(ctx, output, global, gen, .{ .yield_star = .{ .value = head_result, .completion = head_completion } })) {
+                switch (try execBody(ctx, global, gen, .{ .yield_star = .{ .value = head_result, .completion = head_completion } })) {
                     .parked => return,
                     .settled => continue,
                 }
@@ -5219,7 +5051,6 @@ pub fn resumeNext(
 
 pub fn asyncGeneratorEnqueue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     args: []const core.JSValue,
@@ -5240,7 +5071,7 @@ pub fn asyncGeneratorEnqueue(
     };
     try pushRequest(rt, gen, req);
     if (generatorState(gen) != .executing) {
-        try resumeNext(ctx, output, gen_global, gen);
+        try resumeNext(ctx, gen_global, gen);
     }
     return promise;
 }
@@ -5255,7 +5086,6 @@ pub fn asyncGeneratorEnqueue(
 /// (js_async_generator_resolve_function, quickjs.c).
 fn asyncGeneratorResolve(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     gen: *core.Object,
     action: ResolveAction,
@@ -5272,22 +5102,22 @@ fn asyncGeneratorResolve(
             if (st != .awaiting_return and st != .completed) return core.JSValue.undefinedValue();
             setState(gen, .completed);
             if (is_reject) {
-                try settleHead(ctx, output, gen_global, gen, arg, true);
+                try settleHead(ctx, gen_global, gen, arg, true);
             } else {
-                try resolveHead(ctx, output, gen_global, gen, arg, true);
+                try resolveHead(ctx, gen_global, gen, arg, true);
             }
-            try resumeNext(ctx, output, gen_global, gen);
+            try resumeNext(ctx, gen_global, gen);
             return core.JSValue.undefinedValue();
         },
         .await_resume => {
             // magic 0/1, stale-trampoline guard.
             if (generatorState(gen) != .executing) return core.JSValue.undefinedValue();
             if (is_reject) {
-                _ = try execBody(ctx, output, gen_global, gen, .{ .throw_ = arg });
+                _ = try execBody(ctx, gen_global, gen, .{ .throw_ = arg });
             } else {
-                _ = try execBody(ctx, output, gen_global, gen, .{ .next = arg });
+                _ = try execBody(ctx, gen_global, gen, .{ .next = arg });
             }
-            try resumeNext(ctx, output, gen_global, gen);
+            try resumeNext(ctx, gen_global, gen);
             return core.JSValue.undefinedValue();
         },
         .yield_operand => {
@@ -5295,12 +5125,12 @@ fn asyncGeneratorResolve(
             if (is_reject) {
                 // Rejected yield operand: thrown at the yield site, catchable
                 // in the body (qjs: the compiled OP_await rejects there).
-                _ = try execBody(ctx, output, gen_global, gen, .{ .throw_ = arg });
+                _ = try execBody(ctx, gen_global, gen, .{ .throw_ = arg });
             } else {
                 setState(gen, .suspended_yield);
-                try resolveHead(ctx, output, gen_global, gen, arg, false);
+                try resolveHead(ctx, gen_global, gen, arg, false);
             }
-            try resumeNext(ctx, output, gen_global, gen);
+            try resumeNext(ctx, gen_global, gen);
             return core.JSValue.undefinedValue();
         },
     }

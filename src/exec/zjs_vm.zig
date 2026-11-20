@@ -25,7 +25,6 @@ pub fn runWithOutput(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
-    output: ?*std.Io.Writer,
 ) !core.JSValue {
     // Every ordinary FB, including a borrowed embedding/test input, enters
     // through a real root function object. Modules run through their record's
@@ -52,7 +51,7 @@ pub fn runWithOutput(
             .function = function,
             .initial_this_value = this_value,
             .var_refs = root_function_object.functionCaptures(),
-            .output = output,
+            .output = ctx.runtime.execution.output,
             .global = global_object,
             .strict_unresolved_get_var = function.isStrictMode(),
             .current_function_value = root_function_value,
@@ -131,6 +130,9 @@ pub fn contextGlobal(ctx: *core.JSContext) !*core.Object {
 /// fields are owned by the canonical root builder.
 pub fn runWithArgs(env: CallEnv) !core.JSValue {
     env.ctx.runtime.assertExecutionAllowed();
+    // A root run is an output entry: natives below read the runtime's slot.
+    const output_scope = core.execution.OutputScope.enter(&env.ctx.runtime.execution, env.output);
+    defer output_scope.leave();
     const ctx = env.ctx;
     const result = if (!env.function.isModule())
         runCanonicalRootWithArgs(env)
@@ -292,7 +294,7 @@ pub inline fn enterCallDepthUnlessPrecharged(
 
 /// Resident entry: size-0 guard, then the caller-realm interrupt poll.
 /// `precharged` skips the guard and still polls.
-pub inline fn preflightResidentEntry(
+pub noinline fn preflightResidentEntry(
     ctx: *core.JSContext,
     global: *core.Object,
     precharged: bool,
@@ -325,6 +327,9 @@ pub fn runWithCallEnv(env: CallEnv) HostError!core.JSValue {
 /// already completed. This named boundary prevents cross-Realm calls from
 /// charging both caller and callee before the body starts.
 pub fn runWithCallEnvAfterInterruptPoll(env: CallEnv) HostError!core.JSValue {
+    // A root run is an output entry: natives below read the runtime's slot.
+    const output_scope = core.execution.OutputScope.enter(&env.ctx.runtime.execution, env.output);
+    defer output_scope.leave();
     env.ctx.runtime.assertExecutionAllowed();
     // QuickJS performs the bytecode-frame stack guard in the caller Realm
     // immediately after the caller-side interrupt poll, and only then switches
@@ -408,7 +413,7 @@ pub fn parkFreshSyncGeneratorAtInitialYield(env: CallEnv) HostError!void {
     const resume_state = try vm_opcodes.resumeExecutionState(ctx, env.stack, env.function, &frame_storage, generator, env.resume_value);
     defer vm_opcodes.finishExecutionStateRun(rt, env.stack, &frame_storage, generator);
     try reserveEntryFrameCapacity(env.stack, env.function);
-    const catch_target = try vm_opcodes.completeResumeState(ctx, env.output, global, env.stack, env.function, &frame_storage, resume_state, env.resume_value);
+    const catch_target = try vm_opcodes.completeResumeState(ctx, global, env.stack, env.function, &frame_storage, resume_state, env.resume_value);
     // The dispatcher publishes the pc past the executed `initial_yield`.
     frame_storage.pc = park_pc;
     try vm_opcodes.parkGeneratorStartBoundary(ctx, env.stack, &frame_storage, generator, frame_storage.pc, catch_target);
@@ -480,12 +485,11 @@ fn runWithArgsState(env: CallEnv) HostError!core.JSValue {
         .strict_unresolved_get_var = env.strict_unresolved_get_var,
         .generator_state = env.generator_state,
         .stop_on_yield = env.stop_on_yield,
-        .stop_before_pc = env.stop_before_pc,
         .suspend_on_module_await = env.suspend_on_module_await,
     };
     // Construct Machine at its final address before publishing either borrowed
     // execution authority. Machine must not move until both scopes are gone.
-    var machine = inline_calls.Machine.init(env.ctx, env.output, env.global, &l0_state);
+    var machine = inline_calls.Machine.init(env.ctx, env.global, &l0_state);
     var root_backtrace_view = inline_calls.MachineBacktraceView.root(&machine);
     var active_backtrace_frame = core.ActiveBacktraceFrame{
         .data = &root_backtrace_view,
@@ -541,7 +545,7 @@ fn runWithArgsState(env: CallEnv) HostError!core.JSValue {
     // run, and GeneratorExecutionState retains (or grows) that same backing.
     // QuickJS likewise resumes its preallocated stack directly.
     if (!skip_resume_slab) try reserveEntryFrameCapacity(env.stack, env.function);
-    catch_target_storage = try vm_opcodes.completeResumeState(env.ctx, env.output, env.global, env.stack, env.function, &frame_storage, resume_state, env.resume_value);
+    catch_target_storage = try vm_opcodes.completeResumeState(env.ctx, env.global, env.stack, env.function, &frame_storage, resume_state, env.resume_value);
     // Markerless internal generator bytecode has no OP_initial_yield boundary to
     // execute toward. Park its fully initialized frame before dispatch at pc 0.
     if (env.stop_before_pc) |stop_pc| {
@@ -581,7 +585,6 @@ fn runWithArgsState(env: CallEnv) HostError!core.JSValue {
 /// throws are kept. Null, having touched nothing, for any other generator.
 pub inline fn resumeResidentSyncGeneratorNext(
     caller_ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     receiver: core.JSValue,
     generator: *core.Object,
 ) HostError!?core.JSValue {
@@ -596,7 +599,7 @@ pub inline fn resumeResidentSyncGeneratorNext(
     payload.resume_completion = .next;
     payload.executing = true;
     defer payload.executing = false;
-    return resumeResidentRunGuarded(caller_ctx, caller_global, output, generator, run, current_function_value, this_value) catch |err| {
+    return resumeResidentRunGuarded(caller_ctx, caller_global, generator, run, current_function_value, this_value) catch |err| {
         generator.completeGeneratorExecution(caller_ctx.runtime);
         return err;
     };
@@ -605,7 +608,6 @@ pub inline fn resumeResidentSyncGeneratorNext(
 fn resumeResidentRunGuarded(
     caller_ctx: *core.JSContext,
     caller_global: *core.Object,
-    output: ?*std.Io.Writer,
     generator: *core.Object,
     run: *ResidentGeneratorRun,
     current_function_value: core.JSValue,
@@ -615,13 +617,12 @@ fn resumeResidentRunGuarded(
     defer if (resident_guard) |guard| guard.deinit();
     caller_ctx.runtime.assertExecutionAllowed();
     const ctx = run.machine.ctx;
-    return run.resumeRun(ctx.runtime, ctx, run.machine.global, output, generator, run.function, current_function_value, this_value, core.JSValue.undefinedValue());
+    return run.resumeRun(ctx.runtime, ctx, run.machine.global, generator, run.function, current_function_value, this_value, core.JSValue.undefinedValue());
 }
 
 pub fn resumeParkedGeneratorBody(
     caller_ctx: *core.JSContext,
     caller_global: *core.Object,
-    output: ?*std.Io.Writer,
     generator: *core.Object,
     function: *const bytecode.FunctionBytecode,
     current_function_value: core.JSValue,
@@ -649,7 +650,7 @@ pub fn resumeParkedGeneratorBody(
         ResidentGeneratorRun.fromRetained(held.ptr)
     else
         try ResidentGeneratorRun.attach(rt, ctx, global, function, execution, .yield);
-    return run.resumeRun(rt, ctx, global, output, generator, function, current_function_value, this_value, resume_value);
+    return run.resumeRun(rt, ctx, global, generator, function, current_function_value, this_value, resume_value);
 }
 
 /// Run an async function body on the shells a sync generator resumes on:
@@ -664,7 +665,6 @@ pub fn resumeParkedGeneratorBody(
 pub fn resumeParkedAsyncFunction(
     ctx: *core.JSContext,
     global: *core.Object,
-    output: ?*std.Io.Writer,
     continuation: *core.Object,
     function: *const bytecode.FunctionBytecode,
     current_function_value: core.JSValue,
@@ -704,7 +704,7 @@ pub fn resumeParkedAsyncFunction(
             }
         }
     };
-    return run.resumeRun(rt, ctx, global, output, continuation, function, current_function_value, this_value, resume_value);
+    return run.resumeRun(rt, ctx, global, continuation, function, current_function_value, this_value, resume_value);
 }
 
 /// Step a parked sync generator as a frame of `machine` -- the Machine whose
@@ -979,7 +979,7 @@ pub const ResidentGeneratorRun = struct {
             .stop_on_yield = suspension == .yield,
             .suspend_on_module_await = suspension == .await,
         };
-        run.machine = inline_calls.Machine.init(ctx, null, global, &run.l0);
+        run.machine = inline_calls.Machine.init(ctx, global, &run.l0);
         run.root_view = inline_calls.MachineBacktraceView.root(&run.machine);
         run.backtrace_frame = .{
             .data = &run.root_view,
@@ -1020,7 +1020,6 @@ pub const ResidentGeneratorRun = struct {
         rt: *core.JSRuntime,
         ctx: *core.JSContext,
         global: *core.Object,
-        output: ?*std.Io.Writer,
         generator: *core.Object,
         function: *const bytecode.FunctionBytecode,
         current_function_value: core.JSValue,
@@ -1061,8 +1060,6 @@ pub const ResidentGeneratorRun = struct {
         run.entry.catch_target = null;
         run.l0.strict_unresolved_get_var = function.isStrictMode() or function.runtimeStrictMode();
         run.l0.generator_state = generator;
-        run.machine.output = output;
-        run.machine.vm.output = output;
         run.machine.vm.return_value = core.JSValue.undefinedValue();
         run.machine.pending_call_region = .{};
         run.root_view = inline_calls.MachineBacktraceView.root(&run.machine);
@@ -1093,7 +1090,7 @@ pub const ResidentGeneratorRun = struct {
             }
             const resume_state = try vm_opcodes.resumeExecutionState(ctx, &run.entry.stack, function, &run.entry.frame, generator, resume_value);
             errdefer vm_opcodes.finishExecutionStateRun(rt, &run.entry.stack, &run.entry.frame, generator);
-            run.entry.catch_target = try vm_opcodes.completeResumeState(ctx, output, global, &run.entry.stack, function, &run.entry.frame, resume_state, resume_value);
+            run.entry.catch_target = try vm_opcodes.completeResumeState(ctx, global, &run.entry.stack, function, &run.entry.frame, resume_state, resume_value);
         }
         defer vm_opcodes.finishExecutionStateRun(rt, &run.entry.stack, &run.entry.frame, generator);
 
@@ -1168,8 +1165,8 @@ noinline fn initFreshEntryFrame(
     }
     try vm_opcodes.initFrameLocals(ctx, entry_function, frame_storage, use_inline_frame_storage, frame_windows);
     try frame_storage.initArguments(ctx.runtime, frame_arena, args, need_original_args, frame_windows);
-    if (frame_windows.open_var_refs) |open_refs| try frame_storage.installOpenVarRefSlots(open_refs) else if (open_var_ref_count != 0) try frame_storage.ensureOpenVarRefSlots(ctx.runtime, frame_arena);
-    try vm_opcodes.initFrameVarRefs(ctx, entry_function, frame_storage, var_refs, use_inline_frame_storage, frame_windows);
+    if (frame_windows.open_var_refs) |open_refs| try frame_storage.installOpenVarRefSlots(open_refs) else if (open_var_ref_count != 0) return error.InvalidBytecode;
+    try vm_opcodes.initFrameVarRefs(entry_function, frame_storage, var_refs, frame_windows);
 }
 
 /// Tail-call dispatcher entry: publish the Machine's current level into its
@@ -1217,7 +1214,7 @@ pub inline fn runActiveInvocationUntilNativeBoundary(
 /// `runActiveInvocationUntilNativeBoundary` for an Entry the caller just
 /// pushed: the per-level fields are published from the pusher's registers
 /// instead of being re-derived through the Machine.
-pub inline fn runPushedEntryUntilNativeBoundary(
+pub noinline fn runPushedEntryUntilNativeBoundary(
     invocation: *inline_calls.ActiveInvocation,
     scope: anytype,
     entry: *inline_calls.Entry,

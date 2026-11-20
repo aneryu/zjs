@@ -8,6 +8,7 @@
 //! (the QuickJS `JSContext` API role) but must never import CLI.
 
 const std = @import("std");
+const ByteList = @import("core/byte_list.zig").ByteList;
 const core = @import("core/root.zig");
 const exec = @import("exec/root.zig");
 const native_bindings = @import("core/native_bindings.zig");
@@ -385,7 +386,7 @@ pub const JSContext = struct {
         const desc = Descriptor.data(value_roots.values[1], .{ .writable = options.writable, .enumerable = options.enumerable, .configurable = options.configurable });
         // DefinePropertyOrThrow: a `false` result is the TypeError case.
         const global = try self.globalPtr();
-        const defined = try exec.object_ops.defineOwnPropertyVm(self.core, self.hostOutput(null), global, object, key, desc, .keep_error, null, null);
+        const defined = try exec.object_ops.defineOwnPropertyVm(self.core, global, object, key, desc, .keep_error);
         if (!defined) return error.IncompatibleDescriptor;
     }
 
@@ -472,7 +473,9 @@ pub const JSContext = struct {
 
     fn getPropertyAtom(self: *JSContext, val: JSValue, property_name: atom.Atom, options: core.PropertyAccessOptions) !JSValue {
         const global = options.realm_global orelse try self.globalPtr();
-        return exec.zjs_vm.getValueProperty(self.core, self.hostOutput(options.output), global, val, property_name, null, null);
+        const output_scope = self.outputScope(options.output);
+        defer output_scope.leave();
+        return exec.zjs_vm.getValueProperty(self.core, global, val, property_name);
     }
 
     /// Name-keyed public calls share one root order: discard, intern, root the
@@ -495,9 +498,10 @@ pub const JSContext = struct {
         roots.activate(self.core.runtime);
         defer roots.deactivate(self.core.runtime);
         const global = options.realm_global orelse try self.globalPtr();
-        const output = self.hostOutput(options.output);
-        const key = try exec.object_ops.toPropertyKeyAtom(self.core, output, global, roots.values[1], null, null);
-        return call(self, roots.values[0], key, .{ .output = output, .realm_global = global });
+        const output_scope = self.outputScope(options.output);
+        defer output_scope.leave();
+        const key = try exec.object_ops.toPropertyKeyAtom(self.core, global, roots.values[1]);
+        return call(self, roots.values[0], key, .{ .realm_global = global });
     }
 
     pub fn getProperty(self: *JSContext, val: JSValue, property_name: []const u8) Error!JSValue {
@@ -538,7 +542,7 @@ pub const JSContext = struct {
         roots.activate(self.core.runtime);
         defer roots.deactivate(self.core.runtime);
         const global = try self.globalPtr();
-        return exec.string_ops.toStringForAnnexB(self.core, self.hostOutput(null), global, roots.values[0], null, null);
+        return exec.string_ops.toStringForAnnexB(self.core, global, roots.values[0]);
     }
 
     pub fn toOwnedUtf8(self: *JSContext, val: JSValue, allocator: std.mem.Allocator) Error![]u8 {
@@ -557,7 +561,7 @@ pub const JSContext = struct {
     fn toNumberImpl(self: *JSContext, val: JSValue) !f64 {
         self.discardStaleException();
         const global = try self.globalPtr();
-        const primitive = try exec.coercion_ops.toPrimitiveForNumber(self.core, self.hostOutput(null), global, val);
+        const primitive = try exec.coercion_ops.toPrimitiveForNumber(self.core, global, val);
         if (primitive.isBigInt()) try self.failTypeError("cannot convert bigint to number");
         const number_value = try exec.value_ops.toNumberValue(self.core.runtime, primitive);
         return number_value.asNumber() orelse std.math.nan(f64);
@@ -614,7 +618,9 @@ pub const JSContext = struct {
         // active one when this is a nested host -> JS call) like a builtin
         // callback; everything else takes the authoritative root path.
         var out: JSValue = undefined;
-        try exec.call_site.callOnceInto(self.core, self.hostOutput(options.output), global, this_value, callee, args, null, null, &out);
+        const output_scope = self.outputScope(options.output);
+        defer output_scope.leave();
+        try exec.call_site.callOnceInto(self.core, global, this_value, callee, args, &out);
         return exec.call_site.pinnedLoad(&out);
     }
 
@@ -718,13 +724,17 @@ pub const JSContext = struct {
     fn deletePropertyAtom(self: *JSContext, val: JSValue, property_name: atom.Atom, options: core.PropertyAccessOptions) !bool {
         const object = try Object.expect(val);
         const global = options.realm_global orelse try self.globalPtr();
-        return exec.object_ops.deleteValueProperty(self.core, self.hostOutput(options.output), global, object, property_name, null, null);
+        const output_scope = self.outputScope(options.output);
+        defer output_scope.leave();
+        return exec.object_ops.deleteValueProperty(self.core, global, object, property_name);
     }
 
     fn ownPropertyDescriptorAtom(self: *JSContext, val: JSValue, property_name: atom.Atom, options: core.PropertyAccessOptions) !?core.PropertyDescriptor {
         const object = try Object.expect(val);
         const global = options.realm_global orelse try self.globalPtr();
-        var desc = try exec.object_ops.proxyAwareOwnPropertyDescriptor(self.core, self.hostOutput(options.output), global, object, property_name, null, null) orelse {
+        const output_scope = self.outputScope(options.output);
+        defer output_scope.leave();
+        var desc = try exec.object_ops.proxyAwareOwnPropertyDescriptor(self.core, global, object, property_name) orelse {
             if (object.isGlobal() and exec.value_ops.atomNameEql(self.core.runtime, property_name, "globalThis")) {
                 return Descriptor.data(object.value(), .method);
             }
@@ -773,11 +783,12 @@ pub const JSContext = struct {
         return exec.call_runtime.functionRealmGlobal(self.core, function_value) catch |err| self.apiError(err);
     }
 
-    /// The writer user code run by an API call prints through: the explicit
-    /// one, else the active host invocation's (a host function calling back
-    /// into the API), else none (top level).
-    fn hostOutput(self: *JSContext, explicit: ?*std.Io.Writer) ?*std.Io.Writer {
-        return explicit orelse exec.builtin_dispatch.vmCallerView(self.core).output;
+    /// Publishes the writer user code run by an API call prints through: the
+    /// explicit one, else whatever entry is already on the stack (a host
+    /// function calling back into the API), else none (top level).
+    fn outputScope(self: *JSContext, explicit: ?*std.Io.Writer) core.execution.OutputScope {
+        const state = &self.core.runtime.execution;
+        return .enter(state, explicit orelse state.output);
     }
 
     /// Throw a TypeError with `message` in this context's realm.
@@ -887,9 +898,11 @@ pub const JSContext = struct {
     }
 
     fn runJobsImpl(self: *JSContext, output: ?*std.Io.Writer) !void {
+        const output_scope = core.execution.OutputScope.enter(&self.core.runtime.execution, output);
+        defer output_scope.leave();
         self.discardStaleException();
         const global_object = try self.globalPtr();
-        try exec.zjs_vm.drainPendingPromiseJobs(self.core, output, global_object);
+        try exec.zjs_vm.drainPendingPromiseJobs(self.core, global_object);
     }
 
     /// Install a host function as a writable, non-enumerable, configurable
@@ -1023,7 +1036,7 @@ pub const JSContext = struct {
         defer if (restore_saved) if (saved) |value| {
             _ = self.core.throwValue(value);
         };
-        const val = exec.object_ops.getValueProperty(self.core, self.hostOutput(null), global, object.value(), key, null, null) catch |err| {
+        const val = exec.object_ops.getValueProperty(self.core, global, object.value(), key) catch |err| {
             // An interruption inside the getter must keep terminating: leave
             // it pending (over any saved exception) and report it.
             if (self.core.exceptionIsUncatchable()) {
@@ -1035,7 +1048,7 @@ pub const JSContext = struct {
             return null;
         };
         if (!val.isString()) return null;
-        var temp_list = std.ArrayList(u8).empty;
+        var temp_list = ByteList.empty;
         defer temp_list.deinit(rt.nativeAllocator());
         try exec.value_ops.appendRawString(rt, &temp_list, val);
         return try allocator.dupe(u8, temp_list.items);
@@ -1073,7 +1086,7 @@ pub const JSContext = struct {
             }
         }
 
-        var temp_list = std.ArrayList(u8).empty;
+        var temp_list = ByteList.empty;
         defer temp_list.deinit(rt.nativeAllocator());
         try exec.value_ops.appendValueString(rt, &temp_list, exc);
         return try allocator.dupe(u8, temp_list.items);

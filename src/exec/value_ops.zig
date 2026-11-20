@@ -13,6 +13,7 @@ const dtoa = @import("../libs/number_format.zig");
 const bignum = @import("../libs/bigint.zig");
 const unicode_lib = @import("../libs/unicode.zig");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 
 const AppendStringError = core.value_string.AppendStringError;
 
@@ -122,7 +123,7 @@ fn compareBigIntToNonBigInt(rt: *core.JSRuntime, bigint_value: core.JSValue, oth
 }
 
 pub fn parseStringToBigInt(rt: *core.JSRuntime, value: core.JSValue) !bignum.BigInt {
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     try appendRawString(rt, &buffer, value);
     // qjs JS_StringToBigInt skips the full JS whitespace set
@@ -306,7 +307,7 @@ pub fn unary(rt: *core.JSRuntime, op: u8, value: core.JSValue) !core.JSValue {
 
 pub fn toStringValue(rt: *core.JSRuntime, value: core.JSValue) !core.JSValue {
     if (try primitiveToStringValueFast(rt, value)) |fast| return fast;
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     try appendValueString(rt, &buffer, value);
     return createStringValue(rt, buffer.items);
@@ -375,7 +376,7 @@ pub fn toNumberValue(rt: *core.JSRuntime, value: core.JSValue) !core.JSValue {
             },
             .utf16 => {},
         };
-        var bytes = std.ArrayList(u8).empty;
+        var bytes = ByteList.empty;
         defer bytes.deinit(rt.nativeAllocator());
         try appendRawString(rt, &bytes, value);
         return numberToValue(parseJsNumber(bytes.items));
@@ -562,7 +563,7 @@ pub fn toBigIntValue(rt: *core.JSRuntime, value: core.JSValue) !bignum.BigInt {
     if (value.isNumber()) return error.CannotConvertToBigInt;
     if (value.as(.boolean)) |bool_value| return bignum.BigInt.fromIntAlloc(rt.nativeAllocator(), if (bool_value) 1 else 0);
 
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     if (value.isString() or value.is(.object)) {
         try appendValueString(rt, &buffer, value);
@@ -743,7 +744,7 @@ pub fn atomNameEql(rt: *core.JSRuntime, atom_id: core.Atom, name: []const u8) bo
 /// Published under this name in the embedding API (`src/root.zig`); the
 /// implementation is `core.string.appendValueUtf8`, which the whole tree
 /// shares.
-pub fn appendRawString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) !void {
+pub fn appendRawString(rt: *core.JSRuntime, buffer: *ByteList, value: core.JSValue) !void {
     return core.string.appendValueUtf8(rt, buffer, value);
 }
 
@@ -1255,7 +1256,7 @@ pub fn stringAdd(rt: *core.JSRuntime, a: core.JSValue, b: core.JSValue) !core.JS
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(rt);
     defer roots.deactivate(rt);
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     try appendValueString(rt, &buffer, values[0]);
     try appendValueString(rt, &buffer, values[1]);
@@ -1599,31 +1600,29 @@ pub fn cloneBigIntValue(rt: *core.JSRuntime, value: core.JSValue) !bignum.BigInt
 }
 
 /// This file's policy for the shared bare-runtime ToString owner.
-pub fn appendValueString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) AppendStringError!void {
+pub fn appendValueString(rt: *core.JSRuntime, buffer: *ByteList, value: core.JSValue) AppendStringError!void {
     return core.value_string.appendValueString(rt, buffer, value, .{ .symbol = .describe });
 }
 
 // ----- Primitive coercion -----
 // Primitive coercion: ToPrimitive/ToNumber/ToLength/ToUint32 helpers and wrapper extraction.
-const frame_mod = @import("frame.zig");
 const call_runtime = @import("call_runtime.zig");
 const object_ops = @import("object_ops.zig");
 const property_ops = @import("property_ops.zig");
 const exception_ops = @import("exception_ops.zig");
 const callObjectToPrimitiveMethod = object_ops.callObjectToPrimitiveMethod;
-const callValueOrBytecodeSyncInternal = call_runtime.callValueOrBytecodeSyncInternalOutlined;
+const callValueOrBytecodeSyncInternal = call_runtime.callValueOrBytecodeSyncInternal;
 const getValueProperty = object_ops.getValueProperty;
 const isCallableValue = call_runtime.isCallableValue;
 const objectFromValue = core.value_semantics.objectFromValue;
 const throwTypeErrorMessage = exception_ops.throwTypeErrorMessage;
 pub inline fn toPrimitiveForAdditionFree(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !core.JSValue {
     if (!value.is(.object)) return value;
-    return toPrimitiveForAdditionObject(ctx, output, global, value);
+    return toPrimitiveForAdditionObject(ctx, global, value);
 }
 
 /// The `Free` suffix is a refcount-era spelling of qjs `JS_ToPrimitiveFree`
@@ -1633,44 +1632,36 @@ pub inline fn toPrimitiveForAdditionFree(
 pub const toPrimitiveForAddition = toPrimitiveForAdditionFree;
 fn toPrimitiveForAdditionObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !core.JSValue {
-    return toPrimitiveWithHint(ctx, output, global, value, "default", null, null);
+    return toPrimitiveWithHint(ctx, global, value, "default");
 }
 
 pub fn toPrimitiveForNumber(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !core.JSValue {
     if (!value.is(.object)) return value;
-    return toPrimitiveWithHint(ctx, output, global, value, "number", null, null);
+    return toPrimitiveWithHint(ctx, global, value, "number");
 }
 
 /// ToPrimitive(value, string): `toString` before `valueOf`.
 pub fn toPrimitiveForString(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!value.is(.object)) return value;
-    return toPrimitiveWithHint(ctx, output, global, value, "string", caller_function, caller_frame);
+    return toPrimitiveWithHint(ctx, global, value, "string");
 }
 
 fn toPrimitiveWithHint(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     comptime hint: []const u8,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), value, core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -1683,9 +1674,9 @@ fn toPrimitiveWithHint(
     // GetMethod(input, @@toPrimitive) on a chain of ordinary objects whose
     // shapes hold no such key is undefined without running any code.
     if (ordinaryChainLacksProperty(values[1], symbol_to_primitive)) {
-        return ordinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], comptime std.mem.eql(u8, hint, "string"), caller_function, caller_frame);
+        return ordinaryToPrimitive(ctx, objectFromValue(values[0]).?, values[1], comptime std.mem.eql(u8, hint, "string"));
     }
-    values[2] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[1], symbol_to_primitive, caller_function, caller_frame);
+    values[2] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[1], symbol_to_primitive);
     if (!values[2].is(.undefined_value) and !values[2].is(.null_value)) {
         // JS_ToPrimitiveInternal (quickjs.c JS_CallFree): a non-callable
         // Symbol.toPrimitive is still called and reports "not a function"; an
@@ -1697,19 +1688,19 @@ fn toPrimitiveWithHint(
         if (objectFromValue(values[2])) |method| {
             if (core.function.decodeNativeBuiltinId(method.nativeFunctionId())) |ref| {
                 if (ref.domain == .date and ref.id == @backingInt(core.host_function.builtin_method_ids.date.PrototypeMethod.to_primitive)) {
-                    return ordinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], comptime !std.mem.eql(u8, hint, "number"), caller_function, caller_frame);
+                    return ordinaryToPrimitive(ctx, objectFromValue(values[0]).?, values[1], comptime !std.mem.eql(u8, hint, "number"));
                 }
             }
         }
         values[3] = try createStringValue(ctx.runtime, hint);
-        const primitive = try callValueOrBytecodeSyncInternal(ctx, output, objectFromValue(values[0]).?, values[1], values[2], values[3..4], caller_function, caller_frame);
+        const primitive = try callValueOrBytecodeSyncInternal(ctx, objectFromValue(values[0]).?, values[1], values[2], values[3..4]);
         if (primitive.is(.object)) {
             return throwTypeErrorMessage(ctx, objectFromValue(values[0]).?, "Symbol.toPrimitive must return a primitive value");
         }
         return primitive;
     }
 
-    return ordinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], comptime std.mem.eql(u8, hint, "string"), caller_function, caller_frame);
+    return ordinaryToPrimitive(ctx, objectFromValue(values[0]).?, values[1], comptime std.mem.eql(u8, hint, "string"));
 }
 
 /// Whether `value`'s prototype chain provably has no `key` property: every
@@ -1737,12 +1728,9 @@ pub fn ordinaryChainLacksProperty(value: core.JSValue, key: core.Atom) bool {
 /// first otherwise.
 pub fn ordinaryToPrimitive(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     comptime string_first: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), value, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -1772,15 +1760,15 @@ pub fn ordinaryToPrimitive(
             break :blk .other;
         } else .other;
         if (step == 0 and kind != .bytecode) {
-            if (try object_ops.intrinsicOrdinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], string_first, caller_function, caller_frame)) |primitive| return primitive;
+            if (try object_ops.intrinsicOrdinaryToPrimitive(ctx, objectFromValue(values[0]).?, values[1], string_first)) |primitive| return primitive;
         }
         switch (kind) {
             .bytecode => {
-                const result = try callValueOrBytecodeSyncInternal(ctx, output, objectFromValue(values[0]).?, values[1], values[2], &.{}, caller_function, caller_frame);
+                const result = try callValueOrBytecodeSyncInternal(ctx, objectFromValue(values[0]).?, values[1], values[2], &.{});
                 if (!result.is(.object)) return result;
             },
             .object_value_of => {},
-            .other => if (try callObjectToPrimitiveMethod(ctx, output, objectFromValue(values[0]).?, values[1], method, caller_function, caller_frame)) |primitive| return primitive,
+            .other => if (try callObjectToPrimitiveMethod(ctx, objectFromValue(values[0]).?, values[1], method)) |primitive| return primitive,
         }
     }
     // JS_ToPrimitiveInternal: no primitive from either method.
@@ -1796,16 +1784,16 @@ pub fn toUint16CodeUnit(number: f64) u16 {
     return @truncate(toUint32Number(number));
 }
 
-pub fn toLengthIndex(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !usize {
+pub fn toLengthIndex(ctx: *core.JSContext, global: *core.Object, value: core.JSValue) !usize {
     var index: usize = undefined;
-    try toLengthIndexInto(ctx, output, global, value, &index);
+    try toLengthIndexInto(ctx, global, value, &index);
     return index;
 }
 
 /// QJS's `JS_ToLengthFree` returns an integer status and writes the converted
 /// length through an out pointer. Keep the same ABI shape here so callers do
 /// not need a 16-byte `!usize` result slot around the tag switch.
-noinline fn toLengthIndexInto(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue, index: *usize) !void {
+noinline fn toLengthIndexInto(ctx: *core.JSContext, global: *core.Object, value: core.JSValue, index: *usize) !void {
     // QJS `JS_ToLengthFree` enters `JS_ToInt64SatFree`, whose first switch
     // handles integer/float tags directly and invokes ToNumber only for other
     // values. Keep object/Symbol/BigInt coercion on the observable slow path.
@@ -1813,28 +1801,28 @@ noinline fn toLengthIndexInto(ctx: *core.JSContext, output: ?*std.Io.Writer, glo
         index.* = converted;
         return;
     }
-    index.* = try toLengthIndexSlow(ctx, output, global, value);
+    index.* = try toLengthIndexSlow(ctx, global, value);
 }
 
 /// Observable ToPrimitive/ToNumber half of ToLength. Callers that have
 /// already rejected the numeric tags can enter here without repeating the
 /// primitive discriminator.
-pub fn toLengthIndexSlow(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !usize {
-    const length_number = try toLengthNumber(ctx, output, global, value);
+pub fn toLengthIndexSlow(ctx: *core.JSContext, global: *core.Object, value: core.JSValue) !usize {
+    const length_number = try toLengthNumber(ctx, global, value);
     if (length_number >= @as(f64, @floatFromInt(std.math.maxInt(usize)))) return std.math.maxInt(usize);
     return @intFromFloat(length_number);
 }
 
 /// ToNumber through ToPrimitive(number); like JS_ToNumber, a BigInt throws
 /// "cannot convert bigint to number". Always returns an int32 or float64.
-pub fn toNumberRejectingBigInt(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !core.JSValue {
-    const primitive = try toPrimitiveForNumber(ctx, output, global, value);
+pub noinline fn toNumberRejectingBigInt(ctx: *core.JSContext, global: *core.Object, value: core.JSValue) !core.JSValue {
+    const primitive = try toPrimitiveForNumber(ctx, global, value);
     if (primitive.isBigInt()) return throwTypeErrorMessage(ctx, global, "cannot convert bigint to number");
     return toNumberValue(ctx.runtime, primitive);
 }
 
-pub fn toLengthNumber(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !f64 {
-    const number = numberValue(try toNumberRejectingBigInt(ctx, output, global, value)).?;
+pub fn toLengthNumber(ctx: *core.JSContext, global: *core.Object, value: core.JSValue) !f64 {
+    const number = numberValue(try toNumberRejectingBigInt(ctx, global, value)).?;
     if (std.math.isNan(number) or number <= 0) return 0;
     const max_length = 9007199254740991.0;
     if (number >= max_length) return max_length;
@@ -1856,7 +1844,7 @@ pub fn fastToLengthIndex(value: core.JSValue) ?usize {
     return null;
 }
 
-pub fn toUint32Number(number: f64) u32 {
+pub noinline fn toUint32Number(number: f64) u32 {
     // Below 2^63 the integral part converts to i64 exactly (truncating
     // toward zero, as ToIntegerOrInfinity does), and its two's-complement
     // low word is that integer modulo 2^32. NaN fails the compare.
@@ -1877,12 +1865,11 @@ pub fn uint32NumberValue(value: u32) core.JSValue {
 
 pub fn coerceOptionalNumberMethodArgument(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !?core.JSValue {
     if (args.len == 0 or args[0].is(.undefined_value)) return null;
-    return try toNumberRejectingBigInt(ctx, output, global, args[0]);
+    return try toNumberRejectingBigInt(ctx, global, args[0]);
 }
 
 /// The `[[PrimitiveValue]]` slot of a Number/Boolean/BigInt/Symbol wrapper, or
@@ -1971,14 +1958,11 @@ fn primitiveCall(
     const function_object = host_call.func_obj orelse return error.TypeError;
     return object_ops.primitivePrototypeMethod(
         ctx,
-        host_call.output,
         realm.global,
         function_object,
         host_call.this_value,
         host_call.magic,
         host_call.args,
-        builtin_dispatch.callerBytecode(host_call),
-        builtin_dispatch.callerFrame(host_call),
     );
 }
 
@@ -1999,25 +1983,22 @@ fn primitiveStaticCall(
 ) HostError!core.JSValue {
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const realm = try builtin_dispatch.callableRealm(host_call);
-    return primitiveStaticDispatch(realm.realm, host_call.output, realm.global, host_call.magic, host_call.args, builtin_dispatch.callerBytecode(host_call), builtin_dispatch.callerFrame(host_call));
+    return primitiveStaticDispatch(realm.realm, realm.global, host_call.magic, host_call.args);
 }
 
 fn primitiveStaticDispatch(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     magic: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     return switch (magic) {
         // qjs js_bigint_asUintN with magic 1 == signed.
-        bigint_asintn_id => builtin_glue.bigIntAsN(ctx, output, global, args, false, caller_function, caller_frame),
+        bigint_asintn_id => builtin_glue.bigIntAsN(ctx, global, args, false),
         // qjs js_bigint_asUintN with magic 0 == unsigned.
-        bigint_asuintn_id => builtin_glue.bigIntAsN(ctx, output, global, args, true, caller_function, caller_frame),
+        bigint_asuintn_id => builtin_glue.bigIntAsN(ctx, global, args, true),
         // qjs js_symbol_for.
-        symbol_for_id => builtin_glue.symbolFor(ctx, output, global, args, caller_function, caller_frame),
+        symbol_for_id => builtin_glue.symbolFor(ctx, global, args),
         // qjs js_symbol_keyFor.
         symbol_key_for_id => builtin_glue.symbolKeyFor(ctx.runtime, args),
         else => error.TypeError,
@@ -2037,6 +2018,5 @@ noinline fn primitiveStaticDirect(
     const args = argv[0..argc];
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, primitiveStaticCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
-    return builtin_dispatch.hostResultToValue(ctx, primitiveStaticDispatch(ctx, view.output, global, entry.magic, args, view.caller_function, view.caller_frame));
+    return builtin_dispatch.hostResultToValue(ctx, primitiveStaticDispatch(ctx, global, entry.magic, args));
 }

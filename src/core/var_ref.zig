@@ -44,7 +44,7 @@ pub const VarRef = struct {
         std.debug.assert(@offsetOf(VarRef, "is_open") == header_bytes + 20);
     }
 
-    pub fn createClosed(rt: anytype, initial_value: JSValue) !*VarRef {
+    pub noinline fn createClosed(rt: anytype, initial_value: JSValue) !*VarRef {
         const self = try rt.gc.createRuntimeCell(VarRef);
         errdefer rt.gc.destroyCell(VarRef, self);
         self.* = .{
@@ -125,7 +125,7 @@ pub const VarRef = struct {
         rt.gc.generationalBarrier(&self.header, owner.cycleMarkHeader());
     }
 
-    pub fn close(self: *VarRef, rt: anytype) void {
+    pub noinline fn close(self: *VarRef, rt: anytype) void {
         if (!self.is_open) return;
         const closed_value = self.pvalue.*;
         self.value = closed_value;
@@ -138,7 +138,7 @@ pub const VarRef = struct {
         self.is_open = false;
     }
 
-    pub fn setVarRefValue(self: *VarRef, rt: anytype, next_value: JSValue) void {
+    pub noinline fn setVarRefValue(self: *VarRef, rt: anytype, next_value: JSValue) void {
         // Terminal-state invariant (VARREFS-SLOT-TYPING-BLUEPRINT risk 3): a
         // cell's VALUE is NEVER itself a cell — every write path unwraps an
         // incoming cell value first (replaceAdapterOwned / execPutVarRef),

@@ -61,7 +61,6 @@ pub const SpecialHandlers = struct {
     op_tail_call: Handler,
     op_tail_call_method: Handler,
     op_eval: Handler,
-    op_drop: Handler,
     op_throw: Handler,
     op_throw_error: Handler,
     h_initial_yield: Handler,
@@ -73,41 +72,32 @@ pub const SpecialHandlers = struct {
 
 pub const BuiltTable = struct {
     table: [256]Handler,
-    /// Handler bodies for opcode slots that fusion reclaimed. Not reachable dispatch
-    /// arms (nothing indexes this array); the field only gives the comptime
-    /// instantiations a home so the island geometry stays stable.
-    keep: [12]Handler,
 };
 
 pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     var t: [256]Handler = @splat(s.op_invalid);
-    var keep: [12]Handler = .{
-        s.op_invalid, s.op_invalid, s.op_invalid, s.op_invalid,
-        s.op_invalid, s.op_invalid, s.op_invalid, s.op_invalid,
-        s.op_invalid, s.op_invalid, s.op_invalid, s.op_invalid,
-    };
 
     // --- pushes ---
-    t[op.push_i32] = cold(vm_opcodes.pushInt32Operand);
-    t[op.push_bigint_i32] = cold(vm_opcodes.pushBigIntI32Operand);
-    t[op.push_i16] = cold(vm_opcodes.pushI16Operand);
-    t[op.push_i8] = cold(vm_opcodes.pushI8Operand);
-    t[op.push_const] = cold(vm_opcodes.pushConst);
-    t[op.push_const8] = cold(vm_opcodes.pushConst8);
+    t[op.push_i32] = dispatch.op_push_i32;
+    t[op.push_bigint_i32] = dispatch.op_push_bigint_i32;
+    t[op.push_i16] = dispatch.op_push_i16;
+    t[op.push_i8] = dispatch.op_push_i8;
+    t[op.push_const] = dispatch.op_push_const;
+    t[op.push_const8] = dispatch.op_push_const8;
     t[op.private_symbol] = cold(struct {
         fn body(vm: *Vm) HostError!void {
             try vm_opcodes.pushPrivateSymbol(vm.ctx, vm.stack, vm.function, vm.frame);
         }
     }.body);
     t[op.regexp] = cold(vm_opcodes.pushLiteral);
-    t[op.fclosure] = coldOp(vm_opcodes.closure);
-    t[op.fclosure8] = t[op.fclosure];
-    t[op.undefined] = cold(vm_opcodes.pushUndefined);
-    t[op.null] = cold(vm_opcodes.pushNull);
-    t[op.push_false] = coldOp(vm_opcodes.pushBoolean);
-    t[op.push_true] = coldOp(vm_opcodes.pushBoolean);
-    inline for ([_]u8{ op.push_minus1, op.push_0, op.push_1, op.push_2, op.push_3, op.push_4, op.push_5, op.push_6, op.push_7 }) |o| t[o] = coldOp(vm_opcodes.pushSmallInt);
-    t[op.push_atom_value] = cold(vm_opcodes.pushAtomValue);
+    t[op.fclosure] = dispatch.opFclosure;
+    t[op.fclosure8] = dispatch.opFclosure;
+    t[op.undefined] = dispatch.op_undefined_fast;
+    t[op.null] = dispatch.op_null_fast;
+    t[op.push_false] = dispatch.op_push_false_fast;
+    t[op.push_true] = dispatch.op_push_true_fast;
+    inline for ([_]u8{ op.push_minus1, op.push_0, op.push_1, op.push_2, op.push_3, op.push_4, op.push_5, op.push_6, op.push_7 }) |o| t[o] = dispatch.op_push_small;
+    t[op.push_atom_value] = dispatch.op_push_atom_value;
     t[op.push_empty_string] = cold(vm_opcodes.pushEmptyString);
 
     // --- locals / args / var_refs / checked ---
@@ -122,7 +112,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     // (execution reaches toPropKeyVm through the `using` carrier).
     t[op.set_name] = coldStd(struct {
         fn body(vm: *Vm, pc: [*]const u8) HostError!void {
-            try vm_property.setName(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame, pc[0]);
+            try vm_property.setName(vm.ctx, vm.global, vm.stack, vm.function, vm.frame, pc[0]);
         }
     }.body);
     // set_name_computed likewise: quarantined byte, reached via the ext0 carrier.
@@ -162,8 +152,8 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.if_true] = coldOp(vm_opcodes.branchPoll32);
     t[op.if_false8] = coldOp(vm_opcodes.branchPoll8);
     t[op.if_true8] = coldOp(vm_opcodes.branchPoll8);
-    t[op.gosub] = cold(vm_opcodes.gosub);
-    t[op.ret] = cold(vm_opcodes.ret);
+    t[op.gosub] = dispatch.op_gosub;
+    t[op.ret] = dispatch.op_ret;
 
     // --- globals / refs / with ---
     t[op.get_var] = h_get_var;
@@ -209,87 +199,21 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
 
     // --- typeof / is_* ---
     t[op.typeof] = cold(vm_opcodes.typeOf);
-    // Three type tests whose opcode slots fusion reclaimed; parked in `keep` (not
-    // reachable arms) so the island geometry is unchanged. ICF folds the pair.
-    keep[0] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.typeOfIsUndefined(vm.stack);
-        }
-    }.body);
-    keep[1] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.typeOfIsFunction(vm.stack);
-        }
-    }.body);
-    t[op.is_undefined_or_null] = cold(vm_opcodes.isUndefinedOrNull);
-    keep[2] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.isUndefined(vm.stack);
-        }
-    }.body);
-    t[op.is_null] = cold(vm_opcodes.isNull);
+    t[op.is_undefined_or_null] = dispatch.op_is_undefined_or_null;
+    t[op.is_null] = dispatch.op_is_null;
 
     // --- stack manipulation ---
-    t[op.dup] = cold(vm_opcodes.dup);
-    t[op.swap] = cold(vm_opcodes.swap);
+    t[op.dup] = dispatch.op_dup;
+    t[op.swap] = dispatch.op_swap;
     t[op.nip] = cold(vm_opcodes.nip);
-    keep[11] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.dup1(vm.stack);
-        }
-    }.body);
-    keep[6] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.dup2(vm.stack);
-        }
-    }.body);
-    keep[10] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.dup3(vm.stack);
-        }
-    }.body);
-    t[op.insert2] = cold(vm_opcodes.insert2);
-    t[op.insert3] = cold(vm_opcodes.insert3);
-    keep[3] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.insert4(vm.stack);
-        }
-    }.body);
-    t[op.rot3l] = cold(vm_opcodes.rot3l);
-    keep[8] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.rot3r(vm.stack);
-        }
-    }.body);
-    keep[9] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.rot4l(vm.stack);
-        }
-    }.body);
-    keep[4] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.rot5l(vm.stack);
-        }
-    }.body);
-    t[op.perm3] = cold(vm_opcodes.perm3);
-    t[op.perm4] = cold(vm_opcodes.perm4);
-    keep[5] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.perm5(vm.stack);
-        }
-    }.body);
-    keep[7] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.swap2(vm.stack);
-        }
-    }.body);
+    t[op.insert2] = dispatch.op_insert2;
+    t[op.insert3] = dispatch.op_insert3;
+    t[op.rot3l] = dispatch.op_rot3l;
+    t[op.perm3] = dispatch.op_perm3;
+    t[op.perm4] = dispatch.op_perm4;
 
     // --- ctor / brand / misc ---
-    t[op.@"catch"] = cold(struct {
-        fn body(vm: *Vm) HostError!void {
-            try vm_opcodes.catchTarget(vm.function, vm.frame, vm.stack, vm.catch_target);
-        }
-    }.body);
+    t[op.@"catch"] = dispatch.op_catch_fast;
     t[op.check_ctor] = cold(vm_opcodes.checkCtorVm);
     t[op.init_ctor] = s.op_init_ctor;
     t[op.check_brand] = cold(object_ops.checkBrandVm);
@@ -335,7 +259,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.tail_call] = s.op_tail_call;
     t[op.tail_call_method] = s.op_tail_call_method;
     t[op.eval] = s.op_eval;
-    t[op.drop] = s.op_drop;
+    t[op.drop] = dispatch.op_drop_fast; // restores the enclosing handler from a catch marker inline
     t[op.throw] = s.op_throw;
     t[op.throw_error] = s.op_throw_error;
     t[op.initial_yield] = s.h_initial_yield;
@@ -348,37 +272,26 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     //     cold handlers assigned above remain their guard-miss fallback. Gated on
     //     `fast`: the all-cold table is what fast handlers fall back THROUGH, an
     //     indirect tail call LLVM cannot inline, so they stay frameless leaves. ---
-    t[op.get_loc0_field] = dispatch.op_get_loc0_field_cold;
-    t[op.get_loc2_field] = dispatch.op_get_loc2_field_cold;
-    t[op.get_loc2_field2] = dispatch.op_get_loc2_field2_cold;
+    t[op.get_loc0_field] = dispatch.op_get_loc0_field;
+    t[op.get_loc2_field] = dispatch.op_get_loc2_field;
+    t[op.get_loc2_field2] = dispatch.op_get_loc2_field2;
     t[op.get_field_field2] = dispatch.op_get_field_field2_cold;
     t[op.get_var_field] = dispatch.op_get_var_field_cold;
     t[op.get_field2_call_method] = dispatch.op_get_field2_call_method_cold;
     t[op.cmp_if_false8] = dispatch.op_cmp_if_false8_cold;
     t[op.eq_if_false8] = dispatch.op_eq_if_false8_cold;
-    t[op.put_loc8_get_loc8] = dispatch.op_put_loc8_get_loc8_cold;
+    t[op.put_loc8_get_loc8] = dispatch.op_put_loc8_get_loc8;
     t[op.push_this_put_loc0] = dispatch.op_push_this_put_loc0_cold;
-    t[op.push_0_or] = dispatch.op_push_0_or_cold;
+    t[op.push_0_or] = dispatch.op_push_0_or;
     t[op.sar_get_array_el] = dispatch.op_sar_get_array_el_cold;
-    t[op.push_2_sar] = dispatch.op_push_2_sar_cold;
-    t[op.get_loc8_push_2] = dispatch.op_get_loc8_push_2_cold;
-    t[op.push_0_shr] = dispatch.op_push_0_shr_cold;
-    t[op.get_loc8_push_1] = dispatch.op_get_loc8_push_1_cold;
+    t[op.push_2_sar] = dispatch.op_push_2_sar;
+    t[op.get_loc8_push_2] = dispatch.op_get_loc8_push_2;
+    t[op.push_0_shr] = dispatch.op_push_0_shr;
+    t[op.get_loc8_push_1] = dispatch.op_get_loc8_push_1;
     t[op.get_var_ref0_get_loc8] = dispatch.op_get_var_ref0_get_loc8_cold;
-    t[op.push_i8_add] = dispatch.op_push_i8_add_cold;
-    t[op.get_loc8_push_i8] = dispatch.op_get_loc8_push_i8_cold;
-    if (!fast) return .{ .table = t, .keep = keep };
-    t[op.undefined] = dispatch.op_undefined_fast;
-    t[op.null] = dispatch.op_null_fast;
-    t[op.push_false] = dispatch.op_push_false_fast;
-    t[op.push_true] = dispatch.op_push_true_fast;
-    t[op.push_i32] = dispatch.op_push_i32;
-    t[op.push_bigint_i32] = dispatch.op_push_bigint_i32;
-    t[op.push_i16] = dispatch.op_push_i16;
-    t[op.push_i8] = dispatch.op_push_i8;
-    t[op.push_const] = dispatch.op_push_const;
-    t[op.push_const8] = dispatch.op_push_const8;
-    inline for ([_]u8{ op.push_minus1, op.push_0, op.push_1, op.push_2, op.push_3, op.push_4, op.push_5, op.push_6, op.push_7 }) |o| t[o] = dispatch.op_push_small;
+    t[op.push_i8_add] = dispatch.op_push_i8_add;
+    t[op.get_loc8_push_i8] = dispatch.op_get_loc8_push_i8;
+    if (!fast) return .{ .table = t };
     // Per-variant local handlers (qjs-style distinct labels, no runtime decode).
     inline for ([_]struct { o: u8, h: Handler }{
         .{ .o = op.get_loc0, .h = dispatch.opLoc(.get, .c0) },
@@ -412,8 +325,6 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.get_loc_checkthis] = dispatch.op_get_loc_checkthis;
     // qjs OP_fclosure/OP_fclosure8 stay in JS_CallInternal; the resident twins keep
     // the allocating/rooting path but continue with register pc/sp.
-    t[op.fclosure] = dispatch.opFclosure;
-    t[op.fclosure8] = dispatch.opFclosure;
     t[op.get_arg] = dispatch.op_get_arg;
     t[op.get_arg0] = dispatch.op_get_arg0_fast;
     t[op.get_arg1] = dispatch.op_get_arg1_fast;
@@ -425,7 +336,6 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     }) |e| t[e.o] = e.h;
     inline for ([_]u8{ op.put_arg0, op.put_arg1, op.put_arg2, op.put_arg3 }) |o| t[o] = dispatch.opArgStore(.put);
     inline for ([_]u8{ op.set_arg0, op.set_arg1, op.set_arg2, op.set_arg3 }) |o| t[o] = dispatch.opArgStore(.set);
-    t[op.push_atom_value] = dispatch.op_push_atom_value;
     t[op.rest] = dispatch.op_rest;
     t[op.get_super] = dispatch.op_get_super;
     t[op.get_super_value] = dispatch.op_get_super_value;
@@ -454,26 +364,15 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     // qjs OP_post_inc/OP_post_dec int fast leg: every `let` loop update emits
     // post_inc+put_loc_check+drop, so this is the per-iteration update op.
     inline for ([_]u8{ op.post_inc, op.post_dec }) |o| t[o] = dispatch.op_post_inc_dec;
-    t[op.dup] = dispatch.op_dup;
     // Pure stack transforms hot enough to skip the publishing shell; QuickJS keeps
     // each as a register-resident CASE with direct slot moves too.
-    t[op.insert2] = dispatch.op_insert2;
-    t[op.insert3] = dispatch.op_insert3;
-    t[op.perm3] = dispatch.op_perm3;
-    t[op.perm4] = dispatch.op_perm4;
-    t[op.rot3l] = dispatch.op_rot3l;
     t[op.for_in_next] = dispatch.op_for_in_next;
     t[op.iterator_close] = dispatch.op_iterator_close;
     t[op.check_ctor] = dispatch.op_check_ctor;
-    t[op.swap] = dispatch.op_swap;
     // Trailing expression-statement drop. qjs OP_drop is a register-resident free+pop;
     // the plain-value fast leg inlines here, a `catch_offset` marker falls to the cold shell.
-    t[op.drop] = dispatch.op_drop_fast; // restores the enclosing handler from a catch marker inline
-    t[op.@"catch"] = dispatch.op_catch_fast;
     t[op.goto8] = dispatch.op_goto8;
-    t[op.gosub] = dispatch.op_gosub;
     t[op.in] = dispatch.op_in;
-    t[op.ret] = dispatch.op_ret;
     t[op.nip_catch] = dispatch.op_nip_catch;
     // Wide unconditional jumps: same tick + target + cont shape as goto8.
     t[op.goto16] = dispatch.op_goto16;
@@ -489,21 +388,15 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     // qjs OP_lnot answers int/bool/null/undefined inline with the OP_if_* tag test and
     // takes JS_ToBoolFree's object leg inline; every other tag stays on cold logicalNot.
     t[op.lnot] = dispatch.op_lnot;
-    t[op.is_null] = dispatch.op_is_null;
-    t[op.is_undefined_or_null] = dispatch.op_is_undefined_or_null;
     t[op.typeof] = dispatch.op_typeof;
     t[op.check_brand] = dispatch.op_check_brand;
     t[op.push_empty_string] = dispatch.op_push_empty_string;
     t[op.to_number] = dispatch.op_to_number;
     t[op.not] = dispatch.op_bit_not;
     t[op.inc_loc] = dispatch.op_update_loc;
-    t[op.put_loc8_get_loc8] = dispatch.op_put_loc8_get_loc8;
     t[op.push_this_put_loc0] = dispatch.op_push_this_put_loc0;
     t[op.dec_loc] = dispatch.op_update_loc;
     t[op.get_field] = dispatch.op_get_field; // inline-cache fast path; IC miss → cold h_field
-    t[op.get_loc0_field] = dispatch.op_get_loc0_field;
-    t[op.get_loc2_field] = dispatch.op_get_loc2_field;
-    t[op.get_loc2_field2] = dispatch.op_get_loc2_field2;
     t[op.get_field_field2] = dispatch.op_get_field_field2;
     t[op.get_var_field] = dispatch.op_get_var_field;
     t[op.get_field2_call_method] = dispatch.op_get_field2_call_method;
@@ -511,15 +404,8 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.get_field2] = dispatch.op_get_field2; // primitive-string method resolution; else → cold h_field
     t[op.put_field] = dispatch.op_put_field; // inline-cache put; IC miss → cold h_field
     t[op.get_array_el] = dispatch.op_get_array_el; // dense fast path; miss → cold h_get_array_element
-    t[op.push_0_or] = dispatch.op_push_0_or;
     t[op.sar_get_array_el] = dispatch.op_sar_get_array_el;
-    t[op.push_2_sar] = dispatch.op_push_2_sar;
-    t[op.get_loc8_push_2] = dispatch.op_get_loc8_push_2;
-    t[op.push_0_shr] = dispatch.op_push_0_shr;
-    t[op.get_loc8_push_1] = dispatch.op_get_loc8_push_1;
     t[op.get_var_ref0_get_loc8] = dispatch.op_get_var_ref0_get_loc8;
-    t[op.push_i8_add] = dispatch.op_push_i8_add;
-    t[op.get_loc8_push_i8] = dispatch.op_get_loc8_push_i8;
     t[op.get_array_el3] = dispatch.op_get_array_el3; // keep-key twin for updates; miss → cold
     t[op.get_array_el2] = dispatch.op_get_array_el2; // keep-receiver twin; miss → cold h_get_array_element
     t[op.put_array_el] = dispatch.op_put_array_el; // dense write fast path; miss → cold h_put_array_element
@@ -529,7 +415,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.define_private_field] = dispatch.op_define_private_field; // absent name on a plain instance; everything else → cold
     // Object/array-literal ops (qjs register-resident single-`bl` CASEs): fast handler
     // on the plain-data-add / OOM-free path; every exotic case falls to the cold h_* shell.
-    t[op.object] = dispatch.op_object; // bare {} create; OOM → cold objectLiteral
+    t[op.object] = dispatch.op_object; // bare {} create; a failed allocation takes the cold objectLiteral
     t[op.object_slots2] = dispatch.opObjectInline(core.Object.inline_capacity_narrow);
     t[op.object_slots4] = dispatch.opObjectInline(core.Object.inline_capacity_wide);
     t[op.define_field] = dispatch.op_define_field; // plain data add; array/private/proxy/setter → cold defineField
@@ -572,5 +458,5 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
         if (!claimed and t[id] != s.op_invalid)
             @compileError(std.fmt.comptimePrint("unclaimed opcode {d} has a dispatch handler", .{id}));
     }
-    return .{ .table = t, .keep = keep };
+    return .{ .table = t };
 }

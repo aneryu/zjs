@@ -13,7 +13,7 @@ const std = @import("std");
 /// Each append used to do `alloc(old + n) + memcpy + free(old)`, making
 /// repeated appends O(n²). Geometric growth (capacity doubling, with an
 /// 8-element floor) reduces total cost to amortised O(1) per item.
-pub inline fn growSliceBy(
+pub noinline fn growSliceBy(
     comptime T: type,
     allocator: std.mem.Allocator,
     slice: *[]T,

@@ -103,15 +103,6 @@ pub fn JSBytes(comptime Value: type) type {
                 };
             }
 
-            pub fn view(self: Store) Self {
-                return .{
-                    .ptr = self.bytes.ptr,
-                    .mut_ptr = self.bytes.ptr,
-                    .len = self.bytes.len,
-                    .shared = self.is_shared,
-                };
-            }
-
             pub fn toArrayBuffer(self: *Store, ctx: anytype) !Value {
                 const deinit_fn = self.deinit_fn orelse return error.InvalidStore;
                 const rt = ctx.runtimePtr();

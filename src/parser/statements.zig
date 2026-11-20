@@ -614,7 +614,6 @@ fn parseStatementOrDeclSlow(s: *State, decl_mask: DeclMask) Error!void {
         .kw_return => try parseReturnStatement(s),
         .kw_throw => try parseThrowStatement(s),
         .kw_var, .kw_let, .kw_const => try parseVariableStatement(s, tok_kind, decl_mask),
-        .kw_function => try parseFunctionDeclarationStatement(s, decl_mask),
         .kw_class => try parseClassDeclarationStatement(s, decl_mask),
         .ident => try parseIdentifierStatement(s, decl_mask),
         .kw_await => try parseAwaitStatement(s, decl_mask),
@@ -686,17 +685,6 @@ fn parseVariableStatement(s: *State, tok_kind: tok.Kind, decl_mask: DeclMask) Er
     try s.advance();
     try parseVar(s, var_tok, false, ParseFlags.default);
     _ = try s.expectSemicolon();
-}
-
-fn parseFunctionDeclarationStatement(s: *State, decl_mask: DeclMask) Error!void {
-    if (!decl_mask.func and !decl_mask.func_with_label) {
-        return s.failUnexpectedToken();
-    }
-    // Only reached from the TOK_FUNCTION statement arm, so the current token
-    // is never the `async` TOK_IDENT; async declarations enter through
-    // `parseIdentifierStatement`.
-    const source_start = s.currentFunctionSourceStart();
-    try functions.parseFunctionDecl(s, .normal, source_start);
 }
 
 fn parseClassDeclarationStatement(s: *State, decl_mask: DeclMask) Error!void {

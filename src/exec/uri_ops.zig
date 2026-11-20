@@ -9,6 +9,7 @@
 const core = @import("../core/root.zig");
 const unicode = @import("../libs/unicode.zig");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const builtin_dispatch = @import("builtin_dispatch.zig");
 const exception_ops = @import("exception_ops.zig");
 const string_ops = @import("string_ops.zig");
@@ -122,11 +123,8 @@ fn uriCallRooted(
         try value_root.set(ctx.runtime, input);
         try value_root.set(ctx.runtime, try string_ops.toStringForAnnexB(
             ctx,
-            host_call.output,
             global,
             try value_root.get(ctx.runtime),
-            builtin_dispatch.callerBytecode(host_call),
-            builtin_dispatch.callerFrame(host_call),
         ));
         return uriBody(ctx, core.Object.fromHeader((try global_root.get(ctx.runtime)).cycleMarkHeader().?), mode, try value_root.get(ctx.runtime));
     }
@@ -325,7 +323,7 @@ pub fn call(ctx: *core.JSContext, global: ?*core.Object, mode: u32, input: core.
         }
     } else if (method != null) {
         if (try stringInputValue(input)) |string_value| {
-            var out = std.ArrayList(u8).empty;
+            var out = ByteList.empty;
             defer out.deinit(rt.nativeAllocator());
             try encodeStringValue(ctx, global, &out, string_value, component);
             // Percent-encoding emits ASCII only: no UTF-8 decode pass.
@@ -334,7 +332,7 @@ pub fn call(ctx: *core.JSContext, global: ?*core.Object, mode: u32, input: core.
         }
     }
 
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try appendValueString(rt, &bytes, input);
 
@@ -348,17 +346,9 @@ pub fn call(ctx: *core.JSContext, global: ?*core.Object, mode: u32, input: core.
         };
     }
 
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(rt.nativeAllocator());
-    switch (method orelse return error.TypeError) {
-        .encode_uri => try encodeBytes(rt, &out, bytes.items, false),
-        .encode_uri_component => try encodeBytes(rt, &out, bytes.items, true),
-        .decode_uri, .decode_uri_component => return error.TypeError,
-    }
-
-    // Percent-encoding emits ASCII only: no UTF-8 decode pass.
-    const str = try core.string.String.createAscii(rt, out.items);
-    return str.value();
+    // Encoding takes the string branch above: every caller passes a string
+    // (the realm entry coerces first).
+    return error.TypeError;
 }
 
 /// Stack-buffered decode for `decodeURI` / `decodeURIComponent` on string
@@ -376,7 +366,7 @@ fn decodeStringDataFast(ctx: *core.JSContext, global: ?*core.Object, string_valu
             for (units) |unit| if (unit > 0x7f) return null;
             var stack_buf: [128]u8 = undefined;
             if (units.len > stack_buf.len) {
-                var bytes = std.ArrayList(u8).empty;
+                var bytes = ByteList.empty;
                 defer bytes.deinit(rt.nativeAllocator());
                 try bytes.ensureTotalCapacity(rt.nativeAllocator(), units.len);
                 for (units) |unit| bytes.appendAssumeCapacity(@intCast(unit));
@@ -405,7 +395,7 @@ fn decodeAsciiBytes(ctx: *core.JSContext, global: ?*core.Object, bytes: []const 
         const str = try core.string.String.createUtf8(rt, stack_buf[0..len]);
         return str.value();
     }
-    var out = std.ArrayList(u8).empty;
+    var out = ByteList.empty;
     defer out.deinit(rt.nativeAllocator());
     if (try decodeBytesAs(.latin1, ctx, global, &out, bytes, component)) {
         const str = try core.string.String.createLatin1(rt, out.items);
@@ -428,7 +418,7 @@ pub fn escape(rt: *core.JSRuntime, input: core.JSValue) !core.JSValue {
     defer units.deinit(rt.nativeAllocator());
     try appendValueCodeUnits(rt, &units, input);
 
-    var out = std.ArrayList(u8).empty;
+    var out = ByteList.empty;
     defer out.deinit(rt.nativeAllocator());
     for (units.items) |unit| {
         if (unit <= 0xff) {
@@ -503,7 +493,7 @@ fn stringInputValue(input: core.JSValue) !?core.JSValue {
     return null;
 }
 
-fn encodeStringValue(ctx: *core.JSContext, global: ?*core.Object, out: *std.ArrayList(u8), value: core.JSValue, component: bool) HostError!void {
+fn encodeStringValue(ctx: *core.JSContext, global: ?*core.Object, out: *ByteList, value: core.JSValue, component: bool) HostError!void {
     const rt = ctx.runtime;
     const invalid: ?[]const u8 = blk: {
         var borrow = core.runtime.NoGcScope{};
@@ -548,7 +538,7 @@ fn encodeStringValue(ctx: *core.JSContext, global: ?*core.Object, out: *std.Arra
     if (invalid) |message| return throwUriErrorMessage(ctx, global, message);
 }
 
-fn encodeLatin1(rt: *core.JSRuntime, out: *std.ArrayList(u8), bytes: []const u8, component: bool) !void {
+fn encodeLatin1(rt: *core.JSRuntime, out: *ByteList, bytes: []const u8, component: bool) !void {
     const slice_len = 4096;
     var start: usize = 0;
     while (start < bytes.len) {
@@ -581,7 +571,7 @@ inline fn keepsUnescaped(ch: u8, component: bool) bool {
     return ch < 0x80 and (isUnescaped(ch) or (!component and isReserved(ch)));
 }
 
-fn encodeCodepoint(rt: *core.JSRuntime, out: *std.ArrayList(u8), codepoint: u21, component: bool) !void {
+fn encodeCodepoint(rt: *core.JSRuntime, out: *ByteList, codepoint: u21, component: bool) !void {
     if (codepoint <= 0x7f) {
         const ch: u8 = @intCast(codepoint);
         if (isUnescaped(ch) or (!component and isReserved(ch))) {
@@ -594,7 +584,7 @@ fn encodeCodepoint(rt: *core.JSRuntime, out: *std.ArrayList(u8), codepoint: u21,
     for (encoded[0..len]) |byte| try appendPercentByte(rt, out, byte);
 }
 
-fn appendPercentByte(rt: *core.JSRuntime, out: *std.ArrayList(u8), byte: u8) !void {
+fn appendPercentByte(rt: *core.JSRuntime, out: *ByteList, byte: u8) !void {
     const encoded = percentEncodedByte(byte);
     try out.appendSlice(rt.nativeAllocator(), &encoded);
 }
@@ -614,17 +604,6 @@ fn stringValueContainsPercent(rt: *core.JSRuntime, value: core.JSValue) bool {
     return false;
 }
 
-fn encodeBytes(rt: *core.JSRuntime, out: *std.ArrayList(u8), bytes: []const u8, component: bool) !void {
-    for (bytes) |ch| {
-        if (isUnescaped(ch) or (!component and isReserved(ch))) {
-            try out.append(rt.nativeAllocator(), ch);
-        } else {
-            const encoded = percentEncodedByte(ch);
-            try out.appendSlice(rt.nativeAllocator(), &encoded);
-        }
-    }
-}
-
 fn percentEncodedByte(byte: u8) [3]u8 {
     return .{ '%', unicode.asciiUpperHexDigitChar(byte >> 4), unicode.asciiUpperHexDigitChar(byte & 0x0f) };
 }
@@ -640,7 +619,7 @@ fn percentEncodedUnit(unit: u16) [6]u8 {
     };
 }
 
-fn decodeBytes(ctx: *core.JSContext, global: ?*core.Object, out: *std.ArrayList(u8), bytes: []const u8, component: bool) HostError!void {
+fn decodeBytes(ctx: *core.JSContext, global: ?*core.Object, out: *ByteList, bytes: []const u8, component: bool) HostError!void {
     _ = try decodeBytesAs(.utf8, ctx, global, out, bytes, component);
 }
 
@@ -653,7 +632,7 @@ const DecodeOutput = enum { utf8, latin1 };
 /// thrown nothing, at the first code point past U+00FF; `out` is then
 /// partial and the caller decodes again as UTF-8. Both outputs validate in
 /// the same order, so an error raised here is the error UTF-8 would raise.
-fn decodeBytesAs(comptime output: DecodeOutput, ctx: *core.JSContext, global: ?*core.Object, out: *std.ArrayList(u8), bytes: []const u8, component: bool) HostError!bool {
+fn decodeBytesAs(comptime output: DecodeOutput, ctx: *core.JSContext, global: ?*core.Object, out: *ByteList, bytes: []const u8, component: bool) HostError!bool {
     const rt = ctx.runtime;
     // Decoding never lengthens the text, in either output.
     try out.ensureTotalCapacity(rt.nativeAllocator(), bytes.len);
@@ -842,7 +821,7 @@ fn appendValueCodeUnits(rt: *core.JSRuntime, out: *std.ArrayList(u16), value: co
         }
     }
 
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try appendValueString(rt, &bytes, value);
     for (bytes.items) |byte| try out.append(rt.nativeAllocator(), byte);
@@ -880,6 +859,6 @@ fn isReserved(ch: u8) bool {
 }
 
 /// This file's policy for the shared bare-runtime ToString owner.
-fn appendValueString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) AppendStringError!void {
+fn appendValueString(rt: *core.JSRuntime, buffer: *ByteList, value: core.JSValue) AppendStringError!void {
     return core.value_string.appendValueString(rt, buffer, value, .{});
 }

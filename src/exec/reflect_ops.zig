@@ -2,7 +2,6 @@
 
 const core = @import("../core/root.zig");
 const exception_ops = @import("exception_ops.zig");
-const frame_mod = @import("frame.zig");
 const bytecode = @import("../bytecode.zig");
 const std = @import("std");
 
@@ -72,12 +71,9 @@ fn revokeProxy(rt: *core.JSRuntime, function_object: *core.Object) !core.JSValue
 
 fn reflectCallForNativeRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // Every Reflect method except apply/construct starts with "If target is
     // not an Object, throw a TypeError".
@@ -87,75 +83,69 @@ fn reflectCallForNativeRecord(
             return exception_ops.throwTypeErrorMessage(ctx, global, "not an object"),
     }
     return switch (id) {
-        @backingInt(StaticMethod.define_property) => (try object_ops.definePropertyWithKind(ctx, output, global, args, 2, caller_function, caller_frame)) orelse error.TypeError,
-        @backingInt(StaticMethod.get_own_property_descriptor) => try object_ops.reflectGetOwnPropertyDescriptorCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.delete_property) => try object_ops.reflectDeletePropertyCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.get) => try reflectGetCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.get_prototype_of) => try object_ops.reflectGetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.set) => try reflectSetCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.set_prototype_of) => try object_ops.reflectSetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.is_extensible) => try reflectIsExtensibleCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.prevent_extensions) => try reflectPreventExtensionsCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.has) => try reflectHasCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.own_keys) => try reflectOwnKeysCall(ctx, output, global, args),
-        @backingInt(StaticMethod.construct) => try reflectConstructCall(ctx, output, global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.apply) => try reflectApplyCall(ctx, output, global, args, caller_function, caller_frame),
+        @backingInt(StaticMethod.define_property) => (try object_ops.definePropertyWithKind(ctx, global, args, 2)) orelse error.TypeError,
+        @backingInt(StaticMethod.get_own_property_descriptor) => try object_ops.reflectGetOwnPropertyDescriptorCall(ctx, global, args),
+        @backingInt(StaticMethod.delete_property) => try object_ops.reflectDeletePropertyCall(ctx, global, args),
+        @backingInt(StaticMethod.get) => try reflectGetCall(ctx, global, args),
+        @backingInt(StaticMethod.get_prototype_of) => try object_ops.reflectGetPrototypeOfCall(ctx, global, args),
+        @backingInt(StaticMethod.set) => try reflectSetCall(ctx, global, args),
+        @backingInt(StaticMethod.set_prototype_of) => try object_ops.reflectSetPrototypeOfCall(ctx, global, args),
+        @backingInt(StaticMethod.is_extensible) => try reflectIsExtensibleCall(ctx, global, args),
+        @backingInt(StaticMethod.prevent_extensions) => try reflectPreventExtensionsCall(ctx, global, args),
+        @backingInt(StaticMethod.has) => try reflectHasCall(ctx, global, args),
+        @backingInt(StaticMethod.own_keys) => try reflectOwnKeysCall(ctx, global, args),
+        @backingInt(StaticMethod.construct) => try reflectConstructCall(ctx, global, args),
+        @backingInt(StaticMethod.apply) => try reflectApplyCall(ctx, global, args),
         else => error.TypeError,
     };
 }
 
 fn reflectSetCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const set_value = value_ops.argOrUndefined(args, 2);
     const object = try property_ops.expectObject(args[0]);
     const key_value = value_ops.argOrUndefined(args, 1);
-    const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, key_value, caller_function, caller_frame);
+    const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, key_value);
     const receiver_value = if (args.len >= 4) args[3] else args[0];
-    return core.JSValue.boolean(try setWithReceiver(ctx, output, global, object, receiver_value, atom_id, set_value, caller_function, caller_frame));
+    return core.JSValue.boolean(try setWithReceiver(ctx, global, object, receiver_value, atom_id, set_value));
 }
 
 /// `object.[[Set]](atom_id, set_value, receiver_value)`: the ordinary, proxy,
 /// typed-array, and module-namespace forms. Returns the boolean result.
 pub fn setWithReceiver(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     receiver_value: core.JSValue,
     atom_id: core.Atom,
     set_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     const target_value = object.value();
     if (object.class_id == core.class.ids.module_ns) return false;
     if (!object.isArray() or atom_id != core.atom.ids.length) {
         if (object.proxyTarget() != null) {
-            return try object_ops.proxySetValueProperty(ctx, output, global, receiver_value, object, atom_id, set_value, caller_function, caller_frame);
+            return try object_ops.proxySetValueProperty(ctx, global, receiver_value, object, atom_id, set_value);
         }
         if (core.typed_array.isTypedArrayObject(object)) {
-            if (try array_ops.typedArrayNumericSet(ctx, output, global, object, receiver_value, atom_id, set_value, caller_function, caller_frame)) |ok| return ok;
+            if (try array_ops.typedArrayNumericSet(ctx, global, object, receiver_value, atom_id, set_value)) |ok| return ok;
         }
-        if (try array_ops.typedArrayPrototypeSet(ctx, output, global, receiver_value, object.getPrototype(), atom_id, set_value, caller_function, caller_frame)) |ok| return ok;
-        return try call_runtime.ordinarySetWithReceiver(ctx, output, global, object, receiver_value, atom_id, set_value, caller_function, caller_frame);
+        if (try array_ops.typedArrayPrototypeSet(ctx, global, receiver_value, object.getPrototype(), atom_id, set_value)) |ok| return ok;
+        return try call_runtime.ordinarySetWithReceiver(ctx, global, object, receiver_value, atom_id, set_value);
     }
     // qjs JS_SetPropertyInternal: when obj != this_obj (Reflect.set receiver),
     // `if (unlikely(p != p1)) goto retry2` skips the
     // own JS_PROP_LENGTH / set_array_length arm (9714-9717) and later takes
     // the generic receiver path (9892-9929).
     if (!object_ops.sameObjectIdentity(receiver_value, target_value)) {
-        return try call_runtime.ordinarySetWithReceiver(ctx, output, global, object, receiver_value, atom_id, set_value, caller_function, caller_frame);
+        return try call_runtime.ordinarySetWithReceiver(ctx, global, object, receiver_value, atom_id, set_value);
     }
     // OrdinarySetWithOwnDescriptor rejects a non-writable `length` before
     // ArraySetLength converts the value.
     if (!object.flags.length_writable) return false;
-    const value_to_set = try array_ops.arrayLengthAssignmentValue(ctx, output, global, object, atom_id, set_value);
+    const value_to_set = try array_ops.arrayLengthAssignmentValue(ctx, global, object, atom_id, set_value);
     object.setProperty(ctx.runtime, atom_id, value_to_set) catch |err| switch (err) {
         error.ReadOnly, error.AccessorWithoutSetter, error.NotExtensible, error.IncompatibleDescriptor => return false,
         else => return err,
@@ -165,35 +155,26 @@ pub fn setWithReceiver(
 
 fn reflectIsExtensibleCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const object = object_ops.objectFromValue(args[0]) orelse return core.JSValue.boolean(false);
-    return core.JSValue.boolean(try object_ops.proxyAwareIsExtensible(ctx, output, global, object, caller_function, caller_frame));
+    return core.JSValue.boolean(try object_ops.proxyAwareIsExtensible(ctx, global, object));
 }
 
 fn reflectPreventExtensionsCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const object = object_ops.objectFromValue(args[0]) orelse return error.TypeError;
-    return core.JSValue.boolean(try object_ops.proxyAwarePreventExtensions(ctx, output, global, object, caller_function, caller_frame));
+    return core.JSValue.boolean(try object_ops.proxyAwarePreventExtensions(ctx, global, object));
 }
 
 pub fn reflectConstructCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (args.len < 1 or !call_runtime.isConstructorLike(args[0]))
         return try exception_ops.throwTypeErrorMessage(ctx, global, "not a constructor");
@@ -201,86 +182,71 @@ pub fn reflectConstructCall(
     if (!call_runtime.isConstructorLike(new_target))
         return try exception_ops.throwTypeErrorMessage(ctx, global, "not a constructor");
     if (args.len < 2) return try exception_ops.throwTypeErrorMessage(ctx, global, "not an object");
-    var construct_args = try array_ops.argsFromArrayLike(ctx, output, global, args[1], caller_function, caller_frame);
+    var construct_args = try array_ops.argsFromArrayLike(ctx, global, args[1]);
     defer call_runtime.freeArgs(ctx.runtime, construct_args);
     var construct_args_root = array_ops.ValueSliceRoot{};
     construct_args_root.init(ctx.runtime, &construct_args);
     defer construct_args_root.deinit();
     if (object_ops.objectFromValue(args[0])) |target| {
         if (target.nativeConstructorKind().isConcreteTypedArray()) {
-            try array_ops.typedArrayValidateConstructArgsPreAllocate(ctx, output, global, construct_args);
+            try array_ops.typedArrayValidateConstructArgsPreAllocate(ctx, global, construct_args);
         }
     }
-    return try call_runtime.constructValueOrBytecodeWithNewTarget(ctx, output, global, args[0], construct_args, caller_function, caller_frame, new_target);
+    return try call_runtime.constructValueOrBytecodeWithNewTarget(ctx, global, args[0], construct_args, new_target);
 }
 
 fn reflectHasCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // A missing target is not an Object; a missing key is ToPropertyKey(undefined).
     const object = object_ops.objectFromValue(value_ops.argOrUndefined(args, 0)) orelse return error.NotAnObject;
-    const key = try object_ops.toPropertyKeyAtom(ctx, output, global, value_ops.argOrUndefined(args, 1), caller_function, caller_frame);
+    const key = try object_ops.toPropertyKeyAtom(ctx, global, value_ops.argOrUndefined(args, 1));
     const found = if (object.proxyTarget() != null)
-        try object_ops.hasValueProperty(ctx, output, global, object, key, caller_function, caller_frame)
+        try object_ops.hasValueProperty(ctx, global, object, key)
     else
-        try object_ops.ordinaryHasValueProperty(ctx, output, global, object, key, caller_function, caller_frame);
+        try object_ops.ordinaryHasValueProperty(ctx, global, object, key);
     return core.JSValue.boolean(found);
 }
 
 fn reflectApplyCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (args.len < 1 or !call_runtime.isCallableValue(args[0])) return exception_ops.throwTypeErrorMessage(ctx, global, "not a function");
     if (args.len < 3) return error.InvalidArgumentList;
     var owned_args = try array_ops.ownedArgsFromArrayLike(
         ctx,
-        output,
         global,
         args[2],
-        caller_function,
-        caller_frame,
     );
     defer owned_args.deinit();
     var apply_args = owned_args.values;
     if (apply_args.len == 0) {
-        return call_runtime.callValueOrBytecodeSyncInternal(ctx, output, global, args[1], args[0], &.{}, caller_function, caller_frame);
+        return call_runtime.callValueOrBytecodeSyncInternal(ctx, global, args[1], args[0], &.{});
     }
     var apply_args_root = array_ops.ValueSliceRoot{};
     apply_args_root.init(ctx.runtime, &apply_args);
     defer apply_args_root.deinit();
     return call_runtime.callOwnedArgsValueOrBytecodeSyncInternal(
         ctx,
-        output,
         global,
         args[1],
         args[0],
         apply_args,
-        caller_function,
-        caller_frame,
     );
 }
 
 fn reflectGetCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // A missing target is not an Object; a missing key is ToPropertyKey(undefined).
     const object = object_ops.objectFromValue(value_ops.argOrUndefined(args, 0)) orelse return error.NotAnObject;
-    const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, value_ops.argOrUndefined(args, 1), caller_function, caller_frame);
+    const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, value_ops.argOrUndefined(args, 1));
     // An own data property answers [[Get]] whatever the receiver (it only
     // matters to a getter): a dense or typed-array element, or an ordinary
     // object's data slot.
@@ -302,17 +268,16 @@ fn reflectGetCall(
         }
     }
     const receiver = if (args.len >= 3) args[2] else args[0];
-    return try object_ops.getValuePropertyWithReceiver(ctx, output, global, args[0], object, receiver, atom_id, caller_function, caller_frame);
+    return try object_ops.getValuePropertyWithReceiver(ctx, global, args[0], object, receiver, atom_id);
 }
 
 fn reflectOwnKeysCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     const object = try property_ops.expectObject(value_ops.argOrUndefined(args, 0));
-    const keys = try object_ops.objectRestOwnKeys(ctx, output, global, object);
+    const keys = try object_ops.objectRestOwnKeys(ctx, global, object);
     defer core.Object.freeKeys(ctx.runtime, keys);
     // A Proxy ownKeys result lives only in this native list across the
     // traps and allocations below; keep its atoms alive.
@@ -426,8 +391,7 @@ noinline fn reflectRecordDirect(
     // environment `reflectCall` reads.
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, reflectCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
-    return builtin_dispatch.hostResultToValue(ctx, reflectCallForNativeRecord(ctx, view.output, global, entry.magic, args, view.caller_function, view.caller_frame));
+    return builtin_dispatch.hostResultToValue(ctx, reflectCallForNativeRecord(ctx, global, entry.magic, args));
 }
 
 /// Shared record handler for the `.reflect` domain: the `Proxy.revocable`
@@ -443,14 +407,11 @@ fn reflectCall(
 ) HostError!core.JSValue {
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const ctx = host_call.ctx;
-    const output = host_call.output;
     const realm = try builtin_dispatch.callableRealm(host_call);
     std.debug.assert(realm.realm == ctx);
     const global = realm.global;
     const id: u32 = host_call.magic;
     const args = host_call.args;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
 
     if (id == @backingInt(StaticMethod.proxy_revoke)) {
         const function_object = host_call.func_obj orelse return error.TypeError;
@@ -462,5 +423,5 @@ fn reflectCall(
         // Proxy; revocable(t, h)`) work. No receiver validation.
         return proxyRevocable(ctx, global, args);
     }
-    return try reflectCallForNativeRecord(ctx, output, global, id, args, caller_function, caller_frame);
+    return try reflectCallForNativeRecord(ctx, global, id, args);
 }

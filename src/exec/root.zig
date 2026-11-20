@@ -101,6 +101,8 @@ pub const Vm = struct {
 
     pub fn run(self: *Vm, function: *const bytecode.FunctionBytecode) !core.JSValue {
         try self.stack.reserveAdditional(function.stack_size);
-        return zjs_vm.runWithOutput(self.ctx, &self.stack, function, self.output);
+        const output_scope = core.execution.OutputScope.enter(&self.ctx.runtime.execution, self.output);
+        defer output_scope.leave();
+        return zjs_vm.runWithOutput(self.ctx, &self.stack, function);
     }
 };

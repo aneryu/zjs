@@ -8,6 +8,7 @@
 //! mirroring the QuickJS module resolver, linker and evaluator.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 
 const bytecode = @import("../bytecode.zig");
 const builtin_dispatch = @import("builtin_dispatch.zig");
@@ -651,7 +652,6 @@ pub fn runModuleDeclarationInstantiation(
 pub fn runModuleEvaluationStep(
     ctx: *core.JSContext,
     record: *core.module.ModuleRecord,
-    output: ?*std.Io.Writer,
     module_state: *core.Object,
     resume_value: ?core.JSValue,
 ) !core.JSValue {
@@ -677,7 +677,7 @@ pub fn runModuleEvaluationStep(
         .stack = &stack,
         .function = function,
         .var_refs = object.functionCaptures(),
-        .output = output,
+        .output = ctx.runtime.execution.output,
         .global = global,
         .generator_state = module_state,
         .resume_value = resume_value,
@@ -830,14 +830,15 @@ fn collectCanonicalModuleNamespaceExports(
     const allocator = ctx.runtime.nativeAllocator();
     var seen_names: std.AutoHashMapUnmanaged(core.Atom, void) = .empty;
     defer seen_names.deinit(allocator);
-    var visited: std.AutoHashMapUnmanaged(*core.module.ModuleRecord, void) = .empty;
+    // Keyed by address: shares the word-set instantiation used elsewhere.
+    var visited: std.AutoHashMapUnmanaged(usize, void) = .empty;
     defer visited.deinit(allocator);
     var pending: std.ArrayList(*core.module.ModuleRecord) = .empty;
     defer pending.deinit(allocator);
     try pending.append(allocator, root);
 
     while (pending.pop()) |record| {
-        if ((try visited.getOrPut(allocator, record)).found_existing) continue;
+        if ((try visited.getOrPut(allocator, @intFromPtr(record))).found_existing) continue;
         // Only the requested module contributes its `default`.
         const include_default = record == root;
         for (record.exports) |entry| {
@@ -1054,7 +1055,7 @@ fn readModuleSourceOrThrow(context: *core.JSContext, env: ModuleEnv, path: []con
             const reason = if (exception_ops.runtimeErrorInfo(load_error) != null)
                 try exception_ops.hostErrorValue(context, global, load_error)
             else blk: {
-                var msg_buf = std.ArrayList(u8).empty;
+                var msg_buf = ByteList.empty;
                 defer msg_buf.deinit(context.runtime.nativeAllocator());
                 try msg_buf.print(context.runtime.nativeAllocator(), "could not load module '{s}': {s}", .{ display_name, @errorName(load_error) });
                 break :blk try exception_ops.createNamedError(context, global, "Error", msg_buf.items);
@@ -1092,7 +1093,7 @@ pub fn throwCouldNotLoadModule(ctx: *core.JSContext, filename: []const u8) !void
 }
 
 fn couldNotLoadModuleError(ctx: *core.JSContext, global: *core.Object, filename: []const u8) !core.JSValue {
-    var msg_buf = std.ArrayList(u8).empty;
+    var msg_buf = ByteList.empty;
     defer msg_buf.deinit(ctx.runtime.nativeAllocator());
     try msg_buf.print(ctx.runtime.nativeAllocator(), "could not load module filename '{s}'", .{filename});
     return exception_ops.createNamedError(ctx, global, "ReferenceError", msg_buf.items);
@@ -1245,15 +1246,12 @@ pub fn initializeSyntheticFileModule(
             };
             break :blk (try builtin_dispatch.callInternalRecord(
                 ctx,
-                null,
                 global,
                 &.{},
                 null,
                 core.JSValue.undefinedValue(),
                 json_parse_ref,
                 &.{string.value()},
-                null,
-                null,
             )) orelse return error.SyntaxError;
         },
         .text => (try core.string.String.createUtf8(ctx.runtime, decoded_text)).value(),
@@ -1331,7 +1329,6 @@ pub fn importMetaUrlValue(ctx: *core.JSContext, record: *core.module.ModuleRecor
 // §16.2.1.5.3 (see "Module evaluation" below).
 const jobs_mod = core.jobs;
 const exec = @import("root.zig");
-const frame_mod = @import("frame.zig");
 const ModuleEvalStep = union(enum) {
     completed: core.JSValue,
     suspended: struct {
@@ -1384,7 +1381,7 @@ fn importLoaderTypeFromAttributes(ctx: *core.JSContext, attributes: core.JSValue
     const object = core.value_semantics.objectFromValue(attributes) orelse return .none;
     const type_value = object.getOwnDataPropertyValue(type_atom) orelse return .none;
     if (!type_value.isString()) return .none;
-    var buf = std.ArrayList(u8).empty;
+    var buf = ByteList.empty;
     defer buf.deinit(ctx.runtime.nativeAllocator());
     try exec.value_ops.appendRawString(ctx.runtime, &buf, type_value);
     return core.module.SyntheticKind.fromName(buf.items) orelse .none;
@@ -1399,6 +1396,7 @@ pub const ModuleEnv = struct {
 
 pub const DynamicImportState = struct {
     runtime: *core.JSRuntime,
+    /// Published as the runtime's output while this state loads a module.
     output: ?*std.Io.Writer,
     env: ModuleEnv,
     /// Parked TLA bodies and async completions, and the import() promises
@@ -1461,9 +1459,11 @@ pub const DynamicImportState = struct {
     pub fn runJobs(self: *DynamicImportState, facade_context: *core.JSContext) !void {
         try self.runtime.requireOwnerThread();
         std.debug.assert(facade_context.runtime == self.runtime);
+        const output_scope = core.execution.OutputScope.enter(&self.runtime.execution, self.output);
+        defer output_scope.leave();
         const drain = (try self.runtime.microtasks.beginDrain()) orelse return;
         defer drain.leave();
-        try drainModuleJobLoop(self, facade_context, self.output);
+        try drainModuleJobLoop(self, facade_context);
         drain.complete(self.runtime.nativeAllocator());
     }
 
@@ -1512,18 +1512,19 @@ pub const DynamicImportState = struct {
     fn load(
         userdata: ?*anyopaque,
         ctx: *core.JSContext,
-        output: ?*std.Io.Writer,
+        _: ?*std.Io.Writer,
         global: *core.Object,
         referrer_path: []const u8,
         specifier: []const u8,
     ) core.context.DynamicImportError!core.JSValue {
         _ = global;
         const state: *DynamicImportState = @ptrCast(@alignCast(userdata orelse return error.ModuleNotFound));
+        const output_scope = core.execution.OutputScope.enter(&state.runtime.execution, state.output);
+        defer output_scope.leave();
         std.debug.assert(ctx.runtime == state.runtime);
         return evalDynamicImportModule(
             state,
             ctx,
-            output,
             referrer_path,
             specifier,
             state.pending_import_type,
@@ -1538,11 +1539,10 @@ pub const DynamicImportState = struct {
 pub fn createModuleAwaitReactionPromise(
     runtime: *core.JSRuntime,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     awaited: core.JSValue,
 ) !core.JSValue {
-    var awaited_promise = try awaitPromise(context, output, global, awaited);
+    var awaited_promise = try awaitPromise(context, global, awaited);
     var reaction_promise = core.JSValue.undefinedValue();
     var resolve = core.JSValue.undefinedValue();
     var reject = core.JSValue.undefinedValue();
@@ -1571,14 +1571,11 @@ pub fn createModuleAwaitReactionPromise(
 
 pub fn evaluateImportCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     prototype: ?*core.Object,
     referrer_path: []const u8,
     specifier: core.JSValue,
     options: core.JSValue,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) exec.exceptions.HostError!core.JSValue {
     // quickjs.c — `if (!JS_IsUndefined(options))`.
     var attributes = core.JSValue.undefinedValue();
@@ -1589,7 +1586,7 @@ pub fn evaluateImportCall(
         }
         const with_atom = core.atom.ids.with;
         // quickjs.c — `attributes_obj = JS_GetProperty(options, "with")`.
-        const attributes_obj = exec.object_ops.getValueProperty(ctx, output, global, options, with_atom, function, frame) catch |err|
+        const attributes_obj = exec.object_ops.getValueProperty(ctx, global, options, with_atom) catch |err|
             return rejectedImportRuntimeError(ctx, global, prototype, err);
         // quickjs.c — `if (!JS_IsUndefined(attributes_obj))`.
         if (!attributes_obj.is(.undefined_value)) {
@@ -1597,7 +1594,7 @@ pub fn evaluateImportCall(
             if (!attributes_obj.is(.object)) {
                 return rejectedImportTypeError(ctx, global, prototype, "options.with must be an object");
             }
-            attributes = buildImportAttributes(ctx, output, global, attributes_obj, function, frame) catch |err|
+            attributes = buildImportAttributes(ctx, global, attributes_obj) catch |err|
                 return rejectedImportRuntimeError(ctx, global, prototype, err);
         }
     }
@@ -1615,11 +1612,8 @@ pub fn evaluateImportCall(
 /// trap) propagates as a runtime error so the caller can reject.
 fn buildImportAttributes(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     attributes_obj: core.JSValue,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) exec.exceptions.HostError!core.JSValue {
     const rt = ctx.runtime;
     const source = try exec.property_ops.expectObject(attributes_obj);
@@ -1631,7 +1625,7 @@ fn buildImportAttributes(
     // quickjs.c — JS_GetOwnPropertyNamesInternal(STRING_MASK|ENUM_ONLY).
     // The proxy ownKeys trap runs here; a throwing trap propagates (mirrors
     // IfAbruptRejectPromise on the keys list).
-    const keys = try exec.object_ops.objectRestOwnKeys(ctx, output, global, source);
+    const keys = try exec.object_ops.objectRestOwnKeys(ctx, global, source);
     defer core.Object.freeKeys(rt, keys);
     // A Proxy ownKeys result lives only in this native list across the
     // traps and allocations below; keep its atoms alive.
@@ -1644,12 +1638,12 @@ fn buildImportAttributes(
         // JS_GPN_STRING_MASK: only string keys (Symbols excluded).
         if (rt.atoms.kind(key) != .string) continue;
         // JS_GPN_ENUM_ONLY: only enumerable own properties.
-        const desc = (try exec.object_ops.proxyAwareOwnPropertyDescriptor(ctx, output, global, source, key, function, frame)) orelse continue;
+        const desc = (try exec.object_ops.proxyAwareOwnPropertyDescriptor(ctx, global, source, key)) orelse continue;
         const enumerable = desc.enumerable orelse false;
         if (!enumerable) continue;
 
         // quickjs.c — `val = JS_GetProperty(attributes_obj, key)`.
-        const val = try exec.object_ops.getValueProperty(ctx, output, global, attributes_obj, key, function, frame);
+        const val = try exec.object_ops.getValueProperty(ctx, global, attributes_obj, key);
         // quickjs.c — module attribute values must be strings.
         if (!val.isString()) {
             return exec.exception_ops.throwTypeErrorMessage(ctx, global, "module attribute values must be strings");
@@ -1769,7 +1763,7 @@ fn enqueueDynamicImportJobWithAttributes(
 /// pending JS exception) rejects the promise instead of aborting evaluation.
 fn dynamicImportJobRun(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
+    _: ?*std.Io.Writer,
     payload: *const jobs_mod.DynamicImportPayload,
 ) core.errors.RuntimeError!core.JSValue {
     const rt = ctx.runtime;
@@ -1780,10 +1774,10 @@ fn dynamicImportJobRun(
     const specifier_value = payload.specifier;
     const attributes_value = payload.attributes;
 
-    var basename_bytes = std.ArrayList(u8).empty;
+    var basename_bytes = ByteList.empty;
     defer basename_bytes.deinit(rt.nativeAllocator());
     try exec.value_ops.appendRawString(rt, &basename_bytes, basename_value);
-    var specifier_bytes = std.ArrayList(u8).empty;
+    var specifier_bytes = ByteList.empty;
     defer specifier_bytes.deinit(rt.nativeAllocator());
     try exec.value_ops.appendRawString(rt, &specifier_bytes, specifier_value);
 
@@ -1804,7 +1798,7 @@ fn dynamicImportJobRun(
 
     const load_result: (core.context.DynamicImportError || error{OperationUnsupported})!core.JSValue = blk: {
         const callback = loader.callback orelse break :blk error.OperationUnsupported;
-        break :blk callback(loader.userdata, ctx, output, global, basename_bytes.items, specifier_bytes.items);
+        break :blk callback(loader.userdata, ctx, ctx.runtime.execution.output, global, basename_bytes.items, specifier_bytes.items);
     };
 
     if (load_result) |namespace| {
@@ -1827,7 +1821,7 @@ fn dynamicImportJobRun(
                 return core.JSValue.undefinedValue();
             }
         }
-        _ = try exec.call_runtime.callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), resolve_value, &.{namespace}, null, null);
+        _ = try exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), resolve_value, &.{namespace});
     } else |err| {
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1836,7 +1830,7 @@ fn dynamicImportJobRun(
             else => {},
         }
         const reason = try dynamicImportRejectionValue(ctx, global, err, specifier_bytes.items);
-        _ = try exec.call_runtime.callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), reject_value, &.{reason}, null, null);
+        _ = try exec.call_runtime.callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), reject_value, &.{reason});
     }
     return core.JSValue.undefinedValue();
 }
@@ -1901,6 +1895,8 @@ pub fn evalModuleGraph(
     filename: []const u8,
     env: ModuleEnv,
 ) !core.JSValue {
+    const output_scope = core.execution.OutputScope.enter(&runtime.execution, output);
+    defer output_scope.leave();
     const allocator = env.allocator;
     // Arm the native recursion guard at this outermost ES-module entry (analogue
     // of eval()'s JS_UpdateStackTop refresh) so module parse/exec on this thread
@@ -1929,7 +1925,7 @@ pub fn evalModuleGraph(
     defer dynamic_import_state.deinit();
     var dynamic_import_scope = try installDynamicImport(&dynamic_import_state);
     defer dynamic_import_scope.deinit();
-    switch (try evaluateModule(&dynamic_import_state, context, output, root_record)) {
+    switch (try evaluateModule(&dynamic_import_state, context, root_record)) {
         .fulfilled => {},
         .rejected => |reason| {
             _ = context.throwValue(reason);
@@ -1937,9 +1933,9 @@ pub fn evalModuleGraph(
         },
         .pending => |cycle_root| {
             while (cycle_root.status == .evaluating_async) {
-                switch (try drainOneScheduledModuleWork(&dynamic_import_state, output)) {
+                switch (try drainOneScheduledModuleWork(&dynamic_import_state)) {
                     .progressed => {},
-                    .stalled => if (!try drainOneModuleHostEvent(context, output)) {
+                    .stalled => if (!try drainOneModuleHostEvent(context)) {
                         _ = try exec.exception_ops.throwModuleHostStall(context, try exec.zjs_vm.contextGlobal(context));
                         unreachable;
                     },
@@ -1954,7 +1950,7 @@ pub fn evalModuleGraph(
     // Dynamic-import jobs may add TLA continuations to the shared scheduler.
     // Alternate one queued reaction with one ready module resume until both
     // queues quiesce while the loader state is still alive.
-    try drainModuleJobLoop(&dynamic_import_state, context, output);
+    try drainModuleJobLoop(&dynamic_import_state, context);
     return core.JSValue.undefinedValue();
 }
 
@@ -1971,7 +1967,7 @@ fn initializeUnlinkedSyntheticDependencies(
     const runtime = context.runtime;
     const native = runtime.nativeAllocator();
     const global_object = try exec.zjs_vm.contextGlobal(context);
-    var visited: std.AutoHashMapUnmanaged(*core.module.ModuleRecord, void) = .empty;
+    var visited: std.AutoHashMapUnmanaged(usize, void) = .empty;
     defer visited.deinit(native);
     const Frame = struct { record: *core.module.ModuleRecord, next_request: usize = 0 };
     var frames: std.ArrayList(Frame) = .empty;
@@ -1980,7 +1976,7 @@ fn initializeUnlinkedSyntheticDependencies(
     while (frames.items.len != 0) {
         const frame = &frames.items[frames.items.len - 1];
         if (frame.next_request == 0) {
-            if ((try visited.getOrPut(native, frame.record)).found_existing) {
+            if ((try visited.getOrPut(native, @intFromPtr(frame.record))).found_existing) {
                 _ = frames.pop();
                 continue;
             }
@@ -2005,7 +2001,7 @@ fn initializeUnlinkedSyntheticDependencies(
         };
         frame.next_request += 1;
         if (dependency.synthetic_kind != .none or dependency.status != .unlinked) continue;
-        if (visited.contains(dependency)) continue;
+        if (visited.contains(@intFromPtr(dependency))) continue;
         try frames.append(native, .{ .record = dependency });
     }
 }
@@ -2013,25 +2009,21 @@ fn initializeUnlinkedSyntheticDependencies(
 fn drainOneModuleQueuedOrHostJob(
     runtime: *core.JSRuntime,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
 ) !bool {
     // This is a host/module scheduler boundary, not a microtask primitive.
     // Publish expired Atomics completions before timers can keep rescheduling.
     try exec.atomics_ops.processExpiredAtomicsWaiters(context);
-    if (try runOneModuleMicrotask(runtime, output) != .empty) return true;
-    return drainOneModuleHostEvent(context, output);
+    if (try runOneModuleMicrotask(runtime) != .empty) return true;
+    return drainOneModuleHostEvent(context);
 }
 
-fn runOneModuleMicrotask(runtime: *core.JSRuntime, output: ?*std.Io.Writer) !jobs_mod.RunOneStatus {
-    const previous_output = runtime.microtasks.output;
-    runtime.microtasks.output = output;
-    defer runtime.microtasks.output = previous_output;
+fn runOneModuleMicrotask(runtime: *core.JSRuntime) !jobs_mod.RunOneStatus {
     return jobs_mod.runCheckpointStep(runtime);
 }
 
-pub fn drainOneModuleHostEvent(context: *core.JSContext, output: ?*std.Io.Writer) !bool {
+pub fn drainOneModuleHostEvent(context: *core.JSContext) !bool {
     const global = try exec.zjs_vm.contextGlobal(context);
-    if (try exec.call_runtime.pollHostScheduler(context, output, global)) return true;
+    if (try exec.call_runtime.pollHostScheduler(context, global)) return true;
     return exec.atomics_ops.runNextAtomicsHostCompletion(context, false);
 }
 
@@ -2070,7 +2062,6 @@ const EvaluationOutcome = union(enum) {
 fn evaluateModule(
     state: *DynamicImportState,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     record: *ModuleRecord,
 ) !EvaluationOutcome {
     var module = record;
@@ -2083,7 +2074,7 @@ fn evaluateModule(
 
     var stack: std.ArrayList(*ModuleRecord) = .empty;
     defer stack.deinit(state.env.allocator);
-    innerModuleEvaluation(state, context, output, module, &stack) catch |err| {
+    innerModuleEvaluation(state, context, module, &stack) catch |err| {
         // Step 9 runs whatever failed, so no record is left `.evaluating`
         // for a later Evaluate to wait on forever. A failure that must reach
         // the host (allocation failure, termination) still propagates after
@@ -2141,7 +2132,6 @@ fn takeModuleError(context: *core.JSContext, err: anytype) !core.JSValue {
 fn innerModuleEvaluation(
     state: *DynamicImportState,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     root: *ModuleRecord,
     stack: *std.ArrayList(*ModuleRecord),
 ) !void {
@@ -2164,7 +2154,7 @@ fn innerModuleEvaluation(
             try noteEvaluatedDependency(context, module, required);
             continue;
         }
-        try finishModuleEvaluation(state, context, output, module, stack);
+        try finishModuleEvaluation(state, context, module, stack);
         _ = frames.pop();
         if (frames.items.len != 0) try noteEvaluatedDependency(context, frames.items[frames.items.len - 1].record, module);
     }
@@ -2225,15 +2215,14 @@ fn noteEvaluatedDependency(
 fn finishModuleEvaluation(
     state: *DynamicImportState,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     module: *ModuleRecord,
     stack: *std.ArrayList(*ModuleRecord),
 ) !void {
     if (module.pending_async_dependencies > 0 or module.has_top_level_await) {
         module.async_evaluation_order = nextAsyncEvaluationOrder();
-        if (module.pending_async_dependencies == 0) try executeAsyncModule(state, context, output, module);
+        if (module.pending_async_dependencies == 0) try executeAsyncModule(state, context, module);
     } else {
-        try executeModuleSync(context, output, module);
+        try executeModuleSync(context, module);
     }
     if (module.eval_dfs_ancestor_index != module.eval_dfs_index) return;
     while (stack.pop()) |member| {
@@ -2248,14 +2237,13 @@ fn finishModuleEvaluation(
 /// the promise it awaits.
 fn stepModuleBody(
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     record: *ModuleRecord,
     continuation_value: ?core.JSValue,
     resume_value: ?core.JSValue,
 ) !ModuleEvalStep {
     const owned_continuation = continuation_value orelse (try core.Object.create(context.runtime, core.class.ids.generator, null)).value();
     const continuation = try exec.property_ops.expectObject(owned_continuation);
-    const result = runModuleEvaluationStep(context, record, output, continuation, resume_value) catch |err|
+    const result = runModuleEvaluationStep(context, record, continuation, resume_value) catch |err|
         return moduleResolutionError(err);
     if (continuation.generatorJustYielded() and !continuation.generatorDone()) {
         return .{ .suspended = .{ .continuation = owned_continuation, .awaited = result } };
@@ -2265,9 +2253,9 @@ fn stepModuleBody(
 
 /// ExecuteModule for a module without top-level await. Synthetic modules
 /// were initialized when they loaded.
-fn executeModuleSync(context: *core.JSContext, output: ?*std.Io.Writer, module: *ModuleRecord) !void {
+fn executeModuleSync(context: *core.JSContext, module: *ModuleRecord) !void {
     if (module.synthetic_kind != .none) return;
-    switch (try stepModuleBody(context, output, module, null, null)) {
+    switch (try stepModuleBody(context, module, null, null)) {
         .completed => {},
         .suspended => return error.InvalidBytecode,
     }
@@ -2278,20 +2266,18 @@ fn executeModuleSync(context: *core.JSContext, output: ?*std.Io.Writer, module: 
 fn executeAsyncModule(
     state: *DynamicImportState,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     module: *ModuleRecord,
 ) !void {
-    const step = stepModuleBody(context, output, module, null, null) catch |err| {
+    const step = stepModuleBody(context, module, null, null) catch |err| {
         const reason = try takeModuleError(context, err);
         return scheduleModuleSettle(state, context, module, reason);
     };
-    try scheduleModuleStep(state, context, output, module, step);
+    try scheduleModuleStep(state, context, module, step);
 }
 
 fn scheduleModuleStep(
     state: *DynamicImportState,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     module: *ModuleRecord,
     step: ModuleEvalStep,
 ) !void {
@@ -2303,7 +2289,7 @@ fn scheduleModuleStep(
             roots.activate(context.runtime);
             defer roots.deactivate(context.runtime);
             const global = try exec.zjs_vm.contextGlobal(context);
-            const awaited = try awaitPromise(context, output, global, suspended.awaited);
+            const awaited = try awaitPromise(context, global, suspended.awaited);
             try appendModuleContinuation(state, context, .{
                 .realm = undefined,
                 .record = module,
@@ -2317,9 +2303,9 @@ fn scheduleModuleStep(
 
 /// Await step 2: `? PromiseResolve(%Promise%, value)`; an abrupt result
 /// throws into the body, so it becomes a rejected promise here.
-fn awaitPromise(context: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, value: core.JSValue) !core.JSValue {
+fn awaitPromise(context: *core.JSContext, global: *core.Object, value: core.JSValue) !core.JSValue {
     const promise_constructor = try exec.promise_ops.promiseDefaultConstructor(context, global);
-    return exec.promise_ops.promiseResolveStaticCall(context, output, global, promise_constructor, &.{value}, null, null) catch |err| {
+    return exec.promise_ops.promiseResolveStaticCall(context, global, promise_constructor, &.{value}) catch |err| {
         if (!exec.exception_ops.isCatchableError(context, err)) return err;
         const reason = try exec.exception_ops.promiseErrorValue(context, global, err);
         return core.promise.rejectedWithPrototype(context, reason, exec.promise_ops.promisePrototypeFromGlobal(context.runtime, global));
@@ -2381,7 +2367,6 @@ fn appendModuleContinuation(
 fn asyncModuleExecutionFulfilled(
     state: *DynamicImportState,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     module: *ModuleRecord,
 ) !void {
     if (module.status == .errored) return;
@@ -2394,7 +2379,8 @@ fn asyncModuleExecutionFulfilled(
     var exec_list: std.ArrayList(*ModuleRecord) = .empty;
     defer exec_list.deinit(state.env.allocator);
     try gatherAvailableAncestors(state.env.allocator, module, &exec_list);
-    std.mem.sort(*ModuleRecord, exec_list.items, {}, struct {
+    // async_evaluation_order is unique per module, so stability is moot.
+    sort_erased.heap(*ModuleRecord, exec_list.items, {}, struct {
         fn lessThan(_: void, lhs: *ModuleRecord, rhs: *ModuleRecord) bool {
             return lhs.async_evaluation_order < rhs.async_evaluation_order;
         }
@@ -2402,10 +2388,10 @@ fn asyncModuleExecutionFulfilled(
     for (exec_list.items) |ready| {
         if (ready.status == .errored) continue;
         if (ready.has_top_level_await) {
-            try executeAsyncModule(state, context, output, ready);
+            try executeAsyncModule(state, context, ready);
             continue;
         }
-        executeModuleSync(context, output, ready) catch |err| {
+        executeModuleSync(context, ready) catch |err| {
             const reason = try takeModuleError(context, err);
             try asyncModuleExecutionRejected(state, ready, reason);
             continue;
@@ -2540,17 +2526,17 @@ fn addModuleEvaluationWaiter(
 const ModuleDrainResult = enum { stalled, progressed };
 
 /// Run one ready module continuation, or else one queued job.
-fn drainOneScheduledModuleWork(state: *DynamicImportState, output: ?*std.Io.Writer) !ModuleDrainResult {
+fn drainOneScheduledModuleWork(state: *DynamicImportState) !ModuleDrainResult {
     try jobs_mod.checkTermination(state.runtime);
     if (try settleHostEvaluatedWaiter(state)) return .progressed;
     const list = &state.continuations;
     for (list.items) |*entry| markModuleContinuationReady(entry);
     for (list.items, 0..) |entry, index| {
         if (!entry.ready) continue;
-        try runModuleContinuation(state, output, index);
+        try runModuleContinuation(state, index);
         return .progressed;
     }
-    if (try runOneModuleMicrotask(state.runtime, output) != .empty) return .progressed;
+    if (try runOneModuleMicrotask(state.runtime) != .empty) return .progressed;
     return .stalled;
 }
 
@@ -2580,7 +2566,7 @@ fn markModuleContinuationReady(entry: *ModuleContinuation) void {
     entry.ready = true;
 }
 
-fn runModuleContinuation(state: *DynamicImportState, output: ?*std.Io.Writer, index: usize) !void {
+fn runModuleContinuation(state: *DynamicImportState, index: usize) !void {
     var entry = state.continuations.orderedRemove(index);
     defer entry.realm.deinit();
     // Out of the list the pair is rooted only by this frame.
@@ -2597,32 +2583,32 @@ fn runModuleContinuation(state: *DynamicImportState, output: ?*std.Io.Writer, in
         .body => {
             const continuation = try exec.property_ops.expectObject(entry.continuation);
             exec.call_runtime.setGeneratorResumeCompletion(continuation, if (rejected) .throw else .next);
-            const step = stepModuleBody(context, output, entry.record, entry.continuation, settled) catch |err| {
+            const step = stepModuleBody(context, entry.record, entry.continuation, settled) catch |err| {
                 const reason = try takeModuleError(context, err);
                 return scheduleModuleSettle(state, context, entry.record, reason);
             };
-            try scheduleModuleStep(state, context, output, entry.record, step);
+            try scheduleModuleStep(state, context, entry.record, step);
         },
         .settle => if (rejected)
             try asyncModuleExecutionRejected(state, entry.record, settled)
         else
-            try asyncModuleExecutionFulfilled(state, context, output, entry.record),
+            try asyncModuleExecutionFulfilled(state, context, entry.record),
     }
 }
 
 /// Alternate module continuations with queued and host jobs until both
 /// are idle.
-fn drainModuleJobLoop(state: *DynamicImportState, context: *core.JSContext, output: ?*std.Io.Writer) !void {
+fn drainModuleJobLoop(state: *DynamicImportState, context: *core.JSContext) !void {
     const runtime = state.runtime;
     while (true) {
         try jobs_mod.checkTermination(runtime);
         if (state.continuations.items.len != 0 or state.waiters.items.len != 0) {
-            switch (try drainOneScheduledModuleWork(state, output)) {
+            switch (try drainOneScheduledModuleWork(state)) {
                 .stalled => {},
                 .progressed => continue,
             }
         }
-        if (try drainOneModuleQueuedOrHostJob(runtime, context, output)) continue;
+        if (try drainOneModuleQueuedOrHostJob(runtime, context)) continue;
         runtime.microtasks.endStandaloneJob(runtime.nativeAllocator());
         return;
     }
@@ -2638,7 +2624,6 @@ pub fn moduleResolutionError(err: anytype) (@TypeOf(err) || error{SyntaxError}) 
 fn evalDynamicImportModule(
     state: *DynamicImportState,
     context: *core.JSContext,
-    output: ?*std.Io.Writer,
     referrer_path: []const u8,
     specifier: []const u8,
     import_type: core.module.SyntheticKind,
@@ -2717,7 +2702,7 @@ fn evalDynamicImportModule(
     // and the chain adds it there.
     const global = try exec.zjs_vm.contextGlobal(context);
     const promise_prototype = exec.promise_ops.promisePrototypeFromGlobal(runtime, global);
-    switch (try evaluateModule(state, context, output, target_record)) {
+    switch (try evaluateModule(state, context, target_record)) {
         .fulfilled => return core.promise.fulfilledWithPrototype(context, try moduleNamespaceValue(context, module_name), promise_prototype),
         .rejected => |reason| return core.promise.rejectedWithPrototype(context, reason, promise_prototype),
         .pending => |cycle_root| {
@@ -2759,7 +2744,7 @@ fn throwModuleLinkError(
         },
         else => {},
     }
-    var msg_buf = std.ArrayList(u8).empty;
+    var msg_buf = ByteList.empty;
     defer msg_buf.deinit(runtime.nativeAllocator());
     var formatted_diagnostic = false;
     if (diagnostic) |info| if (info.kind) |kind| {

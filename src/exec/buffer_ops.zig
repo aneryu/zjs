@@ -209,8 +209,7 @@ noinline fn bufferRecordDirect(
     const args = argv[0..argc];
     // No function object: a synthetic record call; keep `bufferCall`.
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, bufferCall(ctx, this_value, args, entry.magic));
-    const view = builtin_dispatch.vmCallerView(ctx);
-    const result = builtin_glue.bufferNativeRecord(ctx, view.output, this_value, entry.magic, args) catch |err|
+    const result = builtin_glue.bufferNativeRecord(ctx, this_value, entry.magic, args) catch |err|
         return builtin_dispatch.hostErrorToValue(ctx, ctx.global, err);
     return result orelse builtin_dispatch.hostErrorToValue(ctx, ctx.global, error.TypeError);
 }
@@ -226,7 +225,7 @@ fn bufferCall(
     native_magic: i32,
 ) HostError!core.JSValue {
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
-    if (try builtin_glue.bufferNativeRecord(host_call.ctx, host_call.output, host_call.this_value, host_call.magic, host_call.args)) |value| return value;
+    if (try builtin_glue.bufferNativeRecord(host_call.ctx, host_call.this_value, host_call.magic, host_call.args)) |value| return value;
     // The constructor ids reach this record only as a plain call.
     const constructor_ids = [_]ConstructorMethod{ .array_buffer, .shared_array_buffer };
     for (constructor_ids) |id| {
@@ -266,13 +265,10 @@ fn uint8ArrayCodecCall(
     };
     const result = try uint8array_codec.uint8ArrayCodecCall(
         realm.realm,
-        host_call.output,
         realm.global,
         host_call.this_value,
         name,
         host_call.args,
-        builtin_dispatch.callerBytecode(host_call),
-        builtin_dispatch.callerFrame(host_call),
     );
     return result orelse error.TypeError;
 }

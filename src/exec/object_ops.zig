@@ -10,6 +10,7 @@
 //! closure, and function-object paths.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const function_ops = @import("function_ops.zig");
 const bytecode = @import("../bytecode.zig");
 const builtin_dispatch = @import("builtin_dispatch.zig");
@@ -55,7 +56,7 @@ const asyncFunctionPrototypeFromGlobal = promise_ops.asyncFunctionPrototypeFromG
 const asyncGeneratorPrototypeFromGlobal = promise_ops.asyncGeneratorPrototypeFromGlobal;
 const callAccessorSetter = call_runtime.callAccessorSetter;
 const callSiteFunctionNameValue = exception_ops.callSiteFunctionNameValue;
-const callValueOrBytecodeSyncInternal = call_runtime.callValueOrBytecodeSyncInternalOutlined;
+const callValueOrBytecodeSyncInternal = call_runtime.callValueOrBytecodeSyncInternal;
 const captureErrorStack = exception_ops.captureErrorStack;
 const createArrayFromArgs = array_ops.createArrayFromArgs;
 const createRegExpIndexPair = regexp_fastpath.createRegExpIndexPair;
@@ -149,7 +150,7 @@ pub fn functionPrototypeForRealm(rt: *core.JSRuntime, global: *core.Object) ?*co
     return global.cachedFunctionProto(rt) orelse functionPrototypeFromGlobal(global);
 }
 
-pub fn cachedRealmObject(rt: *core.JSRuntime, global: *core.Object, slot: core.object.RealmValueSlot) ?*core.Object {
+pub noinline fn cachedRealmObject(rt: *core.JSRuntime, global: *core.Object, slot: core.object.RealmValueSlot) ?*core.Object {
     const stored = global.cachedRealmValue(rt, slot) orelse return null;
     return core.value_semantics.objectFromValue(stored);
 }
@@ -727,13 +728,10 @@ test "constructPrimitiveWrapperWithPrototype roots direct symbol while creating 
 /// `message` and `options` rooted.
 fn createErrorWithMessageAndCause(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     prototype: ?*core.Object,
     message: core.JSValue,
     options: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !*core.Object {
     const rt = ctx.runtime;
     // No own `name` property: it lives on the per-class prototype only, so
@@ -747,7 +745,7 @@ fn createErrorWithMessageAndCause(
     const instance = if (message.is(.undefined_value))
         try core.Object.create(rt, core.class.ids.error_, prototype)
     else blk: {
-        var message_string = try toStringForAnnexB(ctx, output, global, message, caller_function, caller_frame);
+        var message_string = try toStringForAnnexB(ctx, global, message);
         var message_roots = core.runtime.rootValues(.{&message_string});
         message_roots.activate(rt);
         defer message_roots.deactivate(rt);
@@ -761,8 +759,8 @@ fn createErrorWithMessageAndCause(
 
     if (options.is(.object)) {
         const cause_key = core.atom.ids.cause;
-        if (try hasValueProperty(ctx, output, global, try property_ops.expectObject(options), cause_key, caller_function, caller_frame)) {
-            var cause = try getValueProperty(ctx, output, global, options, cause_key, caller_function, caller_frame);
+        if (try hasValueProperty(ctx, global, try property_ops.expectObject(options), cause_key)) {
+            var cause = try getValueProperty(ctx, global, options, cause_key);
             var root_values = [_]*core.JSValue{&cause};
             var root_frame = core.runtime.ValueRootFrame{ .values = &root_values };
             root_frame.activate(rt);
@@ -775,20 +773,17 @@ fn createErrorWithMessageAndCause(
 
 pub fn aggregateErrorConstructWithPrototype(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
     var rooted_args_buffer = try core.runtime.ValueRootBuffer.initCopy(rt, args);
     defer rooted_args_buffer.deinit();
     const rooted_args = rooted_args_buffer.values();
 
-    const instance = try createErrorWithMessageAndCause(ctx, output, global, prototype, value_ops.argOrUndefined(rooted_args, 1), value_ops.argOrUndefined(rooted_args, 2), caller_function, caller_frame);
-    const errors_array = try aggregateErrorsIterableToArray(ctx, output, global, value_ops.argOrUndefined(rooted_args, 0), caller_function, caller_frame);
+    const instance = try createErrorWithMessageAndCause(ctx, global, prototype, value_ops.argOrUndefined(rooted_args, 1), value_ops.argOrUndefined(rooted_args, 2));
+    const errors_array = try aggregateErrorsIterableToArray(ctx, global, value_ops.argOrUndefined(rooted_args, 0));
     try instance.defineOwnProperty(rt, core.atom.ids.errors, core.Descriptor.data(errors_array.value(), .method));
 
     try captureErrorStack(ctx, global, instance);
@@ -825,7 +820,7 @@ test "aggregateErrorConstructWithPrototype preserves direct symbol errors and ca
     ctx.runtime.execution.beginErrorStackFormatting();
     defer ctx.runtime.execution.endErrorStackFormatting();
 
-    const aggregate_value = try aggregateErrorConstructWithPrototype(ctx, null, global, null, &args, null, null);
+    const aggregate_value = try aggregateErrorConstructWithPrototype(ctx, global, null, &args);
     const aggregate = objectFromValue(aggregate_value) orelse return error.TypeError;
 
     try std.testing.expect(rt.atoms.name(error_atom) != null);
@@ -849,12 +844,9 @@ test "aggregateErrorConstructWithPrototype preserves direct symbol errors and ca
 
 pub fn suppressedErrorConstructWithPrototype(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
     var rooted_args_buffer = try core.runtime.ValueRootBuffer.initCopy(rt, args);
@@ -866,7 +858,7 @@ pub fn suppressedErrorConstructWithPrototype(
 
     const message_arg = value_ops.argOrUndefined(rooted_args, 2);
     if (!message_arg.is(.undefined_value)) {
-        const message = try toStringForAnnexB(ctx, output, global, message_arg, caller_function, caller_frame);
+        const message = try toStringForAnnexB(ctx, global, message_arg);
         try instance.defineOwnProperty(rt, core.atom.ids.message, core.Descriptor.data(message, .method));
     }
 
@@ -901,7 +893,7 @@ test "suppressedErrorConstructWithPrototype roots direct symbol args while creat
     rt.setGCThreshold(0);
     defer rt.setGCThreshold(old_threshold);
 
-    const error_value = try suppressedErrorConstructWithPrototype(ctx, null, global, null, &args, null, null);
+    const error_value = try suppressedErrorConstructWithPrototype(ctx, global, null, &args);
     const object = objectFromValue(error_value) orelse return error.TypeError;
 
     try std.testing.expect(rt.atoms.name(error_atom) != null);
@@ -930,18 +922,15 @@ pub fn disposableStackConstructWithPrototype(
 }
 pub fn errorConstructWithPrototype(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var rooted_args_buffer = try core.runtime.ValueRootBuffer.initCopy(ctx.runtime, args);
     defer rooted_args_buffer.deinit();
     const rooted_args = rooted_args_buffer.values();
 
-    const instance = try createErrorWithMessageAndCause(ctx, output, global, prototype, value_ops.argOrUndefined(rooted_args, 0), value_ops.argOrUndefined(rooted_args, 1), caller_function, caller_frame);
+    const instance = try createErrorWithMessageAndCause(ctx, global, prototype, value_ops.argOrUndefined(rooted_args, 0), value_ops.argOrUndefined(rooted_args, 1));
     try captureErrorStack(ctx, global, instance);
     return instance.value();
 }
@@ -968,7 +957,7 @@ test "errorConstructWithPrototype preserves direct symbol cause" {
     ctx.runtime.execution.beginErrorStackFormatting();
     defer ctx.runtime.execution.endErrorStackFormatting();
 
-    const error_value = try errorConstructWithPrototype(ctx, null, global, null, &args, null, null);
+    const error_value = try errorConstructWithPrototype(ctx, global, null, &args);
     const object = objectFromValue(error_value) orelse return error.TypeError;
 
     try std.testing.expect(rt.atoms.name(cause_atom) != null);
@@ -1199,16 +1188,13 @@ pub fn plainChainAccessorSetter(object: *core.Object, atom_id: core.Atom) ?core.
 /// Set(O, P, V, true) (§7.3.4) on an object.
 pub fn setValuePropertyStrict(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object_value: core.JSValue,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     _ = try property_ops.expectObject(object_value);
-    _ = try setValuePropertyWithThrow(ctx, output, global, object_value, atom_id, value, caller_function, caller_frame, true);
+    _ = try setValuePropertyWithThrow(ctx, global, object_value, atom_id, value, true);
 }
 
 /// The realm's `RegExp.prototype` (borrowed), or null when `RegExp` is not an
@@ -1224,18 +1210,15 @@ pub fn regExpPrototypeFromGlobal(rt: *core.JSRuntime, global: *core.Object) !?*c
 
 pub fn datePrototypeMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method: core.host_function.builtin_method_ids.date.PrototypeMethod,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     switch (method) {
-        .to_json => return date_ops.dateToJsonCall(ctx, output, global, this_value, caller_function, caller_frame),
-        .set_year => if (try date_ops.dateSetYear(ctx, output, global, this_value, args)) |value| return value,
-        .set_time => if (try date_ops.dateSetTime(ctx, output, global, this_value, args)) |value| return value,
+        .to_json => return date_ops.dateToJsonCall(ctx, global, this_value),
+        .set_year => if (try date_ops.dateSetYear(ctx, global, this_value, args)) |value| return value,
+        .set_time => if (try date_ops.dateSetTime(ctx, global, this_value, args)) |value| return value,
         else => {},
     }
     // `toJSON`, `setYear`, and `setTime` are the only methods handled above.
@@ -1243,7 +1226,7 @@ pub fn datePrototypeMethod(
     // `setterSpan` method through `dateExtendedPrototypeCall`. What remains
     // runs `methodCallArgs` on the record table's func-object-free arm.
     const native_ref = core.function.NativeBuiltinRef{ .domain = .date, .id = @backingInt(method) };
-    const result = builtin_dispatch.callInternalRecord(ctx, output, null, &.{}, null, this_value, native_ref, args, caller_function, caller_frame) catch |err| switch (err) {
+    const result = builtin_dispatch.callInternalRecord(ctx, null, &.{}, null, this_value, native_ref, args) catch |err| switch (err) {
         error.TypeError => return throwTypeErrorMessage(ctx, global, "not a Date object"),
         error.RangeError => return throwRangeErrorMessage(ctx, global, "Date value is NaN"),
         else => return err,
@@ -1292,7 +1275,7 @@ pub fn defineRegExpIndicesGroupsProperty(rt: *core.JSRuntime, global: *core.Obje
         var name_storage_buffer: [128]u8 = undefined;
         var name_storage: std.heap.BufferFirstAllocator = .init(&name_storage_buffer, rt.nativeAllocator());
         const name_allocator = name_storage.allocator();
-        var decoded_name = std.ArrayList(u8).empty;
+        var decoded_name = ByteList.empty;
         defer decoded_name.deinit(name_allocator);
         try appendDecodedRegExpGroupName(name_allocator, &decoded_name, name);
         const atom = try rt.internAtom(decoded_name.items);
@@ -1358,7 +1341,7 @@ pub noinline fn populateRegExpGroupsFromCaptureValues(
             var name_storage_buffer: [128]u8 = undefined;
             var name_storage: std.heap.BufferFirstAllocator = .init(&name_storage_buffer, rt.nativeAllocator());
             const name_allocator = name_storage.allocator();
-            var decoded_name = std.ArrayList(u8).empty;
+            var decoded_name = ByteList.empty;
             defer decoded_name.deinit(name_allocator);
             try appendDecodedRegExpGroupName(name_allocator, &decoded_name, name);
             break :blk try rt.internAtom(decoded_name.items);
@@ -1451,14 +1434,11 @@ comptime {
 
 pub fn primitivePrototypeMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     this_value: core.JSValue,
     id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
     const tag: i32 = @intCast(id);
@@ -1469,7 +1449,7 @@ pub fn primitivePrototypeMethod(
     if (method) |decoded| switch (decoded) {
         .constructor_call => switch (class orelse return error.TypeError) {
             .boolean => return core.JSValue.boolean(args.len >= 1 and value_ops.isTruthy(args[0])),
-            .symbol => return symbolConstructorCall(ctx, output, global, args),
+            .symbol => return symbolConstructorCall(ctx, global, args),
             else => return error.TypeError,
         },
         .description_get => {
@@ -1501,14 +1481,14 @@ pub fn primitivePrototypeMethod(
                 // so the record's receiver re-check is a no-op) instead of naming
                 // the builtin from exec.
                 const native_ref = core.function.NativeBuiltinRef{ .domain = .number, .id = @backingInt(method_ids.number.PrototypeMethod.to_string) };
-                break :blk (try builtin_dispatch.callInternalRecord(ctx, output, global, &.{}, null, primitive, native_ref, args, caller_function, caller_frame)) orelse error.TypeError;
+                break :blk (try builtin_dispatch.callInternalRecord(ctx, global, &.{}, null, primitive, native_ref, args)) orelse error.TypeError;
             },
-            .big_int => bigIntPrototypeToString(ctx, output, global, primitive, args, caller_function, caller_frame),
+            .big_int => bigIntPrototypeToString(ctx, global, primitive, args),
             else => value_ops.toStringValue(rt, primitive),
         },
         .value_of => primitive,
         // BigInt.prototype.toLocaleString: no Intl, so the base-10 form.
-        .to_locale_string => if (class_value == .big_int) bigIntPrototypeToString(ctx, output, global, primitive, &.{}, caller_function, caller_frame) else error.TypeError,
+        .to_locale_string => if (class_value == .big_int) bigIntPrototypeToString(ctx, global, primitive, &.{}) else error.TypeError,
         .constructor_call, .description_get, .to_primitive, .static_a, .static_b => error.TypeError,
     };
 }
@@ -1518,7 +1498,6 @@ pub fn primitivePrototypeMethod(
 /// fresh value symbol.
 fn symbolConstructorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
@@ -1526,8 +1505,8 @@ fn symbolConstructorCall(
     const description = blk: {
         if (args.len >= 1 and !args[0].is(.undefined_value)) {
             if (args[0].is(.symbol)) return throwTypeErrorMessage(ctx, global, "cannot convert symbol to string");
-            const string_value = try string_ops.toStringForAnnexB(ctx, output, global, args[0], null, null);
-            var buffer = std.ArrayList(u8).empty;
+            const string_value = try string_ops.toStringForAnnexB(ctx, global, args[0]);
+            var buffer = ByteList.empty;
             errdefer buffer.deinit(rt.nativeAllocator());
             try value_ops.appendRawString(rt, &buffer, string_value);
             break :blk @as(?[]u8, try buffer.toOwnedSlice(rt.nativeAllocator()));
@@ -1594,16 +1573,13 @@ pub fn primitivePrototypeThisValue(value: core.JSValue, class_tag: i32) !core.JS
 
 pub fn defineErrorStackDataProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     stack_key: core.Atom,
     desc: core.Descriptor,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     if (receiver.proxyTarget() != null) {
-        const ok = try proxyDefineOwnProperty(ctx, output, global, receiver, stack_key, desc, caller_function, caller_frame);
+        const ok = try proxyDefineOwnProperty(ctx, global, receiver, stack_key, desc);
         if (!ok) return error.TypeError;
         return;
     }
@@ -1633,14 +1609,11 @@ pub fn dataViewConstructWithPrototype(
 /// through its trap; an ordinary object's flag is checked by the define.
 pub fn requirePrivateElementTargetExtensible(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!void {
     if (object.proxyTarget() == null) return;
-    if (!try proxyAwareIsExtensible(ctx, output, global, object, caller_function, caller_frame)) return error.NotExtensible;
+    if (!try proxyAwareIsExtensible(ctx, global, object)) return error.NotExtensible;
 }
 
 pub fn defineClassFieldDataProperty(rt: *core.JSRuntime, object: *core.Object, atom_id: core.Atom, value: core.JSValue) !void {
@@ -1698,7 +1671,6 @@ pub fn constructFinalizationRegistryWithPrototype(
 
 pub fn constructCollectionWithPrototypeFromVm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     kind: u32,
     args: []const core.JSValue,
@@ -1719,7 +1691,7 @@ pub fn constructCollectionWithPrototypeFromVm(
         comptime core.atom.predefinedId("set", .string).?
     else
         comptime core.atom.predefinedId("add", .string).?;
-    const adder = try getValueProperty(ctx, output, global, collection_value, adder_key, null, null);
+    const adder = try getValueProperty(ctx, global, collection_value, adder_key);
     if (!isCallableValue(adder)) return error.NotAFunction;
 
     // The dense array read used to be selected here, on `isArray()` alone, so
@@ -1729,7 +1701,7 @@ pub fn constructCollectionWithPrototypeFromVm(
     // it only after resolving `@@iterator` and only when the protocol is
     // provably untampered; it is the same guard `appendSpreadValuesEnumerate`
     // already applies for `[...src]`.
-    try addCollectionEntriesFromIterator(ctx, output, global, collection_value, kind, args[0], adder);
+    try addCollectionEntriesFromIterator(ctx, global, collection_value, kind, args[0], adder);
     return collection_value;
 }
 
@@ -1745,14 +1717,11 @@ pub fn constructorPrototypeObject(constructor: core.JSValue) !?*core.Object {
 
 pub fn dynamicFunctionNewTargetPrototype(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     new_target: core.JSValue,
     kind: DynamicFunctionKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?*core.Object {
-    const prototype_value = try getValueProperty(ctx, output, global, new_target, core.atom.ids.prototype, caller_function, caller_frame);
+    const prototype_value = try getValueProperty(ctx, global, new_target, core.atom.ids.prototype);
     if (prototype_value.is(.object)) return objectFromValue(prototype_value);
     const fallback_realm = try functionRealmContext(ctx, new_target);
     const class_id = switch (kind) {
@@ -1863,21 +1832,18 @@ pub fn propertyAtomFromLengthIndex(rt: *core.JSRuntime, index: usize) !LengthInd
 
 pub fn createDataPropertyOrThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     if (object.proxyTarget() != null) {
-        try proxyCreateDataPropertyOrThrow(ctx, output, global, object, atom_id, value, caller_function, caller_frame);
+        try proxyCreateDataPropertyOrThrow(ctx, global, object, atom_id, value);
         return;
     }
     // A typed array's [[DefineOwnProperty]] converts the value (ToNumber /
     // ToBigInt, observable through valueOf) and refuses an invalid index.
-    if (try array_ops.typedArrayDefineOwnPropertyVm(ctx, output, global, object, atom_id, core.Descriptor.data(value, .all))) |defined| {
+    if (try array_ops.typedArrayDefineOwnPropertyVm(ctx, global, object, atom_id, core.Descriptor.data(value, .all))) |defined| {
         if (!defined) {
             _ = try throwTypeErrorMessage(ctx, global, "cannot define typed array element");
             unreachable;
@@ -1889,11 +1855,8 @@ pub fn createDataPropertyOrThrow(
 
 pub fn objectGetPrototypeOfStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?*core.Object {
     if (!object.isProxy()) {
         if (isThrowTypeErrorIntrinsicObject(object)) {
@@ -1906,12 +1869,12 @@ pub fn objectGetPrototypeOfStep(
     const target_value = object.proxyTargetOfProxy();
     const target = objectFromValue(target_value) orelse return error.TypeError;
     const trap_key = core.atom.ids.getPrototypeOf;
-    const trap = try getValueProperty(ctx, output, global, handler_value, trap_key, caller_function, caller_frame);
-    if (trap.is(.undefined_value) or trap.is(.null_value)) return objectGetPrototypeOfStep(ctx, output, global, target, caller_function, caller_frame);
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{target_value}, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, trap_key);
+    if (trap.is(.undefined_value) or trap.is(.null_value)) return objectGetPrototypeOfStep(ctx, global, target);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{target_value});
     const result_proto = if (result.is(.null_value)) null else objectFromValue(result) orelse return error.ProxyInvariantViolation;
-    if (!try proxyAwareIsExtensible(ctx, output, global, target, caller_function, caller_frame)) {
-        const target_proto = try objectGetPrototypeOfStep(ctx, output, global, target, caller_function, caller_frame);
+    if (!try proxyAwareIsExtensible(ctx, global, target)) {
+        const target_proto = try objectGetPrototypeOfStep(ctx, global, target);
         if (target_proto != result_proto) return error.ProxyInvariantViolation;
     }
     return result_proto;
@@ -1922,19 +1885,15 @@ pub fn objectGetPrototypeOfStep(
 /// wrapping differs.
 pub inline fn objectGetPrototypeOfValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    const proto = try objectGetPrototypeOfStep(ctx, output, global, object, caller_function, caller_frame);
+    const proto = try objectGetPrototypeOfStep(ctx, global, object);
     return if (proto) |prototype| prototype.value() else core.JSValue.nullValue();
 }
 
 pub fn objectRestOwnKeys(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source: *core.Object,
 ) HostError![]core.Atom {
@@ -1947,12 +1906,12 @@ pub fn objectRestOwnKeys(
     const target_value = source.proxyTarget() orelse return source.ownKeys(ctx.runtime);
     const handler_value = try proxyHandlerForTrap(ctx, global, source);
     const own_keys_atom = core.atom.ids.ownKeys;
-    const trap = try getValueProperty(ctx, output, global, handler_value, own_keys_atom, null, null);
+    const trap = try getValueProperty(ctx, global, handler_value, own_keys_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
         const target = try property_ops.expectObject(target_value);
-        return objectRestOwnKeys(ctx, output, global, target);
+        return objectRestOwnKeys(ctx, global, target);
     }
-    var trap_result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{target_value}, null, null);
+    var trap_result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{target_value});
     _ = try property_ops.expectObject(trap_result);
     // TGC S3 §4 class V: `key_value` is only ever reachable through
     // `trap_result`, and `propertyKeyAtom` below derives the atom's liveness
@@ -1976,10 +1935,10 @@ pub fn objectRestOwnKeys(
     var out_roots = core.runtime.rootAtomList(&out.items);
     out_roots.activate(ctx.runtime);
     defer out_roots.deactivate(ctx.runtime);
-    const length_value = try getValueProperty(ctx, output, global, trap_result, core.atom.ids.length, null, null);
-    const length = try toLengthIndex(ctx, output, global, length_value);
+    const length_value = try getValueProperty(ctx, global, trap_result, core.atom.ids.length);
+    const length = try toLengthIndex(ctx, global, length_value);
     for (0..length) |index| {
-        key_value = try createListElement(ctx, output, global, trap_result, index);
+        key_value = try createListElement(ctx, global, trap_result, index);
         defer key_value = core.JSValue.undefinedValue();
         if (!key_value.isString() and !key_value.is(.symbol)) return error.ProxyInvariantViolation;
         const atom_id = try property_ops.propertyKeyAtom(ctx.runtime, key_value);
@@ -1993,7 +1952,7 @@ pub fn objectRestOwnKeys(
         try out.append(ctx.runtime, atom_id);
     }
     if (has_duplicate) return error.ProxyInvariantViolation;
-    try validateProxyOwnKeysSet(ctx, output, global, target_value, &seen);
+    try validateProxyOwnKeysSet(ctx, global, target_value, &seen);
     return try out.toOwnedSlice(ctx.runtime);
 }
 
@@ -2002,7 +1961,6 @@ pub fn objectRestOwnKeys(
 /// without building the index key; every other case takes the general walk.
 fn createListElement(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     list: core.JSValue,
     index: usize,
@@ -2015,17 +1973,16 @@ fn createListElement(
     }
     const index_key = try propertyAtomFromLengthIndex(ctx.runtime, index);
     defer index_key.deinit(ctx.runtime);
-    return getValueProperty(ctx, output, global, list, index_key.atom, null, null);
+    return getValueProperty(ctx, global, list, index_key.atom);
 }
 
 pub fn objectRestOwnPropertyDescriptor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source: *core.Object,
     key: core.Atom,
 ) !?core.Descriptor {
-    return try proxyAwareOwnPropertyDescriptor(ctx, output, global, source, key, null, null);
+    return try proxyAwareOwnPropertyDescriptor(ctx, global, source, key);
 }
 
 pub fn atomicsBufferObject(object: *core.Object) !*core.Object {
@@ -2068,7 +2025,6 @@ pub fn createGeneratorObject(
     this_value: core.JSValue,
     input_args: []const core.JSValue,
     input_var_refs: []const *core.VarRef,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     is_async: bool,
     call_depth_precharged: bool,
@@ -2161,7 +2117,6 @@ pub fn createGeneratorObject(
         effective_this,
         input_args,
         input_var_refs,
-        output,
         call_depth_precharged,
         call_entry_ctx,
         call_entry_global,
@@ -2191,11 +2146,8 @@ pub fn generatorObjectPrototype(rt: *core.JSRuntime, global: *core.Object, funct
 /// [[GetPrototypeOf]], so a Proxy's trap answers for it.
 pub fn iteratorIsOnIteratorPrototypeChain(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     const iterator = objectFromValue(value) orelse return false;
     const iterator_proto = iteratorPrototypeFromGlobal(ctx.runtime, global) orelse return false;
@@ -2204,7 +2156,7 @@ pub fn iteratorIsOnIteratorPrototypeChain(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     while (true) {
-        const proto = (try objectGetPrototypeOfStep(ctx, output, global, objectFromValue(cursor).?, caller_function, caller_frame)) orelse return false;
+        const proto = (try objectGetPrototypeOfStep(ctx, global, objectFromValue(cursor).?)) orelse return false;
         if (proto == iterator_proto) return true;
         cursor = proto.value();
     }
@@ -2468,36 +2420,27 @@ pub fn callableObjectFromValue(value: core.JSValue) ?*core.Object {
 
 pub fn toPropertyKeyValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!value.is(.object)) return value;
-    return toPrimitiveForString(ctx, output, global, value, caller_function, caller_frame);
+    return toPrimitiveForString(ctx, global, value);
 }
 
 pub fn toPropertyKeyAtom(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.Atom {
-    const key_value = try toPropertyKeyValue(ctx, output, global, value, caller_function, caller_frame);
+    const key_value = try toPropertyKeyValue(ctx, global, value);
     return property_ops.propertyKeyAtom(ctx.runtime, key_value);
 }
 
 pub fn callObjectToPrimitiveMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     var values = [_]core.JSValue{ global.value(), receiver, core.JSValue.undefinedValue() };
     const live: []core.JSValue = &values;
@@ -2506,12 +2449,12 @@ pub fn callObjectToPrimitiveMethod(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
     const object = try property_ops.expectObject(values[1]);
-    values[2] = try getMethodPropertyForOrdinaryToPrimitive(ctx, output, objectFromValue(values[0]).?, values[1], object, atom_id, caller_function, caller_frame);
+    values[2] = try getMethodPropertyForOrdinaryToPrimitive(ctx, objectFromValue(values[0]).?, values[1], object, atom_id);
     if (values[2].is(.undefined_value) or values[2].is(.null_value)) return null;
     if (!isCallableValue(values[2])) return null;
     // A method getter can move the receiver before the method is invoked.
     // Re-read both the receiver and callable from their actual root slots.
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, objectFromValue(values[0]).?, values[1], values[2], &.{}, caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, objectFromValue(values[0]).?, values[1], values[2], &.{});
     if (result.is(.object)) {
         return null;
     }
@@ -2520,15 +2463,12 @@ pub fn callObjectToPrimitiveMethod(
 
 pub fn getMethodPropertyForOrdinaryToPrimitive(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    if (object.proxyTarget() != null) return getProxyProperty(ctx, output, global, receiver, object, atom_id, caller_function, caller_frame);
+    if (object.proxyTarget() != null) return getProxyProperty(ctx, global, receiver, object, atom_id);
     // `toString` / `valueOf` are almost always plain data methods on an
     // ordinary prototype chain: read the slot without a descriptor per level.
     if (property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, object.value(), atom_id)) |borrowed| return borrowed;
@@ -2537,22 +2477,19 @@ pub fn getMethodPropertyForOrdinaryToPrimitive(
             .data => return desc.value,
             .accessor => {
                 if (desc.getter.is(.undefined_value)) return core.JSValue.undefinedValue();
-                return callValueOrBytecodeSyncInternal(ctx, output, global, receiver, desc.getter, &.{}, caller_function, caller_frame);
+                return callValueOrBytecodeSyncInternal(ctx, global, receiver, desc.getter, &.{});
             },
             .generic => return core.JSValue.undefinedValue(),
         }
     }
-    return getValueProperty(ctx, output, global, receiver, atom_id, caller_function, caller_frame);
+    return getValueProperty(ctx, global, receiver, atom_id);
 }
 
 pub fn getValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
     if (value.is(.object)) {
@@ -2564,14 +2501,14 @@ pub fn getValueProperty(
         // therefore pay only the cheap bound check; a possible private atom is
         // still confirmed exactly before taking private-field semantics.
         if (rt.atoms.mightBePrivate(atom_id) and rt.atoms.kind(atom_id) == .private) {
-            return getPrivateValueProperty(ctx, output, global, value, object, atom_id, caller_function, caller_frame);
+            return getPrivateValueProperty(ctx, global, value, object, atom_id);
         }
         // Mapped arguments overlay their live parameter cell on the ordinary
         // shape entry. This is the one representation-specific exception to
         // the universal shape walk below.
         if (mappedArgumentsValue(ctx.runtime, object, atom_id)) |mapped_value| return mapped_value;
         if (object.class_id == core.class.ids.proxy) {
-            return getProxyProperty(ctx, output, global, value, object, atom_id, caller_function, caller_frame);
+            return getProxyProperty(ctx, global, value, object, atom_id);
         }
         if (object.class_id >= core.class.ids.uint8c_array and object.class_id <= core.class.ids.float64_array) {
             // qjs JS_GetPropertyInternal probes the shape before its typed-array
@@ -2602,7 +2539,7 @@ pub fn getValueProperty(
         if (core.class.isFunctionClass(object.class_id) and
             (atom_id == core.atom.ids.caller or atom_id == core.atom.ids.arguments))
         {
-            if (try functionCallerArgumentsProperty(ctx, output, global, value, object, atom_id, caller_function, caller_frame)) |function_value| {
+            if (try functionCallerArgumentsProperty(ctx, global, value, object, atom_id)) |function_value| {
                 return function_value;
             }
         }
@@ -2611,7 +2548,7 @@ pub fn getValueProperty(
         // prototype depth. Class-specific numeric,
         // proxy, module and legacy-function behavior is handled by that same
         // walk only after a shape miss.
-        if (try getPropertyValueFromObjectChain(ctx, output, global, value, object, atom_id, caller_function, caller_frame)) |property_value| {
+        if (try getPropertyValueFromObjectChain(ctx, global, value, object, atom_id)) |property_value| {
             return property_value;
         }
         // qjs JS_GetPropertyInternal: after the proto
@@ -2619,7 +2556,7 @@ pub fn getValueProperty(
         // own-leg, no String-index miss synthesis.
         return core.JSValue.undefinedValue();
     }
-    return getValuePropertyNonObject(ctx, output, global, value, atom_id, caller_function, caller_frame);
+    return getValuePropertyNonObject(ctx, global, value, atom_id);
 }
 
 /// QJS `JS_GetPropertyInternal` starts a named-atom read with the ordinary
@@ -2666,22 +2603,19 @@ pub inline fn probePublicNamedDataPropertyFromObject(
 
 noinline fn getValuePropertyNonObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
     if (rt.atoms.mightBePrivate(atom_id) and rt.atoms.kind(atom_id) == .private) return error.TypeError;
     if (value.isString()) {
         if (atom_id == core.atom.ids.length) return value_ops.length(value);
         if (try getStringIndexValue(rt, value, atom_id)) |indexed| return indexed;
-        return getPrimitiveProperty(ctx, output, global, value, atom_id, caller_function, caller_frame);
+        return getPrimitiveProperty(ctx, global, value, atom_id);
     }
     if (value.isNumber() or value.is(.boolean) or value.isBigInt() or value.is(.symbol)) {
-        return getPrimitiveProperty(ctx, output, global, value, atom_id, caller_function, caller_frame);
+        return getPrimitiveProperty(ctx, global, value, atom_id);
     }
     if (value.is(.null_value) or value.is(.undefined_value)) {
         return throwNullishPropertyTypeError(ctx, global, value, atom_id, .read);
@@ -2691,13 +2625,10 @@ noinline fn getValuePropertyNonObject(
 
 noinline fn functionCallerArgumentsProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     if (!core.class.isFunctionClass(object.class_id)) return null;
     // qjs gates the legacy accessors on an atom-id compare (`atom ==
@@ -2711,7 +2642,7 @@ noinline fn functionCallerArgumentsProperty(
             .generic => return core.JSValue.undefinedValue(),
             .accessor => {
                 if (own_desc.getter.is(.undefined_value)) return core.JSValue.undefinedValue();
-                return try callValueOrBytecodeSyncInternal(ctx, output, global, receiver, own_desc.getter, &.{}, caller_function, caller_frame);
+                return try callValueOrBytecodeSyncInternal(ctx, global, receiver, own_desc.getter, &.{});
             },
         }
     }
@@ -2731,13 +2662,10 @@ noinline fn functionCallerArgumentsProperty(
 
 noinline fn getPrivateValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (try object.getOwnProperty(ctx.runtime, atom_id)) |desc| {
         switch (desc.kind) {
@@ -2745,23 +2673,20 @@ noinline fn getPrivateValueProperty(
             .generic => return error.TypeError,
             .accessor => {
                 if (desc.getter.is(.undefined_value)) return error.TypeError;
-                return callValueOrBytecodeSyncInternal(ctx, output, global, receiver, desc.getter, &.{}, caller_function, caller_frame);
+                return callValueOrBytecodeSyncInternal(ctx, global, receiver, desc.getter, &.{});
             },
         }
     }
-    return throwPrivateBrandTypeError(ctx, global, atom_id, caller_frame);
+    return throwPrivateBrandTypeError(ctx, global, atom_id);
 }
 
 pub fn setPrivateValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     if (try object.getOwnProperty(ctx.runtime, atom_id)) |desc| {
         switch (desc.kind) {
@@ -2773,22 +2698,19 @@ pub fn setPrivateValueProperty(
             .generic => return error.TypeError,
             .accessor => {
                 if (desc.setter.is(.undefined_value)) return error.TypeError;
-                _ = try callValueOrBytecodeSyncInternal(ctx, output, global, receiver, desc.setter, &.{value}, caller_function, caller_frame);
+                _ = try callValueOrBytecodeSyncInternal(ctx, global, receiver, desc.setter, &.{value});
                 return;
             },
         }
     }
-    _ = try throwPrivateBrandTypeError(ctx, global, atom_id, caller_frame);
+    _ = try throwPrivateBrandTypeError(ctx, global, atom_id);
 }
 
 pub fn getPrimitiveProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (try getFastStringPrimitiveDataProperty(ctx, global, receiver, atom_id)) |value| return value;
 
@@ -2797,7 +2719,7 @@ pub fn getPrimitiveProperty(
     // receiver. Property reads must not materialize a transient boxed object;
     // boxing belongs to ToObject/OP_push_this and other observable conversions.
     const prototype = primitivePrototypeForAccess(ctx.runtime, global, receiver) orelse return core.JSValue.undefinedValue();
-    if (try getPropertyValueFromObjectChain(ctx, output, global, receiver, prototype, atom_id, caller_function, caller_frame)) |value| return value;
+    if (try getPropertyValueFromObjectChain(ctx, global, receiver, prototype, atom_id)) |value| return value;
     return core.JSValue.undefinedValue();
 }
 
@@ -2831,14 +2753,11 @@ pub fn ownDataOrAutoInitPropertyValue(object: *core.Object, atom_id: core.Atom) 
 /// something the receiver-aware walk above already declined.
 pub fn getValuePropertyWithReceiver(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target_value: core.JSValue,
     target: *core.Object,
     receiver_value: core.JSValue,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // A data property found along an ordinary chain (or a miss over one)
     // never observes the receiver: answer it without building descriptors.
@@ -2847,7 +2766,7 @@ pub fn getValuePropertyWithReceiver(
     }
     var current: ?*core.Object = target;
     while (current) |object| : (current = object.getPrototype()) {
-        if (object.proxyTarget() != null) return getProxyProperty(ctx, output, global, receiver_value, object, atom_id, caller_function, caller_frame);
+        if (object.proxyTarget() != null) return getProxyProperty(ctx, global, receiver_value, object, atom_id);
         // TypedArray [[Get]] (§10.4.5.4): a canonical numeric key never
         // reaches the prototype chain.
         if (core.typed_array.isTypedArrayObject(object)) {
@@ -2859,14 +2778,14 @@ pub fn getValuePropertyWithReceiver(
                 .generic => return core.JSValue.undefinedValue(),
                 .accessor => {
                     if (desc.getter.is(.undefined_value)) return core.JSValue.undefinedValue();
-                    return callValueOrBytecodeSyncInternal(ctx, output, global, receiver_value, desc.getter, &.{}, caller_function, caller_frame);
+                    return callValueOrBytecodeSyncInternal(ctx, global, receiver_value, desc.getter, &.{});
                 },
             }
         }
     }
     // Miss: re-enter the general resolver for the entry-only cases (see the
     // doc comment above for why this second chain walk is intentional).
-    return getValueProperty(ctx, output, global, target_value, atom_id, caller_function, caller_frame);
+    return getValueProperty(ctx, global, target_value, atom_id);
 }
 
 pub fn primitiveObjectForAccess(rt: *core.JSRuntime, global: *core.Object, primitive: core.JSValue) !core.JSValue {
@@ -2945,15 +2864,12 @@ test "primitiveObjectForAccess roots direct symbol while creating wrapper" {
 
 pub fn setValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object_value: core.JSValue,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
-    return setValuePropertyWithThrow(ctx, output, global, object_value, atom_id, value, caller_function, caller_frame, false);
+    return setValuePropertyWithThrow(ctx, global, object_value, atom_id, value, false);
 }
 
 /// `setValueProperty` with an explicit throw override: `force_throw = true` is
@@ -2963,23 +2879,20 @@ pub fn setValueProperty(
 /// the js_array_* sites always throws on failure).
 pub fn setValuePropertyWithThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object_value: core.JSValue,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     force_throw: bool,
 ) HostError!core.JSValue {
-    const throw_on_set_failure = force_throw or setFailureShouldThrow(caller_function);
+    const is_strict = call_runtime.callerIsStrict(ctx);
+    const throw_on_set_failure = force_throw or is_strict;
     if (ctx.runtime.atoms.kind(atom_id) == .private) {
         if (!object_value.is(.object)) return error.TypeError;
         const object = try property_ops.expectObject(object_value);
-        try setPrivateValueProperty(ctx, output, global, object_value, object, atom_id, value, caller_function, caller_frame);
+        try setPrivateValueProperty(ctx, global, object_value, object, atom_id, value);
         return core.JSValue.undefinedValue();
     }
-    const is_strict = if (caller_function) |func| functionRuntimeStrict(func) else false;
     // A number key's atom is fresh and held by nothing; boxing a primitive
     // base allocates, and setters and traps run JavaScript, before it is
     // stored or named in an error.
@@ -2991,13 +2904,13 @@ pub fn setValuePropertyWithThrow(
             return throwNullishPropertyTypeError(ctx, global, object_value, atom_id, .set);
         const boxed_value = try primitiveObjectForAccess(ctx.runtime, global, object_value);
         const boxed = try property_ops.expectObject(boxed_value);
-        const succeeded = try ordinarySetWithReceiver(ctx, output, global, boxed, object_value, atom_id, value, caller_function, caller_frame);
+        const succeeded = try ordinarySetWithReceiver(ctx, global, boxed, object_value, atom_id, value);
         if (!succeeded and throw_on_set_failure) return throwSetFailureTypeError(ctx, global, atom_id, error.TypeError);
         return core.JSValue.undefinedValue();
     }
     const object = try property_ops.expectObject(object_value);
     if (object.proxyTarget() != null) {
-        const ok = try proxySetValueProperty(ctx, output, global, object_value, object, atom_id, value, caller_function, caller_frame);
+        const ok = try proxySetValueProperty(ctx, global, object_value, object, atom_id, value);
         if (!ok and throw_on_set_failure) return throwSetFailureTypeError(ctx, global, atom_id, error.TypeError);
         return core.JSValue.undefinedValue();
     }
@@ -3010,7 +2923,7 @@ pub fn setValuePropertyWithThrow(
     if (object.flags.is_with_environment and is_strict and !object.hasProperty(atom_id)) return error.ReferenceError;
     if (try setMappedArgumentsValue(ctx, object, atom_id, value)) return core.JSValue.undefinedValue();
     if (core.typed_array.isTypedArrayObject(object)) {
-        if (try array_ops.typedArrayNumericSet(ctx, output, global, object, object_value, atom_id, value, caller_function, caller_frame)) |ok| {
+        if (try array_ops.typedArrayNumericSet(ctx, global, object, object_value, atom_id, value)) |ok| {
             if (!ok and throw_on_set_failure) return throwSetFailureTypeError(ctx, global, atom_id, error.ReadOnly);
             return core.JSValue.undefinedValue();
         }
@@ -3022,7 +2935,7 @@ pub fn setValuePropertyWithThrow(
             if (throw_on_set_failure) return throwSetFailureTypeError(ctx, global, atom_id, error.ReadOnly);
             return core.JSValue.undefinedValue();
         }
-        const value_to_set = try arrayLengthAssignmentValue(ctx, output, global, object, atom_id, value);
+        const value_to_set = try arrayLengthAssignmentValue(ctx, global, object, atom_id, value);
         return storeOrdinaryProperty(ctx, global, object, atom_id, value_to_set, throw_on_set_failure);
     }
     if (object.isArray()) {
@@ -3036,11 +2949,11 @@ pub fn setValuePropertyWithThrow(
     // re-probed the same shape twice — once to classify the hit, once to
     // prove absence before the add.
     if (try object.setOrDefineOwnDataPropertyForSimpleSet(ctx.runtime, atom_id, value)) return core.JSValue.undefinedValue();
-    if (try typedArrayPrototypeSet(ctx, output, global, object_value, object.getPrototype(), atom_id, value, caller_function, caller_frame)) |ok| {
+    if (try typedArrayPrototypeSet(ctx, global, object_value, object.getPrototype(), atom_id, value)) |ok| {
         if (!ok and throw_on_set_failure) return throwSetFailureTypeError(ctx, global, atom_id, error.TypeError);
         return core.JSValue.undefinedValue();
     }
-    const called_setter = callAccessorSetter(ctx, output, global, object_value, object, atom_id, value, caller_function, caller_frame) catch |err| switch (err) {
+    const called_setter = callAccessorSetter(ctx, global, object_value, object, atom_id, value) catch |err| switch (err) {
         error.AccessorWithoutSetter => {
             if (throw_on_set_failure) return throwSetFailureTypeError(ctx, global, atom_id, error.AccessorWithoutSetter);
             return core.JSValue.undefinedValue();
@@ -3049,11 +2962,11 @@ pub fn setValuePropertyWithThrow(
     };
     if (called_setter) return core.JSValue.undefinedValue();
     if (try firstProxyInPrototypeSetPath(ctx.runtime, object, atom_id)) |prototype_proxy| {
-        const ok = try proxySetValueProperty(ctx, output, global, object_value, prototype_proxy, atom_id, value, caller_function, caller_frame);
+        const ok = try proxySetValueProperty(ctx, global, object_value, prototype_proxy, atom_id, value);
         if (!ok and throw_on_set_failure) return throwSetFailureTypeError(ctx, global, atom_id, error.TypeError);
         return core.JSValue.undefinedValue();
     }
-    const value_to_set = try arrayLengthAssignmentValue(ctx, output, global, object, atom_id, value);
+    const value_to_set = try arrayLengthAssignmentValue(ctx, global, object, atom_id, value);
     return storeOrdinaryProperty(ctx, global, object, atom_id, value_to_set, throw_on_set_failure);
 }
 
@@ -3084,19 +2997,16 @@ fn storeOrdinaryProperty(
 
 pub fn setWithOwnDescriptor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver_value: core.JSValue,
     atom_id: core.Atom,
     value: core.JSValue,
     own_desc: core.Descriptor,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     switch (own_desc.kind) {
         .accessor => {
             if (own_desc.setter.is(.undefined_value)) return false;
-            _ = try callValueOrBytecodeSyncInternal(ctx, output, global, receiver_value, own_desc.setter, &.{value}, caller_function, caller_frame);
+            _ = try callValueOrBytecodeSyncInternal(ctx, global, receiver_value, own_desc.setter, &.{value});
             return true;
         },
         .data, .generic => {
@@ -3152,7 +3062,7 @@ pub fn setWithOwnDescriptor(
                     }
                 }
             }
-            const receiver_desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, receiver, atom_id, caller_function, caller_frame);
+            const receiver_desc = try proxyAwareOwnPropertyDescriptor(ctx, global, receiver, atom_id);
             if (receiver_desc) |desc| {
                 if (desc.kind == .accessor) return false;
                 if (desc.kind == .data and desc.writable == false) return false;
@@ -3161,9 +3071,9 @@ pub fn setWithOwnDescriptor(
                     .value = value,
                     .value_present = true,
                 };
-                return try defineOwnPropertyVm(ctx, output, global, receiver, atom_id, update_desc, .return_false, caller_function, caller_frame);
+                return try defineOwnPropertyVm(ctx, global, receiver, atom_id, update_desc, .return_false);
             }
-            return try defineOwnPropertyVm(ctx, output, global, receiver, atom_id, core.Descriptor.data(value, .all), .return_false, caller_function, caller_frame);
+            return try defineOwnPropertyVm(ctx, global, receiver, atom_id, core.Descriptor.data(value, .all), .return_false);
         },
     }
 }
@@ -3228,21 +3138,18 @@ pub const DefineRejection = enum {
 /// and only on this path), else the ordinary define.
 pub fn defineOwnPropertyVm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     atom_id: core.Atom,
     desc: core.Descriptor,
     rejection: DefineRejection,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     try desc.validateStructure();
-    if (object.proxyTarget() != null) return try proxyDefineOwnProperty(ctx, output, global, object, atom_id, desc, caller_function, caller_frame);
-    if (try typedArrayDefineOwnPropertyVm(ctx, output, global, object, atom_id, desc)) |ok| return ok;
+    if (object.proxyTarget() != null) return try proxyDefineOwnProperty(ctx, global, object, atom_id, desc);
+    if (try typedArrayDefineOwnPropertyVm(ctx, global, object, atom_id, desc)) |ok| return ok;
     var define_desc = desc;
     if (desc.value_present) {
-        define_desc.value = try arrayLengthAssignmentValue(ctx, output, global, object, atom_id, desc.value);
+        define_desc.value = try arrayLengthAssignmentValue(ctx, global, object, atom_id, desc.value);
     }
     object.defineOwnProperty(ctx.runtime, atom_id, define_desc) catch |err| switch (err) {
         error.ReadOnly, error.NotExtensible, error.IncompatibleDescriptor => switch (rejection) {
@@ -3256,21 +3163,18 @@ pub fn defineOwnPropertyVm(
 
 pub fn definePropertyWithKind(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     kind: i32,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const target = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const object = core.value_semantics.objectFromValue(target) orelse return error.NotAnObject;
-    const atom_id = try toPropertyKeyAtom(ctx, output, global, if (args.len >= 2) args[1] else core.JSValue.undefinedValue(), caller_function, caller_frame);
+    const atom_id = try toPropertyKeyAtom(ctx, global, if (args.len >= 2) args[1] else core.JSValue.undefinedValue());
     const attributes = if (args.len >= 3) args[2] else core.JSValue.undefinedValue();
     const desc_object = core.value_semantics.objectFromValue(attributes) orelse return error.InvalidPropertyDescriptor;
-    const desc = try descriptorFromObject(ctx, output, global, attributes, desc_object, object, atom_id, caller_function, caller_frame);
+    const desc = try descriptorFromObject(ctx, global, attributes, desc_object, object, atom_id);
     // Reflect.defineProperty (kind 2) reports failure as `false`.
-    const defined = defineOwnPropertyVm(ctx, output, global, object, atom_id, desc, .keep_error, caller_function, caller_frame) catch |err| switch (err) {
+    const defined = defineOwnPropertyVm(ctx, global, object, atom_id, desc, .keep_error) catch |err| switch (err) {
         error.IncompatibleDescriptor, error.NotExtensible, error.ReadOnly => if (kind == 2) return core.JSValue.boolean(false) else return err,
         else => return err,
     };
@@ -3521,12 +3425,9 @@ fn plainObjectEnumerableOwnProperties(
 
 pub fn objectEnumerableOwnPropertiesCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     kind: OwnPropertiesKind,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     if (args.len < 1) return error.NullishToObject;
     var object_value = try toObjectReceiver(ctx, global, args[0]);
@@ -3535,7 +3436,7 @@ pub fn objectEnumerableOwnPropertiesCall(
         .keys, .values, .entries => if (try plainObjectEnumerableOwnProperties(ctx, global, object, kind)) |result| return result,
         .own_names, .own_symbols => {},
     }
-    const keys = try objectRestOwnKeys(ctx, output, global, object);
+    const keys = try objectRestOwnKeys(ctx, global, object);
     defer core.Object.freeKeys(ctx.runtime, keys);
     // A Proxy ownKeys result lives only in this native list across the
     // traps and allocations below; keep its atoms alive.
@@ -3569,12 +3470,12 @@ pub fn objectEnumerableOwnPropertiesCall(
             },
             .keys, .values, .entries => {
                 if (is_symbol) continue;
-                const desc = try objectRestOwnPropertyDescriptor(ctx, output, global, object, key) orelse continue;
+                const desc = try objectRestOwnPropertyDescriptor(ctx, global, object, key) orelse continue;
                 if (desc.enumerable != true) continue;
                 element = switch (kind) {
                     .keys => try ctx.runtime.atoms.toStringValue(ctx.runtime, key),
-                    .values => try getValueProperty(ctx, output, global, object_value, key, caller_function, caller_frame),
-                    .entries => try objectEntryArrayValue(ctx, output, global, object_value, key, caller_function, caller_frame),
+                    .values => try getValueProperty(ctx, global, object_value, key),
+                    .entries => try objectEntryArrayValue(ctx, global, object_value, key),
                     .own_names, .own_symbols => unreachable,
                 };
             },
@@ -3588,7 +3489,7 @@ pub fn objectEnumerableOwnPropertiesCall(
         const current_out = objectFromValue(out_value).?;
         const next_index = current_out.arrayLength();
         if (!try current_out.appendDenseArrayDefineIndex(ctx.runtime, next_index, core.Atom.taggedInt(next_index), element)) {
-            try createDataPropertyOrThrow(ctx, output, global, current_out, core.Atom.taggedInt(next_index), element, caller_function, caller_frame);
+            try createDataPropertyOrThrow(ctx, global, current_out, core.Atom.taggedInt(next_index), element);
         }
         element = core.JSValue.undefinedValue();
     }
@@ -3597,32 +3498,26 @@ pub fn objectEnumerableOwnPropertiesCall(
 
 pub fn objectProtoGetterCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return error.NullishToObject;
     const object_value = if (objectFromValue(this_value)) |_| this_value else try primitiveObjectForAccess(ctx.runtime, global, this_value);
     const object = objectFromValue(object_value) orelse return error.TypeError;
-    return objectGetPrototypeOfValue(ctx, output, global, object, caller_function, caller_frame);
+    return objectGetPrototypeOfValue(ctx, global, object);
 }
 
 pub fn objectProtoSetterCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     prototype_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return error.NullishToObject;
     if (!prototype_value.is(.null_value) and objectFromValue(prototype_value) == null) return core.JSValue.undefinedValue();
     if (objectFromValue(this_value) == null) return core.JSValue.undefinedValue();
     var args = [_]core.JSValue{ this_value, prototype_value };
-    _ = try objectSetPrototypeOfCall(ctx, output, global, &args, caller_function, caller_frame);
+    _ = try objectSetPrototypeOfCall(ctx, global, &args);
     return core.JSValue.undefinedValue();
 }
 
@@ -3630,24 +3525,18 @@ pub fn objectProtoSetterCall(
 /// `proxyAwareExtensibleOp` walk (proxy trap + invariant check).
 pub inline fn objectIsExtensibleCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const target_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const object = objectFromValue(target_value) orelse return core.JSValue.boolean(false);
-    return core.JSValue.boolean(try proxyAwareIsExtensible(ctx, output, global, object, caller_function, caller_frame));
+    return core.JSValue.boolean(try proxyAwareIsExtensible(ctx, global, object));
 }
 
 pub fn objectSetPrototypeOfCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const target = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const prototype_value = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
@@ -3660,7 +3549,7 @@ pub fn objectSetPrototypeOfCall(
     if (object.proxyTarget() == null and objectHasImmutablePrototype(object) and object.getPrototype() != prototype)
         return try throwTypeErrorMessage(ctx, global, "prototype is immutable");
     if (object.proxyTarget() != null) {
-        if (!try proxyAwareSetPrototypeOf(ctx, output, global, object, prototype, caller_function, caller_frame))
+        if (!try proxyAwareSetPrototypeOf(ctx, global, object, prototype))
             return try throwTypeErrorMessage(ctx, global, "proxy: setPrototypeOf trap returned false");
         return target;
     }
@@ -3678,11 +3567,8 @@ pub fn objectSetPrototypeOfCall(
 
 pub fn reflectSetPrototypeOfCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const object = objectFromValue(args[0]) orelse return try throwTypeErrorMessage(ctx, global, "not an object");
     const prototype_value = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
@@ -3692,7 +3578,7 @@ pub fn reflectSetPrototypeOfCall(
         objectFromValue(prototype_value) orelse return try throwTypeErrorMessage(ctx, global, "not an object");
     if (object.proxyTarget() == null and objectHasImmutablePrototype(object) and object.getPrototype() != prototype) return core.JSValue.boolean(false);
     if (object.proxyTarget() != null) {
-        return core.JSValue.boolean(try proxyAwareSetPrototypeOf(ctx, output, global, object, prototype, caller_function, caller_frame));
+        return core.JSValue.boolean(try proxyAwareSetPrototypeOf(ctx, global, object, prototype));
     }
     object.setPrototype(ctx.runtime, prototype) catch |err| switch (err) {
         error.PrototypeCycle, error.NotExtensible => return core.JSValue.boolean(false),
@@ -3703,18 +3589,15 @@ pub fn reflectSetPrototypeOfCall(
 
 pub fn reflectConstructPrototypeVm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target_name: []const u8,
     new_target: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?*core.Object {
     // An own data `.prototype` object is what [[Get]] would return.
     if (objectFromValue(new_target)) |object| {
         if (object.getOwnDataObjectBorrowed(core.atom.ids.prototype)) |prototype| return prototype;
     }
-    const prototype_value = try getValueProperty(ctx, output, global, new_target, core.atom.ids.prototype, caller_function, caller_frame);
+    const prototype_value = try getValueProperty(ctx, global, new_target, core.atom.ids.prototype);
     if (prototype_value.is(.object)) return objectFromValue(prototype_value);
     const fallback_realm = try functionRealmContext(ctx, new_target);
     if (constructorClassPrototypeId(target_name)) |class_id| {
@@ -3736,45 +3619,36 @@ fn objectHasImmutablePrototype(object: *core.Object) bool {
 
 pub fn reflectDeletePropertyCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // A missing target is not an Object; a missing key is ToPropertyKey(undefined).
     const object = objectFromValue(if (args.len >= 1) args[0] else core.JSValue.undefinedValue()) orelse return error.NotAnObject;
-    const atom_id = try toPropertyKeyAtom(ctx, output, global, if (args.len >= 2) args[1] else core.JSValue.undefinedValue(), caller_function, caller_frame);
-    return core.JSValue.boolean(try deleteValueProperty(ctx, output, global, object, atom_id, caller_function, caller_frame));
+    const atom_id = try toPropertyKeyAtom(ctx, global, if (args.len >= 2) args[1] else core.JSValue.undefinedValue());
+    return core.JSValue.boolean(try deleteValueProperty(ctx, global, object, atom_id));
 }
 
 pub fn reflectGetOwnPropertyDescriptorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // A missing target is not an Object; a missing key is ToPropertyKey(undefined).
     const object = objectFromValue(if (args.len >= 1) args[0] else core.JSValue.undefinedValue()) orelse return error.NotAnObject;
-    const atom_id = try toPropertyKeyAtom(ctx, output, global, if (args.len >= 2) args[1] else core.JSValue.undefinedValue(), caller_function, caller_frame);
-    var desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, object, atom_id, caller_function, caller_frame) orelse return core.JSValue.undefinedValue();
+    const atom_id = try toPropertyKeyAtom(ctx, global, if (args.len >= 2) args[1] else core.JSValue.undefinedValue());
+    var desc = try proxyAwareOwnPropertyDescriptor(ctx, global, object, atom_id) orelse return core.JSValue.undefinedValue();
     call.materializeMappedArgumentsDescriptorValue(ctx.runtime, object, atom_id, &desc);
     return try descriptorObjectFromDescriptor(ctx.runtime, global, desc);
 }
 
 pub fn reflectGetPrototypeOfCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (args.len < 1) return error.NotAnObject;
     const object = objectFromValue(args[0]) orelse return error.NotAnObject;
-    return try objectGetPrototypeOfValue(ctx, output, global, object, caller_function, caller_frame);
+    return try objectGetPrototypeOfValue(ctx, global, object);
 }
 
 pub fn descriptorObjectFromDescriptor(rt: *core.JSRuntime, global: *core.Object, desc: core.Descriptor) !core.JSValue {
@@ -3837,14 +3711,11 @@ test "descriptorObjectFromDescriptor roots direct function bytecode value while 
 
 pub fn descriptorFromObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     desc_value: core.JSValue,
     desc_object: *core.Object,
     target: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.Descriptor {
     if (try plainDescriptorFromObject(desc_object)) |desc| return desc;
     // Inputs are borrowed through the by-value API; descriptor fields are
@@ -3867,30 +3738,30 @@ pub fn descriptorFromObject(
     const enumerable_key = core.atom.ids.enumerable;
     const configurable_key = core.atom.ids.configurable;
 
-    const enumerable = try optionalBoolDescriptorProperty(ctx, output, global, desc_value, desc_object, enumerable_key, caller_function, caller_frame);
-    const configurable = try optionalBoolDescriptorProperty(ctx, output, global, desc_value, desc_object, configurable_key, caller_function, caller_frame);
+    const enumerable = try optionalBoolDescriptorProperty(ctx, global, desc_value, desc_object, enumerable_key);
+    const configurable = try optionalBoolDescriptorProperty(ctx, global, desc_value, desc_object, configurable_key);
 
-    const has_value = try hasValueProperty(ctx, output, global, desc_object, value_key, null, null);
-    if (has_value) fields[0] = try getValueProperty(ctx, output, global, desc_value, value_key, caller_function, caller_frame);
+    const has_value = try hasValueProperty(ctx, global, desc_object, value_key);
+    if (has_value) fields[0] = try getValueProperty(ctx, global, desc_value, value_key);
 
-    const has_writable = try hasValueProperty(ctx, output, global, desc_object, writable_key, null, null);
+    const has_writable = try hasValueProperty(ctx, global, desc_object, writable_key);
     const writable = if (has_writable) blk: {
-        const writable_value = try getValueProperty(ctx, output, global, desc_value, writable_key, caller_function, caller_frame);
+        const writable_value = try getValueProperty(ctx, global, desc_value, writable_key);
         break :blk valueTruthy(writable_value);
     } else null;
 
-    const has_get = try hasValueProperty(ctx, output, global, desc_object, get_key, null, null);
+    const has_get = try hasValueProperty(ctx, global, desc_object, get_key);
     if (has_get) {
-        const value = try getValueProperty(ctx, output, global, desc_value, get_key, caller_function, caller_frame);
+        const value = try getValueProperty(ctx, global, desc_value, get_key);
         if (!value.is(.undefined_value) and !isCallableValue(value)) {
             return error.InvalidAccessor;
         }
         fields[1] = value;
     }
 
-    const has_set = try hasValueProperty(ctx, output, global, desc_object, set_key, null, null);
+    const has_set = try hasValueProperty(ctx, global, desc_object, set_key);
     if (has_set) {
-        const value = try getValueProperty(ctx, output, global, desc_value, set_key, caller_function, caller_frame);
+        const value = try getValueProperty(ctx, global, desc_value, set_key);
         if (!value.is(.undefined_value) and !isCallableValue(value)) {
             return error.InvalidAccessor;
         }
@@ -3980,28 +3851,22 @@ fn plainDescriptorFromObject(desc_object: *core.Object) !?core.Descriptor {
 
 pub fn optionalBoolDescriptorProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     desc_value: core.JSValue,
     desc_object: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?bool {
-    if (!try hasValueProperty(ctx, output, global, desc_object, atom_id, null, null)) return null;
-    const value = try getValueProperty(ctx, output, global, desc_value, atom_id, caller_function, caller_frame);
+    if (!try hasValueProperty(ctx, global, desc_object, atom_id)) return null;
+    const value = try getValueProperty(ctx, global, desc_value, atom_id);
     return valueTruthy(value);
 }
 
 inline fn getPropertyValueFromObjectChain(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     first: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     var current: ?*core.Object = first;
     while (current) |prototype| : (current = prototype.getPrototype()) {
@@ -4018,8 +3883,8 @@ inline fn getPropertyValueFromObjectChain(
                     const getter = lookup.entry.slot.accessor.getterValue();
                     if (getter.is(.undefined_value)) return core.JSValue.undefinedValue();
                     // K3 native getter: direct native terminal (design §8.2).
-                    if (builtin_dispatch.tryNativeAccessorCall(ctx, output, global, receiver, getter, &.{}, caller_function, caller_frame, .getter)) |native_result| return try native_result;
-                    return try callValueOrBytecodeSyncInternal(ctx, output, global, receiver, getter, &.{}, caller_function, caller_frame);
+                    if (builtin_dispatch.tryNativeAccessorCall(ctx, global, receiver, getter, &.{}, .getter)) |native_result| return try native_result;
+                    return try callValueOrBytecodeSyncInternal(ctx, global, receiver, getter, &.{});
                 },
                 // Auto-init materialization and var-ref/TDZ handling remain
                 // centralized in getOwnProperty, exactly like qjs's retry and
@@ -4028,7 +3893,7 @@ inline fn getPropertyValueFromObjectChain(
             }
         }
         if (shape_lookup == null and !prototype.needsSlowPropertyAccess()) continue;
-        if (try getSlowPropertyValueFromObject(ctx, output, global, receiver, prototype, atom_id, caller_function, caller_frame)) |value| return value;
+        if (try getSlowPropertyValueFromObject(ctx, global, receiver, prototype, atom_id)) |value| return value;
     }
     return null;
 }
@@ -4038,16 +3903,13 @@ inline fn getPropertyValueFromObjectChain(
 /// them out of the ordinary shape-loop frame without changing their order.
 noinline fn getSlowPropertyValueFromObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     if (object.class_id == core.class.ids.proxy) {
-        return try getProxyProperty(ctx, output, global, receiver, object, atom_id, caller_function, caller_frame);
+        return try getProxyProperty(ctx, global, receiver, object, atom_id);
     }
     // qjs JS_GetPropertyInternal after find_own miss: `is_exotic && fast_array`.
     // TypedArray elements never occupy a shape slot, so
@@ -4065,7 +3927,7 @@ noinline fn getSlowPropertyValueFromObject(
             .generic => return core.JSValue.undefinedValue(),
             .accessor => {
                 if (desc.getter.is(.undefined_value)) return core.JSValue.undefinedValue();
-                return try callValueOrBytecodeSyncInternal(ctx, output, global, receiver, desc.getter, &.{}, caller_function, caller_frame);
+                return try callValueOrBytecodeSyncInternal(ctx, global, receiver, desc.getter, &.{});
             },
         }
     }
@@ -4074,33 +3936,27 @@ noinline fn getSlowPropertyValueFromObject(
 
 pub fn getSuperPropertyValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     prototype: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // The home object's [[Prototype]].[[Get]](key, thisValue) (§13.3.7.1).
-    return getValuePropertyWithReceiver(ctx, output, global, prototype.value(), prototype, receiver, atom_id, caller_function, caller_frame);
+    return getValuePropertyWithReceiver(ctx, global, prototype.value(), prototype, receiver, atom_id);
 }
 
 pub fn setSuperPropertyValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     prototype: *core.Object,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     // PutValue on a super reference: HomeObject.[[Prototype]].[[Set]](P, V,
     // thisValue); the receiver itself is only ever defined on, never [[Set]].
-    if (!try reflect_ops.setWithReceiver(ctx, output, global, prototype, receiver, atom_id, value, caller_function, caller_frame) and
-        setFailureShouldThrow(caller_function))
+    if (!try reflect_ops.setWithReceiver(ctx, global, prototype, receiver, atom_id, value) and
+        call_runtime.callerIsStrict(ctx))
     {
         _ = try throwSetFailureTypeError(ctx, global, atom_id, error.TypeError);
     }
@@ -4125,27 +3981,21 @@ pub fn sameObjectIdentity(a: core.JSValue, b: core.JSValue) bool {
 /// the outlined `hasValueProperty` walk (including the proxy `has` trap).
 pub inline fn hasPropertyForWith(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object_value: core.JSValue,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     const object = try property_ops.expectObject(object_value);
-    return hasValueProperty(ctx, output, global, object, atom_id, caller_function, caller_frame);
+    return hasValueProperty(ctx, global, object, atom_id);
 }
 
 pub fn hasValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
-    const target_value = object.proxyTarget() orelse return ordinaryHasValueProperty(ctx, output, global, object, atom_id, caller_function, caller_frame);
+    const target_value = object.proxyTarget() orelse return ordinaryHasValueProperty(ctx, global, object, atom_id);
     const target = try property_ops.expectObject(target_value);
     // The key may be a fresh atom (a number key) that nothing else holds,
     // and the trap lookup and call below run JavaScript.
@@ -4154,23 +4004,20 @@ pub fn hasValueProperty(
     defer key_roots.deactivate(ctx.runtime);
     const handler_value = try proxyHandlerForTrap(ctx, global, object);
     const has_atom = core.atom.ids.has;
-    const trap = try getValueProperty(ctx, output, global, handler_value, has_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, has_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
-        return hasValueProperty(ctx, output, global, target, atom_id, caller_function, caller_frame);
+        return hasValueProperty(ctx, global, target, atom_id);
     }
     const key_value = try proxyTrapKeyValue(ctx.runtime, atom_id);
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, key_value }, caller_function, caller_frame);
-    return try validateProxyHasResult(ctx, output, global, target, atom_id, valueTruthy(result), caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, key_value });
+    return try validateProxyHasResult(ctx, global, target, atom_id, valueTruthy(result));
 }
 
 pub fn ordinaryHasValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     // Module namespace [[HasProperty]] tests only the exported-key set. It
     // must not route through [[GetOwnProperty]], whose descriptor construction
@@ -4191,7 +4038,7 @@ pub fn ordinaryHasValueProperty(
     var current = object.getPrototype();
     while (current) |proto| : (current = proto.getPrototype()) {
         if (proto.proxyTarget() != null) {
-            return try hasValueProperty(ctx, output, global, proto, atom_id, caller_function, caller_frame);
+            return try hasValueProperty(ctx, global, proto, atom_id);
         }
         if (proto.class_id == core.class.ids.module_ns) {
             return proto.hasOwnProperty(atom_id);
@@ -4211,22 +4058,18 @@ pub fn indexedExoticHasProperty(rt: *core.JSRuntime, object: *core.Object, atom_
 
 pub fn deleteValuePropertyOrThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     atom_id: core.Atom,
 ) !void {
-    if (!try deleteValueProperty(ctx, output, global, object, atom_id, null, null)) return error.CannotDeleteProperty;
+    if (!try deleteValueProperty(ctx, global, object, atom_id)) return error.CannotDeleteProperty;
 }
 
 pub fn deleteValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     const target_value = object.proxyTarget() orelse {
         // TypedArray [[Delete]] (§10.4.5.6): canonical numeric keys are
@@ -4242,21 +4085,21 @@ pub fn deleteValueProperty(
     defer key_roots.deactivate(ctx.runtime);
     const handler_value = try proxyHandlerForTrap(ctx, global, object);
     const delete_atom = core.atom.ids.deleteProperty;
-    const trap = try getValueProperty(ctx, output, global, handler_value, delete_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, delete_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
-        return deleteValueProperty(ctx, output, global, target, atom_id, caller_function, caller_frame);
+        return deleteValueProperty(ctx, global, target, atom_id);
     }
     const key_value = try proxyTrapKeyValue(ctx.runtime, atom_id);
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, key_value }, caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, key_value });
     if (!valueTruthy(result)) return false;
     // js_proxy_delete_property: the target desc is read via
     // JS_GetOwnPropertyInternal (exotic — a nested-proxy target fires its own
     // gopd trap); a non-configurable desc throws, then extensibility is
     // consulted via JS_IsExtensible (exotic — the target's isExtensible trap
     // DOES fire here, unlike js_proxy_has).
-    if (try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, atom_id, caller_function, caller_frame)) |desc| {
+    if (try proxyAwareOwnPropertyDescriptor(ctx, global, target, atom_id)) |desc| {
         if (desc.configurable == false) return error.ProxyInvariantViolation;
-        if (!try proxyAwareIsExtensible(ctx, output, global, target, caller_function, caller_frame)) return error.ProxyInvariantViolation;
+        if (!try proxyAwareIsExtensible(ctx, global, target)) return error.ProxyInvariantViolation;
     }
     return true;
 }
@@ -4303,7 +4146,7 @@ pub fn throwNullishPropertyTypeError(ctx: *core.JSContext, global: *core.Object,
 }
 
 pub fn throwNullishComputedPropertyTypeError(ctx: *core.JSContext, global: *core.Object, value: core.JSValue, key: core.JSValue, access: NullishAccess) !core.JSValue {
-    var property_name = std.ArrayList(u8).empty;
+    var property_name = ByteList.empty;
     defer property_name.deinit(ctx.runtime.nativeAllocator());
     try value_ops.appendValueString(ctx.runtime, &property_name, key);
     return throwNullishAccessMessage(ctx, global, value, property_name.items, access);
@@ -4364,7 +4207,7 @@ pub noinline fn getSuper(vm: *Vm) HostError!void {
 /// Route an opcode's error to the frame's catch handler: success when a
 /// handler took it, the error otherwise.
 pub fn catchVmError(vm: *Vm, err: HostError) HostError!void {
-    if (try call_runtime.handleCatchableRuntimeError(vm.ctx, vm.output, vm.stack, vm.frame, vm.catch_target, vm.global, err)) return;
+    if (try call_runtime.handleCatchableRuntimeError(vm.ctx, vm.stack, vm.frame, vm.catch_target, vm.global, err)) return;
     return err;
 }
 
@@ -4377,32 +4220,27 @@ pub fn catchableThrow(vm: *Vm, thrown: HostError!core.JSValue) HostError!void {
 
 pub noinline fn getSuperValue(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
-    const frame = vm.frame;
     const prop_value = try stack.pop();
     const obj = try stack.pop();
     const receiver = try stack.pop();
     if (property_ops.adapterValueIsUninitialized(receiver)) {
         return catchVmError(vm, error.ReferenceError);
     }
-    const atom_id = toPropertyKeyAtom(ctx, output, global, prop_value, vm.function, frame) catch |err| return catchVmError(vm, err);
+    const atom_id = toPropertyKeyAtom(ctx, global, prop_value) catch |err| return catchVmError(vm, err);
     if (obj.is(.undefined_value) or obj.is(.null_value))
         return catchableThrow(vm, throwNullishPropertyTypeError(ctx, global, obj, atom_id, .read));
 
     const prototype = try property_ops.expectObject(obj);
-    const value = getSuperPropertyValue(ctx, output, global, receiver, prototype, atom_id, vm.function, frame) catch |err| return catchVmError(vm, err);
+    const value = getSuperPropertyValue(ctx, global, receiver, prototype, atom_id) catch |err| return catchVmError(vm, err);
     try stack.push(value);
 }
 
 pub noinline fn putSuperValue(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
-    const function = vm.function;
-    const frame = vm.frame;
     const value = try stack.pop();
     const prop_value = try stack.pop();
     const obj = try stack.pop();
@@ -4411,11 +4249,11 @@ pub noinline fn putSuperValue(vm: *Vm) HostError!void {
         return catchVmError(vm, error.ReferenceError);
     }
     // PutValue converts the key before ToObject rejects a null home prototype.
-    const atom_id = toPropertyKeyAtom(ctx, output, global, prop_value, function, frame) catch |err| return catchVmError(vm, err);
+    const atom_id = toPropertyKeyAtom(ctx, global, prop_value) catch |err| return catchVmError(vm, err);
     if (obj.is(.undefined_value) or obj.is(.null_value))
         return catchableThrow(vm, throwTypeErrorMessage(ctx, global, "not an object"));
     const prototype = try property_ops.expectObject(obj);
-    setSuperPropertyValue(ctx, output, global, receiver, prototype, atom_id, value, function, frame) catch |err| return catchVmError(vm, err);
+    setSuperPropertyValue(ctx, global, receiver, prototype, atom_id, value) catch |err| return catchVmError(vm, err);
 }
 
 pub noinline fn setHomeObject(vm: *Vm) HostError!void {
@@ -4467,7 +4305,7 @@ pub fn addBrand(ctx: *core.JSContext, stack: *stack_mod.Stack) !void {
     const brand_atom = try ensureHomeObjectBrand(ctx.runtime, home);
     if (rooted_obj.is(.object)) {
         const object = try property_ops.expectObject(rooted_obj);
-        if (ctx.global) |global| try requirePrivateElementTargetExtensible(ctx, null, global, object, null, null);
+        if (ctx.global) |global| try requirePrivateElementTargetExtensible(ctx, global, object);
         if (object.hasOwnProperty(brand_atom)) return error.PrivateMemberExists;
         // The ordinary instance: the brand is one appended slot. `home`,
         // rooted above, owns the brand atom.
@@ -4490,11 +4328,8 @@ pub noinline fn addBrandVm(vm: *Vm) HostError!void {
 
 pub fn privateIn(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) !void {
     const key = try stack.pop();
     const obj = try stack.pop();
@@ -4505,7 +4340,7 @@ pub fn privateIn(
     const found = if (key.is(.object))
         try hasPrivateBrand(ctx.runtime, obj, key)
     else blk: {
-        const atom_id = try toPropertyKeyAtom(ctx, output, global, key, function, frame);
+        const atom_id = try toPropertyKeyAtom(ctx, global, key);
         const object = try property_ops.expectObject(obj);
         break :blk object.hasOwnProperty(atom_id);
     };
@@ -4513,12 +4348,11 @@ pub fn privateIn(
 }
 
 pub noinline fn privateInVm(vm: *Vm) HostError!void {
-    privateIn(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame) catch |err| return catchVmError(vm, err);
+    privateIn(vm.ctx, vm.global, vm.stack) catch |err| return catchVmError(vm, err);
 }
 
 pub noinline fn defineClass(vm: *Vm, opc: u8) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
@@ -4571,7 +4405,7 @@ pub noinline fn defineClass(vm: *Vm, opc: u8) HostError!void {
     const ctor_object = try property_ops.expectObject(ctor);
     if (is_computed_name) {
         computed_key = try stack.peekFromTop(0);
-        const name_atom = toPropertyKeyAtom(ctx, output, global, computed_key, function, frame) catch |err| return catchVmError(vm, err);
+        const name_atom = toPropertyKeyAtom(ctx, global, computed_key) catch |err| return catchVmError(vm, err);
         name_value = try functionNameValueFromAtom(ctx.runtime, name_atom, null);
         try defineFunctionNameProperty(ctx.runtime, ctor_object, name_value);
         name_value = core.JSValue.undefinedValue();
@@ -4584,7 +4418,7 @@ pub noinline fn defineClass(vm: *Vm, opc: u8) HostError!void {
                 return catchableThrow(vm, throwTypeErrorMessage(ctx, global, "parent class must be constructor"));
             const superclass_object = try property_ops.expectObject(superclass_value);
             try ctor_object.setPrototype(ctx.runtime, superclass_object);
-            superclass_proto = getValueProperty(ctx, output, global, superclass_value, core.atom.ids.prototype, function, frame) catch |err| return catchVmError(vm, err);
+            superclass_proto = getValueProperty(ctx, global, superclass_value, core.atom.ids.prototype) catch |err| return catchVmError(vm, err);
             if (superclass_proto.is(.object)) {
                 proto_parent = try property_ops.expectObject(superclass_proto);
             } else if (superclass_proto.is(.null_value)) {
@@ -4625,7 +4459,7 @@ pub noinline fn defineMethodComputed(vm: *Vm) HostError!void {
     frame.pc += 1;
     const value = try stack.pop();
     const key_value = try stack.pop();
-    const atom_id = toPropertyKeyAtom(ctx, vm.output, vm.global, key_value, vm.function, frame) catch |err| return catchVmError(vm, err);
+    const atom_id = toPropertyKeyAtom(ctx, vm.global, key_value) catch |err| return catchVmError(vm, err);
     // A number key's atom is fresh and held by nothing until the define;
     // naming a getter or setter ("get 1.5") allocates first.
     var key_roots = core.runtime.rootAtoms(.{&atom_id});
@@ -4772,14 +4606,11 @@ const ProxySetKind = enum { value, error_stack };
 /// inferred-error-set cycle with `ordinarySetWithReceiver`.
 noinline fn proxySetWithTrap(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver_value: core.JSValue,
     proxy: *core.Object,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     kind: ProxySetKind,
 ) HostError!bool {
     const target_value = proxy.proxyTarget() orelse {
@@ -4792,7 +4623,7 @@ noinline fn proxySetWithTrap(
     defer key_roots.deactivate(ctx.runtime);
     const handler_value = try proxyHandlerForTrap(ctx, global, proxy);
     const set_atom = core.atom.ids.set;
-    const trap = try getValueProperty(ctx, output, global, handler_value, set_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, set_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
         switch (kind) {
             .error_stack => return false,
@@ -4815,13 +4646,13 @@ noinline fn proxySetWithTrap(
                         }
                     }
                 }
-                return reflect_ops.setWithReceiver(ctx, output, global, target, receiver_value, atom_id, value, caller_function, caller_frame);
+                return reflect_ops.setWithReceiver(ctx, global, target, receiver_value, atom_id, value);
             },
         }
     }
     if (!isCallableValue(trap)) return error.NotAFunction;
     const key_value = try proxyTrapKeyValue(ctx.runtime, atom_id);
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, key_value, value, receiver_value }, caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, key_value, value, receiver_value });
     if (!valueTruthy(result)) {
         if (kind == .error_stack) {
             _ = try throwSetFailureTypeError(ctx, global, atom_id, error.ReadOnly);
@@ -4830,37 +4661,31 @@ noinline fn proxySetWithTrap(
         return false;
     }
     const target = try property_ops.expectObject(target_value);
-    try validateProxySetResult(ctx, output, global, target, atom_id, value, caller_function, caller_frame);
+    try validateProxySetResult(ctx, global, target, atom_id, value);
     return true;
 }
 
 pub inline fn proxySetTrapForErrorStackSetter(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver_value: core.JSValue,
     receiver: *core.Object,
     stack_key: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
-    return proxySetWithTrap(ctx, output, global, receiver_value, receiver, stack_key, value, caller_function, caller_frame, .error_stack);
+    return proxySetWithTrap(ctx, global, receiver_value, receiver, stack_key, value, .error_stack);
 }
 
 fn proxyCreateDataPropertyOrThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     proxy: *core.Object,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     // CreateDataPropertyOrThrow = [[DefineOwnProperty]] (trap, forwarding,
     // and invariant checks) + throw on false.
-    if (!try proxyDefineOwnProperty(ctx, output, global, proxy, atom_id, core.Descriptor.data(value, .all), caller_function, caller_frame))
+    if (!try proxyDefineOwnProperty(ctx, global, proxy, atom_id, core.Descriptor.data(value, .all)))
         return error.CannotDefineProperty;
 }
 
@@ -4869,7 +4694,6 @@ fn proxyCreateDataPropertyOrThrow(
 /// rooted across the target's traps, including keys removed from this set.
 fn validateProxyOwnKeysSet(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target_value: core.JSValue,
     unchecked: *ProxyOwnKeySet,
@@ -4886,8 +4710,8 @@ fn validateProxyOwnKeysSet(
     // [[GetOwnProperty]] per key. Revocation is validated only in step 1, so
     // a trap that revokes its own proxy is still checked against the
     // captured target.
-    const target_extensible = try proxyAwareIsExtensible(ctx, output, global, target, null, null);
-    const target_keys = try objectRestOwnKeys(ctx, output, global, target);
+    const target_extensible = try proxyAwareIsExtensible(ctx, global, target);
+    const target_keys = try objectRestOwnKeys(ctx, global, target);
     defer core.Object.freeKeys(rt, target_keys);
     // A Proxy ownKeys result lives only in this native list across the
     // traps and allocations below; keep its atoms alive.
@@ -4902,7 +4726,7 @@ fn validateProxyOwnKeysSet(
     // can share this walk instead of materializing two boolean arrays.
     var missing_required_key = false;
     for (target_keys) |target_key| {
-        const desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, target_key, null, null);
+        const desc = try proxyAwareOwnPropertyDescriptor(ctx, global, target, target_key);
         const nonconfigurable = if (desc) |item| item.configurable == false else false;
         if (nonconfigurable or !target_extensible) {
             if (!unchecked.remove(target_key)) missing_required_key = true;
@@ -4927,12 +4751,9 @@ fn ordinaryTargetImposesNoOwnKeys(target: *core.Object) bool {
 
 pub fn proxyAwareOwnPropertyDescriptor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source: *core.Object,
     key: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.Descriptor {
     const target_value = source.proxyTarget() orelse {
         if (try typedArrayCanonicalOwnDescriptor(ctx.runtime, source, key)) |desc| return desc;
@@ -4946,26 +4767,26 @@ pub fn proxyAwareOwnPropertyDescriptor(
     defer key_roots.deactivate(ctx.runtime);
     const handler_value = try proxyHandlerForTrap(ctx, global, source);
     const trap_atom = core.atom.ids.getOwnPropertyDescriptor;
-    const trap = try getValueProperty(ctx, output, global, handler_value, trap_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, trap_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
-        return try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, key, caller_function, caller_frame);
+        return try proxyAwareOwnPropertyDescriptor(ctx, global, target, key);
     }
     if (!isCallableValue(trap)) return error.NotAFunction;
     const key_value = try proxyTrapKeyValue(ctx.runtime, key);
-    const desc_value = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, key_value }, caller_function, caller_frame);
+    const desc_value = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, key_value });
     // [[GetOwnProperty]] 10.5.5: the result type is checked (step 8) before
     // the target is consulted (step 9), and IsExtensible(target) runs only
     // once a target descriptor or a result descriptor needs it.
     const desc_object: ?*core.Object = if (desc_value.is(.undefined_value)) null else try property_ops.expectObject(desc_value);
-    const target_desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, key, caller_function, caller_frame);
+    const target_desc = try proxyAwareOwnPropertyDescriptor(ctx, global, target, key);
     if (desc_object == null) {
         const item = target_desc orelse return null;
         if (item.configurable == false) return error.ProxyInvariantViolation;
-        if (!try proxyAwareIsExtensible(ctx, output, global, target, caller_function, caller_frame)) return error.ProxyInvariantViolation;
+        if (!try proxyAwareIsExtensible(ctx, global, target)) return error.ProxyInvariantViolation;
         return null;
     }
-    const target_extensible = try proxyAwareIsExtensible(ctx, output, global, target, caller_function, caller_frame);
-    const result_desc = try descriptorFromObject(ctx, output, global, desc_value, desc_object.?, target, key, caller_function, caller_frame);
+    const target_extensible = try proxyAwareIsExtensible(ctx, global, target);
+    const result_desc = try descriptorFromObject(ctx, global, desc_value, desc_object.?, target, key);
     const complete_desc = try completeProxyDescriptor(result_desc);
     if (!try isCompatibleProxyDescriptor(target_extensible, target_desc, complete_desc)) return error.ProxyInvariantViolation;
     if (complete_desc.configurable == false) {
@@ -4990,19 +4811,16 @@ pub fn proxyAwareOwnPropertyDescriptor(
 /// `JS_GetOwnPropertyInternal(NULL)` used by `js_object_hasOwnProperty`
 pub fn proxyAwareExistsOwnProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source: *core.Object,
     key: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     if (source.proxyTarget() == null) {
         if (try typedArrayCanonicalIndexExists(ctx.runtime, source, key)) |present| return present;
         return source.existsOwnProperty(ctx.runtime, key);
     }
     // Proxy: keep the full-descriptor path so the trap still fires.
-    return (try proxyAwareOwnPropertyDescriptor(ctx, output, global, source, key, caller_function, caller_frame)) != null;
+    return (try proxyAwareOwnPropertyDescriptor(ctx, global, source, key)) != null;
 }
 
 const ProxyExtensibleKind = enum { is_extensible, prevent };
@@ -5013,11 +4831,8 @@ const ProxyExtensibleKind = enum { is_extensible, prevent };
 /// missing-trap recursion.
 noinline fn proxyAwareExtensibleOp(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     kind: ProxyExtensibleKind,
 ) HostError!bool {
     const target_value = object.proxyTarget() orelse return switch (kind) {
@@ -5030,23 +4845,23 @@ noinline fn proxyAwareExtensibleOp(
         .is_extensible => core.atom.ids.isExtensible,
         .prevent => core.atom.ids.preventExtensions,
     };
-    const trap = try getValueProperty(ctx, output, global, handler_value, trap_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, trap_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
-        return proxyAwareExtensibleOp(ctx, output, global, target, caller_function, caller_frame, kind);
+        return proxyAwareExtensibleOp(ctx, global, target, kind);
     }
     if (!isCallableValue(trap)) return error.NotAFunction;
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{target_value}, caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{target_value});
     switch (kind) {
         .is_extensible => {
             const extensible = valueTruthy(result);
-            if (extensible != try proxyAwareExtensibleOp(ctx, output, global, target, caller_function, caller_frame, .is_extensible)) {
+            if (extensible != try proxyAwareExtensibleOp(ctx, global, target, .is_extensible)) {
                 return error.ProxyInvariantViolation;
             }
             return extensible;
         },
         .prevent => {
             if (!valueTruthy(result)) return false;
-            if (try proxyAwareExtensibleOp(ctx, output, global, target, caller_function, caller_frame, .is_extensible)) {
+            if (try proxyAwareExtensibleOp(ctx, global, target, .is_extensible)) {
                 return error.ProxyInvariantViolation;
             }
             return true;
@@ -5056,34 +4871,25 @@ noinline fn proxyAwareExtensibleOp(
 
 pub inline fn proxyAwareIsExtensible(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
-    return proxyAwareExtensibleOp(ctx, output, global, object, caller_function, caller_frame, .is_extensible);
+    return proxyAwareExtensibleOp(ctx, global, object, .is_extensible);
 }
 
 pub inline fn proxyAwarePreventExtensions(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
-    return proxyAwareExtensibleOp(ctx, output, global, object, caller_function, caller_frame, .prevent);
+    return proxyAwareExtensibleOp(ctx, global, object, .prevent);
 }
 
 pub fn proxyAwareSetPrototypeOf(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     prototype: ?*core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     const target_value = object.proxyTarget() orelse {
         object.setPrototype(ctx.runtime, prototype) catch |err| switch (err) {
@@ -5095,14 +4901,14 @@ pub fn proxyAwareSetPrototypeOf(
     const target = try property_ops.expectObject(target_value);
     const handler_value = try proxyHandlerForTrap(ctx, global, object);
     const trap_atom = core.atom.ids.setPrototypeOf;
-    const trap = try getValueProperty(ctx, output, global, handler_value, trap_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, trap_atom);
     const proto_value = if (prototype) |proto| proto.value() else core.JSValue.nullValue();
-    if (trap.is(.undefined_value) or trap.is(.null_value)) return proxyAwareSetPrototypeOf(ctx, output, global, target, prototype, caller_function, caller_frame);
+    if (trap.is(.undefined_value) or trap.is(.null_value)) return proxyAwareSetPrototypeOf(ctx, global, target, prototype);
     if (!isCallableValue(trap)) return error.NotAFunction;
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, proto_value }, caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, proto_value });
     if (!valueTruthy(result)) return false;
-    if (!try proxyAwareIsExtensible(ctx, output, global, target, caller_function, caller_frame)) {
-        const target_proto = try objectGetPrototypeOfStep(ctx, output, global, target, caller_function, caller_frame);
+    if (!try proxyAwareIsExtensible(ctx, global, target)) {
+        const target_proto = try objectGetPrototypeOfStep(ctx, global, target);
         if (target_proto != prototype) return error.ProxyInvariantViolation;
     }
     return true;
@@ -5184,12 +4990,9 @@ pub fn speciesIsDefault(object: *core.Object, default_constructor: core.JSValue)
 
 pub fn speciesConstructor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object_value: core.JSValue,
     default_constructor: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), object_value, default_constructor, core.JSValue.undefinedValue() };
     const slots: []core.JSValue = &values;
@@ -5197,11 +5000,11 @@ pub fn speciesConstructor(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    values[3] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[1], core.atom.ids.constructor, caller_function, caller_frame);
+    values[3] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[1], core.atom.ids.constructor);
     if (values[3].is(.undefined_value)) return values[2];
     if (!values[3].is(.object)) return error.NotAnObject;
     const species_atom = comptime core.atom.predefinedId("Symbol.species", .symbol).?;
-    values[3] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[3], species_atom, caller_function, caller_frame);
+    values[3] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[3], species_atom);
     if (values[3].is(.undefined_value) or values[3].is(.null_value)) return values[2];
     if (!isConstructorLike(values[3])) return error.NotAConstructor;
     return values[3];
@@ -5220,24 +5023,21 @@ pub fn proxyHandlerForTrap(ctx: *core.JSContext, global: *core.Object, proxy: *c
 
 pub fn callProxyApply(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     proxy: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const target_value = proxy.proxyTargetOfProxy();
     const handler_value = try proxyHandlerForTrap(ctx, global, proxy);
     const apply_atom = core.atom.ids.apply;
-    const trap = try getValueProperty(ctx, output, global, handler_value, apply_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, apply_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
-        return callValueOrBytecodeSyncInternal(ctx, output, global, this_value, target_value, args, caller_function, caller_frame);
+        return callValueOrBytecodeSyncInternal(ctx, global, this_value, target_value, args);
     }
     if (!isCallableValue(trap)) return error.NotAFunction;
     const arg_array = try createArrayFromArgs(ctx.runtime, global, args);
-    return callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, this_value, arg_array }, caller_function, caller_frame);
+    return callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, this_value, arg_array });
 }
 
 pub fn constructProxyInstance(
@@ -5267,30 +5067,27 @@ test "constructProxyInstance allocates a proxy whose [[Prototype]] is null" {
 
 pub fn constructProxy(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     proxy: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target_value: core.JSValue,
 ) !core.JSValue {
     if (!proxy.proxyIsConstructor()) return error.NotAConstructor;
     const target_value = proxy.proxyTargetOfProxy();
     const handler_value = try proxyHandlerForTrap(ctx, global, proxy);
     const construct_atom = core.atom.ids.construct;
-    const trap = try getValueProperty(ctx, output, global, handler_value, construct_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, construct_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
         // A proxy without a construct trap forwards the original new.target.
         // Re-enter the ordinary constructor boundary instead of flattening a
         // bound target chain: QuickJS polls each forwarded Proxy/Bound
         // constructor entry, and native constructors still need the original
         // new.target for their observable prototype lookup.
-        return call_runtime.constructValueOrBytecodeWithNewTarget(ctx, output, global, target_value, args, caller_function, caller_frame, new_target_value);
+        return call_runtime.constructValueOrBytecodeWithNewTarget(ctx, global, target_value, args, new_target_value);
     }
     if (!isCallableValue(trap)) return error.NotAFunction;
     const arg_array = try createArrayFromArgs(ctx.runtime, global, args);
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, arg_array, new_target_value }, caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, arg_array, new_target_value });
     if (!result.is(.object)) {
         return error.NotAnObject;
     }
@@ -5299,13 +5096,10 @@ pub fn constructProxy(
 
 pub fn getProxyProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver_value: core.JSValue,
     proxy: *core.Object,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     // The key may be a fresh atom (a number key) that nothing else holds,
     // and the trap lookup and call below run JavaScript.
@@ -5317,36 +5111,33 @@ pub fn getProxyProperty(
     const trap = if (property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, handler_value, core.atom.ids.get)) |borrowed|
         borrowed
     else
-        try getValueProperty(ctx, output, global, handler_value, core.atom.ids.get, caller_function, caller_frame);
+        try getValueProperty(ctx, global, handler_value, core.atom.ids.get);
     const target = try property_ops.expectObject(target_value);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
         if (property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, target_value, atom_id)) |borrowed| {
             return borrowed;
         }
-        return getValuePropertyWithReceiver(ctx, output, global, target_value, target, receiver_value, atom_id, caller_function, caller_frame);
+        return getValuePropertyWithReceiver(ctx, global, target_value, target, receiver_value, atom_id);
     }
     const key_value = try proxyTrapKeyValue(ctx.runtime, atom_id);
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, key_value, receiver_value }, caller_function, caller_frame);
-    try validateProxyGetResult(ctx, output, global, target, atom_id, result, caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, key_value, receiver_value });
+    try validateProxyGetResult(ctx, global, target, atom_id, result);
     return result;
 }
 
 pub fn validateProxyGetResult(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: *core.Object,
     atom_id: core.Atom,
     result: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     switch (validatePlainProxyGetResultFast(target, atom_id, result)) {
         .valid => return,
         .invalid => return error.ProxyInvariantViolation,
         .slow => {},
     }
-    const target_desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, atom_id, caller_function, caller_frame) orelse return;
+    const target_desc = try proxyAwareOwnPropertyDescriptor(ctx, global, target, atom_id) orelse return;
     if (target_desc.configurable != false) return;
     switch (target_desc.kind) {
         .data => {
@@ -5409,34 +5200,28 @@ pub fn firstProxyInPrototypeSetPath(rt: *core.JSRuntime, object: *core.Object, a
 
 pub inline fn proxySetValueProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver_value: core.JSValue,
     proxy: *core.Object,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
-    return proxySetWithTrap(ctx, output, global, receiver_value, proxy, atom_id, value, caller_function, caller_frame, .value);
+    return proxySetWithTrap(ctx, global, receiver_value, proxy, atom_id, value, .value);
 }
 
 pub fn validateProxySetResult(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: *core.Object,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     switch (validatePlainProxySetResultFast(target, atom_id, value)) {
         .valid => return,
         .invalid => return error.ProxyInvariantViolation,
         .slow => {},
     }
-    const target_desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, atom_id, caller_function, caller_frame) orelse return;
+    const target_desc = try proxyAwareOwnPropertyDescriptor(ctx, global, target, atom_id) orelse return;
     if (target_desc.configurable != false) return;
     switch (target_desc.kind) {
         .data => {
@@ -5484,13 +5269,10 @@ pub fn proxyTargetIsCallableObject(object: *core.Object) bool {
 
 pub fn proxyDefineOwnProperty(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     proxy: *core.Object,
     atom_id: core.Atom,
     desc: core.Descriptor,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     try desc.validateStructure();
     // The key may be a fresh atom (a number key) that nothing else holds,
@@ -5502,19 +5284,19 @@ pub fn proxyDefineOwnProperty(
     const target = try property_ops.expectObject(target_value);
     const handler_value = try proxyHandlerForTrap(ctx, global, proxy);
     const trap_atom = core.atom.ids.defineProperty;
-    const trap = try getValueProperty(ctx, output, global, handler_value, trap_atom, caller_function, caller_frame);
+    const trap = try getValueProperty(ctx, global, handler_value, trap_atom);
     if (trap.is(.undefined_value) or trap.is(.null_value)) {
-        return try defineOwnPropertyVm(ctx, output, global, target, atom_id, desc, .return_false, caller_function, caller_frame);
+        return try defineOwnPropertyVm(ctx, global, target, atom_id, desc, .return_false);
     }
     if (!isCallableValue(trap)) return error.NotAFunction;
     const key_value = try proxyTrapKeyValue(ctx.runtime, atom_id);
     const desc_value = try descriptorObjectFromDescriptor(ctx.runtime, global, desc);
-    const result = try callValueOrBytecodeSyncInternal(ctx, output, global, handler_value, trap, &.{ target_value, key_value, desc_value }, caller_function, caller_frame);
+    const result = try callValueOrBytecodeSyncInternal(ctx, global, handler_value, trap, &.{ target_value, key_value, desc_value });
     if (!valueTruthy(result)) return false;
-    const target_desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, atom_id, caller_function, caller_frame);
+    const target_desc = try proxyAwareOwnPropertyDescriptor(ctx, global, target, atom_id);
     // [[DefineOwnProperty]] step 11: ? IsExtensible(target), which runs a
     // nested proxy target's trap. QuickJS reads the raw extensible flag.
-    const target_extensible = try proxyAwareIsExtensible(ctx, output, global, target, caller_function, caller_frame);
+    const target_extensible = try proxyAwareIsExtensible(ctx, global, target);
     if (!try isCompatibleProxyDescriptor(target_extensible, target_desc, desc)) return error.ProxyInvariantViolation;
     const setting_config_false = desc.configurable == false;
     if (setting_config_false) {
@@ -5532,13 +5314,10 @@ pub fn proxyDefineOwnProperty(
 
 pub fn validateProxyHasResult(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: *core.Object,
     atom_id: core.Atom,
     result: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     if (result) return true;
     // An ordinary target answers from its shape and extensible flag alone.
@@ -5554,9 +5333,9 @@ pub fn validateProxyHasResult(
     // [[HasProperty]] step 9: the target descriptor and ? IsExtensible(target)
     // both dispatch through a nested proxy target's traps. QuickJS reads the
     // raw extensible flag instead.
-    if (try proxyAwareOwnPropertyDescriptor(ctx, output, global, target, atom_id, caller_function, caller_frame)) |desc| {
+    if (try proxyAwareOwnPropertyDescriptor(ctx, global, target, atom_id)) |desc| {
         if (desc.configurable == false) return error.ProxyInvariantViolation;
-        if (!try proxyAwareIsExtensible(ctx, output, global, target, caller_function, caller_frame)) return error.ProxyInvariantViolation;
+        if (!try proxyAwareIsExtensible(ctx, global, target)) return error.ProxyInvariantViolation;
     }
     return false;
 }
@@ -5619,12 +5398,9 @@ pub fn staticMethodId(name: []const u8) ?u32 {
 /// lookup is a side-effect-free data read; null means "call the methods".
 pub fn intrinsicOrdinaryToPrimitive(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
     string_first: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!?core.JSValue {
     const rt = ctx.runtime;
     const object = objectFromValue(value) orelse return null;
@@ -5648,7 +5424,7 @@ pub fn intrinsicOrdinaryToPrimitive(
     if (!string_first and !intrinsicObjectMethodAt(rt, value, core.atom.ids.valueOf, .value_of)) return null;
     if (object.isArray()) {
         if (!array_ops.arrayToStringIsIntrinsicJoin(rt, value)) return null;
-        return try array_ops.arrayJoinCall(ctx, output, global, value, .array, &.{}, caller_function, caller_frame);
+        return try array_ops.arrayJoinCall(ctx, global, value, .array, &.{});
     }
     if (object.class_id != core.class.ids.object) return null;
     if (!intrinsicObjectMethodAt(rt, value, core.atom.ids.toString, .to_string)) return null;
@@ -5747,8 +5523,7 @@ noinline fn objectRecordDirect(
     // environment (and its global) that `objectCall` reads.
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, objectCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
-    return builtin_dispatch.hostResultToValue(ctx, objectCallForNativeRecord(ctx, view.output, global, this_value, entry.magic, args, view.caller_function, view.caller_frame));
+    return builtin_dispatch.hostResultToValue(ctx, objectCallForNativeRecord(ctx, global, this_value, entry.magic, args));
 }
 
 fn constructorEntry() core.host_function.InternalEntry {
@@ -5827,22 +5602,19 @@ fn objectCall(
 ) HostError!core.JSValue {
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const ctx = host_call.ctx;
-    const output = host_call.output;
     const id: u32 = host_call.magic;
     const args = host_call.args;
     const this_value = host_call.this_value;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
 
     if (host_call.func_obj != null) {
         const realm = try builtin_dispatch.callableRealm(host_call);
         std.debug.assert(realm.realm == ctx);
-        return try objectCallForNativeRecord(ctx, output, realm.global, this_value, id, args, caller_function, caller_frame);
+        return try objectCallForNativeRecord(ctx, realm.global, this_value, id, args);
     }
 
     // A call without a callable carrier still names its realm's global.
     const global = host_call.global orelse return error.InvalidBuiltinRegistry;
-    return try objectCallForNativeRecord(ctx, output, global, this_value, id, args, caller_function, caller_frame);
+    return try objectCallForNativeRecord(ctx, global, this_value, id, args);
 }
 
 /// Realm-global dispatcher for the `.object` domain methods. The domain module
@@ -5854,54 +5626,51 @@ fn objectCall(
 /// — call back into exec through the qualified module path.
 fn objectCallForNativeRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) HostError!core.JSValue {
     return switch (id) {
-        @backingInt(StaticMethod.assign) => (try objectAssignCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.create) => (try objectCreateCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.define_property) => (try definePropertyWithKind(ctx, output, global, args, 1, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.define_properties) => (try call_runtime.definePropertiesCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.get_own_property_descriptor) => (try getOwnPropertyDescriptorCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.get_own_property_descriptors) => (try getOwnPropertyDescriptorsCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.get_own_property_names) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .own_names, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.get_own_property_symbols) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .own_symbols, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.get_prototype_of) => (try objectGetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.has_own) => (try objectHasOwnCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.is_extensible) => (try objectIsExtensibleCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.keys) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .keys, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.prevent_extensions) => (try objectPreventExtensionsCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.seal) => (try objectSetIntegrityCall(ctx, output, global, args, .sealed, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.is_sealed) => (try objectTestIntegrityCall(ctx, output, global, args, .sealed)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.is_frozen) => (try objectTestIntegrityCall(ctx, output, global, args, .frozen)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.set_prototype_of) => (try objectSetPrototypeOfCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.values) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .values, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.entries) => (try objectEnumerableOwnPropertiesCall(ctx, output, global, args, .entries, caller_function, caller_frame)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.assign) => (try objectAssignCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.create) => (try objectCreateCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.define_property) => (try definePropertyWithKind(ctx, global, args, 1)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.define_properties) => (try call_runtime.definePropertiesCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_own_property_descriptor) => (try getOwnPropertyDescriptorCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_own_property_descriptors) => (try getOwnPropertyDescriptorsCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_own_property_names) => (try objectEnumerableOwnPropertiesCall(ctx, global, args, .own_names)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_own_property_symbols) => (try objectEnumerableOwnPropertiesCall(ctx, global, args, .own_symbols)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.get_prototype_of) => (try objectGetPrototypeOfCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.has_own) => (try objectHasOwnCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.is_extensible) => (try objectIsExtensibleCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.keys) => (try objectEnumerableOwnPropertiesCall(ctx, global, args, .keys)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.prevent_extensions) => (try objectPreventExtensionsCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.seal) => (try objectSetIntegrityCall(ctx, global, args, .sealed)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.is_sealed) => (try objectTestIntegrityCall(ctx, global, args, .sealed)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.is_frozen) => (try objectTestIntegrityCall(ctx, global, args, .frozen)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.set_prototype_of) => (try objectSetPrototypeOfCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.values) => (try objectEnumerableOwnPropertiesCall(ctx, global, args, .values)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.entries) => (try objectEnumerableOwnPropertiesCall(ctx, global, args, .entries)) orelse error.NotAnObject,
         @backingInt(StaticMethod.is) => {
             const lhs = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
             const rhs = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
             return core.JSValue.boolean(lhs.sameValue(rhs));
         },
-        @backingInt(StaticMethod.freeze) => (try objectSetIntegrityCall(ctx, output, global, args, .frozen, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.from_entries) => (try objectFromEntriesCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.group_by) => (try objectGroupByCall(ctx, output, global, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(PrototypeMethod.to_string) => try string_ops.objectToStringCall(ctx, output, global, this_value, caller_function, caller_frame),
-        @backingInt(PrototypeMethod.to_locale_string) => try string_ops.objectToLocaleStringCall(ctx, output, global, this_value, caller_function, caller_frame),
+        @backingInt(StaticMethod.freeze) => (try objectSetIntegrityCall(ctx, global, args, .frozen)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.from_entries) => (try objectFromEntriesCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.group_by) => (try objectGroupByCall(ctx, global, args)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.to_string) => try string_ops.objectToStringCall(ctx, global, this_value),
+        @backingInt(PrototypeMethod.to_locale_string) => try string_ops.objectToLocaleStringCall(ctx, global, this_value),
         @backingInt(PrototypeMethod.value_of) => try objectValueOfCall(ctx.runtime, global, this_value),
-        @backingInt(PrototypeMethod.has_own_property) => (try objectPrototypeOwnPropertyCall(ctx, output, global, this_value, id, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(PrototypeMethod.is_prototype_of) => try objectIsPrototypeOf(ctx, output, global, this_value, args, caller_function, caller_frame),
-        @backingInt(PrototypeMethod.property_is_enumerable) => (try objectPrototypeOwnPropertyCall(ctx, output, global, this_value, id, args, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(PrototypeMethod.define_getter) => (try objectPrototypeDefineAccessorCall(ctx, output, global, this_value, args, true, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(PrototypeMethod.define_setter) => (try objectPrototypeDefineAccessorCall(ctx, output, global, this_value, args, false, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(PrototypeMethod.lookup_getter) => (try objectPrototypeLookupAccessorCall(ctx, output, global, this_value, args, true, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(PrototypeMethod.lookup_setter) => (try objectPrototypeLookupAccessorCall(ctx, output, global, this_value, args, false, caller_function, caller_frame)) orelse error.NotAnObject,
-        @backingInt(PrototypeMethod.proto_getter) => try objectProtoGetterCall(ctx, output, global, this_value, caller_function, caller_frame),
-        @backingInt(PrototypeMethod.proto_setter) => try objectProtoSetterCall(ctx, output, global, this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue(), caller_function, caller_frame),
+        @backingInt(PrototypeMethod.has_own_property) => (try objectPrototypeOwnPropertyCall(ctx, global, this_value, id, args)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.is_prototype_of) => try objectIsPrototypeOf(ctx, global, this_value, args),
+        @backingInt(PrototypeMethod.property_is_enumerable) => (try objectPrototypeOwnPropertyCall(ctx, global, this_value, id, args)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.define_getter) => (try objectPrototypeDefineAccessorCall(ctx, global, this_value, args, true)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.define_setter) => (try objectPrototypeDefineAccessorCall(ctx, global, this_value, args, false)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.lookup_getter) => (try objectPrototypeLookupAccessorCall(ctx, global, this_value, args, true)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.lookup_setter) => (try objectPrototypeLookupAccessorCall(ctx, global, this_value, args, false)) orelse error.NotAnObject,
+        @backingInt(PrototypeMethod.proto_getter) => try objectProtoGetterCall(ctx, global, this_value),
+        @backingInt(PrototypeMethod.proto_setter) => try objectProtoSetterCall(ctx, global, this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue()),
         else => error.TypeError,
     };
 }
@@ -5909,12 +5678,9 @@ fn objectCallForNativeRecord(
 const expectObject = core.value_semantics.expectObject;
 pub fn objectIsPrototypeOf(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     if (args.len == 0) return core.JSValue.boolean(false);
     var current = objectFromValue(args[0]) orelse return core.JSValue.boolean(false);
@@ -5923,7 +5689,7 @@ pub fn objectIsPrototypeOf(
     // [[GetPrototypeOf]] is observable (and may throw) through a Proxy.
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return error.NullishToObject;
     const this_object = objectFromValue(this_value);
-    while (try objectGetPrototypeOfStep(ctx, output, global, current, caller_function, caller_frame)) |prototype| {
+    while (try objectGetPrototypeOfStep(ctx, global, current)) |prototype| {
         if (prototype == this_object) return core.JSValue.boolean(true);
         current = prototype;
         // A Proxy can make the chain endless (contract C8).
@@ -5940,11 +5706,8 @@ pub fn objectValueOfCall(rt: *core.JSRuntime, global: *core.Object, this_value: 
 
 pub fn objectCreateCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     const prototype_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const prototype: ?*core.Object = if (prototype_value.is(.null_value))
@@ -5954,18 +5717,15 @@ pub fn objectCreateCall(
     const object = try core.Object.create(ctx.runtime, core.class.ids.object, prototype);
     errdefer core.Object.destroyFromHeader(ctx.runtime, object.gcHeader());
     if (args.len >= 2 and !args[1].is(.undefined_value)) {
-        try definePropertiesOnTarget(ctx, output, global, object, args[1], caller_function, caller_frame);
+        try definePropertiesOnTarget(ctx, global, object, args[1]);
     }
     return object.value();
 }
 
 pub fn objectAssignCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     if (args.len < 1) return error.NullishToObject;
     const globals = [_]core.JSValue{global.value()};
@@ -5984,7 +5744,7 @@ pub fn objectAssignCall(
         values[1] = if (objectFromValue(source_arg)) |_| source_arg else try primitiveObjectForAccess(ctx.runtime, global, source_arg);
         const source = objectFromValue(values[1]) orelse return error.TypeError;
         if (try assignPlainDataProperties(ctx.runtime, &values[0], &values[1])) continue;
-        const own_keys = try objectRestOwnKeys(ctx, output, global, source);
+        const own_keys = try objectRestOwnKeys(ctx, global, source);
         defer core.Object.freeKeys(ctx.runtime, own_keys);
         // A Proxy ownKeys result lives only in this native list across the
         // traps and allocations below; keep its atoms alive.
@@ -5998,14 +5758,14 @@ pub fn objectAssignCall(
             // materialized (the ~ENUM_ONLY descriptor branch at quickjs.c runs
             // only for the exotic fallback). Mirror that single spec-ordered
             // pass here.
-            try objectAssignEnumOnly(ctx, output, global, values[0], values[1], objectFromValue(values[1]).?, own_keys, caller_function, caller_frame);
+            try objectAssignEnumOnly(ctx, global, values[0], values[1], objectFromValue(values[1]).?, own_keys);
         } else {
             // Proxy / exotic source: qjs clears JS_GPN_ENUM_ONLY
             // and builds a per-key descriptor in the loop
             // so the ownKeys + getOwnPropertyDescriptor traps fire in order.
             // Keep the descriptor-driven single pass that preserves the trap
             // sequence (symbol_pass = null = no extra traversal).
-            try objectAssignKeys(ctx, output, global, values[0], values[1], objectFromValue(values[1]).?, own_keys, null, caller_function, caller_frame);
+            try objectAssignKeys(ctx, global, values[0], values[1], objectFromValue(values[1]).?, own_keys, null);
         }
     }
 
@@ -6035,14 +5795,11 @@ fn assignSourceIsOrdinary(source: *core.Object) bool {
 /// setters / Proxy traps fire).
 fn objectAssignEnumOnly(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target_value: core.JSValue,
     source_value: core.JSValue,
     source: *core.Object,
     own_keys: []const core.Atom,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !void {
     if (own_keys.len == 0) return;
     // These by-value operands remain in this frame across getters/setters.
@@ -6061,22 +5818,19 @@ fn objectAssignEnumOnly(
         try exception_ops.pollNativeLoop(ctx, global);
         const live_source = objectFromValue(operands[3]).?;
         if (!(live_source.ownPropertyEnumerable(key) orelse false)) continue;
-        operands[4] = try getValueProperty(ctx, output, global, source_value, key, caller_function, caller_frame);
-        try setValuePropertyStrict(ctx, output, global, target_value, key, operands[4], caller_function, caller_frame);
+        operands[4] = try getValueProperty(ctx, global, source_value, key);
+        try setValuePropertyStrict(ctx, global, target_value, key, operands[4]);
     }
 }
 
 pub fn objectAssignKeys(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target_value: core.JSValue,
     source_value: core.JSValue,
     source: *core.Object,
     own_keys: []const core.Atom,
     symbol_pass: ?bool,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !void {
     var operands = [_]core.JSValue{ global.value(), target_value, source_value, source.value(), core.JSValue.undefinedValue() };
     const slices = [_]core.runtime.ValueRootSlice{.{ .borrowed = &operands }};
@@ -6090,20 +5844,17 @@ pub fn objectAssignKeys(
         if (symbol_pass) |pass| {
             if (is_symbol != pass) continue;
         }
-        const desc = try objectRestOwnPropertyDescriptor(ctx, output, global, source, key) orelse continue;
+        const desc = try objectRestOwnPropertyDescriptor(ctx, global, source, key) orelse continue;
         if (desc.enumerable != true) continue;
-        operands[4] = try getValueProperty(ctx, output, global, source_value, key, caller_function, caller_frame);
-        try setValuePropertyStrict(ctx, output, global, target_value, key, operands[4], caller_function, caller_frame);
+        operands[4] = try getValueProperty(ctx, global, source_value, key);
+        try setValuePropertyStrict(ctx, global, target_value, key, operands[4]);
     }
 }
 
 pub fn objectHasOwnCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     if (args.len < 1) return error.NullishToObject;
     const globals = [_]core.JSValue{global.value()};
@@ -6116,7 +5867,7 @@ pub fn objectHasOwnCall(
     values[0] = try toObjectReceiver(ctx, global, args[0]);
     _ = objectFromValue(values[0]) orelse return error.TypeError;
     const key_value = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
-    const atom_id = try toPropertyKeyAtom(ctx, output, global, key_value, caller_function, caller_frame);
+    const atom_id = try toPropertyKeyAtom(ctx, global, key_value);
     var atom_roots = core.runtime.rootAtoms(.{&atom_id});
     atom_roots.activate(ctx.runtime);
     defer atom_roots.deactivate(ctx.runtime);
@@ -6124,7 +5875,7 @@ pub fn objectHasOwnCall(
     // the desc==NULL existence mode -- no descriptor is built,
     // no value is dup'd, and auto-init instantiation is delayed. Proxies still
     // route through the full getOwnPropertyDescriptor trap inside the wrapper.
-    const present = try proxyAwareExistsOwnProperty(ctx, output, global, objectFromValue(values[0]).?, atom_id, caller_function, caller_frame);
+    const present = try proxyAwareExistsOwnProperty(ctx, global, objectFromValue(values[0]).?, atom_id);
     return core.JSValue.boolean(present);
 }
 
@@ -6147,8 +5898,7 @@ fn objectProtoGetterDirect(
     _: ?*core.Object,
 ) callconv(.c) core.JSValue {
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const caller = builtin_dispatch.vmCallerView(ctx);
-    return objectProtoGetterCall(ctx, caller.output, global, this_value, caller.caller_function, caller.caller_frame) catch |err|
+    return objectProtoGetterCall(ctx, global, this_value) catch |err|
         builtin_dispatch.hostErrorToValue(ctx, global, err);
 }
 
@@ -6162,16 +5912,12 @@ fn objectHasOwnPropertyDirect(
 ) callconv(.c) core.JSValue {
     const args = argv[0..argc];
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const caller = builtin_dispatch.vmCallerView(ctx);
-    const output = caller.output;
-    const caller_function = caller.caller_function;
-    const caller_frame = caller.caller_frame;
     if (objectFromValue(this_value)) |object| {
         if (args.len >= 1) {
             if (property_ops.propertyKeyAtomIfReady(args[0])) |atom_id| {
                 // Same exotic handling as the generic arm (typed-array
                 // canonical index, Proxy trap): one predicate, not two.
-                const present = proxyAwareExistsOwnProperty(ctx, output, global, object, atom_id, caller_function, caller_frame) catch |err|
+                const present = proxyAwareExistsOwnProperty(ctx, global, object, atom_id) catch |err|
                     return builtin_dispatch.hostErrorToValue(ctx, global, err);
                 return (core.JSValue.boolean(present));
             }
@@ -6179,33 +5925,24 @@ fn objectHasOwnPropertyDirect(
     }
     return builtin_dispatch.hostResultToValue(ctx, objectHasOwnPropertyHost(
         ctx,
-        output,
         global,
         this_value,
         args,
-        caller_function,
-        caller_frame,
     ));
 }
 
 fn objectHasOwnPropertyHost(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) HostError!core.JSValue {
     return (try objectPrototypeOwnPropertyCall(
         ctx,
-        output,
         global,
         this_value,
         @backingInt(PrototypeMethod.has_own_property),
         args,
-        caller_function,
-        caller_frame,
     )) orelse error.TypeError;
 }
 
@@ -6223,13 +5960,10 @@ test "Object.prototype.hasOwnProperty uses exec_direct on the shared object hand
 
 pub fn objectPrototypeOwnPropertyCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method_id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     if (method_id != @backingInt(PrototypeMethod.has_own_property) and method_id != @backingInt(PrototypeMethod.property_is_enumerable)) return null;
 
@@ -6242,7 +5976,7 @@ pub fn objectPrototypeOwnPropertyCall(
     defer roots.deactivate(ctx.runtime);
 
     const key_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-    const atom_id = try toPropertyKeyAtom(ctx, output, global, key_value, caller_function, caller_frame);
+    const atom_id = try toPropertyKeyAtom(ctx, global, key_value);
     var atom_roots = core.runtime.rootAtoms(.{&atom_id});
     atom_roots.activate(ctx.runtime);
     defer atom_roots.deactivate(ctx.runtime);
@@ -6256,22 +5990,19 @@ pub fn objectPrototypeOwnPropertyCall(
     // `propertyIsEnumerable` (qjs `js_object_propertyIsEnumerable`) still
     // needs the enumerable flag, so it keeps the full-descriptor path.
     if (method_id == @backingInt(PrototypeMethod.has_own_property)) {
-        const present = try proxyAwareExistsOwnProperty(ctx, output, global, object, atom_id, caller_function, caller_frame);
+        const present = try proxyAwareExistsOwnProperty(ctx, global, object, atom_id);
         return core.JSValue.boolean(present);
     }
-    const desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, object, atom_id, caller_function, caller_frame) orelse return core.JSValue.boolean(false);
+    const desc = try proxyAwareOwnPropertyDescriptor(ctx, global, object, atom_id) orelse return core.JSValue.boolean(false);
     return core.JSValue.boolean(desc.enumerable orelse false);
 }
 
 pub fn objectPrototypeDefineAccessorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
     getter: bool,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     const borrowed = [_]core.JSValue{ global.value(), this_value };
     var values = [_]core.JSValue{core.JSValue.undefinedValue()};
@@ -6286,7 +6017,7 @@ pub fn objectPrototypeDefineAccessorCall(
     const accessor_value = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
     if (!isCallableValue(accessor_value)) return error.NotAFunction;
     const key_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-    const key = try toPropertyKeyAtom(ctx, output, global, key_value, caller_function, caller_frame);
+    const key = try toPropertyKeyAtom(ctx, global, key_value);
     var atom_roots = core.runtime.rootAtoms(.{&key});
     atom_roots.activate(ctx.runtime);
     defer atom_roots.deactivate(ctx.runtime);
@@ -6308,20 +6039,17 @@ pub fn objectPrototypeDefineAccessorCall(
     // DefinePropertyOrThrow (B.2.2.2 step 5) through the object's own
     // [[DefineOwnProperty]]: proxies and typed arrays have their own; an
     // ordinary object's failure throws with its specific message.
-    const defined = try defineOwnPropertyVm(ctx, output, global, object, key, desc, .keep_error, caller_function, caller_frame);
+    const defined = try defineOwnPropertyVm(ctx, global, object, key, desc, .keep_error);
     if (!defined) return error.CannotDefineProperty;
     return core.JSValue.undefinedValue();
 }
 
 pub fn objectPrototypeLookupAccessorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
     getter: bool,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     const borrowed = [_]core.JSValue{ global.value(), this_value };
     var values = [_]core.JSValue{core.JSValue.undefinedValue()};
@@ -6334,29 +6062,26 @@ pub fn objectPrototypeLookupAccessorCall(
     values[0] = if (objectFromValue(this_value)) |_| this_value else try primitiveObjectForAccess(ctx.runtime, global, this_value);
     _ = objectFromValue(values[0]) orelse return error.TypeError;
     const key_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-    const key = try toPropertyKeyAtom(ctx, output, global, key_value, caller_function, caller_frame);
+    const key = try toPropertyKeyAtom(ctx, global, key_value);
     var atom_roots = core.runtime.rootAtoms(.{&key});
     atom_roots.activate(ctx.runtime);
     defer atom_roots.deactivate(ctx.runtime);
 
     while (true) {
-        const desc = try objectRestOwnPropertyDescriptor(ctx, output, global, objectFromValue(values[0]).?, key);
+        const desc = try objectRestOwnPropertyDescriptor(ctx, global, objectFromValue(values[0]).?, key);
         if (desc) |item| {
             if (item.kind != .accessor) return core.JSValue.undefinedValue();
             if (getter) return if (item.getter_present) item.getter else core.JSValue.undefinedValue();
             return if (item.setter_present) item.setter else core.JSValue.undefinedValue();
         }
-        values[0] = ((try objectGetPrototypeOfStep(ctx, output, global, objectFromValue(values[0]).?, caller_function, caller_frame)) orelse return core.JSValue.undefinedValue()).value();
+        values[0] = ((try objectGetPrototypeOfStep(ctx, global, objectFromValue(values[0]).?)) orelse return core.JSValue.undefinedValue()).value();
     }
 }
 
 pub fn objectFromEntriesCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     if (args.len < 1) return error.NotIterable;
     const globals = [_]core.JSValue{global.value()};
@@ -6369,7 +6094,7 @@ pub fn objectFromEntriesCall(
     defer roots.deactivate(ctx.runtime);
     values[0] = (try core.Object.create(ctx.runtime, core.class.ids.object, objectPrototypeFromGlobal(ctx.runtime, global))).value();
     // GetIterator, split so the method is read once and can be inspected.
-    values[5] = try call_runtime.getIteratorMethod(ctx, output, global, args[0]);
+    values[5] = try call_runtime.getIteratorMethod(ctx, global, args[0]);
     if (!isCallableValue(values[5])) return try throwTypeErrorMessage(ctx, global, "value is not iterable");
     // A dense array of `[key, value]` fast arrays whose keys convert without
     // running code: iterating it is unobservable, so the entries are read in
@@ -6382,7 +6107,7 @@ pub fn objectFromEntriesCall(
             const pair = fastEntryPair(live_source.arrayElements()[index]).?;
             values[3] = pair[0];
             values[4] = pair[1];
-            const key = try toPropertyKeyAtom(ctx, output, global, values[3], caller_function, caller_frame);
+            const key = try toPropertyKeyAtom(ctx, global, values[3]);
             var atom_roots = core.runtime.rootAtoms(.{&key});
             atom_roots.activate(ctx.runtime);
             defer atom_roots.deactivate(ctx.runtime);
@@ -6390,18 +6115,18 @@ pub fn objectFromEntriesCall(
             if (!key.isTaggedInt() and ctx.runtime.atoms.kind(key) != .private) {
                 try result_object.definePlainDataPropertyKnownFast(ctx.runtime, key, values[4]);
             } else {
-                try createDataPropertyOrThrow(ctx, output, global, result_object, key, values[4], caller_function, caller_frame);
+                try createDataPropertyOrThrow(ctx, global, result_object, key, values[4]);
             }
         }
         return values[0];
     }
-    values[1] = try iterator_ops.callIteratorMethod(ctx, output, global, args[0], values[5], caller_function, caller_frame);
-    const record = try iterator_ops.getIteratorDirect(ctx, output, global, values[1], caller_function, caller_frame);
+    values[1] = try iterator_ops.callIteratorMethod(ctx, global, args[0], values[5]);
+    const record = try iterator_ops.getIteratorDirect(ctx, global, values[1]);
     values[1] = record.iterator;
     values[5] = record.next;
 
     var stepper: iterator_ops.SyncStepper = undefined;
-    stepper.init(ctx, output, global, values[1], values[5]);
+    stepper.init(ctx, global, values[1], values[5]);
     defer stepper.deinit();
     while (true) {
         const step = try stepper.step();
@@ -6409,7 +6134,7 @@ pub fn objectFromEntriesCall(
         values[2] = step.value;
 
         if (!values[2].is(.object)) {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
             return try throwTypeErrorMessage(ctx, global, "iterator value is not an entry object");
         }
         // A `[key, value]` fast array: both Gets are plain element reads.
@@ -6417,17 +6142,17 @@ pub fn objectFromEntriesCall(
             values[3] = pair[0];
             values[4] = pair[1];
         } else {
-            values[3] = getValueProperty(ctx, output, global, values[2], core.Atom.taggedInt(0), caller_function, caller_frame) catch |err| {
-                try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            values[3] = getValueProperty(ctx, global, values[2], core.Atom.taggedInt(0)) catch |err| {
+                try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
                 return err;
             };
-            values[4] = getValueProperty(ctx, output, global, values[2], core.Atom.taggedInt(1), caller_function, caller_frame) catch |err| {
-                try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            values[4] = getValueProperty(ctx, global, values[2], core.Atom.taggedInt(1)) catch |err| {
+                try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
                 return err;
             };
         }
-        const key = toPropertyKeyAtom(ctx, output, global, values[3], caller_function, caller_frame) catch |err| {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+        const key = toPropertyKeyAtom(ctx, global, values[3]) catch |err| {
+            try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
             return err;
         };
         var atom_roots = core.runtime.rootAtoms(.{&key});
@@ -6439,12 +6164,12 @@ pub fn objectFromEntriesCall(
         // (append, or replace an earlier duplicate key's own data slot).
         if (!key.isTaggedInt() and ctx.runtime.atoms.kind(key) != .private) {
             result_object.definePlainDataPropertyKnownFast(ctx.runtime, key, values[4]) catch |err| {
-                try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+                try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
                 return err;
             };
         } else {
-            createDataPropertyOrThrow(ctx, output, global, result_object, key, values[4], caller_function, caller_frame) catch |err| {
-                try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            createDataPropertyOrThrow(ctx, global, result_object, key, values[4]) catch |err| {
+                try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
                 return err;
             };
         }
@@ -6477,11 +6202,8 @@ fn fastEntryPair(entry: core.JSValue) ?[2]core.JSValue {
 
 pub fn objectGroupByCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     if (args.len < 2 or !isCallableValue(args[1])) return error.NotAFunction;
     const globals = [_]core.JSValue{global.value()};
@@ -6494,29 +6216,26 @@ pub fn objectGroupByCall(
     defer roots.deactivate(ctx.runtime);
     values[0] = (try core.Object.create(ctx.runtime, core.class.ids.object, null)).value();
 
-    const record = try iteratorGetIterator(ctx, output, global, args[0], caller_function, caller_frame);
+    const record = try iteratorGetIterator(ctx, global, args[0]);
     values[1] = record.iterator;
     values[4] = record.next;
     var callback_call = CallSite.initInternal(
         ctx,
-        output,
         global,
         core.JSValue.undefinedValue(),
         args[1],
-        caller_function,
-        caller_frame,
     );
     callback_call.activateRoots();
     defer callback_call.deinit();
 
     var stepper: iterator_ops.SyncStepper = undefined;
-    stepper.init(ctx, output, global, values[1], values[4]);
+    stepper.init(ctx, global, values[1], values[4]);
     defer stepper.deinit();
     var index: usize = 0;
     while (true) {
         const max_safe_integer: usize = 9007199254740991;
         if (index >= max_safe_integer) {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
             return error.TypeError;
         }
         const step = try stepper.step();
@@ -6525,14 +6244,14 @@ pub fn objectGroupByCall(
 
         const index_value = value_ops.numberToValue(@floatFromInt(index));
         values[3] = callback_call.call(&.{ values[2], index_value }) catch |err| {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
             return err;
         };
-        const key = toPropertyKeyAtom(ctx, output, global, values[3], caller_function, caller_frame) catch |err| {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+        const key = toPropertyKeyAtom(ctx, global, values[3]) catch |err| {
+            try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
             return err;
         };
-        try appendObjectGroupByValue(ctx, output, global, values[0], objectFromValue(values[0]).?, key, values[2], caller_function, caller_frame);
+        try appendObjectGroupByValue(ctx, global, values[0], objectFromValue(values[0]).?, key, values[2]);
         @memset(values[2..4], core.JSValue.undefinedValue());
         index += 1;
     }
@@ -6540,12 +6259,9 @@ pub fn objectGroupByCall(
 
 pub fn objectSetIntegrityCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     level: IntegrityLevel,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     const target_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const object = objectFromValue(target_value) orelse return target_value;
@@ -6560,9 +6276,9 @@ pub fn objectSetIntegrityCall(
         }
         return target_value;
     }
-    _ = try objectPreventExtensionsCall(ctx, output, global, args, caller_function, caller_frame);
+    _ = try objectPreventExtensionsCall(ctx, global, args);
 
-    const own_keys = try objectRestOwnKeys(ctx, output, global, object);
+    const own_keys = try objectRestOwnKeys(ctx, global, object);
     defer core.Object.freeKeys(ctx.runtime, own_keys);
     // A Proxy ownKeys result lives only in this native list across the
     // traps and allocations below; keep its atoms alive.
@@ -6571,7 +6287,7 @@ pub fn objectSetIntegrityCall(
     defer own_keys_roots.deactivate(ctx.runtime);
     for (own_keys) |key| {
         const desc = if (level == .frozen)
-            try objectRestOwnPropertyDescriptor(ctx, output, global, object, key)
+            try objectRestOwnPropertyDescriptor(ctx, global, object, key)
         else
             null;
 
@@ -6590,7 +6306,7 @@ pub fn objectSetIntegrityCall(
                 break :blk core.Descriptor.generic(null, false);
             },
         };
-        const defined = try defineOwnPropertyVm(ctx, output, global, object, key, next_desc, .keep_error, caller_function, caller_frame);
+        const defined = try defineOwnPropertyVm(ctx, global, object, key, next_desc, .keep_error);
         if (!defined) return error.CannotDefineProperty;
     }
     return target_value;
@@ -6615,7 +6331,6 @@ fn integrityLevelIsShapeEdit(rt: *core.JSRuntime, object: *core.Object) bool {
 
 pub fn objectTestIntegrityCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     level: IntegrityLevel,
@@ -6624,8 +6339,8 @@ pub fn objectTestIntegrityCall(
     const object = objectFromValue(target_value) orelse return core.JSValue.boolean(true);
     // TestIntegrityLevel (§7.3.16) asks IsExtensible first; QuickJS walks
     // the keys first and asks last, which is observable through proxy traps.
-    if (try proxyAwareIsExtensible(ctx, output, global, object, null, null)) return core.JSValue.boolean(false);
-    const own_keys = try objectRestOwnKeys(ctx, output, global, object);
+    if (try proxyAwareIsExtensible(ctx, global, object)) return core.JSValue.boolean(false);
+    const own_keys = try objectRestOwnKeys(ctx, global, object);
     defer core.Object.freeKeys(ctx.runtime, own_keys);
     // A Proxy ownKeys result lives only in this native list across the
     // traps and allocations below; keep its atoms alive.
@@ -6633,7 +6348,7 @@ pub fn objectTestIntegrityCall(
     own_keys_roots.activate(ctx.runtime);
     defer own_keys_roots.deactivate(ctx.runtime);
     for (own_keys) |key| {
-        const desc = try objectRestOwnPropertyDescriptor(ctx, output, global, object, key) orelse continue;
+        const desc = try objectRestOwnPropertyDescriptor(ctx, global, object, key) orelse continue;
         if (desc.configurable == true) return core.JSValue.boolean(false);
         if (level == .frozen and desc.kind == .data and desc.writable == true) return core.JSValue.boolean(false);
     }
@@ -6642,14 +6357,11 @@ pub fn objectTestIntegrityCall(
 
 pub fn appendObjectGroupByValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     out_value: core.JSValue,
     out: *core.Object,
     key: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !void {
     const borrowed = [_]core.JSValue{ global.value(), out_value, out.value() };
     var values = [_]core.JSValue{ value, core.JSValue.undefinedValue() };
@@ -6665,7 +6377,7 @@ pub fn appendObjectGroupByValue(
     // a group is its own data property or absent.
     var slow = false;
     values[1] = out.findOwnDataValueFast(key, &slow) orelse if (slow)
-        try getValueProperty(ctx, output, global, out_value, key, caller_function, caller_frame)
+        try getValueProperty(ctx, global, out_value, key)
     else
         core.JSValue.undefinedValue();
     if (values[1].is(.undefined_value)) {
@@ -6674,14 +6386,14 @@ pub fn appendObjectGroupByValue(
         if (fresh_out.flags.extensible and !key.isTaggedInt() and ctx.runtime.atoms.kind(key) != .private) {
             try fresh_out.definePlainDataPropertyKnownFast(ctx.runtime, key, values[1]);
         } else {
-            try createDataPropertyOrThrow(ctx, output, global, objectFromValue(out_value).?, key, values[1], caller_function, caller_frame);
+            try createDataPropertyOrThrow(ctx, global, objectFromValue(out_value).?, key, values[1]);
         }
     }
     const group = objectFromValue(values[1]) orelse return error.TypeError;
     const length = group.arrayLength();
     // The group is a fresh dense Array: appending is its define.
     if (try group.appendDenseArrayDefineIndex(ctx.runtime, length, core.Atom.taggedInt(length), values[0])) return;
-    try createDataPropertyOrThrow(ctx, output, global, objectFromValue(values[1]).?, core.Atom.taggedInt(objectFromValue(values[1]).?.arrayLength()), values[0], caller_function, caller_frame);
+    try createDataPropertyOrThrow(ctx, global, objectFromValue(values[1]).?, core.Atom.taggedInt(objectFromValue(values[1]).?.arrayLength()), values[0]);
 }
 
 test "Object.groupBy new group define failure releases group once" {
@@ -6698,7 +6410,7 @@ test "Object.groupBy new group define failure releases group once" {
 
     try std.testing.expectError(
         error.NotExtensible,
-        appendObjectGroupByValue(ctx, null, global, out.value(), out, key, core.JSValue.int32(1), null, null),
+        appendObjectGroupByValue(ctx, global, out.value(), out, key, core.JSValue.int32(1)),
     );
     // The failed append leaves a half-built group object behind; the claim is
     // that it is released exactly once and nothing else leaks. Under the
@@ -6718,25 +6430,19 @@ test "Object.groupBy new group define failure releases group once" {
 
 pub fn objectPreventExtensionsCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     const target_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const object = objectFromValue(target_value) orelse return target_value;
-    if (!try proxyAwarePreventExtensions(ctx, output, global, object, caller_function, caller_frame)) return error.CannotPreventExtensions;
+    if (!try proxyAwarePreventExtensions(ctx, global, object)) return error.CannotPreventExtensions;
     return target_value;
 }
 
 pub fn getOwnPropertyDescriptorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     if (args.len < 1) return error.NullishToObject;
     const globals = [_]core.JSValue{global.value()};
@@ -6749,11 +6455,11 @@ pub fn getOwnPropertyDescriptorCall(
     values[0] = try toObjectReceiver(ctx, global, args[0]);
     _ = objectFromValue(values[0]) orelse return error.TypeError;
     const key_value = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
-    const atom_id = try toPropertyKeyAtom(ctx, output, global, key_value, caller_function, caller_frame);
+    const atom_id = try toPropertyKeyAtom(ctx, global, key_value);
     var atom_roots = core.runtime.rootAtoms(.{&atom_id});
     atom_roots.activate(ctx.runtime);
     defer atom_roots.deactivate(ctx.runtime);
-    var desc = try proxyAwareOwnPropertyDescriptor(ctx, output, global, objectFromValue(values[0]).?, atom_id, caller_function, caller_frame) orelse return core.JSValue.undefinedValue();
+    var desc = try proxyAwareOwnPropertyDescriptor(ctx, global, objectFromValue(values[0]).?, atom_id) orelse return core.JSValue.undefinedValue();
     call.materializeMappedArgumentsDescriptorValue(ctx.runtime, objectFromValue(values[0]).?, atom_id, &desc);
     const desc_value = try descriptorObjectFromDescriptor(ctx.runtime, global, desc);
     return desc_value;
@@ -6761,26 +6467,20 @@ pub fn getOwnPropertyDescriptorCall(
 
 pub fn objectGetPrototypeOfCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     if (args.len < 1) return error.NullishToObject;
     if (args[0].is(.null_value) or args[0].is(.undefined_value)) return @as(?core.JSValue, try throwTypeErrorMessage(ctx, global, "not an object"));
     const object_value = if (objectFromValue(args[0])) |_| args[0] else try primitiveObjectForAccess(ctx.runtime, global, args[0]);
     const object = objectFromValue(object_value) orelse return error.TypeError;
-    return try objectGetPrototypeOfValue(ctx, output, global, object, caller_function, caller_frame);
+    return try objectGetPrototypeOfValue(ctx, global, object);
 }
 
 pub fn getOwnPropertyDescriptorsCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     if (args.len < 1) return error.NullishToObject;
     if (args[0].is(.null_value) or args[0].is(.undefined_value)) return error.NullishToObject;
@@ -6796,7 +6496,7 @@ pub fn getOwnPropertyDescriptorsCall(
     defer roots.deactivate(ctx.runtime);
     values[0] = try toObjectReceiver(ctx, global, args[0]);
     _ = objectFromValue(values[0]) orelse return error.NotAnObject;
-    const own_keys = try objectRestOwnKeys(ctx, output, global, objectFromValue(values[0]).?);
+    const own_keys = try objectRestOwnKeys(ctx, global, objectFromValue(values[0]).?);
     defer core.Object.freeKeys(ctx.runtime, own_keys);
     const atoms = [_]core.runtime.AtomRootSlot{.{ .borrowed = own_keys }};
     var atom_roots = core.runtime.ValueRootFrame{ .atoms = &atoms };
@@ -6805,10 +6505,10 @@ pub fn getOwnPropertyDescriptorsCall(
 
     values[1] = (try core.Object.create(ctx.runtime, core.class.ids.object, objectPrototypeFromGlobal(ctx.runtime, global))).value();
     for (own_keys) |key| {
-        var desc = (try objectRestOwnPropertyDescriptor(ctx, output, global, objectFromValue(values[0]).?, key)) orelse continue;
+        var desc = (try objectRestOwnPropertyDescriptor(ctx, global, objectFromValue(values[0]).?, key)) orelse continue;
         call.materializeMappedArgumentsDescriptorValue(ctx.runtime, objectFromValue(values[0]).?, key, &desc);
         values[2] = try descriptorObjectFromDescriptor(ctx.runtime, global, desc);
-        try createDataPropertyOrThrow(ctx, output, global, objectFromValue(values[1]).?, key, values[2], caller_function, caller_frame);
+        try createDataPropertyOrThrow(ctx, global, objectFromValue(values[1]).?, key, values[2]);
         values[2] = core.JSValue.undefinedValue();
     }
     return values[1];

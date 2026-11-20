@@ -1709,7 +1709,7 @@ test "inline empty leaf warm constructor preserves miss fallback and ownership" 
         .stack = &l0_stack,
         .catch_target = &catch_target,
     } };
-    var machine = inline_calls.Machine.init(ctx, null, global, &l0);
+    var machine = inline_calls.Machine.init(ctx, global, &l0);
     defer machine.deinit();
     const initial_call_depth = ctx.runtime.stack.call_depth;
 
@@ -1971,7 +1971,7 @@ test "method empty leaf warm constructor moves receiver ownership" {
         .stack = &l0_stack,
         .catch_target = &catch_target,
     } };
-    var machine = inline_calls.Machine.init(ctx, null, global, &l0);
+    var machine = inline_calls.Machine.init(ctx, global, &l0);
     defer machine.deinit();
     const initial_call_depth = ctx.runtime.stack.call_depth;
 
@@ -2150,7 +2150,7 @@ test "strict empty leaf frame preserves undefined this and borrowed ownership" {
         .stack = &l0_stack,
         .catch_target = &catch_target,
     } };
-    var machine = inline_calls.Machine.init(ctx, null, global, &l0);
+    var machine = inline_calls.Machine.init(ctx, global, &l0);
     defer machine.deinit();
     const initial_call_depth = ctx.runtime.stack.call_depth;
 
@@ -2205,7 +2205,7 @@ test "inline call teardown releases every escaped storage shape" {
         .stack = &l0_stack,
         .catch_target = &catch_target,
     } };
-    var machine = inline_calls.Machine.init(ctx, null, global, &l0);
+    var machine = inline_calls.Machine.init(ctx, global, &l0);
     defer machine.deinit();
 
     const execution_function = try bytecode.FunctionBytecode.createFixture(rt, .{ .byte_code = &.{op.return_undef} });
@@ -2357,13 +2357,10 @@ test "ordinary root bytecode call carves one operand window" {
     try std.testing.expectEqual(@as(usize, 0), js.runtime.vm_stack.chunk_count);
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         js.context,
-        null,
         global,
         core.JSValue.undefinedValue(),
         callable,
         &.{},
-        null,
-        null,
     );
 
     try std.testing.expectEqual(@as(usize, 1), js.runtime.vm_stack.chunk_count);
@@ -5031,7 +5028,7 @@ test "escaped closure keeps its compile realm after facade destruction" {
     const root_function = parsed.functionBytecode() orelse return error.TestExpectedEqual;
     var stack = engine.exec.stack.Stack.init(rt, caller.core.stackLimit());
     defer stack.deinit(rt);
-    const escaped = try engine.exec.zjs_vm.runWithOutput(caller.core, &stack, root_function, null);
+    const escaped = try engine.exec.zjs_vm.runWithOutput(caller.core, &stack, root_function);
     var escaped_alive = true;
 
     // Drop the root FB and its cpool edge. The escaped closure's child FB must
@@ -5185,7 +5182,7 @@ test "fulfilled await queues a direct resume and retains suspended values" {
             else => (try core.Object.create(js.runtime, core.class.ids.object, null)).value(),
         };
         const expected = input;
-        output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, null, global, core.JSValue.undefinedValue(), function, &.{input}, null, null);
+        output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, global, core.JSValue.undefinedValue(), function, &.{input});
         input = core.JSValue.undefinedValue();
         const promise = try core.Object.expect(output);
         try std.testing.expect(promise.promiseResult() == null);
@@ -5207,7 +5204,7 @@ test "fulfilled await queues a direct resume and retains suspended values" {
         js.runtime.setInterruptHandler(ActiveProbe.run, &active_probe);
         defer js.runtime.setInterruptHandler(null, null);
         js.context.interrupt_counter = 1;
-        try std.testing.expectEqual(core.jobs.RunOneStatus.success, try engine.exec.promise_ops.drainOnePendingJob(js.context, null));
+        try std.testing.expectEqual(core.jobs.RunOneStatus.success, try engine.exec.promise_ops.drainOnePendingJob(js.context));
         try std.testing.expectEqual(@as(usize, 1), active_probe.hits);
         try std.testing.expect(active_probe.saw_empty_queue);
         try std.testing.expect(active_probe.reclaimed);
@@ -5234,7 +5231,7 @@ test "fulfilled await checks state after the constructor getter settles its inpu
     );
     const global = try engine.exec.zjs_vm.contextGlobal(js.context);
     const function = try global.getProperty(try js.runtime.internAtom("awaitProbe"));
-    var output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, null, global, core.JSValue.undefinedValue(), function, &.{}, null, null);
+    var output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, global, core.JSValue.undefinedValue(), function, &.{});
     var roots = core.runtime.rootValues(.{&output});
     roots.activate(js.runtime);
     defer roots.deactivate(js.runtime);
@@ -5294,7 +5291,7 @@ test "fulfilled await roots its continuation through constructor getter GC" {
     js.runtime.setInterruptHandler(Probe.run, &probe);
     defer js.runtime.setInterruptHandler(null, null);
     js.context.interrupt_counter = 1;
-    try engine.exec.promise_ops.asyncFunctionAwait(js.context, null, global, continuation, awaited);
+    try engine.exec.promise_ops.asyncFunctionAwait(js.context, global, continuation, awaited);
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expect(probe.reclaimed_canary);
     try std.testing.expect(js.runtime.ownsObject(continuation));
@@ -5325,7 +5322,7 @@ test "pending and rejected await retain both callbacks and execute rejection rec
             const input = try core.Object.expect(try global.getProperty(try js.runtime.internAtom("input")));
             if (initially_settled) try engine.exec.promise_ops.promiseSettleValue(js.context, input, core.JSValue.int32(41), rejected);
             const function = try global.getProperty(try js.runtime.internAtom("awaitProbe"));
-            var output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, null, global, core.JSValue.undefinedValue(), function, &.{}, null, null);
+            var output = try engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, global, core.JSValue.undefinedValue(), function, &.{});
             var roots = core.runtime.rootValues(.{&output});
             roots.activate(js.runtime);
             defer roots.deactivate(js.runtime);

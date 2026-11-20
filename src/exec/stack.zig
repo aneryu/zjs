@@ -205,7 +205,7 @@ pub const Stack = struct {
         self.runtime.freeNative(JSValue, backing);
     }
 
-    pub inline fn deinit(self: *Stack, _: anytype) void {
+    pub noinline fn deinit(self: *Stack, _: anytype) void {
         const values = self.liveValues();
         const backing = self.backingValues();
         const stack_capacity = self.capacity;

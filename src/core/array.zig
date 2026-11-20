@@ -26,7 +26,7 @@ pub fn isArrayIndexName(bytes: []const u8) bool {
     return arrayIndexFromName(bytes) != null;
 }
 
-pub fn arrayIndexFromAtom(atoms: anytype, atom_id: atom.Atom) ?u32 {
+pub noinline fn arrayIndexFromAtom(atoms: anytype, atom_id: atom.Atom) ?u32 {
     // Mirrors QuickJS JS_AtomIsArrayIndex: tagged integer
     // atoms are array indexes directly. zjs internString tags every
     // array-index-form decimal string <= atom.max_int_atom, so a non-tagged

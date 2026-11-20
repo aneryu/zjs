@@ -365,15 +365,6 @@ pub const GeneratorExecutionState = struct {
         return slots[0..frame_slot_count];
     }
 
-    /// Full byte extent of this execution record's allocation, including the
-    /// optional resident stack/frame FAM. Used by the GC structural census;
-    /// ownership teardown computes the same expression below.
-    pub fn allocationSize(self: *const GeneratorExecutionState) usize {
-        const slots = @as(usize, self.combined_stack_slots) + self.combinedFrameSlotCount();
-        if (slots == 0) return @sizeOf(GeneratorExecutionState);
-        return generator_execution_storage_offset + slots * @sizeOf(JSValue);
-    }
-
     pub fn stackUsesCombinedStorage(self: *GeneratorExecutionState) bool {
         const combined = self.combinedStackStorage();
         if (combined.len == 0) return false;

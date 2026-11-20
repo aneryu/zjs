@@ -1020,10 +1020,6 @@ pub const RealmContext = struct {
         self.runtime.exception.clear();
     }
 
-    pub fn recordUnhandledRejection(self: *RealmContext, value: JSValue) void {
-        self.recordUnhandledPromiseRejection(null, value);
-    }
-
     /// Mirrors the qjs CLI tracker's !is_handled branch
     /// (js_std_promise_rejection_tracker quickjs-libc.c:4248-4258): append a
     /// (promise, reason) entry unless this promise is already tracked; every
@@ -1307,10 +1303,6 @@ pub const RealmRef = extern struct {
     /// gc-invariants.md, "Realm holders").
     pub fn retain(ctx: *RealmContext) RealmRef {
         return .{ .ptr = ctx };
-    }
-
-    pub fn clone(self: RealmRef) RealmRef {
-        return self;
     }
 
     pub fn borrow(self: RealmRef) ?*RealmContext {

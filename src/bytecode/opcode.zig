@@ -1543,9 +1543,6 @@ pub const decode = struct {
         pub inline fn hasAtom(self: FormRow) bool {
             return self.flags & atom_bit != 0;
         }
-        pub inline fn hasLabel(self: FormRow) bool {
-            return self.flags & label_bit != 0;
-        }
     };
 
     pub const form_row: [layout_table_len]FormRow = blk: {
@@ -1990,9 +1987,6 @@ pub const decode = struct {
 
         pub inline fn hasAtom(self: Header) bool {
             return self.flags & FormRow.atom_bit != 0;
-        }
-        pub inline fn hasLabel(self: Header) bool {
-            return self.flags & FormRow.label_bit != 0;
         }
         /// True for compiler-only (phase-1 / temp) forms. The form
         /// value ranges are the declaration's plane encoding: final

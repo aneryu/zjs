@@ -101,7 +101,6 @@ pub const max_medium_pages: u32 = @intCast(space.large_min_bytes / page_bytes);
 const medium_bucket_count: usize = max_medium_pages + 1;
 /// Absent superblock index in the medium free-run buckets.
 const bucket_nil: u32 = std.math.maxInt(u32);
-pub const block_align: std.mem.Alignment = .fromByteUnits(block_bytes);
 /// Bytes handed back to the OS when a free block is decommitted. The header
 /// stays mapped; on platforms whose OS page is larger than `page_bytes`
 /// (aarch64 macOS, 16 KiB) the retained prefix is one OS page so `madvise`
@@ -3001,62 +3000,6 @@ pub const Heap = struct {
         empty_cell_capacity_bytes: usize = 0,
         classes: [space.class_count]ClassCensus = @splat(.{}),
     };
-
-    pub fn census(self: *const Heap) Census {
-        var out: Census = .{};
-        for (self.superblocks.items) |sb| {
-            switch (sb.kind) {
-                .medium => {
-                    out.medium_superblocks += 1;
-                    continue;
-                },
-                .tombstone => continue,
-                .classed => out.classed_superblocks += 1,
-            }
-            if (sb.page_bits[0] == 0) out.wholly_empty_superblocks += 1;
-            out.initialized_blocks += sb.used_blocks;
-            out.reserved_uninitialized_blocks += blocks_per_superblock - sb.used_blocks;
-
-            for (0..sb.used_blocks) |i| {
-                const block: *const Block = @ptrFromInt(@intFromPtr(sb.bytes.ptr) + i * block_bytes);
-                if (block.magic != block_magic) continue;
-                const class_idx = block.size_class;
-                if (block.flags.hot_list) out.hot_reuse_blocks += 1;
-                if (block.flags.interval_allocator and
-                    self.active[class_idx] == block)
-                {
-                    out.interval_active_blocks += 1;
-                }
-                const class = &out.classes[class_idx];
-                class.initialized_blocks += 1;
-                class.live_cells += block.allocated_count;
-                class.cell_capacity += block.cell_count;
-
-                const capacity_bytes = @as(usize, block.cell_count) * block.cell_size;
-                if (block.allocated_count == 0) {
-                    out.empty_cell_capacity_bytes += capacity_bytes;
-                    if (block.flags.decommitted) {
-                        out.decommitted_empty_blocks += 1;
-                    }
-                    if (self.active[class_idx] == block) {
-                        out.empty_active_blocks += 1;
-                        class.empty_active_blocks += 1;
-                    } else {
-                        out.empty_free_blocks += 1;
-                        class.empty_free_blocks += 1;
-                    }
-                    continue;
-                }
-
-                out.nonempty_blocks += 1;
-                class.nonempty_blocks += 1;
-                out.live_cell_bytes += @as(usize, block.allocated_count) * block.cell_size;
-                out.nonempty_cell_capacity_bytes += capacity_bytes;
-                if (block.allocated_count != block.cell_count) out.partially_full_blocks += 1;
-            }
-        }
-        return out;
-    }
 
     /// Total live bytes including the non-cell spaces, for the panel.
     pub fn liveBytes(self: *const Heap) usize {

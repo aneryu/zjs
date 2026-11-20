@@ -1107,7 +1107,7 @@ fn installedConstructor(constructors: []const ?*core.Object, kind: ConstructorKi
     return constructors[@backingInt(kind)];
 }
 
-fn constructorPrototypeObject(ctor: *core.Object) ?*core.Object {
+noinline fn constructorPrototypeObject(ctor: *core.Object) ?*core.Object {
     if (ctor.getOwnDataObjectBorrowed(core.atom.ids.prototype)) |prototype| return prototype;
     return null;
 }

@@ -264,9 +264,7 @@ pub const NativeCProto = enum(u8) {
     constructor_or_func,
     constructor_or_func_magic,
     getter,
-    setter,
     getter_magic,
-    setter_magic,
     f_f,
     f_f_f,
 };
@@ -285,9 +283,7 @@ pub const NativeGenericMagicFn = *const fn (
 ) errors.HostError!JSValue;
 
 pub const NativeGetterFn = *const fn (ctx: *JSContext, this_value: JSValue) errors.HostError!JSValue;
-pub const NativeSetterFn = *const fn (ctx: *JSContext, this_value: JSValue, value: JSValue) errors.HostError!JSValue;
 pub const NativeGetterMagicFn = *const fn (ctx: *JSContext, this_value: JSValue, magic: i32) errors.HostError!JSValue;
-pub const NativeSetterMagicFn = *const fn (ctx: *JSContext, this_value: JSValue, value: JSValue, magic: i32) errors.HostError!JSValue;
 pub const NativeF64Fn = *const fn (value: f64) f64;
 pub const NativeF64F64Fn = *const fn (lhs: f64, rhs: f64) f64;
 
@@ -299,9 +295,7 @@ pub const NativeFunctionPtr = union(NativeCProto) {
     constructor_or_func: NativeGenericFn,
     constructor_or_func_magic: NativeGenericMagicFn,
     getter: NativeGetterFn,
-    setter: NativeSetterFn,
     getter_magic: NativeGetterMagicFn,
-    setter_magic: NativeSetterMagicFn,
     f_f: NativeF64Fn,
     f_f_f: NativeF64F64Fn,
 };
@@ -1292,19 +1286,6 @@ pub const builtin_method_id_lookup = struct {
             weak_map = 3,
             weak_set = 4,
         };
-
-        /// The native-builtin construct id for a given `ConstructorKind` value,
-        /// used by the exec construct sites to build the record ref. Pure id
-        /// mapping with zero VM state. Phase 6b-3 STEP 6.
-        pub fn constructIdForKind(kind: u32) ?u32 {
-            return switch (kind) {
-                @backingInt(ConstructorKind.map) => @backingInt(ConstructorMethod.construct_map),
-                @backingInt(ConstructorKind.set) => @backingInt(ConstructorMethod.construct_set),
-                @backingInt(ConstructorKind.weak_map) => @backingInt(ConstructorMethod.construct_weak_map),
-                @backingInt(ConstructorKind.weak_set) => @backingInt(ConstructorMethod.construct_weak_set),
-                else => null,
-            };
-        }
 
         const prototype_method_ids = [_]name_id.Entry{
             .{ .name = "set", .id = @backingInt(PrototypeMethod.set) },

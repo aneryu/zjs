@@ -11,6 +11,7 @@
 //! JS_CallInternal and constructor dispatch.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const function_ops = @import("function_ops.zig");
 const bytecode = @import("../bytecode.zig");
 const core = @import("../core/root.zig");
@@ -57,11 +58,9 @@ pub const ExecCallResult = enum { done, continue_loop, inline_call };
 pub fn execCall(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
     argc: u16,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     allow_inline: bool,
     req_out: *InlineCallRequest,
@@ -94,11 +93,11 @@ pub fn execCall(
     // OP_call is never a constructor call. Legal super() is emitted as
     // call_constructor (or apply(1)); superclass identity alone cannot grant a
     // normal call permission to invoke a class constructor.
-    const result = callValueOrGeneratorDispatch(ctx, output, global, core.JSValue.undefinedValue(), func, args, function, frame) catch |err| {
+    const result = callValueOrGeneratorDispatch(ctx, global, core.JSValue.undefinedValue(), func, args) catch |err| {
         popOwnedStackRegion(stack, region_base);
         // This close runs return() after the call window is popped. tryCatchInFrame scans again, sees the iterator slot already undefined, and does not call return() a second time.
-        try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, output, global, stack);
-        if (try handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) {
+        try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, global, stack);
+        if (try handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) {
             return .continue_loop;
         }
         return err;
@@ -194,14 +193,13 @@ pub fn popOwnedStackRegion(stack: *stack_mod.Stack, region_base: usize) void {
 // single `bl` on the cold edge and shrinks every wrapper's frame.
 pub noinline fn handleCatchableRuntimeError(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     stack: *stack_mod.Stack,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
     global: *core.Object,
     err: anyerror,
 ) !bool {
-    return tryCatchInFrame(ctx, output, stack, frame, catch_target, global, err);
+    return tryCatchInFrame(ctx, stack, frame, catch_target, global, err);
 }
 
 /// Attempt to dispatch `err` to the current frame's catch handler. Returns
@@ -212,7 +210,6 @@ pub noinline fn handleCatchableRuntimeError(
 /// frames before the error escapes `runWithArgsState`.
 pub fn tryCatchInFrame(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     stack: *stack_mod.Stack,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
@@ -232,7 +229,7 @@ pub fn tryCatchInFrame(
     // must close this frame's live pattern/loop iterators before the frame is
     // unwound. IteratorNext marks only its failing record undefined before it
     // reaches this seam, so enclosing pattern iterators still close normally.
-    try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, output, global, stack);
+    try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, global, stack);
     const target = catch_target.* orelse {
         // No handler here: materialize a sentinel now, while this frame is
         // still the innermost, so its backtrace starts at the throwing
@@ -278,13 +275,10 @@ pub fn tryCatchInFrame(
 
 pub fn callValueOrBytecodeRoot(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // Raw ABI snapshots remain in dispatch frames across interrupt callbacks
     // and nested calls. Register a borrowed slice even in production builds,
@@ -310,7 +304,7 @@ pub fn callValueOrBytecodeRoot(
     // Switch protection to the owned snapshot before a callback can mutate
     // the caller's original argument window. Cleanup does not collect.
     root_slices[1] = .{ .borrowed = rooted_args };
-    return callValueOrBytecodeDispatch(ctx, output, global, this_value, func, rooted_args, caller_function, caller_frame, .copy);
+    return callValueOrBytecodeDispatch(ctx, global, this_value, func, rooted_args, .copy);
 }
 
 /// Eagerly coerce the receiver of an async function start, whose `this` is
@@ -332,14 +326,11 @@ pub fn coerceCallThis(
 
 pub fn callNativeBuiltinRecordForVm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     function_object: *core.Object,
     native_ref: core.function.NativeBuiltinRef,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!?core.JSValue {
     // Route the VM hot path through the same exec-owned internal record
     // table the slow record dispatch uses (`call.zig:callNativeFunctionRecord`),
@@ -352,9 +343,9 @@ pub fn callNativeBuiltinRecordForVm(
         if (function_object.class_id == core.class.ids.c_function) {
             try builtin_dispatch.preflightCFunctionCall(ctx, global, function_object, record.arity);
             const view = try builtin_dispatch.finalCallableRealmView(ctx, function_object);
-            return try builtin_dispatch.callInternalRecordDirectInRealm(view, output, function_object, this_value, record, args, caller_function, caller_frame);
+            return try builtin_dispatch.callInternalRecordDirectInRealm(view, function_object, this_value, record, args);
         }
-        return try builtin_dispatch.callInternalRecordDirect(ctx, output, global, &.{}, function_object, this_value, record, args, caller_function, caller_frame);
+        return try builtin_dispatch.callInternalRecordDirect(ctx, global, &.{}, function_object, this_value, record, args);
     }
     // Host builtins are exec-owned integer records too, but unlike standard
     // builtins they do not live in internal_builtins.table. Dispatch them by id
@@ -378,30 +369,24 @@ pub const ArgvMode = enum { copy, borrow };
 /// `callValueOrBytecodeRoot`.
 pub fn callValueOrBytecodeRootPreRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
-    return callValueOrBytecodeDispatch(ctx, output, global, this_value, func, args, caller_function, caller_frame, .copy);
+    return callValueOrBytecodeDispatch(ctx, global, this_value, func, args, .copy);
 }
 
 /// VM fast-call fallback after the opcode path has already performed the
 /// caller-Realm call-entry poll.
 pub fn callValueOrBytecodeRootPreRootedAfterInterruptPoll(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
-    return callValueOrBytecodeDispatchAfterInterruptPoll(ctx, output, global, this_value, func, args, caller_function, caller_frame, .borrow);
+    return callValueOrBytecodeDispatchAfterInterruptPoll(ctx, global, this_value, func, args, .borrow);
 }
 
 /// Transactional owned staging for a synchronous native -> bytecode call.
@@ -497,20 +482,19 @@ const SyncInlineRoute = struct {
 };
 
 /// Same execution authority: context, Realm global, and output.
-pub inline fn machineMatches(machine: *const inline_calls.Machine, ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object) bool {
-    return machine.ctx == ctx and machine.global == global and machine.output == output;
+pub inline fn machineMatches(machine: *const inline_calls.Machine, ctx: *core.JSContext, global: *core.Object) bool {
+    return machine.ctx == ctx and machine.global == global;
 }
 
 inline fn resolveSyncInlineRoute(
     route: *SyncInlineRoute,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
 ) bool {
     const invocation = inline_calls.activeInvocation(ctx.runtime) orelse return false;
-    if (!machineMatches(invocation.machine, ctx, output, global)) return false;
+    if (!machineMatches(invocation.machine, ctx, global)) return false;
     route.invocation = invocation;
     return inline_calls.resolveInlineTargetInto(
         &route.target,
@@ -765,31 +749,30 @@ pub inline fn runOnInvocation(
 /// Eligible same-context, same-Realm normal bytecode targets push an Entry on
 /// the active Machine and stop at `.native_boundary`. Every other target
 /// unconditionally retains the authoritative JS_Call-shaped root path.
-pub inline fn callValueOrBytecodeSyncInternal(
+///
+/// Outlined: target resolution and the fallback union stay out of the
+/// surrounding native algorithm, so one callback call site does not extend
+/// its spill set across the algorithm's whole iteration body, and the
+/// same-Machine route exists once instead of once per caller.
+pub noinline fn callValueOrBytecodeSyncInternal(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     // One call-entry poll regardless of whether routing selects the resident
     // Machine or the authoritative fallback.
     try exception_ops.pollInterrupt(ctx, global);
 
     var route: SyncInlineRoute = undefined;
-    if (!resolveSyncInlineRoute(&route, ctx, output, global, this_value, func))
+    if (!resolveSyncInlineRoute(&route, ctx, global, this_value, func))
         return callValueOrBytecodeDispatchAfterInterruptPoll(
             ctx,
-            output,
             global,
             this_value,
             func,
             args,
-            caller_function,
-            caller_frame,
             .copy,
         );
 
@@ -811,34 +794,6 @@ pub inline fn callValueOrBytecodeSyncInternal(
     return out;
 }
 
-/// Loop-callback adapter for the same explicit synchronous contract. Keeping
-/// target resolution and the fallback union out of the surrounding native
-/// algorithm prevents one callback call site from extending its spill set
-/// across the algorithm's whole iteration body. Apply's single terminal call
-/// retains the inline adapter above; callback cohorts deliberately use this
-/// outlined seam.
-pub noinline fn callValueOrBytecodeSyncInternalOutlined(
-    ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
-    global: *core.Object,
-    this_value: core.JSValue,
-    func: core.JSValue,
-    args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
-) HostError!core.JSValue {
-    return callValueOrBytecodeSyncInternal(
-        ctx,
-        output,
-        global,
-        this_value,
-        func,
-        args,
-        caller_function,
-        caller_frame,
-    );
-}
-
 /// Same synchronous routing contract as `callValueOrBytecodeSyncInternal`,
 /// but the caller supplies a rooted, owned argument list. Simple eligible
 /// targets move the arguments directly into the writable frame while
@@ -847,27 +802,21 @@ pub noinline fn callValueOrBytecodeSyncInternalOutlined(
 /// cold path. Fallback leaves every argument owned by the caller.
 pub inline fn callOwnedArgsValueOrBytecodeSyncInternal(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     try exception_ops.pollInterrupt(ctx, global);
 
     var route: SyncInlineRoute = undefined;
-    if (!resolveSyncInlineRoute(&route, ctx, output, global, this_value, func))
+    if (!resolveSyncInlineRoute(&route, ctx, global, this_value, func))
         return callValueOrBytecodeDispatchAfterInterruptPoll(
             ctx,
-            output,
             global,
             this_value,
             func,
             args,
-            caller_function,
-            caller_frame,
             .copy,
         );
     var out: core.JSValue = undefined;
@@ -927,32 +876,28 @@ fn vmNativeCallableDispatch(function_object: *core.Object) VmNativeCallableDispa
 
 pub fn callInternalCallableByTag(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     tag: core.host_function.InternalCallableTag,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!?core.JSValue {
     return switch (tag) {
         .none => null,
-        .promise_resolving => try promise_ops.promiseResolvingFunctionCall(ctx, output, global, function_object, args, caller_function, caller_frame),
+        .promise_resolving => try promise_ops.promiseResolvingFunctionCall(ctx, global, function_object, args),
         .promise_capability_executor => try promise_ops.promiseCapabilityExecutorCall(ctx, function_object, args),
-        .promise_combinator_element => try promise_ops.promiseCombinatorElementCall(ctx, output, global, function_object, args, caller_function, caller_frame),
-        .promise_finally_callback => try promise_ops.promiseFinallyCallbackCall(ctx, output, global, function_object, args, caller_function, caller_frame),
-        .async_function_resume => try promise_ops.asyncFunctionResumeCallbackCall(ctx, output, global, function_object, args),
-        .async_from_sync_iterator_close_wrap => try promise_ops.asyncFromSyncIteratorCloseWrapCall(ctx, output, global, function_object, args),
+        .promise_combinator_element => try promise_ops.promiseCombinatorElementCall(ctx, global, function_object, args),
+        .promise_finally_callback => try promise_ops.promiseFinallyCallbackCall(ctx, global, function_object, args),
+        .async_function_resume => try promise_ops.asyncFunctionResumeCallbackCall(ctx, global, function_object, args),
+        .async_from_sync_iterator_close_wrap => try promise_ops.asyncFromSyncIteratorCloseWrapCall(ctx, global, function_object, args),
         .async_from_sync_iterator_unwrap => try promise_ops.asyncFromSyncIteratorUnwrapCall(ctx, global, function_object, args),
-        .async_disposable_stack_continuation => try disposable_ops.asyncDisposableStackContinuationCall(ctx, output, global, function_object, args, caller_function, caller_frame),
-        .array_from_async_continuation => try array_ops.arrayFromAsyncContinuationCall(ctx, output, global, function_object, args, caller_function, caller_frame),
+        .async_disposable_stack_continuation => try disposable_ops.asyncDisposableStackContinuationCall(ctx, global, function_object, args),
+        .array_from_async_continuation => try array_ops.arrayFromAsyncContinuationCall(ctx, global, function_object, args),
         .throw_type_error_intrinsic => @as(?core.JSValue, try throwTypeErrorIntrinsic(ctx, global)),
     };
 }
 
 noinline fn callRawFunctionBytecode(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
@@ -972,7 +917,6 @@ noinline fn callRawFunctionBytecode(
         this_value,
         args,
         &.{},
-        output,
         global,
         .{ .copy_argv = argv == .copy },
     );
@@ -980,7 +924,6 @@ noinline fn callRawFunctionBytecode(
 
 noinline fn callFunctionObjectBytecode(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
@@ -1003,7 +946,6 @@ noinline fn callFunctionObjectBytecode(
         this_value,
         args,
         function_object.functionCaptures(),
-        output,
         global,
         .{ .copy_argv = argv == .copy },
     );
@@ -1013,17 +955,14 @@ noinline fn callFunctionObjectBytecode(
 /// taken first (`callSyncGeneratorFunctionDirectAfterInterruptPoll`).
 pub fn callValueOrGeneratorDispatch(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     try exception_ops.pollInterrupt(ctx, global);
-    if (try callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, output, global, this_value, func, args)) |created| return created;
-    return callValueOrBytecodeDispatchAfterInterruptPoll(ctx, output, global, this_value, func, args, caller_function, caller_frame, .borrow);
+    if (try callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, global, this_value, func, args)) |created| return created;
+    return callValueOrBytecodeDispatchAfterInterruptPoll(ctx, global, this_value, func, args, .borrow);
 }
 
 /// [[Call]] of a sync generator function object from a VM call site, once
@@ -1035,7 +974,6 @@ pub fn callValueOrGeneratorDispatch(
 /// nothing, when `func` is not such a function.
 pub fn callSyncGeneratorFunctionDirectAfterInterruptPoll(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
@@ -1054,7 +992,6 @@ pub fn callSyncGeneratorFunctionDirectAfterInterruptPoll(
         this_value,
         args,
         object.functionCaptures(),
-        output,
         function_global,
         false,
         false,
@@ -1067,7 +1004,6 @@ pub fn callSyncGeneratorFunctionDirectAfterInterruptPoll(
 /// site that has not polled: polls only once `func` is known to qualify.
 pub fn callSyncGeneratorFunctionDirect(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
@@ -1075,7 +1011,7 @@ pub fn callSyncGeneratorFunctionDirect(
 ) HostError!?core.JSValue {
     if (syncGeneratorFunctionObject(func) == null) return null;
     try exception_ops.pollInterrupt(ctx, global);
-    return callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, output, global, this_value, func, args);
+    return callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, global, this_value, func, args);
 }
 
 fn syncGeneratorFunctionObject(func: core.JSValue) ?*core.Object {
@@ -1088,29 +1024,23 @@ fn syncGeneratorFunctionObject(func: core.JSValue) ?*core.Object {
 
 noinline fn callNativeCallableObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     switch (vmNativeCallableDispatch(function_object)) {
-        .bound_function => return callBoundFunction(ctx, output, global, function_object, args, caller_function, caller_frame),
+        .bound_function => return callBoundFunction(ctx, global, function_object, args),
         .resolved_record => |target| {
             try builtin_dispatch.preflightCFunctionCall(ctx, global, function_object, target.entry.arity);
             const view = try builtin_dispatch.CallRealmView.caller(target.realm);
             const native_result = builtin_dispatch.callInternalRecordDirectInRealm(
                 view,
-                output,
                 function_object,
                 this_value,
                 target.entry,
                 args,
-                caller_function,
-                caller_frame,
             ) catch |err| {
                 try builtin_dispatch.materializeRuntimeError(view.realm, view.global, err);
                 return err;
@@ -1118,7 +1048,7 @@ noinline fn callNativeCallableObject(
             return native_result;
         },
         .native_ref => |native_ref| {
-            const native_result = callNativeBuiltinRecordForVm(ctx, output, global, this_value, function_object, native_ref, args, caller_function, caller_frame) catch |err| {
+            const native_result = callNativeBuiltinRecordForVm(ctx, global, this_value, function_object, native_ref, args) catch |err| {
                 const view = try builtin_dispatch.finalCallableRealmView(ctx, function_object);
                 try builtin_dispatch.materializeRuntimeError(view.realm, view.global, err);
                 return err;
@@ -1127,21 +1057,18 @@ noinline fn callNativeCallableObject(
         },
         .internal => |tag| {
             const view = try builtin_dispatch.finalCallableRealmView(ctx, function_object);
-            if (try callInternalCallableByTag(view.realm, output, view.global, function_object, tag, args, caller_function, caller_frame)) |value| return value;
+            if (try callInternalCallableByTag(view.realm, view.global, function_object, tag, args)) |value| return value;
         },
         .no_record => {},
     }
     const view = try builtin_dispatch.finalCallableRealmView(ctx, function_object);
     return callNativeCallableWithoutRecord(
         view.realm,
-        output,
         view.global,
         this_value,
         func,
         function_object,
         args,
-        caller_function,
-        caller_frame,
     ) catch |err| {
         try builtin_dispatch.materializeRuntimeError(view.realm, view.global, err);
         return err;
@@ -1150,33 +1077,27 @@ noinline fn callNativeCallableObject(
 
 pub fn callValueOrBytecodeDispatch(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     argv: ArgvMode,
 ) HostError!core.JSValue {
     try exception_ops.pollInterrupt(ctx, global);
-    return callValueOrBytecodeDispatchAfterInterruptPoll(ctx, output, global, this_value, func, args, caller_function, caller_frame, argv);
+    return callValueOrBytecodeDispatchAfterInterruptPoll(ctx, global, this_value, func, args, argv);
 }
 
 pub fn callValueOrBytecodeDispatchAfterInterruptPoll(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     argv: ArgvMode,
 ) HostError!core.JSValue {
     ctx.runtime.assertExecutionAllowed();
     if (func.is(.function_bytecode)) {
-        return callRawFunctionBytecode(ctx, output, global, this_value, func, args, argv);
+        return callRawFunctionBytecode(ctx, global, this_value, func, args, argv);
     }
     if (object_ops.objectFromValue(func)) |object| {
         switch (object.class_id) {
@@ -1185,11 +1106,11 @@ pub fn callValueOrBytecodeDispatchAfterInterruptPoll(
             core.class.ids.async_function,
             core.class.ids.async_generator_function,
             => {
-                return callFunctionObjectBytecode(ctx, output, global, this_value, func, object, args, argv);
+                return callFunctionObjectBytecode(ctx, global, this_value, func, object, args, argv);
             },
             core.class.ids.proxy => {
                 if (object.proxyTarget() != null and object_ops.proxyTargetIsCallable(func)) {
-                    return object_ops.callProxyApply(ctx, output, global, object, this_value, args, caller_function, caller_frame);
+                    return object_ops.callProxyApply(ctx, global, object, this_value, args);
                 }
             },
             core.class.ids.c_function,
@@ -1197,7 +1118,7 @@ pub fn callValueOrBytecodeDispatchAfterInterruptPoll(
             core.class.ids.async_function_resolve,
             core.class.ids.async_function_reject,
             core.class.ids.bound_function,
-            => return callNativeCallableObject(ctx, output, global, this_value, func, object, args, caller_function, caller_frame),
+            => return callNativeCallableObject(ctx, global, this_value, func, object, args),
             else => {},
         }
     }
@@ -1210,31 +1131,28 @@ pub fn callValueOrBytecodeDispatchAfterInterruptPoll(
 /// class-specific call functions.
 noinline fn callNativeCallableWithoutRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     switch (function_object.nativeConstructorKind()) {
         .none => {},
-        .array => return constructArrayNativeRecordVm(ctx, output, global, function_object, array_ops.arrayPrototypeFromGlobal(ctx.runtime, global), args, caller_function, caller_frame),
-        .bigint => return builtin_glue.bigIntFunctionCall(ctx, output, global, args),
-        .number => return builtin_glue.numberFunctionCall(ctx, output, global, args),
-        .function => return function_ops.constructDynamicFunctionFromSource(ctx, output, global, func, func, args, .normal, caller_function, caller_frame),
-        .async_function => return function_ops.constructDynamicFunctionFromSource(ctx, output, global, func, func, args, .async_function, caller_function, caller_frame),
-        .generator_function => return function_ops.constructDynamicFunctionFromSource(ctx, output, global, func, func, args, .generator, caller_function, caller_frame),
-        .async_generator_function => return function_ops.constructDynamicFunctionFromSource(ctx, output, global, func, func, args, .async_generator, caller_function, caller_frame),
+        .array => return constructArrayNativeRecordVm(ctx, global, function_object, array_ops.arrayPrototypeFromGlobal(ctx.runtime, global), args),
+        .bigint => return builtin_glue.bigIntFunctionCall(ctx, global, args),
+        .number => return builtin_glue.numberFunctionCall(ctx, global, args),
+        .function => return function_ops.constructDynamicFunctionFromSource(ctx, global, func, func, args, .normal),
+        .async_function => return function_ops.constructDynamicFunctionFromSource(ctx, global, func, func, args, .async_function),
+        .generator_function => return function_ops.constructDynamicFunctionFromSource(ctx, global, func, func, args, .generator),
+        .async_generator_function => return function_ops.constructDynamicFunctionFromSource(ctx, global, func, func, args, .async_generator),
         .aggregate_error => {
             const prototype = try object_ops.constructorPrototypeObject(func);
-            return try object_ops.aggregateErrorConstructWithPrototype(ctx, output, global, prototype, args, caller_function, caller_frame);
+            return try object_ops.aggregateErrorConstructWithPrototype(ctx, global, prototype, args);
         },
         .suppressed_error => {
             const prototype = try object_ops.constructorPrototypeObject(func);
-            return try object_ops.suppressedErrorConstructWithPrototype(ctx, output, global, prototype, args, caller_function, caller_frame);
+            return try object_ops.suppressedErrorConstructWithPrototype(ctx, global, prototype, args);
         },
         .error_,
         .eval_error,
@@ -1246,13 +1164,13 @@ noinline fn callNativeCallableWithoutRecord(
         .internal_error,
         => {
             const prototype = try object_ops.constructorPrototypeObject(func);
-            return try object_ops.errorConstructWithPrototype(ctx, output, global, prototype, args, caller_function, caller_frame);
+            return try object_ops.errorConstructWithPrototype(ctx, global, prototype, args);
         },
         // Every other standard constructor without a call record (Map(),
         // Promise(), DisposableStack(), ...) requires `new`.
         else => return exception_ops.throwTypeErrorMessage(ctx, global, "must be called with new"),
     }
-    if (try call_mod.callNativeFunctionRecord(ctx, output, global, this_value, function_object, args, caller_function, caller_frame)) |value| return value;
+    if (try call_mod.callNativeFunctionRecord(ctx, global, this_value, function_object, args)) |value| return value;
     return exception_ops.throwTypeErrorMessage(ctx, global, "not a function");
 }
 
@@ -1306,13 +1224,10 @@ test "callValueOrBytecodeRoot roots inline args before bytecode frame allocation
 
     _ = try callValueOrBytecodeRoot(
         ctx,
-        null,
         global,
         core.JSValue.undefinedValue(),
         func_value,
         &args,
-        null,
-        null,
     );
     rt.gc.heap_budget.restoreProbe(saved_trigger_fn);
 
@@ -1334,25 +1249,19 @@ pub const RegExpCapture = struct {
 
 pub fn functionHasInstanceCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const value = value_ops.argOrUndefined(args, 0);
-    return core.JSValue.boolean(try ordinaryHasInstance(ctx, output, global, this_value, value, caller_function, caller_frame));
+    return core.JSValue.boolean(try ordinaryHasInstance(ctx, global, this_value, value));
 }
 
 pub fn ordinaryHasInstance(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_value: core.JSValue,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     if (!isCallableValue(constructor_value)) return false;
     if (object_ops.objectFromValue(constructor_value)) |constructor_object| {
@@ -1361,7 +1270,7 @@ pub fn ordinaryHasInstance(
             // @@hasInstance. A bound chain recurses once per level.
             if (ctx.runtime.stack.checkNativeOverflow(0)) return error.StackOverflow;
             const target = constructor_object.boundTarget() orelse return error.TypeError;
-            return instanceofValue(ctx, output, global, value, target, caller_function, caller_frame);
+            return instanceofValue(ctx, global, value, target);
         }
     }
     const object = object_ops.objectFromValue(value) orelse return false;
@@ -1377,7 +1286,7 @@ pub fn ordinaryHasInstance(
                 if (co.getOwnDataPropertyValue(core.atom.ids.prototype)) |v| break :blk v;
             }
         }
-        break :blk try object_ops.getValueProperty(ctx, output, global, constructor_value, core.atom.ids.prototype, caller_function, caller_frame);
+        break :blk try object_ops.getValueProperty(ctx, global, constructor_value, core.atom.ids.prototype);
     };
     const prototype = object_ops.objectFromValue(proto_value) orelse {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "operand 'prototype' property is not an object");
@@ -1394,7 +1303,7 @@ pub fn ordinaryHasInstance(
     while (current) |candidate| {
         const next = if (candidate.isProxy() or object_ops.isThrowTypeErrorIntrinsicObject(candidate)) step: {
             try exception_ops.pollNativeLoop(ctx, global);
-            break :step try object_ops.objectGetPrototypeOfStep(ctx, output, global, candidate, caller_function, caller_frame);
+            break :step try object_ops.objectGetPrototypeOfStep(ctx, global, candidate);
         } else candidate.getPrototype();
         const parent = next orelse return false;
         if (parent == prototype) return true;
@@ -1409,12 +1318,9 @@ pub fn ordinaryHasInstance(
 /// the surrounding `call (native)` frame.
 pub fn functionCallCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     const this_arg = value_ops.argOrUndefined(args, 0);
     const call_args = if (args.len >= 1) args[1..] else &.{};
@@ -1422,7 +1328,7 @@ pub fn functionCallCall(
     // outer native call keeps `this_value` and `args` rooted for this complete
     // synchronous invocation, so rebuilding the defensive eight-slot argument
     // copy/root frame here is redundant.
-    return callValueOrBytecodeRootPreRooted(ctx, output, global, this_arg, this_value, call_args, caller_function, caller_frame);
+    return callValueOrBytecodeRootPreRooted(ctx, global, this_arg, this_value, call_args);
 }
 
 /// Function.prototype.apply body shared by the native-record owner and the
@@ -1434,12 +1340,9 @@ pub fn functionCallCall(
 /// callables share the same call leg as plain functions.
 pub fn functionApplyCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     // qjs:41221 `check_function(ctx, this_val)` precedes reading argv.
     if (!isCallableValue(this_value)) return throwApplyTypeError(ctx, global, "not a function");
@@ -1447,17 +1350,14 @@ pub fn functionApplyCall(
     const arg_array = value_ops.argOrUndefined(args, 1);
     // qjs:41224: undefined/null array_arg calls the target with no arguments.
     if (arg_array.is(.null_value) or arg_array.is(.undefined_value)) {
-        return callValueOrBytecodeSyncInternal(ctx, output, global, this_arg, this_value, &.{}, caller_function, caller_frame);
+        return callValueOrBytecodeSyncInternal(ctx, global, this_arg, this_value, &.{});
     }
     return functionApplyArrayLike(
         ctx,
-        output,
         global,
         this_arg,
         this_value,
         arg_array,
-        caller_function,
-        caller_frame,
     );
 }
 
@@ -1476,54 +1376,42 @@ noinline fn throwApplyTypeError(ctx: *core.JSContext, global: *core.Object, mess
 /// flat record body -- the slow leg lives behind this call boundary.
 noinline fn functionApplyArrayLike(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_arg: core.JSValue,
     this_value: core.JSValue,
     arg_array: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     // qjs build_arg_list (qjs:41167) rejects non-object argument lists.
     if (!arg_array.is(.object)) return throwApplyTypeError(ctx, global, "not an object");
     var owned_args = try array_ops.ownedArgsFromArrayLike(
         ctx,
-        output,
         global,
         arg_array,
-        caller_function,
-        caller_frame,
     );
     defer owned_args.deinit();
     var apply_args = owned_args.values;
     if (apply_args.len == 0) {
-        return callValueOrBytecodeSyncInternal(ctx, output, global, this_arg, this_value, &.{}, caller_function, caller_frame);
+        return callValueOrBytecodeSyncInternal(ctx, global, this_arg, this_value, &.{});
     }
     var apply_args_root = array_ops.ValueSliceRoot{};
     apply_args_root.init(ctx.runtime, &apply_args);
     defer apply_args_root.deinit();
     return callOwnedArgsValueOrBytecodeSyncInternal(
         ctx,
-        output,
         global,
         this_arg,
         this_value,
         apply_args,
-        caller_function,
-        caller_frame,
     );
 }
 
-pub fn constructValueOrBytecode(
+pub noinline fn constructValueOrBytecode(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return constructValueOrBytecodeWithNewTarget(ctx, output, global, func, args, caller_function, caller_frame, func);
+    return constructValueOrBytecodeWithNewTarget(ctx, global, func, args, func);
 }
 
 /// `Object`'s own record id: `new Object()` with `new.target === Object`
@@ -1546,15 +1434,12 @@ const array_construct_ref = core.function.NativeBuiltinRef{
 /// engine's thrown RangeError exactly as the retired direct calls did.
 pub fn constructArrayNativeRecordVm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: ?*core.Object,
     prototype: ?*core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
-    return (builtin_dispatch.callConstructRecordComptime(ctx, output, global, function_object, array_construct_ref, prototype, args, caller_function, caller_frame) catch |err| switch (err) {
+    return (builtin_dispatch.callConstructRecordComptime(ctx, global, function_object, array_construct_ref, prototype, args) catch |err| switch (err) {
         error.RangeError => {
             if (exception_ops.pendingExceptionMatchesError(ctx, err)) return err;
             return exception_ops.throwRangeErrorMessage(ctx, global, "invalid array length");
@@ -1566,20 +1451,17 @@ pub fn constructArrayNativeRecordVm(
 pub inline fn constructNativeInScope(
     comptime body: anytype,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     native_ref: core.function.NativeBuiltinRef,
     new_target: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!?core.JSValue {
     try builtin_dispatch.preflightInternalRecordCFunction(ctx, global, function_object, native_ref);
     var native_scope = builtin_dispatch.NativeBacktraceScope.init(ctx, function_object);
     native_scope.push();
     defer native_scope.deinit();
-    return body(ctx, output, global, function_object, native_ref, new_target, args, caller_function, caller_frame) catch |err| {
+    return body(ctx, global, function_object, native_ref, new_target, args) catch |err| {
         try builtin_dispatch.materializeRuntimeError(ctx, global, err);
         return err;
     };
@@ -1587,37 +1469,31 @@ pub inline fn constructNativeInScope(
 
 pub fn constructStringBuiltinNativeInScope(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     native_ref: core.function.NativeBuiltinRef,
     new_target: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!?core.JSValue {
     // §22.1.1.1: ToString(value) before GetPrototypeFromConstructor.
     var string_value = if (args.len == 0)
         try value_ops.createStringValue(ctx.runtime, "")
     else
-        try string_ops.toStringForAnnexB(ctx, output, global, args[0], caller_function, caller_frame);
+        try string_ops.toStringForAnnexB(ctx, global, args[0]);
     var string_root = core.runtime.rootValues(.{&string_value});
     string_root.activate(ctx.runtime);
     defer string_root.deactivate(ctx.runtime);
-    const prototype = try object_ops.reflectConstructPrototypeVm(ctx, output, global, "String", new_target, caller_function, caller_frame);
-    return builtin_dispatch.callConstructRecordInNativeScope(ctx, output, global, function_object, native_ref, prototype, &.{string_value}, caller_function, caller_frame);
+    const prototype = try object_ops.reflectConstructPrototypeVm(ctx, global, "String", new_target);
+    return builtin_dispatch.callConstructRecordInNativeScope(ctx, global, function_object, native_ref, prototype, &.{string_value});
 }
 
 pub fn constructDateBuiltinNativeInScope(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     native_ref: core.function.NativeBuiltinRef,
     new_target: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!?core.JSValue {
     // Every later argument is read after earlier ones ran JS (valueOf,
     // toString) that may collect. The caller's slice is not
@@ -1635,7 +1511,7 @@ pub fn constructDateBuiltinNativeInScope(
             if (object.class_id == core.class.ids.date) {
                 coerced_storage[0] = try date_ops.callDateBody(ctx, args[0], .get_time, &.{});
             } else {
-                const primitive = try value_ops.toPrimitiveForAddition(ctx, output, global, args[0]);
+                const primitive = try value_ops.toPrimitiveForAddition(ctx, global, args[0]);
                 if (primitive.isString()) {
                     coerced_storage[0] = primitive;
                 } else {
@@ -1654,7 +1530,7 @@ pub fn constructDateBuiltinNativeInScope(
     } else if (args.len >= 2) {
         var coerced_len: usize = 0;
         while (coerced_len < args.len and coerced_len < coerced_storage.len) : (coerced_len += 1) {
-            coerced_storage[coerced_len] = try value_ops.toNumberRejectingBigInt(ctx, output, global, args[coerced_len]);
+            coerced_storage[coerced_len] = try value_ops.toNumberRejectingBigInt(ctx, global, args[coerced_len]);
             coerced = coerced_storage[0 .. coerced_len + 1];
         }
         date_args = coerced;
@@ -1665,7 +1541,7 @@ pub fn constructDateBuiltinNativeInScope(
     var coerced_roots = core.runtime.ValueRootFrame{ .slices = &coerced_slices };
     coerced_roots.activate(ctx.runtime);
     defer coerced_roots.deactivate(ctx.runtime);
-    const prototype = try object_ops.reflectConstructPrototypeVm(ctx, output, global, "Date", new_target, caller_function, caller_frame);
+    const prototype = try object_ops.reflectConstructPrototypeVm(ctx, global, "Date", new_target);
     // With the arguments already converted, the Date construct record's body
     // is exactly this creation (it runs no code), so it is called directly.
     _ = native_ref;
@@ -1674,22 +1550,16 @@ pub fn constructDateBuiltinNativeInScope(
 
 pub fn constructValueOrBytecodeWithNewTarget(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) HostError!core.JSValue {
     return constructValueOrBytecodeWithNewTargetMode(
         ctx,
-        output,
         global,
         func,
         args,
-        caller_function,
-        caller_frame,
         new_target,
         .copy,
     );
@@ -1700,22 +1570,16 @@ pub fn constructValueOrBytecodeWithNewTarget(
 /// above and preserves JS_CALL_FLAG_COPY_ARGV.
 pub fn constructValueOrBytecodeWithNewTargetInternal(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) HostError!core.JSValue {
     return constructValueOrBytecodeWithNewTargetMode(
         ctx,
-        output,
         global,
         func,
         args,
-        caller_function,
-        caller_frame,
         new_target,
         .borrow,
     );
@@ -1808,13 +1672,10 @@ pub fn resolveSameMachineSpreadConstructor(
 /// the caller's entry poll is the only one per `new`.
 pub fn prepareSameMachineConstructorAfterFirstPoll(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     new_target: core.JSValue,
     target: *const SameMachineConstructorTarget,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!core.JSValue {
     std.debug.assert(!target.resolved.fb.isDerivedClassConstructor());
     if (target.new_target_is_func) {
@@ -1833,22 +1694,16 @@ pub fn prepareSameMachineConstructorAfterFirstPoll(
         }
         return try createConstructorInstance(
             ctx,
-            output,
             global,
             new_target,
-            caller_function,
-            caller_frame,
         );
     }
     return try createBytecodeConstructorInstance(
         ctx,
-        output,
         global,
         func,
         target.function_object,
         new_target,
-        caller_function,
-        caller_frame,
     );
 }
 
@@ -1868,12 +1723,11 @@ inline fn constructBytecodeBody(
     instance: core.JSValue,
     args: []const core.JSValue,
     var_refs: []const *core.VarRef,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     new_target_value: core.JSValue,
     argv: ArgvMode,
 ) HostError!core.JSValue {
-    const result = try callFunctionBytecodeConstruct(ctx, func, current_function_value, instance, args, var_refs, output, global, new_target_value, argv);
+    const result = try callFunctionBytecodeConstruct(ctx, func, current_function_value, instance, args, var_refs, global, new_target_value, argv);
     return constructorResult(result, instance);
 }
 
@@ -1886,37 +1740,31 @@ inline fn constructBytecodeBody(
 /// the simple-field fast path (this.f = arg patterns) or the full body.
 fn constructOrdinaryBytecodeFunctionObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     function_object: *core.Object,
     function_value: core.JSValue,
     fb: *const bytecode.FunctionBytecode,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
     argv: ArgvMode,
 ) HostError!core.JSValue {
     const function_global = object_ops.objectRealmGlobal(function_object) orelse global;
     if (fb.isDerivedClassConstructor()) {
-        const result = try callFunctionBytecodeConstruct(ctx, function_value, func, core.JSValue.uninitialized(), args, function_object.functionCaptures(), output, function_global, new_target, argv);
+        const result = try callFunctionBytecodeConstruct(ctx, function_value, func, core.JSValue.uninitialized(), args, function_object.functionCaptures(), function_global, new_target, argv);
         noteConstructorAllocation(fb, result);
         return result;
     }
-    const instance = try createBytecodeConstructorInstance(ctx, output, global, func, function_object, new_target, caller_function, caller_frame);
+    const instance = try createBytecodeConstructorInstance(ctx, global, func, function_object, new_target);
     defer noteConstructorAllocation(fb, instance);
-    return constructBytecodeBody(ctx, function_value, func, instance, args, function_object.functionCaptures(), output, function_global, new_target, argv);
+    return constructBytecodeBody(ctx, function_value, func, instance, args, function_object.functionCaptures(), function_global, new_target, argv);
 }
 
-fn constructValueOrBytecodeWithNewTargetMode(
+noinline fn constructValueOrBytecodeWithNewTargetMode(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
     argv: ArgvMode,
 ) HostError!core.JSValue {
@@ -1925,17 +1773,14 @@ fn constructValueOrBytecodeWithNewTargetMode(
     // this wrapper again, so every semantic constructor entry charges the
     // caller Realm exactly once.
     try exception_ops.pollInterrupt(ctx, global);
-    return constructValueOrBytecodeWithNewTargetAfterInterruptPoll(ctx, output, global, func, args, caller_function, caller_frame, new_target, argv);
+    return constructValueOrBytecodeWithNewTargetAfterInterruptPoll(ctx, global, func, args, new_target, argv);
 }
 
 fn constructValueOrBytecodeWithNewTargetAfterInterruptPoll(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
     argv: ArgvMode,
 ) HostError!core.JSValue {
@@ -1947,29 +1792,26 @@ fn constructValueOrBytecodeWithNewTargetAfterInterruptPoll(
             // Argument expressions have already been evaluated by the caller.
             // Bound functions and proxies forward before selecting this view.
             const view = try builtin_dispatch.finalCallableRealmView(ctx, function_object);
-            return constructValueOrBytecodeInEnvironment(view.realm, output, view.global, func, args, caller_function, caller_frame, new_target, argv) catch |err| {
+            return constructValueOrBytecodeInEnvironment(view.realm, view.global, func, args, new_target, argv) catch |err| {
                 try builtin_dispatch.materializeRuntimeError(view.realm, view.global, err);
                 return err;
             };
         }
     }
-    return constructValueOrBytecodeInEnvironment(ctx, output, global, func, args, caller_function, caller_frame, new_target, argv);
+    return constructValueOrBytecodeInEnvironment(ctx, global, func, args, new_target, argv);
 }
 
 fn constructValueOrBytecodeInEnvironment(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
     argv: ArgvMode,
 ) HostError!core.JSValue {
     if (object_ops.objectFromValue(func)) |object| {
         if (object.proxyTarget() != null) {
-            return object_ops.constructProxy(ctx, output, global, object, args, caller_function, caller_frame, new_target);
+            return object_ops.constructProxy(ctx, global, object, args, new_target);
         }
     }
     if (object_ops.callableObjectFromValue(func)) |function_object| {
@@ -1982,9 +1824,9 @@ fn constructValueOrBytecodeInEnvironment(
             combined_root.init(ctx.runtime, &combined);
             defer combined_root.deinit();
             const next_new_target = if (func.sameValue(new_target)) target else new_target;
-            return constructValueOrBytecodeWithNewTarget(ctx, output, global, target, combined, caller_function, caller_frame, next_new_target);
+            return constructValueOrBytecodeWithNewTarget(ctx, global, target, combined, next_new_target);
         }
-        if (try array_ops.constructArrayBufferNativeRecord(ctx, output, global, func, function_object, args, new_target)) |constructed| {
+        if (try array_ops.constructArrayBufferNativeRecord(ctx, global, func, function_object, args, new_target)) |constructed| {
             return constructed;
         }
         // QuickJS `js_object_constructor`: when new.target is the active
@@ -1994,14 +1836,14 @@ fn constructValueOrBytecodeInEnvironment(
         if (core.function.decodeNativeBuiltinId(function_object.nativeFunctionId())) |native_ref| {
             if (native_ref.domain == .object and native_ref.id == object_construct_id and new_target.sameValue(func)) {
                 const constructor_global = object_ops.objectRealmGlobal(function_object) orelse global;
-                return (try builtin_dispatch.callConstructRecord(ctx, output, constructor_global, function_object, native_ref, null, args, caller_function, caller_frame)) orelse error.TypeError;
+                return (try builtin_dispatch.callConstructRecord(ctx, constructor_global, function_object, native_ref, null, args)) orelse error.TypeError;
             }
         }
-        if (try function_ops.constructBuiltin(ctx, output, global, function_object, function_object.nativeConstructorKind(), args, caller_function, caller_frame, new_target)) |constructed| {
+        if (try function_ops.constructBuiltin(ctx, global, function_object, function_object.nativeConstructorKind(), args, new_target)) |constructed| {
             return constructed;
         }
         if (function_object.isHostEntryFunction()) {
-            return constructExternalHostFunction(ctx, output, global, function_object, args, caller_function, caller_frame, new_target);
+            return constructExternalHostFunction(ctx, global, function_object, args, new_target);
         }
         if (function_object.class_id == core.class.ids.c_function) return exception_ops.throwTypeErrorMessage(ctx, global, "not a constructor");
     }
@@ -2016,10 +1858,10 @@ fn constructValueOrBytecodeInEnvironment(
         // binds it. Only base/ordinary ctors get the eager js_create_from_ctor
         // instance.
         if (fb.isDerivedClassConstructor()) {
-            return try callFunctionBytecodeConstruct(ctx, func, func, core.JSValue.uninitialized(), args, &.{}, output, global, new_target, argv);
+            return try callFunctionBytecodeConstruct(ctx, func, func, core.JSValue.uninitialized(), args, &.{}, global, new_target, argv);
         }
-        const instance = try createConstructorInstance(ctx, output, global, new_target, caller_function, caller_frame);
-        return constructBytecodeBody(ctx, func, func, instance, args, &.{}, output, global, new_target, argv);
+        const instance = try createConstructorInstance(ctx, global, new_target);
+        return constructBytecodeBody(ctx, func, func, instance, args, &.{}, global, new_target, argv);
     }
     if (object_ops.functionObjectFromValue(func)) |function_object| {
         // Ordinary user bytecode constructor (`new Vec(x, y, z)`, classes):
@@ -2029,7 +1871,7 @@ fn constructValueOrBytecodeInEnvironment(
         // functionBytecode() returns JSValue.functionBytecode of a live header.
         const fb = functionBytecodeFromValue(function_value) orelse unreachable;
         if (!isConstructibleBytecodeFunctionObject(function_object, fb)) return exception_ops.throwTypeErrorMessage(ctx, global, "not a constructor");
-        return constructOrdinaryBytecodeFunctionObject(ctx, output, global, func, function_object, function_value, fb, args, caller_function, caller_frame, new_target, argv);
+        return constructOrdinaryBytecodeFunctionObject(ctx, global, func, function_object, function_value, fb, args, new_target, argv);
     }
     if (object_ops.objectFromValue(func)) |object| {
         if (object.class_id == core.class.ids.object and object.proxyTarget() == null) {
@@ -2045,22 +1887,19 @@ fn constructValueOrBytecodeInEnvironment(
 
 fn constructExternalHostFunction(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     new_target: core.JSValue,
 ) !core.JSValue {
     const entry = function_object.nativeEntry() orelse return error.TypeError;
     if (!entry.flags.host_constructor) return exception_ops.throwTypeErrorMessage(ctx, global, "not a constructor");
-    const instance = try createConstructorInstance(ctx, output, global, new_target, caller_function, caller_frame);
+    const instance = try createConstructorInstance(ctx, global, new_target);
 
     const result = if (entry.kind.isConstructor()) blk: {
         const target = object_ops.objectFromValue(new_target) orelse return error.TypeError;
-        break :blk try builtin_dispatch.constructInternalRecordDirect(ctx, output, global, function_object, instance, entry, args, caller_function, caller_frame, target);
-    } else try builtin_dispatch.callInternalRecordDirect(ctx, output, global, &.{}, function_object, instance, entry, args, caller_function, caller_frame);
+        break :blk try builtin_dispatch.constructInternalRecordDirect(ctx, global, function_object, instance, entry, args, target);
+    } else try builtin_dispatch.callInternalRecordDirect(ctx, global, &.{}, function_object, instance, entry, args);
     return constructorResult(result, instance);
 }
 
@@ -2135,13 +1974,10 @@ test "finalizationRegistryAppendCell roots direct symbol fields while allocating
 
 pub fn createConstructorInstance(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     new_target: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    const prototype = try object_ops.reflectConstructPrototypeVm(ctx, output, global, "Object", new_target, caller_function, caller_frame);
+    const prototype = try object_ops.reflectConstructPrototypeVm(ctx, global, "Object", new_target);
     const instance = try core.Object.create(ctx.runtime, core.class.ids.object, prototype);
     errdefer core.Object.destroyFromHeader(ctx.runtime, instance.gcHeader());
     return instance.value();
@@ -2149,13 +1985,10 @@ pub fn createConstructorInstance(
 
 fn createBytecodeConstructorInstance(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     function_object: *core.Object,
     new_target: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (new_target.sameValue(func)) {
         // qjs js_create_from_ctor reads new_target.prototype: a base function's
@@ -2192,7 +2025,7 @@ fn createBytecodeConstructorInstance(
             );
         }
     }
-    return createConstructorInstance(ctx, output, global, new_target, caller_function, caller_frame);
+    return createConstructorInstance(ctx, global, new_target);
 }
 
 /// The bytecode of `new_target` when it is a derived class constructor whose
@@ -2287,19 +2120,15 @@ pub fn functionRealmGlobal(caller: *core.JSContext, function_value: core.JSValue
 
 pub fn collectIteratorValues(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     iterator_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    const record = try iterator_ops.getIteratorDirect(ctx, output, global, iterator_value, caller_function, caller_frame);
-    return iterator_ops.iteratorToList(ctx, output, global, record);
+    const record = try iterator_ops.getIteratorDirect(ctx, global, iterator_value);
+    return iterator_ops.iteratorToList(ctx, global, record);
 }
 
-pub fn getIteratorMethod(
+pub noinline fn getIteratorMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     source_value: core.JSValue,
 ) !core.JSValue {
@@ -2307,7 +2136,7 @@ pub fn getIteratorMethod(
     // A data @@iterator on an ordinary chain (generators, builtin iterators,
     // plain iterables) is read without the full [[Get]].
     if (property_ops.ordinaryDataPropertyValueOrUndefinedForFastPath(ctx.runtime, source_value, symbol_key)) |found| return found;
-    return object_ops.getValueProperty(ctx, output, global, source_value, symbol_key, null, null);
+    return object_ops.getValueProperty(ctx, global, source_value, symbol_key);
 }
 
 /// Spread / rest append (`[...src]`, `f(...src)`), faithful to qjs
@@ -2327,8 +2156,8 @@ pub fn getIteratorMethod(
 /// consumed) iterator — qjs reaches the same result via its `general_case`.
 /// GetMethod(source, @@iterator) for a spread, or the TypeError for a value
 /// that is not iterable.
-fn spreadIteratorMethod(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, source: core.JSValue) !core.JSValue {
-    const method = try getIteratorMethod(ctx, output, global, source);
+fn spreadIteratorMethod(ctx: *core.JSContext, global: *core.Object, source: core.JSValue) !core.JSValue {
+    const method = try getIteratorMethod(ctx, global, source);
     if (!isCallableValue(method)) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "value is not iterable");
         unreachable;
@@ -2338,7 +2167,6 @@ fn spreadIteratorMethod(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *
 
 pub fn appendSpreadValuesEnumerate(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: *core.Object,
     source_value: core.JSValue,
@@ -2364,7 +2192,7 @@ pub fn appendSpreadValuesEnumerate(
     // iterator method = GetProperty(src, @@iterator) (qjs quickjs.c)
     // Even a generator can override @@iterator; class identity is not a
     // substitute for the observable GetIterator operation.
-    if (pristine_source == null) values[2] = try spreadIteratorMethod(ctx, output, global, values[0]);
+    if (pristine_source == null) values[2] = try spreadIteratorMethod(ctx, global, values[0]);
 
     // qjs js_append_enumerate: when the method is the intrinsic
     // `Array.prototype.values`, %ArrayIteratorPrototype%.next is still the
@@ -2396,15 +2224,15 @@ pub fn appendSpreadValuesEnumerate(
         return @intCast(needed);
     }
 
-    if (pristine_source != null) values[2] = try spreadIteratorMethod(ctx, output, global, values[0]);
+    if (pristine_source != null) values[2] = try spreadIteratorMethod(ctx, global, values[0]);
     // enumobj = src[@@iterator] (qjs GetIterator, quickjs.c)
-    values[3] = try iterator_ops.callIteratorMethod(ctx, output, global, values[0], values[2], null, null);
+    values[3] = try iterator_ops.callIteratorMethod(ctx, global, values[0], values[2]);
     _ = try property_ops.expectObject(values[3]);
 
     // next = GetProperty(enumobj, "next") (qjs quickjs.c)
     // GetIterator captures next once per acquisition, even if this iterator
     // was consumed previously or its next getter changes the property.
-    values[4] = try object_ops.getValueProperty(ctx, output, global, values[3], core.atom.ids.next, null, null);
+    values[4] = try object_ops.getValueProperty(ctx, global, values[3], core.atom.ids.next);
     if (!isCallableValue(values[4])) return error.NotAFunction;
 
     var index = start_index;
@@ -2541,7 +2369,7 @@ pub fn appendSpreadValuesEnumerate(
 
     // General case (qjs quickjs.c): step the constructed iterator.
     var stepper: iterator_ops.SyncStepper = undefined;
-    stepper.init(ctx, output, global, values[3], values[4]);
+    stepper.init(ctx, global, values[3], values[4]);
     defer stepper.deinit();
     while (true) {
         // `step` polls once per step.
@@ -2568,7 +2396,7 @@ fn plainDenseAppendTarget(dest: *core.Object, index: i32) bool {
     return dest.arrayElements().len == tail and @as(usize, dest.arrayLength()) == tail and dest.fastArrayCount() == dest.arrayLength();
 }
 
-pub fn isCallableValue(value: core.JSValue) bool {
+pub noinline fn isCallableValue(value: core.JSValue) bool {
     if (value.is(.function_bytecode)) return true;
     const object = object_ops.objectFromValue(value) orelse return false;
     return core.class.isFunctionClass(object.class_id) or
@@ -2883,14 +2711,12 @@ pub fn initializeGlobalLexicalValue(rt: *core.JSRuntime, env: *core.Object, atom
 
 pub fn indirectEval(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     eval_global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
 ) !core.JSValue {
     if (args.len == 0) return core.JSValue.undefinedValue();
     if (!args[0].isString()) return args[0];
-    var source = std.ArrayList(u8).empty;
+    var source = ByteList.empty;
     defer source.deinit(ctx.runtime.nativeAllocator());
     try string_ops.appendSourceStringUtf8(ctx.runtime, &source, args[0]);
 
@@ -2905,7 +2731,7 @@ pub fn indirectEval(
         const compile_realm = ctx.runtime.contexts.forGlobal(eval_global, .include_constructing) orelse break :blk error.InvalidBuiltinRegistry;
         // PerformEval: eval code runs with the caller's ScriptOrModule, so a
         // dynamic import() in it resolves against the calling module.
-        const script_or_module = if (caller_function) |outer_function| outer_function.scriptOrModule() else null;
+        const script_or_module = if (builtin_dispatch.vmCallerView(ctx).caller_function) |outer_function| outer_function.scriptOrModule() else null;
         var compiled = parser.compile(.{ .realm = compile_realm }, source.items, .{ .mode = .eval_indirect, .filename = "<eval>", .script_or_module = script_or_module, .strict = false }) catch |err| break :blk err;
         defer compiled.deinit();
         if (compiled.syntax_error) |*parse_error| {
@@ -2943,7 +2769,7 @@ pub fn indirectEval(
             .function = function,
             .initial_this_value = eval_global.value(),
             .var_refs = root_function_object.functionCaptures(),
-            .output = output,
+            .output = ctx.runtime.execution.output,
             .global = eval_global,
             .strict_unresolved_get_var = function.isStrictMode(),
             .current_function_value = root_function_value,
@@ -3039,7 +2865,7 @@ test "argsFromArrayLike roots initialized prefix while reading source" {
     const saved_trigger_fn = rt.gc.heap_budget.installProbe(.{ .run = Probe.trigger, .context = &probe });
     defer rt.gc.heap_budget.restoreProbe(saved_trigger_fn);
 
-    const args = try array_ops.argsFromArrayLike(ctx, null, global, source.value(), null, null);
+    const args = try array_ops.argsFromArrayLike(ctx, global, source.value());
     var args_alive = true;
     defer if (args_alive) freeArgs(rt, args);
 
@@ -3060,7 +2886,6 @@ pub fn callFunctionBytecodeConstruct(
     this_value: core.JSValue,
     args: []const core.JSValue,
     var_refs: []const *core.VarRef,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     new_target_value: core.JSValue,
     argv: ArgvMode,
@@ -3077,7 +2902,6 @@ pub fn callFunctionBytecodeConstruct(
         this_value,
         args,
         var_refs,
-        output,
         interrupt_global,
         .{ .new_target_value = new_target_value, .copy_argv = argv == .copy },
     ) catch |err| {
@@ -3111,7 +2935,6 @@ pub fn callFunctionBytecodeModeState(
     this_value: core.JSValue,
     args: []const core.JSValue,
     var_refs: []const *core.VarRef,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     mode: BytecodeCallMode,
 ) HostError!core.JSValue {
@@ -3134,7 +2957,6 @@ pub fn callFunctionBytecodeModeState(
         this_value,
         args,
         var_refs,
-        output,
         caller_global,
         effective,
     );
@@ -3147,7 +2969,6 @@ fn callFunctionBytecodeModeStateAfterInterruptPoll(
     this_value: core.JSValue,
     args: []const core.JSValue,
     var_refs: []const *core.VarRef,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     mode: BytecodeCallMode,
 ) HostError!core.JSValue {
@@ -3181,7 +3002,6 @@ fn callFunctionBytecodeModeStateAfterInterruptPoll(
             this_value,
             args,
             var_refs,
-            output,
             function_global,
             fb.functionKind() == .async_generator,
             false,
@@ -3200,7 +3020,6 @@ fn callFunctionBytecodeModeStateAfterInterruptPoll(
             effective_this,
             args,
             var_refs,
-            output,
             function_global,
             ctx,
             global,
@@ -3236,7 +3055,7 @@ fn callFunctionBytecodeModeStateAfterInterruptPoll(
         .initial_this_value = this_value,
         .args = args,
         .var_refs = var_refs,
-        .output = output,
+        .output = ctx.runtime.execution.output,
         .global = global,
         .strict_unresolved_get_var = fb_runtime_strict,
         .stop_on_yield = stop_on_yield,
@@ -3258,7 +3077,6 @@ pub fn runGeneratorParameterInit(
     this_value: core.JSValue,
     args: []const core.JSValue,
     var_refs: []const *core.VarRef,
-    output: ?*std.Io.Writer,
     call_depth_precharged: bool,
     call_entry_ctx: *core.JSContext,
     call_entry_global: *core.Object,
@@ -3283,7 +3101,7 @@ pub fn runGeneratorParameterInit(
         .initial_this_value = this_value,
         .args = args,
         .var_refs = var_refs,
-        .output = output,
+        .output = ctx.runtime.execution.output,
         .global = call_entry_global,
         .strict_unresolved_get_var = true,
         .generator_state = object,
@@ -3332,7 +3150,6 @@ fn syncGeneratorObject(receiver: core.JSValue) ?*core.Object {
 /// fail instead of resuming the frame that is already running.
 fn resumeSyncGeneratorFrame(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     generator_global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
@@ -3355,7 +3172,6 @@ fn resumeSyncGeneratorFrame(
                 return zjs_vm.resumeParkedGeneratorBody(
                     ctx,
                     ctx.global orelse generator_global,
-                    output,
                     object,
                     fb,
                     current_function_value,
@@ -3375,7 +3191,6 @@ fn resumeSyncGeneratorFrame(
         execution.this_value,
         execution.suspended.storage.frame.args,
         execution.suspended.storage.frame.var_refs,
-        output,
         generator_global,
         .{
             .defer_generators = false,
@@ -3395,7 +3210,6 @@ fn resumeSyncGeneratorFrame(
 /// Null means "not that case"; nothing has been touched.
 fn resumeParkedSyncGeneratorNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     receiver: core.JSValue,
     object: *core.Object,
     payload: *core.generator_state.GeneratorPayload,
@@ -3412,7 +3226,6 @@ fn resumeParkedSyncGeneratorNext(
     return zjs_vm.resumeParkedGeneratorBody(
         ctx,
         caller_global,
-        output,
         object,
         fb,
         current_function_value,
@@ -3429,14 +3242,13 @@ fn resumeParkedSyncGeneratorNext(
 /// result object, which passes through unchanged.
 fn resumeSyncGenerator(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     generator_global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
     resume_value: core.JSValue,
     completion: core.generator_state.ResumeCompletion,
 ) !core.JSValue {
-    const result = try resumeSyncGeneratorFrame(ctx, output, generator_global, receiver, object, resume_value, completion);
+    const result = try resumeSyncGeneratorFrame(ctx, generator_global, receiver, object, resume_value, completion);
     const payload = object.generatorPayloadPtr();
     const done = !payload.just_yielded;
     if (done) {
@@ -3449,7 +3261,6 @@ fn resumeSyncGenerator(
 
 pub fn generatorNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
@@ -3463,7 +3274,7 @@ pub fn generatorNext(
     }
     const resume_value = if (object.generatorPc() != 0 and args.len > 0) args[0] else core.JSValue.undefinedValue();
     if (payload.yield_star_suspended) {
-        if (try yieldStarDelegateStep(ctx, output, object, payload, resume_value, false)) |step| switch (step) {
+        if (try yieldStarDelegateStep(ctx, object, payload, resume_value, false)) |step| switch (step) {
             .yielded => |result| return result,
             .yielded_value => |value| return try iterator_ops.createIteratorResult(ctx.runtime, generator_global, value, false),
             .redirected => |redirect| {
@@ -3473,11 +3284,11 @@ pub fn generatorNext(
                 var roots = core.runtime.ValueRootFrame{ .slices = &slices };
                 roots.activate(ctx.runtime);
                 defer roots.deactivate(ctx.runtime);
-                return try resumeSyncGenerator(ctx, output, generator_global, receiver, object, rooted[0], redirect.completion);
+                return try resumeSyncGenerator(ctx, generator_global, receiver, object, rooted[0], redirect.completion);
             },
         };
     }
-    return try resumeSyncGenerator(ctx, output, generator_global, receiver, object, resume_value, .next);
+    return try resumeSyncGenerator(ctx, generator_global, receiver, object, resume_value, .next);
 }
 
 /// What `next()` on a generator parked in `yield*` would do first, done
@@ -3514,7 +3325,6 @@ const DelegateStep = union(enum) {
 
 fn yieldStarDelegateStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     object: *core.Object,
     payload: *core.generator_state.GeneratorPayload,
     resume_value: core.JSValue,
@@ -3554,10 +3364,10 @@ fn yieldStarDelegateStep(
     defer rt.execution.popBacktrace(backtrace_frame);
     const result = delegate_result: {
         if (intrinsic_generator) {
-            if (comptime !value_only) break :delegate_result generatorNext(ctx, output, global, delegate, &.{resume_value});
+            if (comptime !value_only) break :delegate_result generatorNext(ctx, global, delegate, &.{resume_value});
             std.debug.assert(resume_value.is(.undefined_value));
             const delegate_object = core.value_semantics.objectFromValue(delegate).?;
-            const step = syncGeneratorObjectStepImpl(ctx, output, global, delegate, delegate_object, true) catch |err| break :delegate_result err;
+            const step = syncGeneratorObjectStepImpl(ctx, global, delegate, delegate_object, true) catch |err| break :delegate_result err;
             if (!step.done) return .{ .yielded_value = step.value };
             break :delegate_result iterator_ops.createIteratorResult(rt, global, step.value, true);
         }
@@ -3565,7 +3375,7 @@ fn yieldStarDelegateStep(
         // array, helper): its `next` ignores the argument.
         // Null when this step needs the call protocol after all; nothing
         // has been touched, so the generator resumes normally.
-        const step = (iterator_ops.builtinIteratorStep(ctx, output, global, delegate, next_method) catch |err| break :delegate_result err) orelse
+        const step = (iterator_ops.builtinIteratorStep(ctx, global, delegate, next_method) catch |err| break :delegate_result err) orelse
             return null;
         if (!step.done) return .{ .yielded_value = step.value };
         break :delegate_result iterator_ops.createIteratorResult(rt, global, step.value, true);
@@ -3677,31 +3487,28 @@ pub inline fn parkedGeneratorFunctionBytecode(object: *core.Object, execution: *
 /// done-then-conditional-value reads the generic for-of would do.
 pub fn syncGeneratorStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
 ) !?GeneratorValueDone {
     const object = syncGeneratorObject(receiver) orelse return null;
-    return try syncGeneratorObjectStep(ctx, output, global, receiver, object);
+    return try syncGeneratorObjectStep(ctx, global, receiver, object);
 }
 
 /// `syncGeneratorStep` for a receiver already decoded to its generator
 /// object (`object` is `receiver`'s object, of the generator class).
 pub inline fn syncGeneratorObjectStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
 ) !GeneratorValueDone {
-    return syncGeneratorObjectStepImpl(ctx, output, global, receiver, object, false);
+    return syncGeneratorObjectStepImpl(ctx, global, receiver, object, false);
 }
 
 /// `keep_return`: a finished step carries the generator's return value
 /// (what a delegating `yield*` evaluates to) instead of undefined.
 fn syncGeneratorObjectStepImpl(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
@@ -3713,7 +3520,7 @@ fn syncGeneratorObjectStepImpl(
     if (payload.done) return .{ .value = core.JSValue.undefinedValue(), .done = true };
     const result = delegated: {
         if (!payload.yield_star_suspended) break :delegated null;
-        const step = (try yieldStarDelegateStep(ctx, output, object, payload, core.JSValue.undefinedValue(), true)) orelse break :delegated null;
+        const step = (try yieldStarDelegateStep(ctx, object, payload, core.JSValue.undefinedValue(), true)) orelse break :delegated null;
         switch (step) {
             // A plain `{ value, done }` whose `done` was just read as false.
             .yielded => |step_result| return .{ .value = core.value_semantics.objectFromValue(step_result).?.propertyEntry(0).slot.data, .done = false },
@@ -3726,15 +3533,15 @@ fn syncGeneratorObjectStepImpl(
                 roots.activate(ctx.runtime);
                 defer roots.deactivate(ctx.runtime);
                 const generator_global = object.generatorFunctionRealmGlobalPtr() orelse global;
-                break :delegated try resumeSyncGeneratorFrame(ctx, output, generator_global, receiver, object, rooted[0], redirect.completion);
+                break :delegated try resumeSyncGeneratorFrame(ctx, generator_global, receiver, object, rooted[0], redirect.completion);
             },
         }
-    } orelse (try zjs_vm.resumeResidentSyncGeneratorNext(ctx, output, receiver, object)) orelse
-        (try resumeParkedSyncGeneratorNext(ctx, output, receiver, object, payload)) orelse blk: {
+    } orelse (try zjs_vm.resumeResidentSyncGeneratorNext(ctx, receiver, object)) orelse
+        (try resumeParkedSyncGeneratorNext(ctx, receiver, object, payload)) orelse blk: {
         const generator_global = object.generatorFunctionRealmGlobalPtr() orelse global;
-        break :blk try resumeSyncGeneratorFrame(ctx, output, generator_global, receiver, object, core.JSValue.undefinedValue(), .next);
+        break :blk try resumeSyncGeneratorFrame(ctx, generator_global, receiver, object, core.JSValue.undefinedValue(), .next);
     };
-    if (payload.just_yielded and payload.yield_star_suspended) return yieldStarStepFromResult(ctx, output, global, result);
+    if (payload.just_yielded and payload.yield_star_suspended) return yieldStarStepFromResult(ctx, global, result);
     // A finished generator's `result` is its return value, which an
     // iterator step reports as done with value undefined (destructuring
     // reads it; for-of never does).
@@ -3747,7 +3554,7 @@ fn syncGeneratorObjectStepImpl(
 /// A result still on this realm's `{ value, done }` shape (what
 /// `createIteratorResult` builds) holds both as own data slots
 /// 0 and 1, so the reads have no observable side effects.
-pub fn yieldStarStepFromResult(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object, result: core.JSValue) !GeneratorValueDone {
+pub fn yieldStarStepFromResult(ctx: *core.JSContext, global: *core.Object, result: core.JSValue) !GeneratorValueDone {
     if (core.value_semantics.objectFromValue(result)) |result_object| {
         if (result_object.class_id == core.class.ids.object and ctx.iterator_result_shape == result_object.shape_ref) {
             if (value_ops.isTruthy(result_object.propertyEntry(1).slot.data)) return .{ .value = core.JSValue.undefinedValue(), .done = true };
@@ -3755,11 +3562,11 @@ pub fn yieldStarStepFromResult(ctx: *core.JSContext, output: ?*std.Io.Writer, gl
         }
     }
     const done_key = comptime core.atom.predefinedId("done", .string).?;
-    const done_value = try object_ops.getValueProperty(ctx, output, global, result, done_key, null, null);
+    const done_value = try object_ops.getValueProperty(ctx, global, result, done_key);
     const done = value_ops.isTruthy(done_value);
     if (done) return .{ .value = core.JSValue.undefinedValue(), .done = true };
     const value_key = comptime core.atom.predefinedId("value", .string).?;
-    const value = try object_ops.getValueProperty(ctx, output, global, result, value_key, null, null);
+    const value = try object_ops.getValueProperty(ctx, global, result, value_key);
     return .{ .value = value, .done = false };
 }
 
@@ -3775,7 +3582,6 @@ pub fn setGeneratorResumeCompletion(object: *core.Object, completion: core.gener
 /// abrupt completion, or complete one that has not started (or is done).
 fn generatorAbruptCompletion(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
@@ -3791,7 +3597,7 @@ fn generatorAbruptCompletion(
             object.completeGeneratorExecution(ctx.runtime);
             return try iterator_ops.createIteratorResult(ctx.runtime, generator_global, value, true);
         }
-        return try resumeSyncGenerator(ctx, output, generator_global, receiver, object, value, completion);
+        return try resumeSyncGenerator(ctx, generator_global, receiver, object, value, completion);
     }
     object.completeGeneratorExecution(ctx.runtime);
     if (completion == .throw) {
@@ -3828,7 +3634,6 @@ fn returnCompletesWithoutRunning(object: *core.Object, payload: *core.generator_
 /// is an object, which the intrinsic always produces -- so it is not built.
 pub fn generatorReturnForClose(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
 ) !void {
@@ -3841,7 +3646,7 @@ pub fn generatorReturnForClose(
             return;
         }
         const generator_global = object.generatorFunctionRealmGlobalPtr() orelse global;
-        const result = try resumeSyncGeneratorFrame(ctx, output, generator_global, receiver, object, core.JSValue.undefinedValue(), .return_);
+        const result = try resumeSyncGeneratorFrame(ctx, generator_global, receiver, object, core.JSValue.undefinedValue(), .return_);
         if (!payload.just_yielded) {
             object.completeGeneratorExecution(ctx.runtime);
         } else if (payload.yield_star_suspended and !result.is(.object)) {
@@ -3855,22 +3660,20 @@ pub fn generatorReturnForClose(
 
 pub fn generatorReturn(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
 ) !core.JSValue {
-    return generatorAbruptCompletion(ctx, output, global, receiver, args, .return_);
+    return generatorAbruptCompletion(ctx, global, receiver, args, .return_);
 }
 
 pub fn generatorThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     args: []const core.JSValue,
 ) !core.JSValue {
-    return generatorAbruptCompletion(ctx, output, global, receiver, args, .throw);
+    return generatorAbruptCompletion(ctx, global, receiver, args, .throw);
 }
 
 pub fn generatorCatchResumeResultValue(result: core.JSValue) core.JSValue {
@@ -3940,9 +3743,9 @@ pub fn pollGCSafePoint(ctx: *core.JSContext) !void {
     };
 }
 
-pub fn pollHostScheduler(ctx: *core.JSContext, output: ?*std.Io.Writer, global: *core.Object) HostError!bool {
+pub fn pollHostScheduler(ctx: *core.JSContext, global: *core.Object) HostError!bool {
     if (ctx.hostScheduler()) |scheduler| {
-        return scheduler.poll(scheduler.ptr, ctx, output, global) catch |err| return @errorCast(err);
+        return scheduler.poll(scheduler.ptr, ctx, ctx.runtime.execution.output, global) catch |err| return @errorCast(err);
     }
     return false;
 }
@@ -4121,12 +3924,9 @@ pub fn isConstructorLike(bound_or_value: core.JSValue) bool {
 
 pub fn callBoundFunction(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // Each level of a bound chain is a native call frame.
     if (ctx.runtime.stack.checkNativeOverflow(0)) return error.StackOverflow;
@@ -4156,7 +3956,7 @@ pub fn callBoundFunction(
     var root_frame = core.runtime.ValueRootFrame{ .slices = &root_slices };
     root_frame.activate(ctx.runtime);
     defer root_frame.deactivate(ctx.runtime);
-    return callValueOrBytecodeSyncInternal(ctx, output, global, bound_this, target, combined, caller_function, caller_frame);
+    return callValueOrBytecodeSyncInternal(ctx, global, bound_this, target, combined);
 }
 
 pub fn boundFunctionArgs(rt: *core.JSRuntime, object: *core.Object, args: []const core.JSValue) ![]core.JSValue {
@@ -4180,9 +3980,8 @@ pub fn throwPrivateBrandTypeError(
     ctx: *core.JSContext,
     global: *core.Object,
     atom_id: core.Atom,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    const error_global = if (caller_frame) |frame| blk: {
+    const error_global = if (builtin_dispatch.vmCallerView(ctx).caller_frame) |frame| blk: {
         const function_object = object_ops.objectFromValue(frame.current_function) orelse break :blk global;
         break :blk object_ops.objectRealmGlobal(function_object) orelse global;
     } else global;
@@ -4226,6 +4025,12 @@ pub fn throwSetFailureTypeError(ctx: *core.JSContext, global: *core.Object, atom
     return exception_ops.throwTypeErrorMessage(ctx, global, if (read_only) "property is read-only" else "cannot set property");
 }
 
+/// Strictness of the bytecode frame a native operation is running for: a
+/// failed [[Set]] from strict code throws. No caller means sloppy.
+pub fn callerIsStrict(ctx: *core.JSContext) bool {
+    return setFailureShouldThrow(builtin_dispatch.vmCallerView(ctx).caller_function);
+}
+
 pub fn setFailureShouldThrow(caller_function: ?*const bytecode.FunctionBytecode) bool {
     if (caller_function) |function| return functionRuntimeStrict(function);
     return false;
@@ -4237,54 +4042,48 @@ pub fn functionRuntimeStrict(function: *const bytecode.FunctionBytecode) bool {
 
 pub fn ordinarySetWithReceiver(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: *core.Object,
     receiver_value: core.JSValue,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     // OrdinarySet walks the prototype chain until an own descriptor, a proxy,
     // or the end; iterate so a long chain cannot exhaust the native stack.
     var current = target;
     while (true) {
         if (current.proxyTarget() != null) {
-            return object_ops.proxySetValueProperty(ctx, output, global, receiver_value, current, atom_id, value, caller_function, caller_frame);
+            return object_ops.proxySetValueProperty(ctx, global, receiver_value, current, atom_id, value);
         }
-        if (try array_ops.typedArrayPrototypeSet(ctx, output, global, receiver_value, current.getPrototype(), atom_id, value, caller_function, caller_frame)) |ok| return ok;
+        if (try array_ops.typedArrayPrototypeSet(ctx, global, receiver_value, current.getPrototype(), atom_id, value)) |ok| return ok;
         // An ordinary object's own data slot: all OrdinarySetWithOwnDescriptor
         // reads of it is that it is data and whether it is writable.
         if (current.class_id == core.class.ids.object and !current.hasExoticMethods()) {
             if (current.findOwnPropertySlotTrusted(atom_id)) |slot| {
                 if (!slot.flags.deleted and slot.flags.kind == .data) {
                     const own_desc: core.Descriptor = .{ .kind = .data, .value_present = true, .writable = slot.flags.writable };
-                    return object_ops.setWithOwnDescriptor(ctx, output, global, receiver_value, atom_id, value, own_desc, caller_function, caller_frame);
+                    return object_ops.setWithOwnDescriptor(ctx, global, receiver_value, atom_id, value, own_desc);
                 }
             }
         }
         // `__proto__` needs no special case: %Object.prototype%'s accessor is
         // an ordinary own descriptor, found only if the chain reaches it.
         if (try current.getOwnProperty(ctx.runtime, atom_id)) |own_desc| {
-            return object_ops.setWithOwnDescriptor(ctx, output, global, receiver_value, atom_id, value, own_desc, caller_function, caller_frame);
+            return object_ops.setWithOwnDescriptor(ctx, global, receiver_value, atom_id, value, own_desc);
         }
         current = current.getPrototype() orelse break;
     }
-    return object_ops.setWithOwnDescriptor(ctx, output, global, receiver_value, atom_id, value, core.Descriptor.data(core.JSValue.undefinedValue(), .all), caller_function, caller_frame);
+    return object_ops.setWithOwnDescriptor(ctx, global, receiver_value, atom_id, value, core.Descriptor.data(core.JSValue.undefinedValue(), .all));
 }
 
 pub fn definePropertiesCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     if (args.len < 2) return error.NullishToObject;
     const target = core.value_semantics.objectFromValue(args[0]) orelse return @as(?core.JSValue, try exception_ops.throwTypeErrorMessage(ctx, global, "not an object"));
-    try definePropertiesOnTarget(ctx, output, global, target, args[1], caller_function, caller_frame);
+    try definePropertiesOnTarget(ctx, global, target, args[1]);
     return args[0];
 }
 
@@ -4328,12 +4127,9 @@ const PendingDescriptorRoots = struct {
 
 pub fn definePropertiesOnTarget(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     target: *core.Object,
     properties_arg: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     if (properties_arg.is(.null_value) or properties_arg.is(.undefined_value)) return error.NullishToObject;
     // The target is not necessarily published yet (Object.create). Keep the
@@ -4348,7 +4144,7 @@ pub fn definePropertiesOnTarget(
     values[0] = if (object_ops.objectFromValue(properties_arg)) |_| properties_arg else try object_ops.primitiveObjectForAccess(ctx.runtime, global, properties_arg);
     const properties = object_ops.objectFromValue(values[0]) orelse return error.TypeError;
 
-    const keys = try object_ops.objectRestOwnKeys(ctx, output, global, properties);
+    const keys = try object_ops.objectRestOwnKeys(ctx, global, properties);
     defer core.Object.freeKeys(ctx.runtime, keys);
     // TGC S3 §4 class B: the snapshot is a native []Atom held across every
     // descriptor read below, each of which can reach a proxy trap.
@@ -4369,31 +4165,28 @@ pub fn definePropertiesOnTarget(
     defer pending_roots.deactivate();
 
     for (keys) |key| {
-        const prop_desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, output, global, object_ops.objectFromValue(values[0]).?, key) orelse continue;
+        const prop_desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, global, object_ops.objectFromValue(values[0]).?, key) orelse continue;
         if (prop_desc.enumerable != true) continue;
 
-        const desc_value = try object_ops.getValueProperty(ctx, output, global, values[0], key, caller_function, caller_frame);
+        const desc_value = try object_ops.getValueProperty(ctx, global, values[0], key);
         const desc_object = object_ops.objectFromValue(desc_value) orelse return error.InvalidPropertyDescriptor;
-        const desc = try object_ops.descriptorFromObject(ctx, output, global, desc_value, desc_object, target, key, caller_function, caller_frame);
+        const desc = try object_ops.descriptorFromObject(ctx, global, desc_value, desc_object, target, key);
         try pending.append(ctx.runtime.nativeAllocator(), .{ .atom_id = key, .desc = desc });
     }
 
     for (pending.items) |item| {
-        const defined = try object_ops.defineOwnPropertyVm(ctx, output, global, target, item.atom_id, item.desc, .keep_error, caller_function, caller_frame);
+        const defined = try object_ops.defineOwnPropertyVm(ctx, global, target, item.atom_id, item.desc, .keep_error);
         if (!defined) return error.CannotDefineProperty;
     }
 }
 
 pub fn callAccessorSetter(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     object: *core.Object,
     atom_id: core.Atom,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     // Along a chain of plain objects the first holder's shape entry answers
     // everything a descriptor would: a data slot means no setter runs, an
@@ -4410,11 +4203,11 @@ pub fn callAccessorSetter(
                     const accessor = candidate.propertyEntry(index).*.slot.accessor;
                     if (accessor.setterIsUndefined()) return error.AccessorWithoutSetter;
                     const setter = accessor.setterValue();
-                    if (builtin_dispatch.tryNativeAccessorCall(ctx, output, global, receiver, setter, &.{value}, caller_function, caller_frame, .setter)) |native_result| {
+                    if (builtin_dispatch.tryNativeAccessorCall(ctx, global, receiver, setter, &.{value}, .setter)) |native_result| {
                         _ = try native_result;
                         return true;
                     }
-                    _ = try callValueOrBytecodeSyncInternalOutlined(ctx, output, global, receiver, setter, &.{value}, caller_function, caller_frame);
+                    _ = try callValueOrBytecodeSyncInternal(ctx, global, receiver, setter, &.{value});
                     return true;
                 },
                 .var_ref, .auto_init => break :plain_chain,
@@ -4426,11 +4219,11 @@ pub fn callAccessorSetter(
         if (desc.kind != .accessor) return false;
         if (desc.setter.is(.undefined_value)) return error.AccessorWithoutSetter;
         // K3 native setter: direct native terminal (design §8.2).
-        if (builtin_dispatch.tryNativeAccessorCall(ctx, output, global, receiver, desc.setter, &.{value}, caller_function, caller_frame, .setter)) |native_result| {
+        if (builtin_dispatch.tryNativeAccessorCall(ctx, global, receiver, desc.setter, &.{value}, .setter)) |native_result| {
             _ = try native_result;
             return true;
         }
-        _ = try callValueOrBytecodeSyncInternalOutlined(ctx, output, global, receiver, desc.setter, &.{value}, caller_function, caller_frame);
+        _ = try callValueOrBytecodeSyncInternal(ctx, global, receiver, desc.setter, &.{value});
         return true;
     }
     return false;
@@ -4439,10 +4232,7 @@ pub fn callAccessorSetter(
 pub fn inOp(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     const rhs = try stack.pop();
     const lhs = try stack.pop();
@@ -4450,25 +4240,22 @@ pub fn inOp(
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "invalid 'in' operand");
         unreachable;
     };
-    const key = try object_ops.toPropertyKeyAtom(ctx, output, global, lhs, caller_function, caller_frame);
+    const key = try object_ops.toPropertyKeyAtom(ctx, global, lhs);
     const found = if (object.proxyTarget() != null)
-        try object_ops.hasValueProperty(ctx, output, global, object, key, caller_function, caller_frame)
+        try object_ops.hasValueProperty(ctx, global, object, key)
     else
-        try object_ops.ordinaryHasValueProperty(ctx, output, global, object, key, caller_function, caller_frame);
+        try object_ops.ordinaryHasValueProperty(ctx, global, object, key);
     stack.pushOwnedAssumeCapacity(core.JSValue.boolean(found));
 }
 
 pub fn instanceofOp(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     const rhs = try stack.pop();
     const lhs = try stack.pop();
-    const result = try instanceofValue(ctx, output, global, lhs, rhs, caller_function, caller_frame);
+    const result = try instanceofValue(ctx, global, lhs, rhs);
     stack.pushOwnedAssumeCapacity(core.JSValue.boolean(result));
 }
 
@@ -4477,28 +4264,22 @@ pub fn instanceofOp(
 /// helper owns only the values it obtains from property lookup/call results.
 pub fn instanceofValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     lhs: core.JSValue,
     rhs: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     _ = core.value_semantics.objectFromValue(rhs) orelse {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "invalid 'instanceof' right operand");
         unreachable;
     };
-    const has_instance = try instanceofMethod(ctx, output, global, rhs, caller_function, caller_frame);
-    return instanceofValueWithMethod(ctx, output, global, lhs, rhs, has_instance, caller_function, caller_frame);
+    const has_instance = try instanceofMethod(ctx, global, rhs);
+    return instanceofValueWithMethod(ctx, global, lhs, rhs, has_instance);
 }
 
 pub fn instanceofMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rhs: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // qjs names this atom as the constant JS_ATOM_Symbol_hasInstance.
     // Resolve it at comptime rather than hashing the spelling
@@ -4507,40 +4288,34 @@ pub fn instanceofMethod(
     const fast = object_ops.probeNamedDataProperty(ctx.runtime, rhs, has_instance_atom);
     if (fast.slot) |slot| return slot.*;
     if (!fast.needs_slow) return core.JSValue.undefinedValue();
-    return instanceofMethodSlow(ctx, output, global, rhs, caller_function, caller_frame);
+    return instanceofMethodSlow(ctx, global, rhs);
 }
 
 pub noinline fn instanceofMethodSlow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rhs: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const has_instance_atom = comptime core.atom.predefinedId("Symbol.hasInstance", .symbol).?;
-    return object_ops.getValueProperty(ctx, output, global, rhs, has_instance_atom, caller_function, caller_frame);
+    return object_ops.getValueProperty(ctx, global, rhs, has_instance_atom);
 }
 
 pub fn instanceofValueWithMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     lhs: core.JSValue,
     rhs: core.JSValue,
     has_instance: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) HostError!bool {
     if (!has_instance.is(.undefined_value) and !has_instance.is(.null_value)) {
-        const result = try callValueOrBytecodeRoot(ctx, output, global, rhs, has_instance, &.{lhs}, caller_function, caller_frame);
+        const result = try callValueOrBytecodeRoot(ctx, global, rhs, has_instance, &.{lhs});
         return value_ops.valueTruthy(result);
     }
     if (!isCallableValue(rhs)) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "invalid 'instanceof' right operand");
         unreachable;
     }
-    return ordinaryHasInstance(ctx, output, global, rhs, lhs, caller_function, caller_frame);
+    return ordinaryHasInstance(ctx, global, rhs, lhs);
 }
 
 /// A native function's name: its dispatch name, else a string own `name`.
@@ -4557,17 +4332,14 @@ pub fn nativeFunctionName(rt: *core.JSRuntime, object: *core.Object) !?core.JSVa
 
 pub fn isBlockedByUnscopables(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object_value: core.JSValue,
     atom_id: core.Atom,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     const unscopables_atom = comptime core.atom.predefinedId("Symbol.unscopables", .symbol).?;
-    const unscopables = try object_ops.getValueProperty(ctx, output, global, object_value, unscopables_atom, caller_function, caller_frame);
+    const unscopables = try object_ops.getValueProperty(ctx, global, object_value, unscopables_atom);
     if (!unscopables.is(.object)) return false;
-    const blocked = try object_ops.getValueProperty(ctx, output, global, unscopables, atom_id, caller_function, caller_frame);
+    const blocked = try object_ops.getValueProperty(ctx, global, unscopables, atom_id);
     return value_ops.valueTruthy(blocked);
 }
 
@@ -4598,7 +4370,7 @@ pub fn functionNameValueFromAtom(rt: *core.JSRuntime, atom_id: core.Atom, prefix
         return rt.atoms.toStringValueForPush(rt, atom_id);
     }
 
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     if (prefix) |text| {
         try bytes.appendSlice(rt.nativeAllocator(), text);

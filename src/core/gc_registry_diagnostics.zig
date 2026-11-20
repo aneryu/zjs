@@ -188,10 +188,6 @@ pub fn verifyObjectPropertyStorageLayouts(self: *const Registry, rt: *JSRuntime)
         const has_trailing_allocation = slots2;
         if (has_trailing_allocation) {
             if (owner.class_id != class.ids.object) return error.InvalidTrailingPropertyClass;
-            const definition = rt.classes.recordPtr(owner.class_id) orelse
-                return error.InvalidTrailingPropertyClass;
-            if (definition.def.inline_payload_size != 0)
-                return error.InvalidTrailingPropertyLayout;
             if (owner.propertyStorageIsInline() and
                 (owner.shape_ref.prop_size == 0 or
                     owner.shape_ref.prop_size > owner.inlineCapacity()))

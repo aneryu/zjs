@@ -1107,7 +1107,6 @@ pub const FunctionRarePayload = struct {
     async_dispose_stack: ?JSValue = null,
     async_dispose_rejected: bool = false,
     async_function_continuation: ?JSValue = null,
-    async_function_rejected: bool = false,
 
     pub const gc_edges: gc_visit.Edges = .{
         .strong = &.{

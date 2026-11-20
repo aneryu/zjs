@@ -74,8 +74,6 @@ pub const ParseFlags = packed struct {
     int_only: bool = false,
     /// `0b` / `0o` prefixes (`0x` is always taken when radix is 0 or 16).
     accept_bin_oct: bool = false,
-    /// `0777` as octal; `089` still decimal.
-    accept_legacy_octal: bool = false,
     /// `_` between digits.
     accept_underscores: bool = false,
     /// Recognise a radix prefix after a sign (`-0x10`); parseInt only.
@@ -574,7 +572,7 @@ const WordInt = struct {
         return (self.words[word_index] >> bit_index) & 1 != 0;
     }
 
-    fn shl(self: *WordInt, shift: u32) void {
+    noinline fn shl(self: *WordInt, shift: u32) void {
         if (shift == 0) return;
         const word_count = shift / word_bits;
         const bit_shift: u5 = @truncate(shift & (word_bits - 1));
@@ -651,7 +649,7 @@ const WordInt = struct {
     }
 
     /// Signed shift: positive is `shrRound`, negative is exact `shl`.
-    fn shiftRound(self: *WordInt, shift: i32, mode: RoundMode) void {
+    noinline fn shiftRound(self: *WordInt, shift: i32, mode: RoundMode) void {
         if (shift > 0) {
             self.shrRound(@intCast(shift), mode);
         } else if (shift < 0) {
@@ -856,7 +854,7 @@ fn decimalDigitCount(n: u32) usize {
 /// Digits written in place from the end: the length is known up front, so
 /// there is no staging buffer and no variable-length copy (which went
 /// through the out-of-line memcpy on every short integer).
-fn writeU32(buf: []u8, n: u32) usize {
+noinline fn writeU32(buf: []u8, n: u32) usize {
     const len = decimalDigitCount(n);
     writeU32Padded(buf, n, len);
     return len;
@@ -1859,7 +1857,6 @@ const PrefixScan = struct {
 fn consumePrefix(str: []const u8, i_in: usize, radix_arg: i32, flags: ParseFlags, sep_in: ?u8) ?PrefixScan {
     var i = i_in;
     var radix = radix_arg;
-    var sep = sep_in;
     const signed = i_in != 0;
 
     if (i < str.len and str[i] == '0' and (!signed or flags.accept_prefix_after_sign)) {
@@ -1884,27 +1881,18 @@ fn consumePrefix(str: []const u8, i_in: usize, radix_arg: i32, flags: ParseFlags
                     radix = 2;
                     no_prefix = false;
                 },
-                else => if (mark >= '0' and mark <= '9' and radix == 0 and flags.accept_legacy_octal) {
-                    sep = null;
-                    var idx: usize = i + 1;
-                    while (idx < str.len and str[idx] >= '0' and str[idx] <= '7') : (idx += 1) {}
-                    if (idx >= str.len or (str[idx] != '8' and str[idx] != '9')) {
-                        i += 1;
-                        radix = 8;
-                        no_prefix = false;
-                    }
-                },
+                else => {},
             }
         }
         if (!no_prefix) {
             if (i >= str.len or toDigit(str[i]) >= radix) return null;
         }
     } else if (!flags.int_only and i + 8 <= str.len and std.mem.eql(u8, str[i..][0..8], "Infinity")) {
-        return .{ .i = i + 8, .radix = radix, .sep = sep, .infinity = true };
+        return .{ .i = i + 8, .radix = radix, .sep = sep_in, .infinity = true };
     }
 
     if (radix == 0) radix = 10;
-    return .{ .i = i, .radix = radix, .sep = sep };
+    return .{ .i = i, .radix = radix, .sep = sep_in };
 }
 
 fn canTakeDot(str: []const u8, i: usize, after_sign: usize, radix: i32, flags: ParseFlags) bool {
@@ -2270,8 +2258,6 @@ test "parseNumberPrefix follows JS number scan rules" {
     // Prefix grammars.
     try std.testing.expectEqual(@as(f64, 10), parseNumberExact("0b1010", 0, .{ .accept_bin_oct = true }).?);
     try std.testing.expectEqual(@as(f64, 15), parseNumberExact("0o17", 0, .{ .accept_bin_oct = true }).?);
-    try std.testing.expectEqual(@as(f64, 511), parseNumberExact("0777", 0, .{ .accept_legacy_octal = true }).?);
-    try std.testing.expectEqual(@as(f64, 89), parseNumberExact("089", 0, .{ .accept_legacy_octal = true }).?);
     try std.testing.expectEqual(@as(f64, 1000.5), parseNumberExact("1_000.5", 10, .{ .accept_underscores = true }).?);
     try std.testing.expect(parseNumberExact("1_000", 10, .{}) == null);
     // Byte index, not pointer identity: a subslice that is not the allocation start.

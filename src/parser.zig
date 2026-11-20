@@ -39,16 +39,6 @@ pub const diagnostics = struct {
             if (message.len != 0) self.memory.free(message);
         }
     };
-
-    pub fn advance(position: *Position, byte: u8) void {
-        position.offset += 1;
-        if (byte == '\n') {
-            position.line += 1;
-            position.column = 1;
-        } else {
-            position.column += 1;
-        }
-    }
 };
 
 pub const token = @import("token.zig");
@@ -777,7 +767,6 @@ pub const Feature = parse_state.Feature;
 pub const CompilePath = compile_entry.CompilePathImpl;
 pub const Result = compile_entry.ResultImpl;
 pub const ModuleArtifact = compile_entry.ModuleArtifactImpl;
-pub const RootArtifact = compile_entry.RootArtifactImpl;
 pub const Options = compile_entry.OptionsImpl;
 pub const EvalClosureSeed = compile_entry.EvalClosureSeedImpl;
 pub const CompileContext = @import("bytecode.zig").CompileContext;

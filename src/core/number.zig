@@ -9,6 +9,7 @@
 const core = @import("root.zig");
 const dtoa = @import("../libs/number_format.zig");
 const std = @import("std");
+const ByteList = @import("byte_list.zig").ByteList;
 const builtin = @import("builtin");
 
 extern "c" fn pow(x: f64, y: f64) f64;
@@ -54,7 +55,7 @@ pub fn parseIntValue(rt: *core.JSRuntime, input: core.JSValue, radix_value: ?cor
         }
     }
 
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.value_string.appendValueString(rt, &bytes, values[0], .{ .unwrap_wrappers = true });
 
@@ -79,7 +80,7 @@ pub fn parseFloatValue(rt: *core.JSRuntime, input: core.JSValue) !f64 {
         }
     }
 
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.value_string.appendValueString(rt, &bytes, input, .{ .unwrap_wrappers = true });
     return parseFloatLatin1Bytes(core.value_format.trimJsWhitespace(bytes.items));
@@ -113,7 +114,7 @@ pub fn toNumber(rt: *core.JSRuntime, value: core.JSValue) !f64 {
     if (value.is(.null_value)) return 0;
     if (value.is(.undefined_value)) return std.math.nan(f64);
 
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try core.value_string.appendValueString(rt, &bytes, value, .{ .unwrap_wrappers = true });
     return core.value_format.parseJsNumber(bytes.items);

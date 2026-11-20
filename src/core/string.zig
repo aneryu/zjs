@@ -474,7 +474,7 @@ pub const String = struct {
 
     /// Returns a fresh runtime string decoded from UTF-16 code units, narrowed
     /// to latin1 storage when every unit fits. The collector owns it.
-    pub fn createUtf16(rt: *JSRuntime, units: []const u16) !*String {
+    pub noinline fn createUtf16(rt: *JSRuntime, units: []const u16) !*String {
         var needs_wide = false;
         for (units) |unit| {
             if (unit > 0xff) {
@@ -547,7 +547,7 @@ pub const String = struct {
     pub fn internAtom(self: *String, rt: *JSRuntime) !atom_mod.Atom {
         if (self.atom_id != no_atom_id) return self.atom_id;
         _ = self.contentHash();
-        var utf8 = std.ArrayList(u8).empty;
+        var utf8 = ByteList.empty;
         defer utf8.deinit(rt.nativeAllocator());
         const atom_id = switch (self.resolveData()) {
             .latin1 => |bytes| blk: {
@@ -1637,7 +1637,7 @@ pub fn compareStringValues(a: JSValue, b: JSValue) ?i32 {
 /// core files, which cannot import exec.
 /// May grow the native output buffer, but never materializes a GC string or
 /// invokes a GC/probe. Borrowed leaf views are consumed within this window.
-pub fn appendValueUtf8(rt: *JSRuntime, buffer: *std.ArrayList(u8), value: JSValue) std.mem.Allocator.Error!void {
+pub fn appendValueUtf8(rt: *JSRuntime, buffer: *ByteList, value: JSValue) std.mem.Allocator.Error!void {
     if (!value.isString()) return;
     var borrow = @import("gc_scope.zig").NoGcScope{};
     borrow.activate(rt);
@@ -1677,7 +1677,7 @@ pub fn appendValueUtf8(rt: *JSRuntime, buffer: *std.ArrayList(u8), value: JSValu
     if (pending_high) |high| try unicode.appendUtf8CodePoint(allocator, buffer, high);
 }
 
-fn appendResolvedUtf8(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), data: String.ResolvedData) std.mem.Allocator.Error!void {
+fn appendResolvedUtf8(allocator: std.mem.Allocator, buffer: *ByteList, data: String.ResolvedData) std.mem.Allocator.Error!void {
     switch (data) {
         .latin1 => |bytes| {
             if (isAsciiBytes(bytes)) return buffer.appendSlice(allocator, bytes);
@@ -1708,7 +1708,7 @@ test "string boundary UTF8 streaming does not flatten ropes" {
     try right.set(rt, (try String.createUtf16(rt, &.{ 0xde00, 'z', 0xd800 })).value());
     const rope = try String.createRope(rt, try left.get(rt), try right.get(rt));
     try input.set(rt, rope.value());
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try bytes.ensureTotalCapacity(rt.nativeAllocator(), 64);
     const before = rt.allocation_diagnostics.allocation_count;
@@ -1736,9 +1736,9 @@ test "string boundary UTF8 streaming matches flat encoding across leaf forms" {
     const right = try roots.ref(1);
     const input = try roots.ref(2);
     const cached = try roots.ref(3);
-    var expected = std.ArrayList(u8).empty;
+    var expected = ByteList.empty;
     defer expected.deinit(rt.nativeAllocator());
-    var actual = std.ArrayList(u8).empty;
+    var actual = ByteList.empty;
     defer actual.deinit(rt.nativeAllocator());
     try actual.ensureTotalCapacity(rt.nativeAllocator(), 64);
     const units = [_]u16{ 'A', 0xe9, 0x100, 0xd800, 0xdbff, 0xdc00, 0xdfff };
@@ -2223,7 +2223,7 @@ fn copyRopeValueContent(comptime T: type, value: JSValue, out: []T, offset: *usi
     }
 }
 
-fn copyResolvedUnits(comptime T: type, out: []T, resolved: String.ResolvedData) usize {
+noinline fn copyResolvedUnits(comptime T: type, out: []T, resolved: String.ResolvedData) usize {
     switch (resolved) {
         .latin1 => |bytes| {
             if (T == u8) {
@@ -2723,13 +2723,14 @@ test "string compare short-circuits equal interned atom ids" {
 }
 
 const std = @import("std");
+const ByteList = @import("byte_list.zig").ByteList;
 fn dropGcPtr(ptr: anytype) void {
     @memset(std.mem.asBytes(ptr), 0);
 }
 
 fn tailBufferText(rt: *JSRuntime, allocator: std.mem.Allocator, value: JSValue) ![]u8 {
     _ = rt;
-    var out = std.ArrayList(u8).empty;
+    var out = ByteList.empty;
     errdefer out.deinit(allocator);
     var index: usize = 0;
     const len = stringValueLen(value);
@@ -3069,7 +3070,7 @@ fn testReentrantTailCopy(mode: enum { flatten, concat, slice, suffix, lower, upp
     try std.testing.expect(probe.calls > 0);
     try std.testing.expect(probe.reused);
     if (mode != .append and mode != .append_wide) try std.testing.expect(asFlat(try output.get(rt)) != null);
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try appendValueUtf8(rt, &bytes, try output.get(rt));
     try std.testing.expectEqualStrings(switch (mode) {

@@ -3950,7 +3950,7 @@ test "PR0 lock official resolver Get then once self-resolution TypeError and sha
         const thenable = try js.evalWithOptions(
             \\({ get then() { globalThis.__pr1ThenGets = (globalThis.__pr1ThenGets || 0) + 1; globalThis.__pr1ThenCalls = (globalThis.__pr1ThenCalls || 0); return function (resolve) { globalThis.__pr1ThenCalls += 1; resolve(42); }; } })
         , .{ .filename = "<repl>" });
-        const result = try call_main(ctx, null, global, undef, pair.resolve, &.{thenable}, null, null);
+        const result = try call_main(ctx, global, undef, pair.resolve, &.{thenable});
         try std.testing.expect(result.is(.undefined_value));
         try std.testing.expect(pair.promise.promiseResult() == null);
         try std.testing.expectEqual(@as(usize, 1), rt.job_queue.jobs.len);
@@ -3961,7 +3961,7 @@ test "PR0 lock official resolver Get then once self-resolution TypeError and sha
 
         var drained: usize = 0;
         while (drained < 8) : (drained += 1) {
-            const status = try engine.exec.promise_ops.drainOnePendingJob(ctx, null);
+            const status = try engine.exec.promise_ops.drainOnePendingJob(ctx);
             if (status == .empty) break;
             try std.testing.expectEqual(core.jobs.RunOneStatus.success, status);
         }
@@ -3975,7 +3975,7 @@ test "PR0 lock official resolver Get then once self-resolution TypeError and sha
 
     {
         const pair = try makePair(ctx, global, promise_proto);
-        const result = try call_main(ctx, null, global, undef, pair.resolve, &.{pair.promise.value()}, null, null);
+        const result = try call_main(ctx, global, undef, pair.resolve, &.{pair.promise.value()});
         try std.testing.expect(result.is(.undefined_value));
         try expectRejectedPromiseNamedError(&js, pair.promise.value(), "TypeError", "promise self resolution");
     }
@@ -3983,8 +3983,8 @@ test "PR0 lock official resolver Get then once self-resolution TypeError and sha
     {
         const pair = try makePair(ctx, global, promise_proto);
         const never_thenable = try js.evalWithOptions("({ then() {} })", .{ .filename = "<repl>" });
-        _ = try call_main(ctx, null, global, undef, pair.resolve, &.{never_thenable}, null, null);
-        _ = try call_main(ctx, null, global, undef, pair.reject, &.{core.JSValue.int32(99)}, null, null);
+        _ = try call_main(ctx, global, undef, pair.resolve, &.{never_thenable});
+        _ = try call_main(ctx, global, undef, pair.reject, &.{core.JSValue.int32(99)});
         try std.testing.expect(pair.promise.promiseResult() == null);
         const resolve_state = (try pr0ObjectFromValue(pair.resolve)).functionPromiseResolvingState() orelse return error.TestUnexpectedResult;
         try std.testing.expect((try pr0ObjectFromValue(resolve_state)).promiseAlreadyResolved());
@@ -4008,23 +4008,17 @@ test "PR0 lock createPromiseResolvingPair shares once-state" {
 
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         ctx,
-        null,
         global,
         core.JSValue.undefinedValue(),
         pair.resolve,
         &.{never_thenable},
-        null,
-        null,
     );
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         ctx,
-        null,
         global,
         core.JSValue.undefinedValue(),
         pair.reject,
         &.{core.JSValue.int32(99)},
-        null,
-        null,
     );
     const pair_promise = try pr0ObjectFromValue(pair_promise_val);
     try std.testing.expect(pair_promise.promiseResult() == null);
@@ -4049,23 +4043,17 @@ test "Promise.withResolvers shares once-state so thenable resolve ignores later 
 
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         ctx,
-        null,
         global,
         core.JSValue.undefinedValue(),
         wr_resolve,
         &.{never_thenable},
-        null,
-        null,
     );
     _ = try engine.exec.call_runtime.callValueOrBytecodeRoot(
         ctx,
-        null,
         global,
         core.JSValue.undefinedValue(),
         wr_reject,
         &.{core.JSValue.int32(99)},
-        null,
-        null,
     );
     const wr_promise = try pr0ObjectFromValue(wr_promise_val);
     try std.testing.expect(wr_promise.promiseResult() == null);
@@ -4090,13 +4078,13 @@ test "a native function without a call record throws TypeError whatever its name
     const call_main = engine.exec.call_runtime.callValueOrBytecodeRoot;
     const undef = core.JSValue.undefinedValue();
     for ([_]core.JSValue{ named, empty, miss }) |callee| {
-        try std.testing.expectError(error.TypeError, call_main(ctx, null, global, undef, callee, &.{core.JSValue.int32(7)}, null, null));
+        try std.testing.expectError(error.TypeError, call_main(ctx, global, undef, callee, &.{core.JSValue.int32(7)}));
         if (ctx.hasException()) ctx.clearException();
     }
 
     // %Function.prototype% is callable through its own record.
     const function_proto = global.cachedFunctionProto(js.runtime) orelse return error.TestUnexpectedResult;
-    const result = try call_main(ctx, null, global, undef, function_proto.value(), &.{core.JSValue.int32(7)}, null, null);
+    const result = try call_main(ctx, global, undef, function_proto.value(), &.{core.JSValue.int32(7)});
     try std.testing.expect(result.is(.undefined_value));
 }
 

@@ -1,5 +1,6 @@
 //! Allocator-owned sign-magnitude 64-bit-limb arithmetic, capped at QuickJS's `JS_BIGINT_MAX_SIZE`; operations borrow inputs and return deinitialized owned results.
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const builtin = @import("builtin");
 const limb_bits = 64;
 pub const Limb = u64;
@@ -70,14 +71,6 @@ pub const BigInt = struct {
         return addAlloc(self.allocator, self, other);
     }
 
-    pub fn sub(self: BigInt, other: BigInt) !BigInt {
-        return subAlloc(self.allocator, self, other);
-    }
-
-    pub fn mul(self: BigInt, other: BigInt) !BigInt {
-        return mulAlloc(self.allocator, self, other);
-    }
-
     pub fn div(self: BigInt, other: BigInt) !BigInt {
         if (other.isZero()) return error.DivisionByZero;
         const out = try divRemAllocOutput(self.allocator, self, other, .quotient);
@@ -117,7 +110,7 @@ pub const BigInt = struct {
         if (std.math.isPowerOfTwo(base)) return self.formatPowerOfTwoBaseAlloc(allocator, base);
         var work = try self.absCloneWithAllocator(allocator);
         defer work.deinit();
-        var out = std.ArrayList(u8).empty;
+        var out = ByteList.empty;
         errdefer out.deinit(allocator);
         if (self.negative) try out.append(allocator, '-');
         // Divide by the largest power of `base` that fits in a u64 and emit

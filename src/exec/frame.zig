@@ -290,7 +290,7 @@ pub const Frame = struct {
 
     /// `freeCold` that parks the box in the runtime's spare slot when it came
     /// from that runtime's native account and the slot is free.
-    fn releaseCold(self: *Frame, account: std.mem.Allocator, rt: anytype) void {
+    noinline fn releaseCold(self: *Frame, account: std.mem.Allocator, rt: anytype) void {
         if (comptime @TypeOf(rt) == *JSRuntime) {
             const c = self.cold orelse return;
             const native = rt.nativeAllocator();
@@ -638,31 +638,6 @@ pub const Frame = struct {
         if (slots.len != self.function.openVarRefCount()) return error.InvalidBytecode;
         self.open_var_refs = slots;
         @memset(self.open_var_refs, null);
-    }
-
-    pub fn ensureOpenVarRefSlots(
-        self: *Frame,
-        rt: *JSRuntime,
-        arena: ?*runtime.VmStackArena,
-    ) !void {
-        const account = rt.nativeAllocator();
-        const count = self.function.openVarRefCount();
-        if (self.open_var_refs.len != 0) {
-            if (self.open_var_refs.len != count) return error.InvalidBytecode;
-            return;
-        }
-        if (count == 0) return;
-        const slots = blk: {
-            if (arena) |stack_arena| {
-                if (stack_arena.carveTyped(rt, ?*core.VarRef, count)) |window| break :blk window;
-            }
-            const bytes = try std.math.mul(usize, @sizeOf(?*core.VarRef), count);
-            const value_slots = try std.math.divCeil(usize, bytes, @sizeOf(JSValue));
-            const values = try self.allocOwnedStorage(account, value_slots);
-            break :blk std.mem.bytesAsSlice(?*core.VarRef, std.mem.sliceAsBytes(values)[0..bytes]);
-        };
-        @memset(slots, null);
-        self.open_var_refs = slots;
     }
 
     /// Test-only: production frames are pre-sized by the FunctionBytecode, so

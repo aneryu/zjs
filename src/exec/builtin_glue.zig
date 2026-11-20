@@ -12,8 +12,6 @@ const core = @import("../core/root.zig");
 const HostError = @import("exception_ops.zig").HostError;
 const method_ids = core.host_function.builtin_method_ids;
 const buffer_id_lookup = core.host_function.builtin_method_id_lookup.buffer;
-const collection_id_lookup = core.host_function.builtin_method_id_lookup.collection;
-const frame_mod = @import("frame.zig");
 const property_ops = @import("property_ops.zig");
 const std = @import("std");
 const value_ops = @import("value_ops.zig");
@@ -44,27 +42,25 @@ const toStringForAnnexB = string_ops.toStringForAnnexB;
 
 pub fn numberFunctionCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     const input = if (args.len >= 1) args[0] else return core.JSValue.int32(0);
     if (input.isBigInt()) return value_ops.numberToValue(try value_ops.bigIntToNumber(ctx.runtime, input));
-    const primitive = try toPrimitiveForNumber(ctx, output, global, input);
+    const primitive = try toPrimitiveForNumber(ctx, global, input);
     if (primitive.isBigInt()) return value_ops.numberToValue(try value_ops.bigIntToNumber(ctx.runtime, primitive));
     return value_ops.toNumberValue(ctx.runtime, primitive);
 }
 
 pub fn bigIntFunctionCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     // qjs js_bigint_constructor passes argv[0] — undefined
     // when absent — into JS_ToBigIntCtorFree; ToBigInt(undefined) throws.
     const input = value_ops.argOrUndefined(args, 0);
-    const primitive = try toPrimitiveForNumber(ctx, output, global, input);
+    const primitive = try toPrimitiveForNumber(ctx, global, input);
     if (primitive.as(.int)) |int_value| return value_ops.createBigIntI128(ctx.runtime, int_value);
     if (primitive.as(.float64)) |float_value| {
         return value_ops.integerNumberToBigIntValue(ctx.runtime, float_value);
@@ -81,25 +77,20 @@ pub fn bigIntFunctionCall(
 
 pub fn bigIntAsN(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     unsigned: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // The caller pair is part of the shared builtin-record argument shape; the
     // coercions below open their own native environment, so neither is read.
-    _ = caller_function;
-    _ = caller_frame;
     const bits_input = value_ops.argOrUndefined(args, 0);
-    const bits_primitive = try toPrimitiveForNumber(ctx, output, global, bits_input);
+    const bits_primitive = try toPrimitiveForNumber(ctx, global, bits_input);
     if (bits_primitive.isBigInt()) return error.BigIntToNumber;
     if (bits_primitive.is(.symbol)) return error.SymbolToNumber;
     const bits = try value_ops.toIndexUsize(ctx.runtime, bits_primitive);
 
     const bigint_input = value_ops.argOrUndefined(args, 1);
-    const bigint_primitive = try toPrimitiveForNumber(ctx, output, global, bigint_input);
+    const bigint_primitive = try toPrimitiveForNumber(ctx, global, bigint_input);
     const bigint_value = try toBigIntFromPrimitive(ctx.runtime, bigint_primitive);
     return value_ops.asN(ctx.runtime, core.JSValue.float64(@floatFromInt(bits)), bigint_value, unsigned);
 }
@@ -117,13 +108,12 @@ pub fn toBigIntFromPrimitive(rt: *core.JSRuntime, value: core.JSValue) !core.JSV
 
 pub fn globalIsNaNOrFinite(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     is_nan: bool,
 ) !core.JSValue {
     const input = value_ops.argOrUndefined(args, 0);
-    const primitive = try toPrimitiveForNumber(ctx, output, global, input);
+    const primitive = try toPrimitiveForNumber(ctx, global, input);
     if (primitive.is(.symbol)) return error.SymbolToNumber;
     if (primitive.isBigInt()) return error.BigIntToNumber;
     const number_value = try value_ops.toNumberValue(ctx.runtime, primitive);
@@ -133,11 +123,8 @@ pub fn globalIsNaNOrFinite(
 
 pub fn globalParseInt(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{
         global.value(),
@@ -150,12 +137,12 @@ pub fn globalParseInt(
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
 
-    if (!values[1].isString()) values[1] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    if (!values[1].isString()) values[1] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[1]);
 
     const radix_value: ?core.JSValue = if (args.len >= 2) blk: {
         const radix_input = values[2];
         if (!radix_input.is(.object) and !radix_input.is(.symbol) and !radix_input.isBigInt()) break :blk radix_input;
-        values[2] = try toPrimitiveForNumber(ctx, output, objectFromValue(values[0]).?, radix_input);
+        values[2] = try toPrimitiveForNumber(ctx, objectFromValue(values[0]).?, radix_input);
         const number_value = try value_ops.toNumberValue(ctx.runtime, values[2]);
         break :blk value_ops.numberToValue(value_ops.numberValue(number_value) orelse std.math.nan(f64));
     } else null;
@@ -164,17 +151,14 @@ pub fn globalParseInt(
 
 pub fn globalParseFloat(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const input = value_ops.argOrUndefined(args, 0);
     const string_value = if (input.isString())
         input
     else
-        try toStringForAnnexB(ctx, output, global, input, caller_function, caller_frame);
+        try toStringForAnnexB(ctx, global, input);
     return value_ops.numberToValue(try core.number.parseFloatValue(ctx.runtime, string_value));
 }
 
@@ -188,29 +172,25 @@ pub fn globalParseFloat(
 /// so the table path keeps its inline-cache hint.
 pub fn arrayNativeRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     function_object: ?*core.Object,
     id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     return switch (id) {
         @backingInt(method_ids.array.StaticMethod.is_array) => core.JSValue.boolean(args.len >= 1 and try core.array.isArrayValue(args[0])),
-        @backingInt(method_ids.array.StaticMethod.from) => array_ops.arrayFromCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
-        @backingInt(method_ids.array.StaticMethod.from_async) => array_ops.arrayFromAsyncCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
-        @backingInt(method_ids.array.StaticMethod.of) => array_ops.arrayOfCall(ctx, output, global, this_value, (function_object orelse return error.TypeError).value(), args, caller_function, caller_frame),
-        @backingInt(method_ids.array.TypedArrayMethod.from) => try array_ops.typedArrayFromStaticCall(ctx, output, global, this_value, args, caller_function, caller_frame),
-        @backingInt(method_ids.array.TypedArrayMethod.of) => try array_ops.typedArrayOfStaticCall(ctx, output, global, this_value, args, caller_function, caller_frame),
-        else => array_ops.arrayPrototypeNativeRecord(ctx, output, global, this_value, function_object, id, args, caller_function, caller_frame),
+        @backingInt(method_ids.array.StaticMethod.from) => array_ops.arrayFromCall(ctx, global, this_value, (function_object orelse return error.TypeError).value(), args),
+        @backingInt(method_ids.array.StaticMethod.from_async) => array_ops.arrayFromAsyncCall(ctx, global, this_value, (function_object orelse return error.TypeError).value(), args),
+        @backingInt(method_ids.array.StaticMethod.of) => array_ops.arrayOfCall(ctx, global, this_value, (function_object orelse return error.TypeError).value(), args),
+        @backingInt(method_ids.array.TypedArrayMethod.from) => try array_ops.typedArrayFromStaticCall(ctx, global, this_value, args),
+        @backingInt(method_ids.array.TypedArrayMethod.of) => try array_ops.typedArrayOfStaticCall(ctx, global, this_value, args),
+        else => array_ops.arrayPrototypeNativeRecord(ctx, global, this_value, function_object, id, args),
     };
 }
 
 pub fn bufferNativeRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     receiver: core.JSValue,
     id: u32,
     args: []const core.JSValue,
@@ -219,11 +199,11 @@ pub fn bufferNativeRecord(
     // inner loops; identify them before walking the accessor tables.
     if (buffer_id_lookup.dataViewGetKindFromRecordId(id)) |method_id| {
         const global = ctx.global orelse return error.InvalidBuiltinRegistry;
-        return try dataViewGetCall(ctx, output, global, receiver, method_id, args);
+        return try dataViewGetCall(ctx, global, receiver, method_id, args);
     }
     if (buffer_id_lookup.dataViewSetKindFromRecordId(id)) |method_id| {
         const global = ctx.global orelse return error.InvalidBuiltinRegistry;
-        return try dataViewSetCall(ctx, output, global, receiver, method_id, args);
+        return try dataViewSetCall(ctx, global, receiver, method_id, args);
     }
     if (id == @backingInt(method_ids.buffer.StaticMethod.is_view)) return arrayBufferIsView(args);
     if (buffer_id_lookup.arrayBufferAccessorNameFromRecordId(id)) |accessor_name| {
@@ -238,7 +218,7 @@ pub fn bufferNativeRecord(
     if (buffer_id_lookup.typedArrayAccessorNameFromRecordId(id)) |accessor_name| {
         return @as(?core.JSValue, try typedArrayAccessor(ctx, receiver, accessor_name));
     }
-    if (try arrayBufferPrototypeNativeRecord(ctx, output, receiver, id, args)) |value| return value;
+    if (try arrayBufferPrototypeNativeRecord(ctx, receiver, id, args)) |value| return value;
     return null;
 }
 
@@ -250,14 +230,13 @@ pub const DataViewConstructorArgs = struct {
 
 pub fn dataViewConstructorArgs(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !DataViewConstructorArgs {
     if (args.len < 1) return error.NotAnArrayBuffer;
     const buffer = try core.typed_array.expectArrayBufferObject(args[0]);
     const byte_offset = if (args.len >= 2)
-        try typedArrayConstructToIndex(ctx, output, global, args[1])
+        try typedArrayConstructToIndex(ctx, global, args[1])
     else
         @as(usize, 0);
     // DataView steps 4-6 (detached, offset range) precede ToIndex(byteLength),
@@ -265,7 +244,7 @@ pub fn dataViewConstructorArgs(
     try core.typed_array.dataViewValidateConstructorRange(ctx.runtime, args[0], byte_offset, null);
     const buffer_length = core.typed_array.arrayBufferByteLength(buffer);
     const view_length = if (args.len >= 3 and !args[2].is(.undefined_value))
-        try typedArrayConstructToIndex(ctx, output, global, args[2])
+        try typedArrayConstructToIndex(ctx, global, args[2])
     else
         null;
     if (view_length) |length| {
@@ -298,7 +277,6 @@ pub fn dataViewAccessor(receiver: core.JSValue, accessor: []const u8) !core.JSVa
 
 pub fn dataViewGetCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     method_id: u32,
@@ -313,7 +291,7 @@ pub fn dataViewGetCall(
     }
     try core.typed_array.dataViewRequire(receiver);
     const index_arg = value_ops.argOrUndefined(args, 0);
-    const index = try typedArrayConstructToIndex(ctx, output, global, index_arg);
+    const index = try typedArrayConstructToIndex(ctx, global, index_arg);
     const little_endian = args.len >= 2 and value_ops.isTruthy(args[1]);
     const call_args = [_]core.JSValue{ lengthIndexValue(index), core.JSValue.boolean(little_endian) };
     return core.typed_array.dataViewGet(ctx.runtime, receiver, method_id, call_args[0..]);
@@ -321,7 +299,6 @@ pub fn dataViewGetCall(
 
 pub fn dataViewSetCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
     method_id: u32,
@@ -336,9 +313,9 @@ pub fn dataViewSetCall(
     }
     try core.typed_array.dataViewRequire(receiver);
     const index_arg = value_ops.argOrUndefined(args, 0);
-    const index = try typedArrayConstructToIndex(ctx, output, global, index_arg);
+    const index = try typedArrayConstructToIndex(ctx, global, index_arg);
     const value_arg = value_ops.argOrUndefined(args, 1);
-    const coerced_value = try dataViewSetCoerceValue(ctx, output, global, method_id, value_arg);
+    const coerced_value = try dataViewSetCoerceValue(ctx, global, method_id, value_arg);
     const little_endian = args.len >= 3 and value_ops.isTruthy(args[2]);
     const call_args = [_]core.JSValue{ lengthIndexValue(index), coerced_value, core.JSValue.boolean(little_endian) };
     return core.typed_array.dataViewSet(ctx.runtime, receiver, method_id, call_args[0..]);
@@ -355,12 +332,11 @@ const data_view_set_kind_big_uint64: u32 =
 
 pub fn dataViewSetCoerceValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     method_id: u32,
     value: core.JSValue,
 ) !core.JSValue {
-    const primitive = try toPrimitiveForNumber(ctx, output, global, value);
+    const primitive = try toPrimitiveForNumber(ctx, global, value);
     // BigInt64/BigUint64 skip ToNumber: `dataViewSet` runs ToBigInt itself.
     if (method_id == data_view_set_kind_big_int64 or method_id == data_view_set_kind_big_uint64) return primitive;
     if (primitive.isBigInt()) return error.BigIntToNumber;
@@ -447,11 +423,8 @@ pub fn finalizationRegistryAppendCell(
 
 pub fn symbolFor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // A flat ASCII string key is already its UTF-8 bytes; the caller's
     // argument keeps it live across the registry lookup.
@@ -461,7 +434,7 @@ pub fn symbolFor(
         }
     }
     const key = if (args.len >= 1)
-        try toStringBytesForSymbol(ctx, output, global, args[0], caller_function, caller_frame)
+        try toStringBytesForSymbol(ctx, global, args[0])
     else
         try ctx.runtime.nativeAllocator().dupe(u8, "undefined");
     defer ctx.runtime.nativeAllocator().free(key);
@@ -503,7 +476,6 @@ pub fn createInternalCallback(
 
 pub fn addCollectionEntriesFromIterator(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     collection_value: core.JSValue,
     kind: u32,
@@ -517,14 +489,14 @@ pub fn addCollectionEntriesFromIterator(
     var value_roots = core.runtime.ValueRootFrame{ .slices = &value_slices };
     value_roots.activate(ctx.runtime);
     defer value_roots.deactivate(ctx.runtime);
-    values[1] = try call_runtime.getIteratorMethod(ctx, output, global, values[0]);
+    values[1] = try call_runtime.getIteratorMethod(ctx, global, values[0]);
     if (!call_runtime.isCallableValue(values[1])) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "value is not iterable");
         unreachable;
     }
     if (try addCollectionEntriesWithoutIterator(ctx.runtime, ctx, collection_value, kind, values[0], values[1], adder)) return;
-    values[2] = try iterator_ops.callIteratorMethod(ctx, output, global, values[0], values[1], null, null);
-    const record = try iterator_ops.getIteratorDirect(ctx, output, global, values[2], null, null);
+    values[2] = try iterator_ops.callIteratorMethod(ctx, global, values[0], values[1]);
+    const record = try iterator_ops.getIteratorDirect(ctx, global, values[2]);
     const iterator_value = record.iterator;
     const iterator = try property_ops.expectObject(iterator_value);
 
@@ -559,8 +531,8 @@ pub fn addCollectionEntriesFromIterator(
         if (@as(usize, @intCast(target_obj.arrayLength())) != elements.len) break :fast;
         // Entry reads can run user code and fail; `return` is still the
         // user's, and IteratorClose has to run before the failure propagates.
-        array_ops.addCollectionEntriesFromArray(ctx, output, global, collection_value, kind, target_obj, adder, iterator) catch |err| {
-            return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+        array_ops.addCollectionEntriesFromArray(ctx, global, collection_value, kind, target_obj, adder, iterator) catch |err| {
+            return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
         };
         return;
     }
@@ -577,11 +549,11 @@ pub fn addCollectionEntriesFromIterator(
     step_roots.activate(ctx.runtime);
     defer step_roots.deactivate(ctx.runtime);
     var stepper: iterator_ops.SyncStepper = undefined;
-    stepper.init(ctx, output, global, iterator_value, record.next);
+    stepper.init(ctx, global, iterator_value, record.next);
     defer stepper.deinit();
     while (true) {
         // Failures inside IteratorStepValue propagate without closing.
-        const builtin_step = if (direct_add) try iterator_ops.builtinIteratorStep(ctx, output, global, iterator_value, record.next) else null;
+        const builtin_step = if (direct_add) try iterator_ops.builtinIteratorStep(ctx, global, iterator_value, record.next) else null;
         const step = builtin_step orelse try stepper.step();
         if (step.done) return;
 
@@ -593,14 +565,14 @@ pub fn addCollectionEntriesFromIterator(
             }
             const entry = core.value_semantics.objectFromValue(step_values[0]) orelse {
                 _ = exception_ops.throwTypeErrorMessage(ctx, global, "iterator value is not an entry object") catch |err|
-                    return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+                    return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
                 unreachable;
             };
-            step_values[1] = getValueProperty(ctx, output, global, entry.value(), core.Atom.taggedInt(0), null, null) catch |err| {
-                return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+            step_values[1] = getValueProperty(ctx, global, entry.value(), core.Atom.taggedInt(0)) catch |err| {
+                return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
             };
-            step_values[2] = getValueProperty(ctx, output, global, step_values[0], core.Atom.taggedInt(1), null, null) catch |err| {
-                return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+            step_values[2] = getValueProperty(ctx, global, step_values[0], core.Atom.taggedInt(1)) catch |err| {
+                return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
             };
             try collection_ops.mapSetNoResult(ctx.runtime, objectFromValue(step_values[3]).?, step_values[1], step_values[2]);
             continue;
@@ -609,21 +581,21 @@ pub fn addCollectionEntriesFromIterator(
         if (kind == 1 or kind == 3) {
             const entry = core.value_semantics.objectFromValue(step.value) orelse {
                 _ = exception_ops.throwTypeErrorMessage(ctx, global, "iterator value is not an entry object") catch |err|
-                    return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+                    return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
                 unreachable;
             };
-            const key = getValueProperty(ctx, output, global, entry.value(), core.Atom.taggedInt(0), null, null) catch |err| {
-                return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+            const key = getValueProperty(ctx, global, entry.value(), core.Atom.taggedInt(0)) catch |err| {
+                return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
             };
-            const value = getValueProperty(ctx, output, global, entry.value(), core.Atom.taggedInt(1), null, null) catch |err| {
-                return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+            const value = getValueProperty(ctx, global, entry.value(), core.Atom.taggedInt(1)) catch |err| {
+                return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
             };
-            callCollectionAdderFromVm(ctx, output, global, collection_value, adder, &.{ key, value }) catch |err| {
-                return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+            callCollectionAdderFromVm(ctx, global, collection_value, adder, &.{ key, value }) catch |err| {
+                return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
             };
         } else {
-            callCollectionAdderFromVm(ctx, output, global, collection_value, adder, &.{step.value}) catch |err| {
-                return iteratorCloseWithCompletionAndPropagate(ctx, output, global, iterator_value, err, null, null);
+            callCollectionAdderFromVm(ctx, global, collection_value, adder, &.{step.value}) catch |err| {
+                return iteratorCloseWithCompletionAndPropagate(ctx, global, iterator_value, err);
             };
         }
     }
@@ -694,13 +666,12 @@ fn addCollectionEntriesWithoutIterator(
 
 pub fn callCollectionAdderFromVm(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     collection_value: core.JSValue,
     adder: core.JSValue,
     args: []const core.JSValue,
 ) !void {
-    _ = try callValueOrBytecodeRoot(ctx, output, global, collection_value, adder, args, null, null);
+    _ = try callValueOrBytecodeRoot(ctx, global, collection_value, adder, args);
 }
 
 // Host output fast-path probes (moved from the VM call runtime).
@@ -715,7 +686,7 @@ pub fn functionConstructorFromGlobal(rt: *core.JSRuntime, global: *core.Object) 
     return null;
 }
 
-pub fn storeRealmValue(rt: *core.JSRuntime, global: *core.Object, slot: core.object.RealmValueSlot, value: core.JSValue) !void {
+pub noinline fn storeRealmValue(rt: *core.JSRuntime, global: *core.Object, slot: core.object.RealmValueSlot, value: core.JSValue) !void {
     try global.setCachedRealmValue(rt, slot, value);
 }
 

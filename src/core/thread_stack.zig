@@ -33,11 +33,7 @@ const linux_stack = if (linux_pthread) struct {
         const low = @intFromPtr(stackaddr orelse return null);
         return .{ .low = low, .high = low + stacksize };
     }
-} else struct {
-    fn query() ?Bounds {
-        return null;
-    }
-};
+} else struct {};
 
 const darwin_stack = if (darwin_pthread) struct {
     extern "c" fn pthread_get_stackaddr_np(thread: std.c.pthread_t) ?*anyopaque;
@@ -50,11 +46,7 @@ const darwin_stack = if (darwin_pthread) struct {
         if (size == 0 or size > high) return null;
         return .{ .low = high - size, .high = high };
     }
-} else struct {
-    fn query() ?Bounds {
-        return null;
-    }
-};
+} else struct {};
 
 const windows_limits = if (windows_stack) struct {
     extern "kernel32" fn GetCurrentThreadStackLimits(
@@ -68,11 +60,7 @@ const windows_limits = if (windows_stack) struct {
         GetCurrentThreadStackLimits(&low, &high);
         return if (high == 0) null else .{ .low = low, .high = high };
     }
-} else struct {
-    fn query() ?Bounds {
-        return null;
-    }
-};
+} else struct {};
 
 /// Cached per thread, because the answer cannot change for a live thread and
 /// the question is expensive to ask.

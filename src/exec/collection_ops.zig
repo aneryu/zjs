@@ -241,8 +241,7 @@ noinline fn collectionRecordDirect(
         }
     }
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const view = builtin_dispatch.vmCallerView(ctx);
-    const result = collectionNativeRecord(ctx, view.output, global, this_value, function_object, entry.magic, args, view.caller_function, view.caller_frame) catch |err|
+    const result = collectionNativeRecord(ctx, global, this_value, function_object, entry.magic, args) catch |err|
         return builtin_dispatch.hostErrorToValue(ctx, global, err);
     return result orelse builtin_dispatch.hostErrorToValue(ctx, global, error.TypeError);
 }
@@ -261,15 +260,12 @@ fn collectionCall(
         std.debug.assert(realm.realm == ctx);
         break :blk realm.global;
     } else host_call.global;
-    const output = host_call.output;
     const id: u32 = host_call.magic;
     const args = host_call.args;
     // Legacy slots belong only to func-object-free algorithmic reuse. An
     // observable callable's realm/global authority is the view above.
     const globals: []core.global_slots.Slot = if (observable) &.{} else host_call.globals;
     const this_value = host_call.this_value;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
 
     if (constructorKindFromId(id)) |kind| {
         // `new Map/Set/WeakMap/WeakSet(...)` arrives through the construct record
@@ -279,7 +275,7 @@ fn collectionCall(
         return constructWithPrototype(ctx.runtime, kind, host_call.new_target);
     }
     if (id == @backingInt(StaticMethod.group_by)) {
-        return collectionGroupByRecord(ctx, output, callable_global, globals, this_value, args, caller_function, caller_frame);
+        return collectionGroupByRecord(ctx, callable_global, globals, this_value, args);
     }
     const function_object = host_call.func_obj orelse {
         // Internal engine call sites route a collection method body through the
@@ -297,7 +293,7 @@ fn collectionCall(
         // (exactly the retired `methodCall`/`methodCallWithCallbackHost`).
         if (host_call.global) |active_global| {
             const receiver = object_ops.objectFromValue(this_value) orelse return error.TypeError;
-            if (builtin_dispatch.callerResultIsDropped(caller_function, caller_frame)) {
+            if (builtin_dispatch.callerResultIsDropped(ctx)) {
                 if (try methodCallDroppedResult(ctx.runtime, receiver, id, args)) return core.JSValue.undefinedValue();
             }
             return methodCallObjectWithGlobal(ctx, active_global, receiver, id, args, globals);
@@ -305,26 +301,23 @@ fn collectionCall(
         return methodCallWithCallbackHost(ctx.runtime, this_value, id, args, callbackHost(ctx, globals));
     };
     const active_global = callable_global orelse return error.InvalidBuiltinRegistry;
-    if (try collectionNativeRecord(ctx, output, active_global, this_value, function_object, id, args, caller_function, caller_frame)) |value| return value;
+    if (try collectionNativeRecord(ctx, active_global, this_value, function_object, id, args)) |value| return value;
     return error.TypeError;
 }
 
 fn collectionGroupByRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: ?*core.Object,
     globals: []globals_mod.Slot,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) HostError!core.JSValue {
     // Mirrors js_object_groupBy (quickjs.c, shared is_map=1 entry for
     // Map.groupBy): the receiver is never read — qjs constructs the result via
     // js_map_constructor with a JS_UNDEFINED this (the intrinsic Map
     // prototype), so a detached `const g = Map.groupBy; g(items, fn)` works.
     if (global) |active_global| {
-        return mapGroupByCall(ctx, output, active_global, args, caller_function, caller_frame);
+        return mapGroupByCall(ctx, active_global, args);
     }
     // Bare-runtime path (no realm intrinsics): keep deriving the result
     // prototype from a constructor receiver when one is supplied, but never
@@ -427,7 +420,7 @@ fn methodCallResolved(
             return collectionDelete(rt, object, key);
         },
         .clear => {
-            return collectionClear(rt, object);
+            return collectionClear(object);
         },
         .add => {
             const value = value_ops.argOrUndefined(args, 0);
@@ -955,15 +948,13 @@ fn collectionDeleteBool(rt: *core.JSRuntime, object: *core.Object, key: core.JSV
     return true;
 }
 
-fn collectionClear(rt: *core.JSRuntime, object: *core.Object) !core.JSValue {
+fn collectionClear(object: *core.Object) !core.JSValue {
     if (isStrongCollection(object)) {
         clearStrongEntries(object);
         return core.JSValue.undefinedValue();
     }
-    if (isWeakCollection(object)) {
-        clearWeakEntries(rt, object);
-        return core.JSValue.undefinedValue();
-    }
+    // Only Map.prototype and Set.prototype carry `clear`; their owner-class
+    // check rejects a weak receiver before this body runs.
     return error.TypeError;
 }
 
@@ -1077,7 +1068,6 @@ const appendWeakEntry = collection_core.appendWeakEntry;
 const removeStrongEntry = collection_core.removeStrongEntry;
 const removeWeakEntry = collection_core.removeWeakEntry;
 const clearStrongEntries = collection_core.clearStrongEntries;
-const clearWeakEntries = collection_core.clearWeakEntries;
 const weakKeyIdentityRegister = collection_core.weakKeyIdentityRegister;
 const weakKeyIdentityPeek = collection_core.weakKeyIdentityPeek;
 
@@ -1185,14 +1175,11 @@ const ValueListRoot = struct {
 
 fn collectionNativeRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     function_object: *core.Object,
     id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     const receiver = object_ops.objectFromValue(this_value) orelse {
         if (collectionMethodOwnerClass(function_object)) |owner_class| {
@@ -1206,7 +1193,7 @@ fn collectionNativeRecord(
 
     const method = std.enums.fromInt(PrototypeMethod, id) orelse return null;
 
-    if (builtin_dispatch.callerResultIsDropped(caller_function, caller_frame)) {
+    if (builtin_dispatch.callerResultIsDropped(ctx)) {
         const handled = methodCallDroppedResult(ctx.runtime, receiver, id, args) catch |err| switch (err) {
             error.TypeError => return @as(?core.JSValue, try throwCollectionMethodTypeError(ctx, global, receiver, method, args)),
             else => return err,
@@ -1230,8 +1217,8 @@ fn collectionNativeRecord(
             error.TypeError => return @as(?core.JSValue, try throwCollectionMethodTypeError(ctx, global, receiver, method, args)),
             else => err,
         },
-        .for_each => try collectionForEachRecord(ctx, output, global, receiver, args, caller_function, caller_frame),
-        .get_or_insert_computed => try mapGetOrInsertComputedCall(ctx, output, global, this_value, function_object, args, caller_function, caller_frame),
+        .for_each => try collectionForEachRecord(ctx, global, receiver, args),
+        .get_or_insert_computed => try mapGetOrInsertComputedCall(ctx, global, this_value, function_object, args),
         .difference,
         .intersection,
         .is_disjoint_from,
@@ -1239,7 +1226,7 @@ fn collectionNativeRecord(
         .is_superset_of,
         .symmetric_difference,
         .union_,
-        => try setMethodRecord(ctx, output, global, receiver, method, args, caller_function, caller_frame),
+        => try setMethodRecord(ctx, global, receiver, method, args),
         .iterator_next => {
             // collectionIteratorNext checks the iterator class. Route through the realm-carrying entry like every other arm
             // here. The global-less `methodCall` used to be enough because
@@ -1254,12 +1241,9 @@ fn collectionNativeRecord(
 
 fn collectionForEachRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     if (!isStrongCollection(receiver)) return throwCollectionReceiverTypeError(ctx, global, receiver.class_id);
     if (args.len < 1 or !call_runtime.isCallableValue(args[0])) return error.NotAFunction;
@@ -1267,12 +1251,9 @@ fn collectionForEachRecord(
     const this_arg = value_ops.argOrUndefined(args, 1);
     var callback_call = CallSite.initInternal(
         ctx,
-        output,
         global,
         this_arg,
         callback,
-        caller_function,
-        caller_frame,
     );
     callback_call.activateRoots();
     defer callback_call.deinit();
@@ -1293,39 +1274,33 @@ fn collectionForEachRecord(
 
 fn setMethodRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     method: PrototypeMethod,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     if (receiver.class_id != core.class.ids.set) return throwCollectionReceiverTypeError(ctx, global, core.class.ids.set);
     const other_value = value_ops.argOrUndefined(args, 0);
-    const other_record = try getSetRecord(ctx, output, global, other_value, caller_function, caller_frame);
+    const other_record = try getSetRecord(ctx, global, other_value);
     // Keep entry indices stable across the set-like has/keys user calls.
     receiver.retainCollectionCursor();
     defer receiver.releaseCollectionCursor();
     return switch (method) {
-        .difference => try setDifference(ctx, output, global, receiver, other_record, caller_function, caller_frame),
-        .intersection => try setIntersection(ctx, output, global, receiver, other_record, caller_function, caller_frame),
-        .is_disjoint_from => try setIsDisjointFrom(ctx, output, global, receiver, other_record, caller_function, caller_frame),
-        .is_subset_of => try setIsSubsetOf(ctx, output, global, receiver, other_record, caller_function, caller_frame),
-        .is_superset_of => try setIsSupersetOf(ctx, output, global, receiver, other_record, caller_function, caller_frame),
-        .symmetric_difference => try setSymmetricDifference(ctx, output, global, receiver, other_record, caller_function, caller_frame),
-        .union_ => try setUnion(ctx, output, global, receiver, other_record, caller_function, caller_frame),
+        .difference => try setDifference(ctx, global, receiver, other_record),
+        .intersection => try setIntersection(ctx, global, receiver, other_record),
+        .is_disjoint_from => try setIsDisjointFrom(ctx, global, receiver, other_record),
+        .is_subset_of => try setIsSubsetOf(ctx, global, receiver, other_record),
+        .is_superset_of => try setIsSupersetOf(ctx, global, receiver, other_record),
+        .symmetric_difference => try setSymmetricDifference(ctx, global, receiver, other_record),
+        .union_ => try setUnion(ctx, global, receiver, other_record),
         else => unreachable, // collectionNativeRecord routes only the set methods here
     };
 }
 
 fn getSetRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     other_value: core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !SetLikeRecordVm {
     if (object_ops.objectFromValue(other_value) == null) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, "not an object");
@@ -1334,9 +1309,9 @@ fn getSetRecord(
     // GetSetRecord step 2 reads `size` observably even for a native Set:
     // a getter on the instance or Set.prototype runs. QuickJS reads the
     // internal record count for a native Set (get_set_record).
-    const raw_size = try object_ops.getValueProperty(ctx, output, global, other_value, core.atom.predefinedId("size", .string).?, caller_function, caller_frame);
+    const raw_size = try object_ops.getValueProperty(ctx, global, other_value, core.atom.predefinedId("size", .string).?);
     const size_value = if (raw_size.is(.object))
-        try value_ops.toPrimitiveForNumber(ctx, output, global, raw_size)
+        try value_ops.toPrimitiveForNumber(ctx, global, raw_size)
     else
         raw_size;
     const number_value = try value_ops.toNumberValue(ctx.runtime, size_value);
@@ -1355,7 +1330,7 @@ fn getSetRecord(
     // f64, and 0x1p63 is the first f64 past it.
     const size: i64 = if (size_number >= 0x1p63) std.math.maxInt(i64) else @intFromFloat(size_number);
 
-    const has_value = try object_ops.getValueProperty(ctx, output, global, other_value, core.atom.ids.has, caller_function, caller_frame);
+    const has_value = try object_ops.getValueProperty(ctx, global, other_value, core.atom.ids.has);
     if (has_value.is(.undefined_value)) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, ".has is undefined");
         unreachable;
@@ -1365,7 +1340,7 @@ fn getSetRecord(
         unreachable;
     }
 
-    const keys_value = try object_ops.getValueProperty(ctx, output, global, other_value, core.atom.ids.keys, caller_function, caller_frame);
+    const keys_value = try object_ops.getValueProperty(ctx, global, other_value, core.atom.ids.keys);
     if (keys_value.is(.undefined_value)) {
         _ = try exception_ops.throwTypeErrorMessage(ctx, global, ".keys is undefined");
         unreachable;
@@ -1424,51 +1399,39 @@ fn nativeSetLikeHasTarget(record: SetLikeRecordVm) ?*core.Object {
 
 fn setLikeHasCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     record: SetLikeRecordVm,
     key: core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !bool {
     // Mirrors js_set_isSubsetOf and friends: the record's
     // retrieved `has` is JS_Call'ed for every argument kind -- except that a
     // native `has` on its own class is the lookup itself.
     if (nativeSetLikeHasTarget(record)) |collection| return findStrongEntry(collection, key) != null;
-    const out = try call_runtime.callValueOrBytecodeSyncInternalOutlined(
+    const out = try call_runtime.callValueOrBytecodeSyncInternal(
         ctx,
-        output,
         global,
         record.object_value,
         record.has,
         &.{key},
-        caller_function,
-        caller_frame,
     );
     return value_ops.valueTruthy(out);
 }
 
 fn setLikeKeysIterator(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     record: SetLikeRecordVm,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !iterator_ops.IteratorRecord {
     // GetIteratorFromMethod(set, keys): the record's retrieved `keys` is
     // called for every argument kind, native Sets/Maps included.
-    const source = try call_runtime.callValueOrBytecodeSyncInternalOutlined(
+    const source = try call_runtime.callValueOrBytecodeSyncInternal(
         ctx,
-        output,
         global,
         record.object_value,
         record.keys,
         &.{},
-        caller_function,
-        caller_frame,
     );
-    return iterator_ops.getIteratorDirect(ctx, output, global, source, caller_function, caller_frame);
+    return iterator_ops.getIteratorDirect(ctx, global, source);
 }
 
 /// A copy of the receiver's [[SetData]]. The keys are already distinct and
@@ -1521,12 +1484,9 @@ test "set difference snapshot key root exposes dynamic key slice" {
 
 fn setDifference(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     other_record: SetLikeRecordVm,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     const result_value = try constructPlainSet(ctx);
     if (@as(i64, @intCast(strongSize(receiver))) > other_record.size) {
@@ -1536,9 +1496,9 @@ fn setDifference(
             if (!entry.active) continue;
             try setAddValue(ctx.runtime, result_value, entry.key);
         }
-        const keys_iter = try setLikeKeysIterator(ctx, output, global, other_record, caller_function, caller_frame);
+        const keys_iter = try setLikeKeysIterator(ctx, global, other_record);
         while (true) {
-            const step = try iterator_ops.iteratorStepValue(ctx, output, global, keys_iter);
+            const step = try iterator_ops.iteratorStepValue(ctx, global, keys_iter);
             if (step.done) break;
             try setDeleteValue(ctx.runtime, result_value, step.value);
         }
@@ -1549,7 +1509,7 @@ fn setDifference(
         keys_root.init(ctx.runtime, &keys);
         defer keys_root.deinit();
         for (keys) |key| {
-            if (!try setLikeHasCall(ctx, output, global, other_record, key, caller_function, caller_frame)) {
+            if (!try setLikeHasCall(ctx, global, other_record, key)) {
                 try setAddValue(ctx.runtime, result_value, key);
             }
         }
@@ -1559,12 +1519,9 @@ fn setDifference(
 
 fn setIntersection(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     other_record: SetLikeRecordVm,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     const result_value = try constructPlainSet(ctx);
     if (@as(i64, @intCast(strongSize(receiver))) <= other_record.size) {
@@ -1572,14 +1529,14 @@ fn setIntersection(
         while (index < receiver.collectionEntriesSlot().items.len) : (index += 1) {
             const entry = receiver.collectionEntriesSlot().items[index];
             if (!entry.active) continue;
-            if (try setLikeHasCall(ctx, output, global, other_record, entry.key, caller_function, caller_frame)) {
+            if (try setLikeHasCall(ctx, global, other_record, entry.key)) {
                 try setAddValue(ctx.runtime, result_value, entry.key);
             }
         }
     } else {
-        const keys_iter = try setLikeKeysIterator(ctx, output, global, other_record, caller_function, caller_frame);
+        const keys_iter = try setLikeKeysIterator(ctx, global, other_record);
         while (true) {
-            const step = try iterator_ops.iteratorStepValue(ctx, output, global, keys_iter);
+            const step = try iterator_ops.iteratorStepValue(ctx, global, keys_iter);
             if (step.done) break;
             if (try setHasValue(receiver.value(), step.value)) {
                 try setAddValue(ctx.runtime, result_value, step.value);
@@ -1591,17 +1548,14 @@ fn setIntersection(
 
 fn setUnion(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     other_record: SetLikeRecordVm,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
-    const keys_iter = try setLikeKeysIterator(ctx, output, global, other_record, caller_function, caller_frame);
+    const keys_iter = try setLikeKeysIterator(ctx, global, other_record);
     const result_value = try setCloneReceiver(ctx, receiver);
     while (true) {
-        const step = try iterator_ops.iteratorStepValue(ctx, output, global, keys_iter);
+        const step = try iterator_ops.iteratorStepValue(ctx, global, keys_iter);
         if (step.done) break;
         try setAddValue(ctx.runtime, result_value, step.value);
     }
@@ -1610,17 +1564,14 @@ fn setUnion(
 
 fn setSymmetricDifference(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     other_record: SetLikeRecordVm,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
-    const keys_iter = try setLikeKeysIterator(ctx, output, global, other_record, caller_function, caller_frame);
+    const keys_iter = try setLikeKeysIterator(ctx, global, other_record);
     const result_value = try setCloneReceiver(ctx, receiver);
     while (true) {
-        const step = try iterator_ops.iteratorStepValue(ctx, output, global, keys_iter);
+        const step = try iterator_ops.iteratorStepValue(ctx, global, keys_iter);
         if (step.done) break;
         if (try setHasValue(receiver.value(), step.value)) {
             try setDeleteValue(ctx.runtime, result_value, step.value);
@@ -1633,33 +1584,30 @@ fn setSymmetricDifference(
 
 fn setIsDisjointFrom(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     other_record: SetLikeRecordVm,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     if (@as(i64, @intCast(strongSize(receiver))) <= other_record.size) {
         var index: usize = 0;
         while (index < receiver.collectionEntriesSlot().items.len) : (index += 1) {
             const entry = receiver.collectionEntriesSlot().items[index];
             if (!entry.active) continue;
-            if (try setLikeHasCall(ctx, output, global, other_record, entry.key, caller_function, caller_frame)) {
+            if (try setLikeHasCall(ctx, global, other_record, entry.key)) {
                 return core.JSValue.boolean(false);
             }
         }
         return core.JSValue.boolean(true);
     }
 
-    const keys_iter = try setLikeKeysIterator(ctx, output, global, other_record, caller_function, caller_frame);
+    const keys_iter = try setLikeKeysIterator(ctx, global, other_record);
     while (true) {
-        const step = try iterator_ops.iteratorStepValue(ctx, output, global, keys_iter);
+        const step = try iterator_ops.iteratorStepValue(ctx, global, keys_iter);
         if (step.done) {
             return core.JSValue.boolean(true);
         }
         if (try setHasValue(receiver.value(), step.value)) {
-            try iterator_ops.iteratorClose(ctx, output, global, keys_iter.iterator, null, null);
+            try iterator_ops.iteratorClose(ctx, global, keys_iter.iterator);
             return core.JSValue.boolean(false);
         }
     }
@@ -1667,19 +1615,16 @@ fn setIsDisjointFrom(
 
 fn setIsSubsetOf(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     other_record: SetLikeRecordVm,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     if (@as(i64, @intCast(strongSize(receiver))) > other_record.size) return core.JSValue.boolean(false);
     var index: usize = 0;
     while (index < receiver.collectionEntriesSlot().items.len) : (index += 1) {
         const entry = receiver.collectionEntriesSlot().items[index];
         if (!entry.active) continue;
-        if (!try setLikeHasCall(ctx, output, global, other_record, entry.key, caller_function, caller_frame)) {
+        if (!try setLikeHasCall(ctx, global, other_record, entry.key)) {
             return core.JSValue.boolean(false);
         }
     }
@@ -1688,22 +1633,19 @@ fn setIsSubsetOf(
 
 fn setIsSupersetOf(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: *core.Object,
     other_record: SetLikeRecordVm,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     if (@as(i64, @intCast(strongSize(receiver))) < other_record.size) return core.JSValue.boolean(false);
-    const keys_iter = try setLikeKeysIterator(ctx, output, global, other_record, caller_function, caller_frame);
+    const keys_iter = try setLikeKeysIterator(ctx, global, other_record);
     while (true) {
-        const step = try iterator_ops.iteratorStepValue(ctx, output, global, keys_iter);
+        const step = try iterator_ops.iteratorStepValue(ctx, global, keys_iter);
         if (step.done) {
             return core.JSValue.boolean(true);
         }
         if (!try setHasValue(receiver.value(), step.value)) {
-            try iterator_ops.iteratorClose(ctx, output, global, keys_iter.iterator, null, null);
+            try iterator_ops.iteratorClose(ctx, global, keys_iter.iterator);
             return core.JSValue.boolean(false);
         }
     }
@@ -1711,11 +1653,8 @@ fn setIsSupersetOf(
 
 fn mapGroupByCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !core.JSValue {
     // GroupBy checks RequireObjectCoercible(items) before IsCallable(callbackfn).
     if (args.len < 1 or args[0].is(.null_value) or args[0].is(.undefined_value)) {
@@ -1734,29 +1673,26 @@ fn mapGroupByCall(
     defer roots.deactivate(ctx.runtime);
     values[0] = try constructWithPrototype(ctx.runtime, 1, map_proto);
 
-    const record = try iterator_ops.getIterator(ctx, output, global, args[0], caller_function, caller_frame);
+    const record = try iterator_ops.getIterator(ctx, global, args[0]);
     values[1] = record.iterator;
     values[2] = record.next;
     var callback_call = CallSite.initInternal(
         ctx,
-        output,
         global,
         core.JSValue.undefinedValue(),
         args[1],
-        caller_function,
-        caller_frame,
     );
     callback_call.activateRoots();
     defer callback_call.deinit();
 
     var stepper: iterator_ops.SyncStepper = undefined;
-    stepper.init(ctx, output, global, values[1], values[2]);
+    stepper.init(ctx, global, values[1], values[2]);
     defer stepper.deinit();
     var index: usize = 0;
     while (true) {
         const max_safe_integer: usize = 9007199254740991;
         if (index >= max_safe_integer) {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
             return error.TypeError;
         }
 
@@ -1766,12 +1702,12 @@ fn mapGroupByCall(
 
         const index_value = value_ops.numberToValue(@floatFromInt(index));
         values[4] = callback_call.call(&.{ values[3], index_value }) catch |err| {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
             return err;
         };
 
         mapAppendGroupByValue(ctx, global, &values) catch |err| {
-            try iterator_ops.iteratorCloseForThrow(ctx, output, global, values[1]);
+            try iterator_ops.iteratorCloseForThrow(ctx, global, values[1]);
             return err;
         };
         index += 1;
@@ -1780,13 +1716,10 @@ fn mapGroupByCall(
 
 fn mapGetOrInsertComputedCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver_value: core.JSValue,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) !?core.JSValue {
     const receiver = core.value_semantics.objectFromValue(receiver_value) orelse return null;
     if (receiver.class_id != core.class.ids.weakmap and receiver.class_id != core.class.ids.map) return null;
@@ -1808,15 +1741,12 @@ fn mapGetOrInsertComputedCall(
         return try methodCall(ctx.runtime, receiver_value, @backingInt(PrototypeMethod.get), &.{key});
     }
 
-    const computed = try call_runtime.callValueOrBytecodeSyncInternalOutlined(
+    const computed = try call_runtime.callValueOrBytecodeSyncInternal(
         ctx,
-        output,
         global,
         core.JSValue.undefinedValue(),
         args[1],
         &.{key},
-        caller_function,
-        caller_frame,
     );
     // Spec step 7: `set` overwrites a record the callback inserted in place
     // (QuickJS deletes and re-appends it; see mapGetOrInsertComputed).
@@ -1928,13 +1858,10 @@ fn callCallbackWithThis(
         return narrowCallbackError(ctx, error.InvalidBuiltinRegistry);
     return call_runtime.callValueOrBytecodeRoot(
         ctx,
-        null,
         global,
         this_value,
         callback,
         args,
-        null,
-        null,
     ) catch |err| return narrowCallbackError(ctx, err);
 }
 

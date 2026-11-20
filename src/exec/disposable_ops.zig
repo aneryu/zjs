@@ -9,7 +9,6 @@
 const std = @import("std");
 const core = @import("../core/root.zig");
 const bytecode = @import("../bytecode.zig");
-const frame_mod = @import("frame.zig");
 const exception_ops = @import("exception_ops.zig");
 
 const builtin_glue = @import("builtin_glue.zig");
@@ -21,7 +20,7 @@ const value_ops = @import("value_ops.zig");
 const promise_ops = @import("promise_ops.zig");
 const PromiseCapabilityVm = promise_ops.PromiseCapabilityVm;
 const callValueOrBytecodeRoot = call_runtime.callValueOrBytecodeRoot;
-const callValueOrBytecodeSyncInternal = call_runtime.callValueOrBytecodeSyncInternalOutlined;
+const callValueOrBytecodeSyncInternal = call_runtime.callValueOrBytecodeSyncInternal;
 const objectFromValue = object_ops.objectFromValue;
 const isCallableValue = call_runtime.isCallableValue;
 const getValueProperty = object_ops.getValueProperty;
@@ -98,23 +97,20 @@ fn disposableCall(
     const realm = try builtin_dispatch.callableRealm(host_call);
     const ctx = realm.realm;
     const global = realm.global;
-    const output = host_call.output;
     const receiver = host_call.this_value;
     const args = host_call.args;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
     const method = std.enums.fromInt(Method, host_call.magic) orelse return error.TypeError;
     return switch (method) {
-        .use => disposableStackUse(ctx, output, global, try disposableStackReceiver(receiver), args, caller_function, caller_frame),
+        .use => disposableStackUse(ctx, global, try disposableStackReceiver(receiver), args),
         .adopt => disposableStackAdopt(ctx.runtime, try disposableStackReceiver(receiver), args),
         .defer_ => disposableStackDefer(ctx.runtime, try disposableStackReceiver(receiver), args),
-        .dispose => disposeDisposableStackResources(ctx, output, global, try disposableStackReceiver(receiver), null, caller_function, caller_frame),
+        .dispose => disposeDisposableStackResources(ctx, global, try disposableStackReceiver(receiver), null),
         .move => disposableStackMoveWithClass(ctx, try disposableStackReceiver(receiver), core.class.ids.disposable_stack),
         .disposed_get => core.JSValue.boolean((try disposableStackReceiver(receiver)).disposableStackDisposed()),
-        .async_use => asyncDisposableStackUse(ctx, output, global, try asyncDisposableStackReceiver(receiver), args, caller_function, caller_frame),
+        .async_use => asyncDisposableStackUse(ctx, global, try asyncDisposableStackReceiver(receiver), args),
         .async_adopt => asyncDisposableStackAdopt(ctx.runtime, try asyncDisposableStackReceiver(receiver), args),
         .async_defer => asyncDisposableStackDefer(ctx.runtime, try asyncDisposableStackReceiver(receiver), args),
-        .async_dispose_async => asyncDisposableStackDisposeAsync(ctx, output, global, receiver, caller_function, caller_frame),
+        .async_dispose_async => asyncDisposableStackDisposeAsync(ctx, global, receiver),
         .async_move => disposableStackMoveWithClass(ctx, try asyncDisposableStackReceiver(receiver), core.class.ids.async_disposable_stack),
         .async_disposed_get => core.JSValue.boolean((try asyncDisposableStackReceiver(receiver)).disposableStackDisposed()),
     };
@@ -135,19 +131,16 @@ pub fn parserDisposableStackReceiver(receiver: core.JSValue) !*core.Object {
 
 fn disposableStackUse(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (stack.disposableStackDisposed()) return error.DisposableStackDisposed;
     const value = value_ops.argOrUndefined(args, 0);
     if (value.is(.null_value) or value.is(.undefined_value)) return value;
     if (!value.is(.object)) return error.NotDisposable;
 
-    const dispose_method = try getValueProperty(ctx, output, global, value, core.atom.ids.Symbol_dispose, caller_function, caller_frame);
+    const dispose_method = try getValueProperty(ctx, global, value, core.atom.ids.Symbol_dispose);
     if (dispose_method.is(.null_value) or dispose_method.is(.undefined_value) or !isCallableValue(dispose_method)) return error.NotDisposable;
     try stack.appendDisposableResource(ctx.runtime, value, dispose_method, .use, .sync, .direct);
     return value;
@@ -180,15 +173,12 @@ fn disposableStackDefer(
 
 fn disposableStackRecordDisposeError(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     pending_error: *?core.JSValue,
     thrown: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     if (pending_error.*) |suppressed| {
-        const combined = try suppressedErrorForDispose(ctx, output, global, thrown, suppressed, caller_function, caller_frame);
+        const combined = try suppressedErrorForDispose(ctx, global, thrown, suppressed);
         pending_error.* = combined;
     } else {
         pending_error.* = thrown;
@@ -197,12 +187,9 @@ fn disposableStackRecordDisposeError(
 
 fn disposeDisposableStackResources(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     initial_error: ?core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (stack.disposableStackDisposed()) {
         if (initial_error) |value| {
@@ -216,9 +203,9 @@ fn disposeDisposableStackResources(
     var pending_error: ?core.JSValue = initial_error;
 
     while (stack.popDisposableResource()) |resource| {
-        disposeResource(ctx, output, global, resource, caller_function, caller_frame) catch |err| {
+        disposeResource(ctx, global, resource) catch |err| {
             const thrown = try runtimeErrorValueForDisposableDispose(ctx, global, err);
-            try disposableStackRecordDisposeError(ctx, output, global, &pending_error, thrown, caller_function, caller_frame);
+            try disposableStackRecordDisposeError(ctx, global, &pending_error, thrown);
         };
     }
 
@@ -231,52 +218,46 @@ fn disposeDisposableStackResources(
 
 pub fn usingAddSyncResource(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     if (args.len < 2) return error.TypeError;
     const stack = try parserDisposableStackReceiver(args[0]);
-    _ = try disposableStackUse(ctx, output, global, stack, args[1..2], null, null);
+    _ = try disposableStackUse(ctx, global, stack, args[1..2]);
     return core.JSValue.undefinedValue();
 }
 
 pub fn usingDisposeSyncStack(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     if (args.len < 1) return error.TypeError;
     const stack = try parserDisposableStackReceiver(args[0]);
-    return disposeDisposableStackResources(ctx, output, global, stack, null, null, null);
+    return disposeDisposableStackResources(ctx, global, stack, null);
 }
 
 pub fn usingDisposeSyncStackForThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     if (args.len < 2) return error.TypeError;
     const stack = try parserDisposableStackReceiver(args[0]);
-    return disposeDisposableStackResources(ctx, output, global, stack, args[1], null, null);
+    return disposeDisposableStackResources(ctx, global, stack, args[1]);
 }
 
 fn disposeResource(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     resource: core.object.DisposableResource,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     // AsyncDisposableStack awaits each result in the promise continuations
     // below. This helper is only the synchronous disposal algorithm.
     _ = switch (resource.kind) {
-        .use => try callValueOrBytecodeSyncInternal(ctx, output, global, resource.value, resource.method, &.{}, caller_function, caller_frame),
-        .adopt => try callValueOrBytecodeSyncInternal(ctx, output, global, core.JSValue.undefinedValue(), resource.method, &.{resource.value}, caller_function, caller_frame),
-        .defer_ => try callValueOrBytecodeSyncInternal(ctx, output, global, core.JSValue.undefinedValue(), resource.method, &.{}, caller_function, caller_frame),
+        .use => try callValueOrBytecodeSyncInternal(ctx, global, resource.value, resource.method, &.{}),
+        .adopt => try callValueOrBytecodeSyncInternal(ctx, global, core.JSValue.undefinedValue(), resource.method, &.{resource.value}),
+        .defer_ => try callValueOrBytecodeSyncInternal(ctx, global, core.JSValue.undefinedValue(), resource.method, &.{}),
     };
 }
 
@@ -296,16 +277,13 @@ fn runtimeErrorValueForDisposableDispose(
 
 fn suppressedErrorForDispose(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     error_value: core.JSValue,
     suppressed_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const prototype = ctx.nativeErrorPrototypeObject(.suppressed_error) orelse return error.InvalidBuiltinRegistry;
     const args = [_]core.JSValue{ error_value, suppressed_value };
-    return suppressedErrorConstructWithPrototype(ctx, output, global, prototype, &args, caller_function, caller_frame);
+    return suppressedErrorConstructWithPrototype(ctx, global, prototype, &args);
 }
 
 pub fn usingCreateAsyncDisposableStack(
@@ -320,13 +298,12 @@ pub fn usingCreateAsyncDisposableStack(
 
 pub fn usingAddAsyncResource(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     if (args.len < 2) return error.TypeError;
     const stack = try asyncDisposableStackReceiver(args[0]);
-    return asyncDisposableStackUse(ctx, output, global, stack, args[1..2], null, null);
+    return asyncDisposableStackUse(ctx, global, stack, args[1..2]);
 }
 
 pub fn asyncDisposableStackConstructWithPrototype(
@@ -347,12 +324,9 @@ fn asyncDisposableStackReceiver(receiver: core.JSValue) !*core.Object {
 
 fn asyncDisposableStackUse(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (stack.disposableStackDisposed()) return error.DisposableStackDisposed;
     const value = value_ops.argOrUndefined(args, 0);
@@ -362,14 +336,14 @@ fn asyncDisposableStackUse(
     }
     if (!value.is(.object)) return error.NotDisposable;
 
-    const async_dispose_method = try getValueProperty(ctx, output, global, value, core.atom.ids.Symbol_asyncDispose, caller_function, caller_frame);
+    const async_dispose_method = try getValueProperty(ctx, global, value, core.atom.ids.Symbol_asyncDispose);
     if (!async_dispose_method.is(.null_value) and !async_dispose_method.is(.undefined_value)) {
         if (!isCallableValue(async_dispose_method)) return error.NotAFunction;
         try stack.appendDisposableResource(ctx.runtime, value, async_dispose_method, .use, .async, .direct);
         return value;
     }
 
-    const dispose_method = try getValueProperty(ctx, output, global, value, core.atom.ids.Symbol_dispose, caller_function, caller_frame);
+    const dispose_method = try getValueProperty(ctx, global, value, core.atom.ids.Symbol_dispose);
     if (dispose_method.is(.null_value) or dispose_method.is(.undefined_value) or !isCallableValue(dispose_method)) return error.NotDisposable;
     try stack.appendDisposableResource(ctx.runtime, value, dispose_method, .use, .async, .async_from_sync);
     return value;
@@ -434,27 +408,24 @@ fn asyncDisposableStackStoreCapability(stack: *core.Object, rt: *core.JSRuntime,
 
 fn asyncDisposableStackDisposeAsync(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    const capability = try defaultPromiseCapability(ctx, output, global, caller_function, caller_frame);
+    const capability = try defaultPromiseCapability(ctx, global);
 
     const stack = asyncDisposableStackReceiver(receiver) catch {
         const reason = try exception_ops.createNamedError(ctx, global, "TypeError", "not an AsyncDisposableStack");
-        try promiseRejectCapability(ctx, output, global, capability.reject, reason, caller_function, caller_frame);
+        try promiseRejectCapability(ctx, global, capability.reject, reason);
         return capability.promise;
     };
     if (stack.disposableStackDisposed()) {
-        try promiseResolveCapability(ctx, output, global, capability.resolve, core.JSValue.undefinedValue(), caller_function, caller_frame);
+        try promiseResolveCapability(ctx, global, capability.resolve, core.JSValue.undefinedValue());
         return capability.promise;
     }
 
     stack.disposableStackDisposedSlot().* = true;
     try asyncDisposableStackStoreCapability(stack, ctx.runtime, capability);
-    try asyncDisposableStackContinueOrReject(ctx, output, global, stack, null, caller_function, caller_frame);
+    try asyncDisposableStackContinueOrReject(ctx, global, stack, null);
     return capability.promise;
 }
 
@@ -472,58 +443,49 @@ pub fn asyncDisposableStackContinuation(
 
 pub fn asyncDisposableStackContinuationCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     function_object: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     const stack_value = function_object.functionAsyncDisposeStack() orelse return null;
     const stack = objectFromValue(stack_value) orelse return error.TypeError;
     if (stack.class_id != core.class.ids.async_disposable_stack) return error.TypeError;
     const rejected = function_object.functionAsyncDisposeRejected();
     const rejection = if (rejected) (if (args.len >= 1) args[0] else core.JSValue.undefinedValue()) else null;
-    try asyncDisposableStackContinueOrReject(ctx, output, global, stack, rejection, caller_function, caller_frame);
+    try asyncDisposableStackContinueOrReject(ctx, global, stack, rejection);
     return core.JSValue.undefinedValue();
 }
 
 fn asyncDisposableStackContinueOrReject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     awaited_rejection: ?core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
-    asyncDisposableStackContinue(ctx, output, global, stack, awaited_rejection, caller_function, caller_frame) catch |err| {
+    asyncDisposableStackContinue(ctx, global, stack, awaited_rejection) catch |err| {
         const reason = try promiseErrorValue(ctx, global, err);
-        try asyncDisposableStackRejectStored(ctx, output, global, stack, reason, caller_function, caller_frame);
+        try asyncDisposableStackRejectStored(ctx, global, stack, reason);
     };
 }
 
 fn asyncDisposableStackContinue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     awaited_rejection: ?core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     if (awaited_rejection) |reason| {
-        try asyncDisposableStackRecordError(ctx, output, global, stack, reason, caller_function, caller_frame);
+        try asyncDisposableStackRecordError(ctx, global, stack, reason);
     }
-    if (try asyncDisposableStackNextAwait(ctx, output, global, stack, caller_function, caller_frame)) |value| {
-        return asyncDisposableStackAwaitValue(ctx, output, global, stack, value, caller_function, caller_frame);
+    if (try asyncDisposableStackNextAwait(ctx, global, stack)) |value| {
+        return asyncDisposableStackAwaitValue(ctx, global, stack, value);
     }
     const pending_error_slot = stack.disposableStackAsyncErrorSlot();
     if (pending_error_slot.*) |reason| {
-        try asyncDisposableStackRejectStored(ctx, output, global, stack, reason, caller_function, caller_frame);
+        try asyncDisposableStackRejectStored(ctx, global, stack, reason);
         return;
     }
-    try asyncDisposableStackResolveStored(ctx, output, global, stack, core.JSValue.undefinedValue(), caller_function, caller_frame);
+    try asyncDisposableStackResolveStored(ctx, global, stack, core.JSValue.undefinedValue());
 }
 
 /// DisposeResources up to its next Await: dispose resources (recording
@@ -531,11 +493,8 @@ fn asyncDisposableStackContinue(
 /// or null once every resource is disposed and nothing is owed.
 fn asyncDisposableStackNextAwait(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     // DisposeResources' needsAwait/hasAwaited. The only await that leaves
     // hasAwaited false is the `Await(undefined)` owed for null resources, and
@@ -550,7 +509,7 @@ fn asyncDisposableStackNextAwait(
             needs_await = true;
             continue;
         }
-        const result = asyncDisposeResource(ctx, output, global, resource, caller_function, caller_frame) catch |err| {
+        const result = asyncDisposeResource(ctx, global, resource) catch |err| {
             const thrown = try runtimeErrorValueForDisposableDispose(ctx, global, err);
             if (resource.hint == .async and resource.method_kind == .async_from_sync) {
                 // GetDisposeMethod's wrapper turns a throwing @@dispose into a
@@ -559,7 +518,7 @@ fn asyncDisposableStackNextAwait(
                 has_awaited.* = true;
                 return try core.promise.rejectedWithPrototype(ctx, thrown, promisePrototypeFromGlobal(ctx.runtime, global));
             }
-            try asyncDisposableStackRecordError(ctx, output, global, stack, thrown, caller_function, caller_frame);
+            try asyncDisposableStackRecordError(ctx, global, stack, thrown);
             continue;
         };
         if (resource.hint == .async) {
@@ -579,13 +538,12 @@ fn asyncDisposableStackNextAwait(
 /// "done" marker -- an internal object no resource can return.
 pub fn usingAsyncDisposeStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     completion: ?core.JSValue,
 ) !core.JSValue {
-    if (completion) |thrown| try asyncDisposableStackRecordError(ctx, output, global, stack, thrown, null, null);
-    if (try asyncDisposableStackNextAwait(ctx, output, global, stack, null, null)) |value| return value;
+    if (completion) |thrown| try asyncDisposableStackRecordError(ctx, global, stack, thrown);
+    if (try asyncDisposableStackNextAwait(ctx, global, stack)) |value| return value;
     const pending_error_slot = stack.disposableStackAsyncErrorSlot();
     if (pending_error_slot.*) |reason| {
         pending_error_slot.* = null;
@@ -597,17 +555,14 @@ pub fn usingAsyncDisposeStep(
 
 fn asyncDisposeResource(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     resource: core.object.DisposableResource,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // The caller skips resources without a method.
     const result = switch (resource.kind) {
-        .use => try callValueOrBytecodeRoot(ctx, output, global, resource.value, resource.method, &.{}, caller_function, caller_frame),
-        .adopt => try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), resource.method, &.{resource.value}, caller_function, caller_frame),
-        .defer_ => try callValueOrBytecodeRoot(ctx, output, global, core.JSValue.undefinedValue(), resource.method, &.{}, caller_function, caller_frame),
+        .use => try callValueOrBytecodeRoot(ctx, global, resource.value, resource.method, &.{}),
+        .adopt => try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), resource.method, &.{resource.value}),
+        .defer_ => try callValueOrBytecodeRoot(ctx, global, core.JSValue.undefinedValue(), resource.method, &.{}),
     };
     if (resource.method_kind == .async_from_sync) {
         return core.JSValue.undefinedValue();
@@ -617,28 +572,22 @@ fn asyncDisposeResource(
 
 fn asyncDisposableStackAwaitValue(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
-    try promise_ops.awaitInternal(ctx, output, global, value, .{ .disposable_stack = stack }, caller_function, caller_frame);
+    try promise_ops.awaitInternal(ctx, global, value, .{ .disposable_stack = stack });
 }
 
 fn asyncDisposableStackRecordError(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     error_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     const slot = stack.disposableStackAsyncErrorSlot();
     if (slot.*) |suppressed| {
-        const combined = try suppressedErrorForDispose(ctx, output, global, error_value, suppressed, caller_function, caller_frame);
+        const combined = try suppressedErrorForDispose(ctx, global, error_value, suppressed);
         try stack.setOptionalValueSlot(ctx.runtime, slot, combined);
     } else {
         try stack.setOptionalValueSlot(ctx.runtime, slot, error_value);
@@ -647,42 +596,33 @@ fn asyncDisposableStackRecordError(
 
 fn asyncDisposableStackResolveStored(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     const resolve = (stack.disposableStackAsyncResolveSlot().*) orelse return;
-    try promiseResolveCapability(ctx, output, global, resolve, value, caller_function, caller_frame);
+    try promiseResolveCapability(ctx, global, resolve, value);
     stack.clearDisposableStackAsyncCapability(ctx.runtime);
 }
 
 fn asyncDisposableStackRejectStored(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *core.Object,
     reason: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !void {
     const reject = (stack.disposableStackAsyncRejectSlot().*) orelse return;
-    try promiseRejectCapability(ctx, output, global, reject, reason, caller_function, caller_frame);
+    try promiseRejectCapability(ctx, global, reject, reason);
     stack.clearDisposableStackAsyncCapability(ctx.runtime);
 }
 
 pub fn asyncIteratorAsyncDispose(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const return_key = core.atom.ids.return_;
-    const return_method = getValueProperty(ctx, output, global, receiver, return_key, caller_function, caller_frame) catch |err| {
+    const return_method = getValueProperty(ctx, global, receiver, return_key) catch |err| {
         return try rejectedPromiseForRuntimeError(ctx, global, err, promisePrototypeFromGlobal(ctx.runtime, global));
     };
     if (return_method.is(.undefined_value) or return_method.is(.null_value)) {
@@ -692,13 +632,13 @@ pub fn asyncIteratorAsyncDispose(
         return try rejectedPromiseForRuntimeError(ctx, global, error.NotAFunction, promisePrototypeFromGlobal(ctx.runtime, global));
     }
 
-    const result = callValueOrBytecodeRoot(ctx, output, global, receiver, return_method, &.{core.JSValue.undefinedValue()}, caller_function, caller_frame) catch |err| {
+    const result = callValueOrBytecodeRoot(ctx, global, receiver, return_method, &.{core.JSValue.undefinedValue()}) catch |err| {
         return try rejectedPromiseForRuntimeError(ctx, global, err, promisePrototypeFromGlobal(ctx.runtime, global));
     };
     // Steps 6.c-f: PromiseResolve(%Promise%, result) -- any value, thenables
     // adopted through their `then` -- and fulfil with undefined once it does.
     const promise_constructor = try promiseDefaultConstructor(ctx, global);
-    const wrapper = promiseResolveStaticCall(ctx, output, global, promise_constructor, &.{result}, caller_function, caller_frame) catch |err| {
+    const wrapper = promiseResolveStaticCall(ctx, global, promise_constructor, &.{result}) catch |err| {
         return try rejectedPromiseForRuntimeError(ctx, global, err, promisePrototypeFromGlobal(ctx.runtime, global));
     };
     const promise = try core.promise.constructWithPrototype(ctx, promisePrototypeFromGlobal(ctx.runtime, global));

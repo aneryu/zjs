@@ -103,7 +103,6 @@ pub const FunctionDefImpl = struct {
     is_global_var: bool = false,
     is_module: bool = false,
     is_direct_eval: bool = false,
-    is_func_expr: bool = false,
     has_home_object: bool = false,
     has_prototype: bool = false,
     has_simple_parameter_list: bool = true,
@@ -121,7 +120,6 @@ pub const FunctionDefImpl = struct {
     arguments_allowed: bool = false,
     is_derived_class_constructor: bool = false,
     need_home_object: bool = false,
-    use_short_opcodes: bool = false,
     is_indirect_eval: bool = false,
     /// QuickJS reaches `var_object_test` (qjs:32973) only from binding-walk
     /// events: a `<with>` row on the current chain (qjs:33037-33042), the
@@ -680,7 +678,7 @@ pub const FunctionDefImpl = struct {
     /// `scope_level`, `var_kind`, `is_lexical`, `is_const`. The atom id
     /// is copied by value; the atom table is not consulted.
     /// Returns the index of the new var.
-    pub fn appendVar(self: *FunctionDefImpl, var_def: VarDef) !i32 {
+    pub noinline fn appendVar(self: *FunctionDefImpl, var_def: VarDef) !i32 {
         try checkU16Index(self.vars.len);
         self.invalidateScopeLinkCache();
         const tail = try growSliceBy(VarDef, self.allocator, &self.vars, &self.vars_capacity, 1);

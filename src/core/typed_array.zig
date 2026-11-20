@@ -29,6 +29,7 @@
 //! `exec/buffer_ops.zig`.
 
 const std = @import("std");
+const ByteList = @import("byte_list.zig").ByteList;
 
 const array = @import("array.zig");
 const atom = @import("atom.zig");
@@ -416,7 +417,7 @@ pub fn typedArrayCoerceElementValue(rt: *JSRuntime, obj: *Object, value: JSValue
     try writeElement(rt, obj.typedArrayKind(), scratch[0..obj.typedArrayElementSize()], value);
 }
 
-pub fn typedArraySetElement(rt: *JSRuntime, obj: *Object, index: u32, value: JSValue) !bool {
+pub noinline fn typedArraySetElement(rt: *JSRuntime, obj: *Object, index: u32, value: JSValue) !bool {
     const payload = obj.typedArrayPayloadFast() orelse return error.TypeError;
     if (payload.backing_payload == null) return error.TypeError;
     var scratch: [8]u8 = undefined;
@@ -433,7 +434,7 @@ pub fn typedArraySetElement(rt: *JSRuntime, obj: *Object, index: u32, value: JSV
 /// TypedArraySetElement for callers that ignore an out-of-bounds index: the
 /// value is converted first (its ToNumber/ToBigInt can throw) even when the
 /// array is detached or out of bounds by then.
-pub fn typedArraySetIndex(rt: *JSRuntime, obj: *Object, index: u32, value: JSValue) !bool {
+pub noinline fn typedArraySetIndex(rt: *JSRuntime, obj: *Object, index: u32, value: JSValue) !bool {
     _ = try typedArraySetElement(rt, obj, index, value);
     return true;
 }
@@ -480,45 +481,93 @@ pub fn typedArraySortDefault(obj: *Object, length: usize) bool {
     const payload = obj.typedArrayPayloadFast() orelse return false;
     const data = payload.data orelse return length == 0;
     switch (payload.kind) {
-        .int8 => sortElementsInPlace(i8, data, length),
-        .uint8, .uint8_clamped => sortElementsInPlace(u8, data, length),
-        .int16 => sortElementsInPlace(i16, data, length),
-        .uint16 => sortElementsInPlace(u16, data, length),
-        .int32 => sortElementsInPlace(i32, data, length),
-        .uint32 => sortElementsInPlace(u32, data, length),
-        .float16 => sortElementsInPlace(f16, data, length),
-        .float32 => sortElementsInPlace(f32, data, length),
-        .float64 => sortElementsInPlace(f64, data, length),
-        .bigint64 => sortElementsInPlace(i64, data, length),
-        .biguint64 => sortElementsInPlace(u64, data, length),
+        .int8 => sortBytes(data, length, 0x80),
+        .uint8, .uint8_clamped => sortBytes(data, length, 0),
+        .int16 => sortKeys(u16, data, length, .signed),
+        .uint16 => sortKeys(u16, data, length, .unsigned),
+        .int32 => sortKeys(u32, data, length, .signed),
+        .uint32 => sortKeys(u32, data, length, .unsigned),
+        .float16 => sortKeys(u16, data, length, .float),
+        .float32 => sortKeys(u32, data, length, .float),
+        .float64 => sortKeys(u64, data, length, .float),
+        .bigint64 => sortKeys(u64, data, length, .signed),
+        .biguint64 => sortKeys(u64, data, length, .unsigned),
         else => return false,
     }
     return true;
 }
 
+/// One-byte elements: a counting sort. `bias` is 0x80 for Int8Array, whose
+/// order is the unsigned order of `byte ^ 0x80`.
+fn sortBytes(data: [*]u8, length: usize, bias: u8) void {
+    var counts: [256]usize = @splat(0);
+    for (data[0..length]) |byte| counts[byte ^ bias] += 1;
+    var out: usize = 0;
+    for (counts, 0..) |count, key| {
+        @memset(data[out..][0..count], @as(u8, @intCast(key)) ^ bias);
+        out += count;
+    }
+}
+
+const SortKeyKind = enum { unsigned, signed, float };
+
+/// Wider elements are sorted as unsigned integers of their width, so the
+/// sort itself exists once per width rather than once per element type. A
+/// first pass maps each element to a key whose unsigned order is the
+/// element's numeric order, a second pass maps it back:
+/// - signed: flip the sign bit;
+/// - float: flip the sign bit of a non-negative value and every bit of a
+///   negative one, which orders -Infinity .. -0 < +0 .. +Infinity < NaN. A NaN
+///   with the sign bit set is first made positive so that it sorts last with
+///   the others (which NaN a typed array holds is not observable as a Number).
+///
 /// A view may start at any byte offset of its buffer, so elements are read
 /// and written unaligned.
-fn sortElementsInPlace(comptime T: type, data: [*]u8, length: usize) void {
+fn sortKeys(comptime U: type, data: [*]u8, length: usize, kind: SortKeyKind) void {
+    const sign: U = @as(U, 1) << (@bitSizeOf(U) - 1);
+    // All exponent bits set and a nonzero mantissa: `magnitude > infinity`.
+    const infinity: U = switch (U) {
+        u16 => 0x7c00,
+        u32 => 0x7f80_0000,
+        u64 => 0x7ff0_0000_0000_0000,
+        else => unreachable,
+    };
+    const items: []align(1) U = @as([*]align(1) U, @ptrCast(data))[0..length];
+    switch (kind) {
+        .unsigned => {},
+        .signed => for (items) |*item| {
+            item.* ^= sign;
+        },
+        .float => for (items) |*item| {
+            const bits = item.*;
+            const magnitude = bits & ~sign;
+            item.* = if (bits & sign == 0 or magnitude > infinity) magnitude ^ sign else ~bits;
+        },
+    }
     const Context = struct {
-        items: [*]align(1) T,
+        keys: [*]align(1) U,
 
         pub fn lessThan(self: @This(), a: usize, b: usize) bool {
-            const lhs = self.items[a];
-            const rhs = self.items[b];
-            if (comptime @typeInfo(T) != .float) return lhs < rhs;
-            if (std.math.isNan(lhs)) return false;
-            if (std.math.isNan(rhs)) return true;
-            if (lhs < rhs) return true;
-            return lhs == rhs and std.math.signbit(lhs) and !std.math.signbit(rhs);
+            return self.keys[a] < self.keys[b];
         }
 
         pub fn swap(self: @This(), a: usize, b: usize) void {
-            const saved = self.items[a];
-            self.items[a] = self.items[b];
-            self.items[b] = saved;
+            const saved = self.keys[a];
+            self.keys[a] = self.keys[b];
+            self.keys[b] = saved;
         }
     };
-    std.sort.pdqContext(0, length, Context{ .items = @ptrCast(data) });
+    std.sort.pdqContext(0, length, Context{ .keys = items.ptr });
+    switch (kind) {
+        .unsigned => {},
+        .signed => for (items) |*item| {
+            item.* ^= sign;
+        },
+        .float => for (items) |*item| {
+            const key = item.*;
+            item.* = if (key & sign != 0) key ^ sign else ~key;
+        },
+    }
 }
 
 pub fn typedArrayBufferObject(obj: *Object) !*Object {
@@ -740,7 +789,7 @@ pub inline fn decodeNumericElementByClass(class_id: class.ClassId, data: [*]cons
     };
 }
 
-/// Class-id twin of `writeInt32NumericElement` for the `[i] = int32` arm
+/// Sized store for the `[i] = int32` arm
 /// (qjs JS_SetPropertyValue UINT8..FLOAT64). Conversion is infallible, so
 /// the caller only rechecks `live_length` then stores. Width lives in the
 /// arm; Uint8C clamps, integer kinds truncate, floats are `@floatFromInt`.
@@ -838,7 +887,7 @@ fn coerceNumber(rt: *JSRuntime, value: JSValue) !f64 {
     if (value.as(.boolean)) |bool_value| return if (bool_value) 1 else 0;
     if (value.is(.null_value)) return 0;
     if (value.isString()) {
-        var bytes = std.ArrayList(u8).empty;
+        var bytes = ByteList.empty;
         defer bytes.deinit(rt.nativeAllocator());
         try string.appendValueUtf8(rt, &bytes, value);
         return parseJsNumber(bytes.items);
@@ -898,35 +947,6 @@ pub inline fn writeNumericElement(rt: *JSRuntime, kind: Kind, bytes: []u8, value
         .float64 => return writeFloatingElement(.float64, rt, bytes, value),
         else => unreachable,
     }
-}
-
-/// Whether a concrete TypedArray kind uses an integer element representation.
-pub inline fn isIntegerNumericKind(kind: Kind) bool {
-    return kind.isInteger();
-}
-
-/// Store an already-decoded int32 into one of the integer TypedArray kinds.
-/// QuickJS's JS_SetPropertyValue arms perform JS_ToInt32Free (or the clamped
-/// conversion) and then issue the concrete-width store in the same class arm.
-/// A tagged int32 needs neither observable coercion nor allocation, so callers
-/// that have already validated the typed-array payload can keep that common
-/// path out of the scratch-buffer/error-union writer below. Float and BigInt
-/// kinds return false and continue through their canonical converters.
-pub inline fn writeInt32NumericElement(kind: Kind, bytes: [*]u8, integer: i32) bool {
-    const bits: u32 = @bitCast(integer);
-    switch (kind) {
-        .int8, .uint8 => bytes[0] = @truncate(bits),
-        .uint8_clamped => bytes[0] = if (integer <= 0)
-            0
-        else if (integer >= 255)
-            255
-        else
-            @intCast(integer),
-        .int16, .uint16 => std.mem.writeInt(u16, bytes[0..2], @truncate(bits), .little),
-        .int32, .uint32 => std.mem.writeInt(u32, bytes[0..4], bits, .little),
-        else => return false,
-    }
-    return true;
 }
 
 noinline fn writeTruncatingIntegerElement(rt: *JSRuntime, kind: Kind, bytes: []u8, value: JSValue) !void {
@@ -995,7 +1015,7 @@ fn toBigIntValue(rt: *JSRuntime, value: JSValue) !bignum.BigInt {
     if (value.isNumber()) return error.CannotConvertToBigInt;
     if (value.as(.boolean)) |bool_value| return bignum.BigInt.fromIntAlloc(rt.nativeAllocator(), if (bool_value) 1 else 0);
 
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     if (value.isString() or value.is(.object)) {
         try appendValueString(rt, &buffer, value);
@@ -1025,13 +1045,13 @@ pub fn primitiveToNumber(rt: *JSRuntime, value: JSValue) !f64 {
     if (value.is(.null_value)) return 0;
     if (value.is(.undefined_value)) return std.math.nan(f64);
 
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     defer buffer.deinit(rt.nativeAllocator());
     try appendValueString(rt, &buffer, value);
     return parseJsNumber(buffer.items);
 }
 
-pub fn toIndexUsize(rt: *JSRuntime, value: JSValue) !usize {
+pub noinline fn toIndexUsize(rt: *JSRuntime, value: JSValue) !usize {
     // An int32 is already an integer: only its sign needs checking.
     if (value.as(.int)) |small| {
         if (small < 0) return error.InvalidArrayIndex;
@@ -1050,6 +1070,6 @@ fn parseJsNumber(bytes: []const u8) f64 {
 }
 
 /// This file's policy for the shared bare-runtime ToString owner.
-fn appendValueString(rt: *JSRuntime, buffer: *std.ArrayList(u8), value: JSValue) AppendStringError!void {
+fn appendValueString(rt: *JSRuntime, buffer: *ByteList, value: JSValue) AppendStringError!void {
     return value_string.appendValueString(rt, buffer, value, .{});
 }

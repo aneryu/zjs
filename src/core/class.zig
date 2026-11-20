@@ -219,8 +219,6 @@ pub const Definition = struct {
     binding_data: ?*anyopaque = null,
     binding_data_finalizer: ?BindingDataFinalizer = null,
     payload_kind: PayloadKind = .none,
-    inline_payload_size: u32 = 0,
-    inline_payload_align: u16 = 1,
     payload_finalizer: ?PayloadFinalizer = null,
     payload_mark: ?PayloadMark = null,
     has_exotic: bool = false,
@@ -250,16 +248,13 @@ pub const Record = struct {
     }
 };
 
-/// An unregistered record is the zero pattern plus `def.inline_payload_align
-/// = 1`. `Record{}` also points `def.class_name` at `""`; nothing reads that
-/// slice until `registerAtom` replaces `def`, and a zero pointer with length
-/// 0 is the same empty name. Filling `[ids.init_count]Record` from `Record{}`
-/// would emit a `.rodata` image of `@sizeOf(Record) * ids.init_count`.
-fn fillDefaultRecords(records: []Record) void {
+/// An unregistered record is the zero pattern. `Record{}` also points
+/// `def.class_name` at `""`; nothing reads that slice until `registerAtom`
+/// replaces `def`, and a zero pointer with length 0 is the same empty name.
+/// Filling `[ids.init_count]Record` from `Record{}` would emit a `.rodata`
+/// image of `@sizeOf(Record) * ids.init_count`.
+noinline fn fillDefaultRecords(records: []Record) void {
     @memset(records, std.mem.zeroes(Record));
-    for (records) |*rec| {
-        rec.def.inline_payload_align = 1;
-    }
 }
 
 /// Mutable lifetime state lives beside the immutable class definition. A
@@ -280,8 +275,6 @@ pub const Table = struct {
     pub const DefinitionPlan = struct {
         generation: u64 = 0,
         payload_kind: PayloadKind = .none,
-        inline_payload_size: u32 = 0,
-        inline_payload_align: u16 = 1,
         has_payload_finalizer: bool = false,
         has_exotic: bool = false,
     };
@@ -693,8 +686,6 @@ pub const Table = struct {
             return .{
                 .generation = generation,
                 .payload_kind = stored.payload_kind,
-                .inline_payload_size = stored.inline_payload_size,
-                .inline_payload_align = stored.inline_payload_align,
                 .has_payload_finalizer = stored.payload_finalizer != null,
                 // Already `has_exotic or exotic_methods != null` from registerAtom.
                 .has_exotic = stored.has_exotic,

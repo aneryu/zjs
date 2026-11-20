@@ -545,7 +545,7 @@ fn publishLazyIntrinsicPrototypes(eng: *TestEngine) void {
     _ = eng.eval("void new Map().keys(); void new Set().values();") catch |err|
         std.debug.panic("isolation preheat: {s}", .{@errorName(err)});
     eachIntrinsic(eng, visitMaterialize);
-    while (true) switch (exec.promise_ops.drainOnePendingJob(ctx, null) catch |err|
+    while (true) switch (exec.promise_ops.drainOnePendingJob(ctx) catch |err|
         std.debug.panic("drainOnePendingJob: {s}", .{@errorName(err)})) {
         .empty, .exception => break,
         .success => {},
@@ -901,7 +901,7 @@ fn resetSharedEngineAfterTest(eng: *TestEngine) void {
     // return without awaiting would otherwise leak the job into the
     // next test.
     if (eng.context.global != null) {
-        while (true) switch (exec.promise_ops.drainOnePendingJob(eng.context, null) catch |err|
+        while (true) switch (exec.promise_ops.drainOnePendingJob(eng.context) catch |err|
             std.debug.panic("drainOnePendingJob: {s}", .{@errorName(err)})) {
             .empty, .exception => break,
             .success => {},

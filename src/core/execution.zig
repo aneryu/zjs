@@ -67,6 +67,10 @@ pub const State = struct {
     /// synchronous native fences replace it on entry and restore it on return.
     current_backtrace_frame: ?*ActiveBacktraceFrame = null,
     formatting_error_stack: bool = false,
+    /// The writer user code prints through, borrowed from the embedder while
+    /// one of its entries is on the stack (`OutputScope`). Everything below
+    /// an entry reads it here instead of receiving it as an argument.
+    output: ?*std.Io.Writer = null,
 
     /// Link `frame` as the head of the observable backtrace chain.
     pub inline fn pushBacktrace(self: *State, frame: *ActiveBacktraceFrame) void {
@@ -200,3 +204,20 @@ pub fn retireSpareGeneratorRun(rt: *JSRuntime) void {
         spare.retire(rt, spare.ptr);
     }
 }
+
+/// Publishes an embedder's writer as `State.output` for the extent of one
+/// entry and restores the previous one on `leave`; entries nest.
+pub const OutputScope = struct {
+    state: *State,
+    previous: ?*std.Io.Writer,
+
+    pub fn enter(state: *State, output: ?*std.Io.Writer) OutputScope {
+        const previous = state.output;
+        state.output = output;
+        return .{ .state = state, .previous = previous };
+    }
+
+    pub fn leave(self: OutputScope) void {
+        self.state.output = self.previous;
+    }
+};

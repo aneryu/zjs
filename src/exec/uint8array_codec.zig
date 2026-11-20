@@ -4,8 +4,8 @@
 
 const core = @import("../core/root.zig");
 const bytecode = @import("../bytecode.zig");
-const frame_mod = @import("frame.zig");
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const unicode_lib = @import("../libs/unicode.zig");
 const exception_ops = @import("exception_ops.zig");
 const object_ops = @import("object_ops.zig");
@@ -22,13 +22,10 @@ const valueTruthy = value_ops.valueTruthy;
 
 pub fn uint8ArrayCodecCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     name: []const u8,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     if (std.mem.eql(u8, name, "fromHex")) {
         var bytes = try uint8ArrayStringBytes(ctx.runtime, value_ops.argOrUndefined(args, 0));
@@ -44,8 +41,8 @@ pub fn uint8ArrayCodecCall(
         // Mirrors js_uint8array_from_base64: GetOptionsObject
         // runs after the string check, before any option Get.
         try uint8ArrayCheckOptionsObject(options);
-        const alphabet = try uint8ArrayBase64Alphabet(ctx, output, global, options, caller_function, caller_frame);
-        const last_chunk_handling = try uint8ArrayBase64LastChunkHandling(ctx, output, global, options, caller_function, caller_frame);
+        const alphabet = try uint8ArrayBase64Alphabet(ctx, global, options);
+        const last_chunk_handling = try uint8ArrayBase64LastChunkHandling(ctx, global, options);
         var decoded = try decodeBase64Bytes(ctx.runtime, bytes.items, alphabet, last_chunk_handling);
         defer decoded.deinit(ctx.runtime.nativeAllocator());
         return try createUint8ArrayFromBytes(ctx.runtime, global, decoded.items);
@@ -63,8 +60,8 @@ pub fn uint8ArrayCodecCall(
         // Mirrors js_uint8array_to_base64: GetOptionsObject
         // runs after the receiver check, before any option Get.
         try uint8ArrayCheckOptionsObject(options);
-        const alphabet = try uint8ArrayBase64Alphabet(ctx, output, global, options, caller_function, caller_frame);
-        const omit_padding = try uint8ArrayOmitPadding(ctx, output, global, options, caller_function, caller_frame);
+        const alphabet = try uint8ArrayBase64Alphabet(ctx, global, options);
+        const omit_padding = try uint8ArrayOmitPadding(ctx, global, options);
         const bytes = try uint8ArrayViewBytes(ctx, global, object);
         var encoded = try encodeBase64Bytes(ctx.runtime, bytes, alphabet, omit_padding);
         defer encoded.deinit(ctx.runtime.nativeAllocator());
@@ -88,8 +85,8 @@ pub fn uint8ArrayCodecCall(
         // GetOptionsObject runs after the receiver and string checks, before
         // any option Get.
         try uint8ArrayCheckOptionsObject(options);
-        const alphabet = try uint8ArrayBase64Alphabet(ctx, output, global, options, caller_function, caller_frame);
-        const last_chunk_handling = try uint8ArrayBase64LastChunkHandling(ctx, output, global, options, caller_function, caller_frame);
+        const alphabet = try uint8ArrayBase64Alphabet(ctx, global, options);
+        const last_chunk_handling = try uint8ArrayBase64LastChunkHandling(ctx, global, options);
         const target = try uint8ArrayViewBytes(ctx, global, object);
         const result = try decodeBase64Into(ctx.runtime, source.items, alphabet, last_chunk_handling, target);
         return try uint8ArrayCodecResult(ctx, result.read, result.written);
@@ -129,19 +126,13 @@ const base64_last_chunk_ids = [_]core.host_function.name_id.Entry{
 
 fn uint8ArrayBase64Alphabet(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     options: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !Uint8ArrayBase64Alphabet {
     const id = try uint8ArrayBase64NamedOption(
         ctx,
-        output,
         global,
         options,
-        caller_function,
-        caller_frame,
         core.atom.ids.alphabet,
         @backingInt(Uint8ArrayBase64Alphabet.base64),
         &base64_alphabet_ids,
@@ -151,19 +142,13 @@ fn uint8ArrayBase64Alphabet(
 
 fn uint8ArrayBase64LastChunkHandling(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     options: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !Uint8ArrayBase64LastChunkHandling {
     const id = try uint8ArrayBase64NamedOption(
         ctx,
-        output,
         global,
         options,
-        caller_function,
-        caller_frame,
         core.atom.ids.lastChunkHandling,
         @backingInt(Uint8ArrayBase64LastChunkHandling.loose),
         &base64_last_chunk_ids,
@@ -176,17 +161,14 @@ fn uint8ArrayBase64LastChunkHandling(
 /// is only the atom, default, and table. Does not fold `omitPadding`.
 noinline fn uint8ArrayBase64NamedOption(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     options: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
     key: core.Atom,
     default_id: u32,
     table: []const core.host_function.name_id.Entry,
 ) !u32 {
     if (!options.is(.object)) return default_id;
-    const value = try getValueProperty(ctx, output, global, options, key, caller_function, caller_frame);
+    const value = try getValueProperty(ctx, global, options, key);
     if (value.is(.undefined_value)) return default_id;
     var text = try uint8ArrayStringBytes(ctx.runtime, value);
     defer text.deinit(ctx.runtime.nativeAllocator());
@@ -195,15 +177,12 @@ noinline fn uint8ArrayBase64NamedOption(
 
 fn uint8ArrayOmitPadding(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     options: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !bool {
     if (!options.is(.object)) return false;
     const key = core.atom.ids.omitPadding;
-    const value = try getValueProperty(ctx, output, global, options, key, caller_function, caller_frame);
+    const value = try getValueProperty(ctx, global, options, key);
     return valueTruthy(value);
 }
 
@@ -240,9 +219,9 @@ fn uint8ArrayCodecResult(ctx: *core.JSContext, read: usize, written: usize) !cor
     return object.value();
 }
 
-fn decodeHexBytes(rt: *core.JSRuntime, source: []const u8, reject_odd: bool) !std.ArrayList(u8) {
+fn decodeHexBytes(rt: *core.JSRuntime, source: []const u8, reject_odd: bool) !ByteList {
     if (reject_odd and source.len % 2 != 0) return error.SyntaxError;
-    var out = std.ArrayList(u8).empty;
+    var out = ByteList.empty;
     errdefer out.deinit(rt.nativeAllocator());
     var index: usize = 0;
     while (index + 1 < source.len) : (index += 2) {
@@ -271,8 +250,8 @@ fn decodeHexInto(source: []const u8, unit_len: usize, target: []u8) !Uint8ArrayC
     return .{ .read = read, .written = written };
 }
 
-fn encodeHexBytes(rt: *core.JSRuntime, bytes: []const u8) !std.ArrayList(u8) {
-    var out = std.ArrayList(u8).empty;
+fn encodeHexBytes(rt: *core.JSRuntime, bytes: []const u8) !ByteList {
+    var out = ByteList.empty;
     errdefer out.deinit(rt.nativeAllocator());
     for (bytes) |byte| {
         try out.append(rt.nativeAllocator(), unicode_lib.asciiLowerHexDigitChar(byte >> 4));
@@ -290,8 +269,8 @@ pub fn decodeBase64Bytes(
     source: []const u8,
     alphabet: Uint8ArrayBase64Alphabet,
     last_chunk_handling: Uint8ArrayBase64LastChunkHandling,
-) !std.ArrayList(u8) {
-    var out = std.ArrayList(u8).empty;
+) !ByteList {
+    var out = ByteList.empty;
     errdefer out.deinit(rt.nativeAllocator());
     _ = try decodeBase64Internal(rt, source, alphabet, last_chunk_handling, &out, null);
     return out;
@@ -315,7 +294,7 @@ fn decodeBase64Internal(
     source: []const u8,
     alphabet: Uint8ArrayBase64Alphabet,
     last_chunk_handling: Uint8ArrayBase64LastChunkHandling,
-    out: ?*std.ArrayList(u8),
+    out: ?*ByteList,
     target: ?[]u8,
 ) !Uint8ArrayCodecProgress {
     const max_length: usize = if (target) |bytes| bytes.len else std.math.maxInt(usize);
@@ -383,7 +362,7 @@ fn skipAsciiWhitespace(source: []const u8, start: usize) usize {
 
 const Base64Sink = struct {
     rt: *core.JSRuntime,
-    out: ?*std.ArrayList(u8),
+    out: ?*ByteList,
     target: ?[]u8,
     written: usize = 0,
 
@@ -410,9 +389,9 @@ const Base64Sink = struct {
     }
 };
 
-pub fn encodeBase64Bytes(rt: *core.JSRuntime, bytes: []const u8, alphabet: Uint8ArrayBase64Alphabet, omit_padding: bool) !std.ArrayList(u8) {
+pub fn encodeBase64Bytes(rt: *core.JSRuntime, bytes: []const u8, alphabet: Uint8ArrayBase64Alphabet, omit_padding: bool) !ByteList {
     const table = if (alphabet == .base64) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" else "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    var out = std.ArrayList(u8).empty;
+    var out = ByteList.empty;
     errdefer out.deinit(rt.nativeAllocator());
     var index: usize = 0;
     while (index < bytes.len) : (index += 3) {

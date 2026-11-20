@@ -24,6 +24,7 @@ pub const native = struct {
 pub const core = @import("core/root.zig");
 /// Internal type-erased heap. Not part of the public embedder API.
 pub const sort_erased = @import("core/sort_erased.zig");
+pub const ByteList = @import("core/byte_list.zig").ByteList;
 pub const parser = @import("parser.zig");
 pub const simple_token = @import("simple_token.zig");
 pub const bytecode = @import("bytecode.zig");

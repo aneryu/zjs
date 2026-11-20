@@ -625,14 +625,14 @@ const TsSpeculation = struct {
     pending_diagnostic: ?PendingDiagnostic,
 };
 
-pub fn tsBeginSpeculation(s: *State) Error!TsSpeculation {
+pub noinline fn tsBeginSpeculation(s: *State) Error!TsSpeculation {
     return .{
         .snapshot = try lookahead.takeParserSnapshot(s),
         .pending_diagnostic = s.pending_diagnostic,
     };
 }
 
-pub fn tsRollback(s: *State, spec: TsSpeculation) void {
+pub noinline fn tsRollback(s: *State, spec: TsSpeculation) void {
     lookahead.restoreParserLexerSnapshot(s, spec.snapshot);
     s.pending_diagnostic = spec.pending_diagnostic;
 }
@@ -1975,7 +1975,7 @@ fn tsFoldEnumApply(s: *State, op: tok.Kind, left: TsEnumValue, right: TsEnumValu
     return .{ .number = result };
 }
 
-fn tsToUint32(value: f64) u32 {
+noinline fn tsToUint32(value: f64) u32 {
     if (!std.math.isFinite(value)) return 0;
     const truncated = @trunc(value);
     const modulo = @mod(truncated, 4294967296.0);

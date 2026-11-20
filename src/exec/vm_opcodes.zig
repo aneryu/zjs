@@ -44,7 +44,6 @@ pub fn binary(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
     binop: u8,
-    output: ?*std.Io.Writer,
     global: *core.Object,
 ) !void {
     const rhs = try stack.pop();
@@ -97,13 +96,13 @@ pub fn binary(
         return;
     }
     const result = if (binop == op.add) blk: {
-        const lhs_primitive = try value_ops.toPrimitiveForAddition(ctx, output, global, lhs);
-        const rhs_primitive = try value_ops.toPrimitiveForAddition(ctx, output, global, rhs);
+        const lhs_primitive = try value_ops.toPrimitiveForAddition(ctx, global, lhs);
+        const rhs_primitive = try value_ops.toPrimitiveForAddition(ctx, global, rhs);
         break :blk try value_ops.binary(ctx.runtime, binop, lhs_primitive, rhs_primitive);
     } else if (isBitwiseBinaryOp(binop) or isNumericBinaryOp(binop)) blk: {
-        const lhs_primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, lhs);
+        const lhs_primitive = try value_ops.toPrimitiveForNumber(ctx, global, lhs);
         if (lhs_primitive.is(.symbol)) return error.SymbolToNumber;
-        const rhs_primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, rhs);
+        const rhs_primitive = try value_ops.toPrimitiveForNumber(ctx, global, rhs);
         if (rhs_primitive.is(.symbol)) return error.SymbolToNumber;
         break :blk try value_ops.binary(ctx.runtime, binop, lhs_primitive, rhs_primitive);
     } else try value_ops.binary(ctx.runtime, binop, lhs, rhs);
@@ -111,14 +110,13 @@ pub fn binary(
 }
 
 pub noinline fn binaryVm(vm: *Vm, opc: u8) HostError!void {
-    binary(vm.ctx, vm.stack, opc, vm.output, vm.global) catch |err| return catchVmError(vm, err);
+    binary(vm.ctx, vm.stack, opc, vm.global) catch |err| return catchVmError(vm, err);
 }
 
 pub fn compare(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
     cmp: u8,
-    output: ?*std.Io.Writer,
     global: *core.Object,
 ) !void {
     const rhs = try stack.pop();
@@ -150,23 +148,19 @@ pub fn compare(
     }
 
     const result: core.JSValue = switch (cmp) {
-        op.eq => core.JSValue.boolean(try looseEqualOp(ctx, output, global, lhs, rhs, 0)),
-        op.neq => core.JSValue.boolean(!try looseEqualOp(ctx, output, global, lhs, rhs, 0)),
+        op.eq => core.JSValue.boolean(try looseEqualOp(ctx, global, lhs, rhs, 0)),
+        op.neq => core.JSValue.boolean(!try looseEqualOp(ctx, global, lhs, rhs, 0)),
         op.strict_eq => value_ops.strictEqual(lhs, rhs),
         op.strict_neq => value_ops.strictNotEqual(lhs, rhs),
         else => blk: {
             // IsLessThan: ToPrimitive both operands before either ToNumeric.
-            const lhs_primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, lhs);
-            const rhs_primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, rhs);
+            const lhs_primitive = try value_ops.toPrimitiveForNumber(ctx, global, lhs);
+            const rhs_primitive = try value_ops.toPrimitiveForNumber(ctx, global, rhs);
             if (lhs_primitive.is(.symbol) or rhs_primitive.is(.symbol)) return error.SymbolToNumber;
             break :blk try value_ops.compare(ctx.runtime, cmp, lhs_primitive, rhs_primitive);
         },
     };
     try stack.pushOwned(result);
-}
-
-pub noinline fn compareVm(vm: *Vm, opc: u8) HostError!void {
-    compare(vm.ctx, vm.stack, opc, vm.output, vm.global) catch |err| return catchVmError(vm, err);
 }
 
 /// Register-resident slow compare (qjs OP_lt/OP_le/… → js_relational_slow /
@@ -189,7 +183,6 @@ pub fn compareAt(
     comptime cmp: u8,
     ctx: *core.JSContext,
     global: *core.Object,
-    output: ?*std.Io.Writer,
     lhs: core.JSValue,
     rhs: core.JSValue,
 ) !core.JSValue {
@@ -238,8 +231,8 @@ pub fn compareAt(
         }
     }
     return switch (cmp) {
-        op.eq => core.JSValue.boolean(try looseEqualOp(ctx, output, global, lhs, rhs, 0)),
-        op.neq => core.JSValue.boolean(!try looseEqualOp(ctx, output, global, lhs, rhs, 0)),
+        op.eq => core.JSValue.boolean(try looseEqualOp(ctx, global, lhs, rhs, 0)),
+        op.neq => core.JSValue.boolean(!try looseEqualOp(ctx, global, lhs, rhs, 0)),
         op.strict_eq => value_ops.strictEqual(lhs, rhs),
         op.strict_neq => value_ops.strictNotEqual(lhs, rhs),
         else => blk: {
@@ -253,8 +246,8 @@ pub fn compareAt(
             // ToPrimitive path (valueOf/toString can run user code).
             if (lhs.is(.object) or rhs.is(.object)) {
                 // IsLessThan: ToPrimitive both operands before either ToNumeric.
-                const lhs_primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, lhs);
-                const rhs_primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, rhs);
+                const lhs_primitive = try value_ops.toPrimitiveForNumber(ctx, global, lhs);
+                const rhs_primitive = try value_ops.toPrimitiveForNumber(ctx, global, rhs);
                 if (lhs_primitive.is(.symbol) or rhs_primitive.is(.symbol)) return error.SymbolToNumber;
                 break :blk try value_ops.compare(ctx.runtime, cmp, lhs_primitive, rhs_primitive);
             }
@@ -268,7 +261,6 @@ pub fn unary(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
     opcode_id: u8,
-    output: ?*std.Io.Writer,
     global: *core.Object,
 ) !void {
     const value = try stack.pop();
@@ -287,7 +279,7 @@ pub fn unary(
             if (value_ops.shortBigIntUnary(opcode_id, bigint_value)) |fast| break :blk fast;
         }
         if (opcode_id == op.neg or opcode_id == op.to_number or opcode_id == op.inc or opcode_id == op.dec) {
-            const primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, value);
+            const primitive = try value_ops.toPrimitiveForNumber(ctx, global, value);
             if (primitive.is(.symbol)) return error.SymbolToNumber;
             break :blk try value_ops.unary(ctx.runtime, opcode_id, primitive);
         }
@@ -297,13 +289,12 @@ pub fn unary(
 }
 
 pub noinline fn unaryVm(vm: *Vm, opc: u8) HostError!void {
-    try unary(vm.ctx, vm.stack, opc, vm.output, vm.global);
+    try unary(vm.ctx, vm.stack, opc, vm.global);
 }
 
 pub fn bitNot(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
-    output: ?*std.Io.Writer,
     global: *core.Object,
 ) !void {
     const value = try stack.pop();
@@ -316,20 +307,19 @@ pub fn bitNot(
         stack.pushOwnedAssumeCapacity(core.JSValue.int32(~@as(i32, @intFromBool(flag))));
         return;
     }
-    const primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, value);
+    const primitive = try value_ops.toPrimitiveForNumber(ctx, global, value);
     const result = try value_ops.unary(ctx.runtime, op.not, primitive);
     try stack.pushOwned(result);
 }
 
 pub noinline fn bitNotVm(vm: *Vm) HostError!void {
-    try bitNot(vm.ctx, vm.stack, vm.output, vm.global);
+    try bitNot(vm.ctx, vm.stack, vm.global);
 }
 
 pub fn postUpdate(
     ctx: *core.JSContext,
     stack: *stack_mod.Stack,
     opcode_id: u8,
-    output: ?*std.Io.Writer,
     global: *core.Object,
 ) !void {
     const old = try stack.pop();
@@ -350,7 +340,7 @@ pub fn postUpdate(
             return;
         }
     }
-    const primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, old);
+    const primitive = try value_ops.toPrimitiveForNumber(ctx, global, old);
     if (primitive.is(.symbol)) return error.SymbolToNumber;
     const numeric_old = if (primitive.isBigInt()) primitive else try value_ops.toNumberValue(ctx.runtime, primitive);
     const updated = try value_ops.unary(ctx.runtime, opcode_id, numeric_old);
@@ -359,56 +349,7 @@ pub fn postUpdate(
 }
 
 pub noinline fn postUpdateVm(vm: *Vm, opc: u8) HostError!void {
-    try postUpdate(vm.ctx, vm.stack, opc, vm.output, vm.global);
-}
-
-pub fn updateLocal(
-    ctx: *core.JSContext,
-    function: *const bytecode.FunctionBytecode,
-    global: *core.Object,
-    frame: *frame_mod.Frame,
-    opcode_id: u8,
-    output: ?*std.Io.Writer,
-) !void {
-    if (frame.pc >= function.byteCode().len) return error.InvalidBytecode;
-    const idx: u16 = function.byteCode()[frame.pc];
-    frame.pc += 1;
-    if (idx >= frame.locals.len) return error.InvalidBytecode;
-
-    const value = frame.locals[idx];
-    if (value.as(.int)) |int_value| {
-        const updated = switch (opcode_id) {
-            op.inc_loc => fastInt32Add(int_value, 1),
-            op.dec_loc => fastInt32Sub(int_value, 1),
-            else => unreachable,
-        };
-        frame.locals[idx] = updated;
-        return;
-    }
-    if (value.as(.short_big_int)) |bigint_value| {
-        const op_id = switch (opcode_id) {
-            op.inc_loc => op.inc,
-            op.dec_loc => op.dec,
-            else => unreachable,
-        };
-        if (value_ops.shortBigIntUnary(op_id, bigint_value)) |updated| {
-            frame.locals[idx] = updated;
-            return;
-        }
-    }
-    const primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, value);
-    if (primitive.is(.symbol)) return error.SymbolToNumber;
-    const op_id = switch (opcode_id) {
-        op.inc_loc => op.inc,
-        op.dec_loc => op.dec,
-        else => unreachable,
-    };
-    const updated = try value_ops.unary(ctx.runtime, op_id, primitive);
-    frame.locals[idx] = updated;
-}
-
-pub noinline fn updateLocalVm(vm: *Vm, opc: u8) HostError!void {
-    updateLocal(vm.ctx, vm.function, vm.global, vm.frame, opc, vm.output) catch |err| return catchVmError(vm, err);
+    try postUpdate(vm.ctx, vm.stack, opc, vm.global);
 }
 
 /// Register-resident slow inc_loc/dec_loc (qjs OP_inc_loc/OP_dec_loc's non-int
@@ -460,7 +401,7 @@ pub fn updateLocalAt(vm: *Vm, opcode_id: u8, slot: *core.JSValue) HostError!void
     // (valueOf) cannot free the accumulator underneath us (qjs OP_inc_loc's
     // `op1 = JS_DupValue(op1)`).
     const value = slot.*;
-    const primitive = try value_ops.toPrimitiveForNumber(ctx, vm.output, vm.global, value);
+    const primitive = try value_ops.toPrimitiveForNumber(ctx, vm.global, value);
     if (primitive.is(.symbol)) return error.SymbolToNumber;
     const op_id = switch (opcode_id) {
         op.inc_loc => op.inc,
@@ -477,7 +418,6 @@ pub fn addLocal(
     function: *const bytecode.FunctionBytecode,
     global: *core.Object,
     frame: *frame_mod.Frame,
-    output: ?*std.Io.Writer,
 ) !void {
     if (frame.pc >= function.byteCode().len) return error.InvalidBytecode;
     const idx: u16 = function.byteCode()[frame.pc];
@@ -497,7 +437,7 @@ pub fn addLocal(
         // stops them from inflating the hot number path's spill set — LLVM does
         // not coalesce the two branches' spill slots, so an inline string block
         // makes every float `s = s + i` iteration pay its stack frame.
-        return addLocalString(ctx, output, global, frame, idx, rhs);
+        return addLocalString(ctx, global, frame, idx, rhs);
     }
 
     // Dup the local so user coercion (Symbol.toPrimitive/valueOf) cannot free it
@@ -523,10 +463,10 @@ pub fn addLocal(
     // qjs js_add_slow's JS_ToPrimitiveFree(op1)/JS_ToPrimitiveFree(op2). For the
     // hot float case both are non-objects, so each call passes the value straight
     // through — one fewer live JSValue temporary per operand than a borrowing dup.
-    const lhs_primitive = value_ops.toPrimitiveForAdditionFree(ctx, output, global, lhs) catch |err| {
+    const lhs_primitive = value_ops.toPrimitiveForAdditionFree(ctx, global, lhs) catch |err| {
         return err;
     };
-    const rhs_primitive = try value_ops.toPrimitiveForAdditionFree(ctx, output, global, rhs);
+    const rhs_primitive = try value_ops.toPrimitiveForAdditionFree(ctx, global, rhs);
 
     // js_add_slow general path: two JS_TAG_INT operands take the int32 path
     // (overflow→float); any float operand falls to ToFloat64 + bare __JS_NewFloat64
@@ -557,7 +497,6 @@ pub fn addLocal(
 /// `rhs` is CONSUMED here; the caller transfers ownership and does not free it.
 noinline fn addLocalString(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     frame: *frame_mod.Frame,
     idx: u16,
@@ -574,13 +513,9 @@ noinline fn addLocalString(
         return;
     }
 
-    const rhs_primitive = try value_ops.toPrimitiveForAdditionFree(ctx, output, global, rhs);
+    const rhs_primitive = try value_ops.toPrimitiveForAdditionFree(ctx, global, rhs);
     const updated = try value_ops.binary(ctx.runtime, op.add, lhs, rhs_primitive);
     frame.locals[idx] = updated;
-}
-
-pub noinline fn addLocalVm(vm: *Vm) HostError!void {
-    addLocal(vm.ctx, vm.stack, vm.function, vm.global, vm.frame, vm.output) catch |err| return catchVmError(vm, err);
 }
 
 /// Register-resident slow add for OP_add_loc, the faithful analog of qjs's
@@ -603,10 +538,9 @@ pub noinline fn addLocalVm(vm: *Vm) HostError!void {
 pub fn addLocalAt(vm: *Vm, slot: *core.JSValue, rhs: core.JSValue) HostError!void {
     const ctx = vm.ctx;
     const global = vm.global;
-    const output = vm.output;
     const lhs_borrowed = slot.*;
     if (lhs_borrowed.isString()) {
-        return addLocalStringAt(ctx, output, global, slot, rhs);
+        return addLocalStringAt(ctx, global, slot, rhs);
     }
 
     const lhs = slot.*;
@@ -625,10 +559,10 @@ pub fn addLocalAt(vm: *Vm, slot: *core.JSValue, rhs: core.JSValue) HostError!voi
         }
     }
 
-    const lhs_primitive = value_ops.toPrimitiveForAdditionFree(ctx, output, global, lhs) catch |err| {
+    const lhs_primitive = value_ops.toPrimitiveForAdditionFree(ctx, global, lhs) catch |err| {
         return err;
     };
-    const rhs_primitive = try value_ops.toPrimitiveForAdditionFree(ctx, output, global, rhs);
+    const rhs_primitive = try value_ops.toPrimitiveForAdditionFree(ctx, global, rhs);
 
     if (value_ops.numberValue(lhs_primitive)) |d1| {
         if (value_ops.numberValue(rhs_primitive)) |d2| {
@@ -648,7 +582,6 @@ pub fn addLocalAt(vm: *Vm, slot: *core.JSValue, rhs: core.JSValue) HostError!voi
 /// `addLocalString`'s slot-pointer analog (see `addLocalAt`).
 noinline fn addLocalStringAt(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     slot: *core.JSValue,
     rhs: core.JSValue,
@@ -669,7 +602,7 @@ noinline fn addLocalStringAt(
         return;
     }
 
-    const rhs_primitive = try value_ops.toPrimitiveForAdditionFree(ctx, output, global, rhs);
+    const rhs_primitive = try value_ops.toPrimitiveForAdditionFree(ctx, global, rhs);
     const updated = try value_ops.binary(ctx.runtime, op.add, lhs, rhs_primitive);
     slot.* = updated;
 }
@@ -747,7 +680,6 @@ fn isNumericBinaryOp(binop: u8) bool {
 
 fn looseEqualOp(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     lhs: core.JSValue,
     rhs: core.JSValue,
@@ -790,11 +722,11 @@ fn looseEqualOp(
     }
     if (lhs.is(.boolean)) {
         const number_lhs = core.JSValue.int32(if (lhs.as(.boolean).?) 1 else 0);
-        return looseEqualOp(ctx, output, global, number_lhs, rhs, depth + 1);
+        return looseEqualOp(ctx, global, number_lhs, rhs, depth + 1);
     }
     if (rhs.is(.boolean)) {
         const number_rhs = core.JSValue.int32(if (rhs.as(.boolean).?) 1 else 0);
-        return looseEqualOp(ctx, output, global, lhs, number_rhs, depth + 1);
+        return looseEqualOp(ctx, global, lhs, number_rhs, depth + 1);
     }
     if (lhs.isBigInt() and rhs.isNumber()) {
         const number_rhs = value_ops.numberValue(rhs) orelse return false;
@@ -805,12 +737,12 @@ fn looseEqualOp(
         return value_ops.bigIntEqualsNumber(ctx.runtime, rhs, number_lhs);
     }
     if (isLoosePrimitiveForObject(lhs) and rhs.is(.object)) {
-        const primitive_rhs = try value_ops.toPrimitiveForAddition(ctx, output, global, rhs);
-        return looseEqualOp(ctx, output, global, lhs, primitive_rhs, depth + 1);
+        const primitive_rhs = try value_ops.toPrimitiveForAddition(ctx, global, rhs);
+        return looseEqualOp(ctx, global, lhs, primitive_rhs, depth + 1);
     }
     if (lhs.is(.object) and isLoosePrimitiveForObject(rhs)) {
-        const primitive_lhs = try value_ops.toPrimitiveForAddition(ctx, output, global, lhs);
-        return looseEqualOp(ctx, output, global, primitive_lhs, rhs, depth + 1);
+        const primitive_lhs = try value_ops.toPrimitiveForAddition(ctx, global, lhs);
+        return looseEqualOp(ctx, global, primitive_lhs, rhs, depth + 1);
     }
     return false;
 }
@@ -992,7 +924,7 @@ pub noinline fn retreatInlineCallDepthBytesMiss(
 
 /// Admit and charge callers that keep the planned stack byte count across
 /// the push (Entry persistence + errdefer).
-pub inline fn enterInlineCallDepthBytes(
+pub fn enterInlineCallDepthBytes(
     ctx: *core.JSContext,
     global: *core.Object,
     planned_stack_bytes: usize,
@@ -1075,22 +1007,19 @@ pub inline fn initFrameLocals(
 }
 
 pub inline fn initFrameVarRefs(
-    ctx: *core.JSContext,
     function: *const bytecode.FunctionBytecode,
     frame: *frame_mod.Frame,
     var_refs: []const *core.VarRef,
-    use_inline_storage: bool,
     windows: frame_mod.FrameStorageWindows,
 ) !void {
     if (var_refs.len > 0) {
         const owned_refs = if (windows.var_refs) |cells| blk: {
             std.debug.assert(cells.len == var_refs.len);
             break :blk cells;
-        } else blk: {
-            if (use_inline_storage) {
-                if (ctx.runtime.vm_stack.carveTyped(ctx.runtime, *core.VarRef, var_refs.len)) |window| break :blk window;
-            }
-            break :blk try allocFrameVarRefWindow(ctx, frame, var_refs.len);
+        } else {
+            // The slab layout carves this window whenever the function
+            // inherits captures.
+            return error.InvalidBytecode;
         };
         // Inherit: copy each cell pointer (qjs JS_CLOSURE_REF form).
         for (var_refs, 0..) |cell, idx| owned_refs[idx] = cell;
@@ -1102,16 +1031,6 @@ pub inline fn initFrameVarRefs(
     // function object. Reconstructing cells at frame entry would create a
     // second identity and revive the retired placeholder/copy/replace path.
     if (function.closureVar().len > 0) return error.InvalidBytecode;
-}
-
-/// Heap fallback for an owned frame var_refs array: a []JSValue storage
-/// allocation windowed as pointer slots, so the uniform storage_values
-/// teardown owns the memory (same layout the FrameSlab carve produces).
-fn allocFrameVarRefWindow(ctx: *core.JSContext, frame: *frame_mod.Frame, count: usize) ![]*core.VarRef {
-    const ptr_bytes = try std.math.mul(usize, @sizeOf(*core.VarRef), count);
-    const value_slots = try std.math.divCeil(usize, ptr_bytes, @sizeOf(core.JSValue));
-    const values = try frame.allocOwnedStorage(ctx.runtime.nativeAllocator(), value_slots);
-    return std.mem.bytesAsSlice(*core.VarRef, std.mem.sliceAsBytes(values)[0..ptr_bytes]);
 }
 
 pub noinline fn closure(vm: *Vm, opc: u8) HostError!void {
@@ -1127,36 +1046,6 @@ pub noinline fn closure(vm: *Vm, opc: u8) HostError!void {
         break :blk value;
     };
     try array_ops.pushFunctionClosure(vm.ctx, frame, vm.stack, function, vm.global, index);
-}
-
-pub fn call(
-    ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
-    global: *core.Object,
-    stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
-    catch_target: *?usize,
-    opc: u8,
-    req_out: *call_runtime.InlineCallRequest,
-) !CallStep {
-    const argc = switch (opc) {
-        op.call => blk: {
-            const value = readInt(u16, function.byteCode()[frame.pc..][0..2]);
-            frame.pc += 2; // argc
-            break :blk value;
-        },
-        op.call0 => 0,
-        op.call1 => 1,
-        op.call2 => 2,
-        op.call3 => 3,
-        else => unreachable,
-    };
-    return switch (try call_runtime.execCall(ctx, stack, function, frame, catch_target, argc, output, global, true, req_out)) {
-        .done => .done,
-        .continue_loop => .continue_loop,
-        .inline_call => .inline_call,
-    };
 }
 
 /// Record + callable realm from one walk of the function payload
@@ -1200,32 +1089,25 @@ pub inline fn resolvedNativeMethodRecordAssumeCFunction(
 /// rooted across this observable call.
 pub inline fn callResolvedNativeMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     method_obj: *core.Object,
     record: *const core.NativeEntry,
     receiver: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     return builtin_dispatch.callInternalRecordDirect(
         ctx,
-        output,
         global,
         &.{},
         method_obj,
         receiver,
         record,
         args,
-        caller_function,
-        caller_frame,
     );
 }
 
 pub noinline fn callMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -1279,12 +1161,12 @@ pub noinline fn callMethod(
     const args: []const core.JSValue = stack.values[region_base + 2 ..][0..argc];
     exception_ops.pollInterrupt(ctx, global) catch |err| {
         call_runtime.popOwnedStackRegion(stack, region_base);
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
     };
-    const fast_result = fastNativeMethodCall(ctx, output, global, obj, func, args, function, frame) catch |err| {
+    const fast_result = fastNativeMethodCall(ctx, global, obj, func, args) catch |err| {
         call_runtime.popOwnedStackRegion(stack, region_base);
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
     };
     if (fast_result) |value| {
@@ -1293,14 +1175,14 @@ pub noinline fn callMethod(
         stack.pushOwnedAssumeCapacity(value);
         return .done;
     }
-    const direct = call_runtime.callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, output, global, obj, func, args) catch |err| {
+    const direct = call_runtime.callSyncGeneratorFunctionDirectAfterInterruptPoll(ctx, global, obj, func, args) catch |err| {
         call_runtime.popOwnedStackRegion(stack, region_base);
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
     };
-    const result = direct orelse call_runtime.callValueOrBytecodeRootPreRootedAfterInterruptPoll(ctx, output, global, obj, func, args, function, frame) catch |err| {
+    const result = direct orelse call_runtime.callValueOrBytecodeRootPreRootedAfterInterruptPoll(ctx, global, obj, func, args) catch |err| {
         call_runtime.popOwnedStackRegion(stack, region_base);
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
     };
     call_runtime.popOwnedStackRegion(stack, region_base);
@@ -1322,13 +1204,10 @@ pub fn dropUnusedCallResult(
 
 inline fn fastNativeMethodCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     func: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     // QuickJS uniform dispatch: the `call_method` opcode hot
     // path routes through the same exec-owned internal record table the general
@@ -1366,12 +1245,11 @@ inline fn fastNativeMethodCall(
     // identical across runtimes, never dangles, so the memo can never go stale.
     // A MISS falls through to null exactly as the pre-memo decode/probe did.
     const rec = resolvedNativeMethodRecord(function_object) orelse return null;
-    return try callResolvedNativeMethod(ctx, output, global, function_object, rec, this_value, args, caller_function, caller_frame);
+    return try callResolvedNativeMethod(ctx, global, function_object, rec, this_value, args);
 }
 
 pub noinline fn apply(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -1394,7 +1272,7 @@ pub noinline fn apply(
         const array_value = stack.values[region_base + 2];
         var apply_args = array_ops.argsFromArray(ctx.runtime, array_value) catch |err| {
             call_runtime.popOwnedStackRegion(stack, region_base);
-            if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+            if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
             return err;
         };
         defer call_runtime.freeArgs(ctx.runtime, apply_args);
@@ -1408,7 +1286,7 @@ pub noinline fn apply(
             if (final_len > current_len) {
                 stack.reserveAdditional(final_len - current_len) catch |err| {
                     call_runtime.popOwnedStackRegion(stack, region_base);
-                    if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+                    if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
                     return err;
                 };
             }
@@ -1435,9 +1313,9 @@ pub noinline fn apply(
             return .inline_constructor;
         }
 
-        const result = call_runtime.constructValueOrBytecodeWithNewTarget(ctx, output, global, func, apply_args, function, frame, new_target) catch |err| {
+        const result = call_runtime.constructValueOrBytecodeWithNewTarget(ctx, global, func, apply_args, new_target) catch |err| {
             call_runtime.popOwnedStackRegion(stack, region_base);
-            if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+            if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
             return err;
         };
         call_runtime.popOwnedStackRegion(stack, region_base);
@@ -1459,7 +1337,7 @@ pub noinline fn apply(
     const array_value = stack.values[region_base + 2];
     var apply_args = array_ops.argsFromArray(ctx.runtime, array_value) catch |err| {
         call_runtime.popOwnedStackRegion(stack, region_base);
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
     };
     defer call_runtime.freeArgs(ctx.runtime, apply_args);
@@ -1473,7 +1351,7 @@ pub noinline fn apply(
         if (final_len > current_len) {
             stack.reserveAdditional(final_len - current_len) catch |err| {
                 call_runtime.popOwnedStackRegion(stack, region_base);
-                if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+                if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
                 return err;
             };
         }
@@ -1500,9 +1378,9 @@ pub noinline fn apply(
         return .inline_call;
     }
 
-    const result = call_runtime.callValueOrBytecodeRootPreRooted(ctx, output, global, this_value, func, apply_args, function, frame) catch |err| {
+    const result = call_runtime.callValueOrBytecodeRootPreRooted(ctx, global, this_value, func, apply_args) catch |err| {
         call_runtime.popOwnedStackRegion(stack, region_base);
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
     };
     call_runtime.popOwnedStackRegion(stack, region_base);
@@ -1512,7 +1390,6 @@ pub noinline fn apply(
 
 pub noinline fn constructor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -1534,13 +1411,13 @@ pub noinline fn constructor(
     const args = region[2..];
     const constructed: HostError!core.JSValue = if (intrinsicDateConstructFast(ctx, global, func, new_target, args)) |date|
         date
-    else if (intrinsicNativeConstruct(ctx, output, global, func, new_target, args, function, frame)) |direct|
+    else if (intrinsicNativeConstruct(ctx, global, func, new_target, args)) |direct|
         direct
     else
-        call_runtime.constructValueOrBytecodeWithNewTargetInternal(ctx, output, global, func, args, function, frame, new_target);
+        call_runtime.constructValueOrBytecodeWithNewTargetInternal(ctx, global, func, args, new_target);
     const result = constructed catch |err| {
         stack.setLen(region_base);
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .continue_loop;
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .continue_loop;
         return err;
     };
     stack.setLen(region_base);
@@ -1558,13 +1435,10 @@ pub noinline fn constructor(
 /// path polls.
 inline fn intrinsicNativeConstruct(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     func: core.JSValue,
     new_target: core.JSValue,
     args: []const core.JSValue,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
 ) ?HostError!core.JSValue {
     if (!func.same(new_target)) return null;
     const object = object_ops.objectFromValue(func) orelse return null;
@@ -1578,21 +1452,18 @@ inline fn intrinsicNativeConstruct(
     const realm = object.nativeFunctionRealm() orelse return null;
     if (realm != ctx or realm.global != global) return null;
     if (ctx.pollInterruptTick()) return null;
-    return intrinsicNativeConstructKind(ctx, output, global, object, kind, args, function, frame, new_target);
+    return intrinsicNativeConstructKind(ctx, global, object, kind, args, new_target);
 }
 
 noinline fn intrinsicNativeConstructKind(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     constructor_object: *core.Object,
     kind: core.host_function.NativeConstructorKind,
     args: []const core.JSValue,
-    function: *const bytecode.FunctionBytecode,
-    frame: *frame_mod.Frame,
     new_target: core.JSValue,
 ) HostError!core.JSValue {
-    const constructed = function_ops.constructBuiltin(ctx, output, global, constructor_object, kind, args, function, frame, new_target) catch |err| {
+    const constructed = function_ops.constructBuiltin(ctx, global, constructor_object, kind, args, new_target) catch |err| {
         try builtin_dispatch.materializeRuntimeError(ctx, global, err);
         return err;
     };
@@ -1655,10 +1526,8 @@ pub noinline fn checkCtorReturnVm(vm: *Vm) HostError!void {
 
 pub fn initCtor(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
-    function: *const bytecode.FunctionBytecode,
     frame: *frame_mod.Frame,
 ) !void {
     if (frame.newTargetValue().is(.undefined_value)) {
@@ -1673,7 +1542,7 @@ pub fn initCtor(
     const super_object = function_object.getPrototype() orelse
         return throwCtorTypeError(ctx, global, "not a function");
     const super = super_object.value();
-    const result = try call_runtime.constructValueOrBytecodeWithNewTarget(ctx, output, global, super, initCtorArgs(frame), function, frame, frame.newTargetValue());
+    const result = try call_runtime.constructValueOrBytecodeWithNewTarget(ctx, global, super, initCtorArgs(frame), frame.newTargetValue());
     try stack.pushOwned(result);
 }
 
@@ -1687,7 +1556,7 @@ pub fn initCtorArgs(frame: *const frame_mod.Frame) []const core.JSValue {
 }
 
 pub noinline fn initCtorVm(vm: *Vm) HostError!void {
-    try initCtor(vm.ctx, vm.output, vm.global, vm.stack, vm.function, vm.frame);
+    try initCtor(vm.ctx, vm.global, vm.stack, vm.frame);
 }
 
 /// Native stack the deepest builtin can use between two re-entry checks
@@ -1828,7 +1697,7 @@ pub noinline fn throwTop(vm: *Vm) !ThrowResult {
     const stack = vm.stack;
     const catch_target = vm.catch_target;
     const value = try stack.pop();
-    try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, vm.output, vm.global, stack);
+    try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, vm.global, stack);
     try stack.reserveAdditional(1);
     if (catch_target.* == null) {
         if (try array_ops.popCatchMarker(stack)) |restored| {
@@ -1884,20 +1753,18 @@ fn createThrowErrorValue(ctx: *core.JSContext, global: *core.Object, atom_id: co
 
 fn deliverPendingThrow(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     stack: *stack_mod.Stack,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
     global: *core.Object,
     comptime err: anytype,
 ) !ThrowResult {
-    if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) return .handled;
+    if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) return .handled;
     return err;
 }
 
 pub noinline fn throwErrorVm(vm: *Vm) !ThrowResult {
     const ctx = vm.ctx;
-    const output = vm.output;
     const stack = vm.stack;
     const frame = vm.frame;
     const catch_target = vm.catch_target;
@@ -1911,10 +1778,10 @@ pub noinline fn throwErrorVm(vm: *Vm) !ThrowResult {
     // Inline-call unwinding uses the sentinel to find a catch in an outer frame;
     // pendingExceptionMatchesError then transfers this exact Error object.
     return switch (error_type) {
-        0, 4 => deliverPendingThrow(ctx, output, stack, frame, catch_target, global, error.TypeError),
-        1 => deliverPendingThrow(ctx, output, stack, frame, catch_target, global, error.SyntaxError),
-        2, 3, 5 => deliverPendingThrow(ctx, output, stack, frame, catch_target, global, error.ReferenceError),
-        else => deliverPendingThrow(ctx, output, stack, frame, catch_target, global, error.JSException),
+        0, 4 => deliverPendingThrow(ctx, stack, frame, catch_target, global, error.TypeError),
+        1 => deliverPendingThrow(ctx, stack, frame, catch_target, global, error.SyntaxError),
+        2, 3, 5 => deliverPendingThrow(ctx, stack, frame, catch_target, global, error.ReferenceError),
+        else => deliverPendingThrow(ctx, stack, frame, catch_target, global, error.JSException),
     };
 }
 
@@ -1925,25 +1792,6 @@ pub noinline fn catchTarget(function: *const bytecode.FunctionBytecode, frame: *
     const previous_target: i32 = if (catch_target.*) |target| @intCast(target) else -1;
     catch_target.* = relativePc(operand_pc, diff);
     try stack.pushOwned(core.JSValue.catchOffset(previous_target));
-}
-
-pub fn gosub(vm: *Vm) HostError!void {
-    const frame = vm.frame;
-    const operand_pc = frame.pc;
-    const diff = readInt(i32, vm.function.byteCode()[frame.pc..][0..4]);
-    const return_pc = frame.pc + 4;
-    if (return_pc > @as(usize, @intCast(std.math.maxInt(i32)))) return error.InvalidBytecode;
-    try vm.stack.pushOwned(core.JSValue.int32(@intCast(return_pc)));
-    frame.pc = relativePc(operand_pc, diff);
-}
-
-pub fn ret(vm: *Vm) HostError!void {
-    const target = try vm.stack.pop();
-    const pc_i32 = target.as(.int) orelse return error.InvalidBytecode;
-    if (pc_i32 < 0) return error.InvalidBytecode;
-    const pc: usize = @intCast(pc_i32);
-    if (pc >= vm.function.byteCode().len) return error.InvalidBytecode;
-    vm.frame.pc = pc;
 }
 
 pub fn relativePc(operand_pc: usize, diff: anytype) usize {
@@ -1965,7 +1813,6 @@ pub noinline fn directEval(
     function: *const bytecode.FunctionBytecode,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     caller_eval_global_var_bindings: bool,
     allow_tail_inline: bool,
@@ -1982,7 +1829,6 @@ pub noinline fn directEval(
         frame,
         catch_target,
         argc,
-        output,
         global,
         eval_scope_head,
         caller_eval_global_var_bindings,
@@ -2000,7 +1846,6 @@ pub noinline fn applyEval(vm: *Vm) HostError!void {
         vm.function,
         vm.frame,
         vm.catch_target,
-        vm.output,
         vm.global,
         eval_scope_head,
         dispatch.directEvalVarsReachGlobal(vm),
@@ -2015,7 +1860,7 @@ pub noinline fn dynamicImport(vm: *Vm) HostError!void {
     const specifier = try stack.pop();
 
     const prototype = promise_ops.promisePrototypeFromGlobal(ctx.runtime, global);
-    const specifier_string = string_ops.toStringForAnnexB(ctx, vm.output, global, specifier, vm.function, vm.frame) catch |err| {
+    const specifier_string = string_ops.toStringForAnnexB(ctx, global, specifier) catch |err| {
         const rejected = try exception_ops.rejectedPromiseForRuntimeError(ctx, global, err, prototype);
         try stack.pushOwned(rejected);
         return;
@@ -2033,7 +1878,7 @@ pub noinline fn dynamicImport(vm: *Vm) HostError!void {
     // Direct eval retains this separately from its "<eval>" display filename,
     // so escaped eval-created functions do not depend on live caller frames.
     const referrer_path = ctx.runtime.atoms.name(vm.function.scriptOrModule()) orelse "";
-    const promise = module_graph.evaluateImportCall(ctx, vm.output, global, prototype, referrer_path, specifier_string, options, vm.function, vm.frame) catch |err| {
+    const promise = module_graph.evaluateImportCall(ctx, global, prototype, referrer_path, specifier_string, options) catch |err| {
         const rejected = try exception_ops.rejectedPromiseForRuntimeError(ctx, global, err, prototype);
         try stack.pushOwned(rejected);
         return;
@@ -2495,7 +2340,6 @@ pub inline fn resumeResidentGeneratorNext(
 
 pub fn completeResumeState(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -2507,8 +2351,8 @@ pub fn completeResumeState(
     if (!state.throw_on_entry) return catch_target;
     const thrown = resume_value orelse core.JSValue.undefinedValue();
     _ = ctx.throwValue(thrown);
-    try closeIteratorForPendingError(ctx, output, global, stack, function, frame);
-    if (!(try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, &catch_target, global, error.JSException))) {
+    try closeIteratorForPendingError(ctx, global, stack, function, frame);
+    if (!(try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, &catch_target, global, error.JSException))) {
         return error.JSException;
     }
     return catch_target;
@@ -2516,7 +2360,6 @@ pub fn completeResumeState(
 
 fn handleAwaitError(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -2524,8 +2367,8 @@ fn handleAwaitError(
     catch_target: *?usize,
     err: HostError,
 ) HostError!bool {
-    try closeIteratorForPendingError(ctx, output, global, stack, function, frame);
-    return try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err);
+    try closeIteratorForPendingError(ctx, global, stack, function, frame);
+    return try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err);
 }
 
 pub fn stopBeforePc(
@@ -2542,12 +2385,6 @@ pub fn stopBeforePc(
         try parkGeneratorStartBoundary(ctx, stack, frame, generator_object, stop_pc, catch_target);
     }
     return core.JSValue.undefinedValue();
-}
-
-/// `stopBeforePc` with the fields `maybeStop` already holds on `vm`. The
-/// original signature stays for `zjs_vm.zig`.
-pub inline fn stopBeforePcVm(vm: *Vm, stop_before_pc: ?usize) !?core.JSValue {
-    return stopBeforePc(vm.ctx, vm.stack, vm.frame, vm.machine.l0.generator_state, vm.catch_target.*, stop_before_pc);
 }
 
 /// The first park of a fresh sync generator whose frame and operand stack
@@ -2881,13 +2718,12 @@ pub noinline fn yieldValue(vm: *Vm) !Result {
 
 pub noinline fn yieldStar(vm: *Vm) !Result {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const frame = vm.frame;
     const catch_target = vm.catch_target;
     return yieldStarRaw(ctx, stack, vm.function, frame, dispatch.generatorState(vm), dispatch.stopOnYield(vm), catch_target.*) catch |err| {
-        if (try call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err)) {
+        if (try call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err)) {
             return .continue_loop;
         }
         return err;
@@ -2925,14 +2761,13 @@ fn yieldStarRaw(
 
 pub noinline fn awaitValue(vm: *Vm) HostError!Result {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
     const frame = vm.frame;
     const catch_target = vm.catch_target;
     return awaitValueRaw(ctx, stack, function, frame, dispatch.generatorState(vm), dispatch.suspendOnModuleAwait(vm), dispatch.stopOnYield(vm), catch_target.*) catch |err| {
-        if (try handleAwaitError(ctx, output, global, stack, function, frame, catch_target, err)) {
+        if (try handleAwaitError(ctx, global, stack, function, frame, catch_target, err)) {
             return .continue_loop;
         }
         return err;
@@ -2973,7 +2808,6 @@ fn awaitValueRaw(
 
 fn closeIteratorForPendingError(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     function: *const bytecode.FunctionBytecode,
@@ -2988,7 +2822,7 @@ fn closeIteratorForPendingError(
         // is the only closer.
         return;
     }
-    try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, output, global, stack);
+    try iterator_ops.closeStackTopForOfIteratorForPendingError(ctx, global, stack);
 }
 
 const objectFromValue = core.value_semantics.objectFromValueTrustedExpression;
@@ -3002,6 +2836,8 @@ const objectFromValue = core.value_semantics.objectFromValueTrustedExpression;
 // environment. The opcode bodies follow QuickJS object/field creation,
 // spread copying and rest-array construction.
 const special_object_subtype = bytecode.opcode.special_object_subtype;
+/// Miss continuation of `op_object`: the allocation is attempted again after
+/// the first failure ran the collector.
 pub noinline fn objectLiteral(vm: *Vm) HostError!void {
     const created = try core.Object.create(vm.ctx.runtime, core.class.ids.object, object_ops.objectPrototypeFromGlobal(vm.ctx.runtime, vm.global));
     const value = created.value();
@@ -3154,7 +2990,7 @@ pub noinline fn defineField(vm: *Vm) HostError!void {
         try target.defineOwnPropertyAssumingNew(ctx.runtime, atom_id, core.Descriptor.data(rooted_value, .all));
         return;
     }
-    try object_ops.createDataPropertyOrThrow(ctx, vm.output, vm.global, target, atom_id, rooted_value, vm.function, frame);
+    try object_ops.createDataPropertyOrThrow(ctx, vm.global, target, atom_id, rooted_value);
 }
 
 pub noinline fn setProto(
@@ -3173,10 +3009,8 @@ pub noinline fn setProto(
 
 pub noinline fn defineArrayEl(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
-    const frame = vm.frame;
     const value = try stack.pop();
     var rooted_value = value;
     const index = try stack.pop();
@@ -3189,7 +3023,7 @@ pub noinline fn defineArrayEl(vm: *Vm) HostError!void {
     defer root_frame.deactivate(ctx.runtime);
 
     const object_value = try property_ops.expectObject(rooted_array);
-    const atom_id = try object_ops.toPropertyKeyAtom(ctx, output, global, rooted_index, vm.function, frame);
+    const atom_id = try object_ops.toPropertyKeyAtom(ctx, global, rooted_index);
     // `{[key]: value}` on the literal under construction: a new key on a
     // plain extensible object is one append (CreateDataProperty of an absent
     // key). The append roots the possibly fresh atom itself.
@@ -3200,14 +3034,13 @@ pub noinline fn defineArrayEl(vm: *Vm) HostError!void {
     {
         try object_value.appendPreparedPropertyEntry(ctx.runtime, atom_id, comptime core.property.Flags.data(.all), .{ .data = rooted_value });
     } else {
-        try object_ops.createDataPropertyOrThrow(ctx, output, global, object_value, atom_id, rooted_value, vm.function, frame);
+        try object_ops.createDataPropertyOrThrow(ctx, global, object_value, atom_id, rooted_value);
     }
     try stack.push(rooted_index);
 }
 
 pub fn appendSpreadValues(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack: *stack_mod.Stack,
     opc: u8,
@@ -3222,7 +3055,7 @@ pub fn appendSpreadValues(
     // and create the iterator, taking the dense bulk copy ONLY when the Array
     // iterator protocol is un-tampered. The former `is_array`-only fast path
     // silently ignored a user-patched src[Symbol.iterator] / %ArrayIteratorPrototype%.next.
-    const out_index = try call_runtime.appendSpreadValuesEnumerate(ctx, output, global, array, iterable, start_index);
+    const out_index = try call_runtime.appendSpreadValuesEnumerate(ctx, global, array, iterable, start_index);
     try stack.pushOwned(core.JSValue.int32(out_index));
 }
 
@@ -3246,21 +3079,19 @@ pub noinline fn spreadArgs(vm: *Vm) HostError!void {
     // The iterable stays rooted on the stack under the array being filled.
     const array = try core.array.constructLiteralWithPrototype(ctx.runtime, &.{}, array_ops.arrayPrototypeFromGlobal(ctx.runtime, vm.global));
     try stack.pushOwned(array);
-    _ = try call_runtime.appendSpreadValuesEnumerate(ctx, vm.output, vm.global, try property_ops.expectObject(stack.peek().?), stack.values[stack.len() - 2], 0);
+    _ = try call_runtime.appendSpreadValuesEnumerate(ctx, vm.global, try property_ops.expectObject(stack.peek().?), stack.values[stack.len() - 2], 0);
     const filled = try stack.pop();
     stack.values[stack.len() - 1] = filled;
 }
 
 pub noinline fn appendSpreadValuesVm(vm: *Vm, opc: u8) HostError!void {
-    try appendSpreadValues(vm.ctx, vm.output, vm.global, vm.stack, opc);
+    try appendSpreadValues(vm.ctx, vm.global, vm.stack, opc);
 }
 
 pub noinline fn copyDataProperties(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
-    const caller_frame = vm.frame;
     const mask = vm.function.byteCode()[vm.frame.pc];
     vm.frame.pc += 1;
     const rt = ctx.runtime;
@@ -3299,7 +3130,7 @@ pub noinline fn copyDataProperties(vm: *Vm) HostError!void {
         return err;
     };
     if (copied_plain) return;
-    const keys = try object_ops.objectRestOwnKeys(ctx, output, global, source);
+    const keys = try object_ops.objectRestOwnKeys(ctx, global, source);
     defer core.Object.freeKeys(rt, keys);
     // A Proxy ownKeys result lives only in this native list across the
     // traps and allocations below; keep its atoms alive.
@@ -3330,13 +3161,13 @@ pub noinline fn copyDataProperties(vm: *Vm) HostError!void {
                 // arrays / module namespaces take the interleaved path
                 // above); fall back defensively if that ever changes.
                 .descriptor => blk: {
-                    const maybe_desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, output, global, live_source, key);
+                    const maybe_desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, global, live_source, key);
                     const desc = maybe_desc orelse break :blk false;
                     break :blk (desc.enumerable orelse false);
                 },
             };
             if (!copy) continue;
-            const value = try object_ops.getValueProperty(ctx, output, global, rooted_source_value, key, vm.function, caller_frame);
+            const value = try object_ops.getValueProperty(ctx, global, rooted_source_value, key);
             var rooted_value = value;
             var value_root_values = [_]*core.JSValue{
                 &rooted_value,
@@ -3355,10 +3186,10 @@ pub noinline fn copyDataProperties(vm: *Vm) HostError!void {
         if (exclusion) |excluded| {
             if (excluded.hasOwnProperty(key)) continue;
         }
-        const maybe_desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, output, global, source, key);
+        const maybe_desc = try object_ops.objectRestOwnPropertyDescriptor(ctx, global, source, key);
         const desc = maybe_desc orelse continue;
         if (!(desc.enumerable orelse false)) continue;
-        const value = try object_ops.getValueProperty(ctx, output, global, rooted_source_value, key, vm.function, caller_frame);
+        const value = try object_ops.getValueProperty(ctx, global, rooted_source_value, key);
         var rooted_value = value;
         var value_root_frame = core.runtime.rootValues(.{&rooted_value});
         value_root_frame.activate(rt);
@@ -3401,7 +3232,7 @@ pub noinline fn specialObject(vm: *Vm) HostError!void {
 
 pub noinline fn getLength(vm: *Vm) HostError!void {
     const value = try vm.stack.pop();
-    const length = try object_ops.getValueProperty(vm.ctx, vm.output, vm.global, value, core.atom.ids.length, vm.function, vm.frame);
+    const length = try object_ops.getValueProperty(vm.ctx, vm.global, value, core.atom.ids.length);
     try vm.stack.pushOwned(length);
 }
 
@@ -3409,17 +3240,7 @@ pub noinline fn rest(vm: *Vm) HostError!void {
     const frame = vm.frame;
     const first_arg_idx = readInt(u16, vm.function.byteCode()[frame.pc..][0..2]);
     frame.pc += 2;
-    if (vm.ctx.array_shape) |initial_shape| {
-        // The realm's initial array shape already names its Array.prototype,
-        // as for `array_from`. Arguments are copied, which is what the owned
-        // fill does: values carry no reference counts.
-        const end = @min(frame.actual_arg_count, frame.args.len);
-        const start = @min(@as(usize, first_arg_idx), end);
-        try vm.stack.reserveAdditional(1);
-        const array_value = try core.array.constructLiteralOwnedDenseFromShape(vm.ctx.runtime, frame.args[start..end], initial_shape);
-        vm.stack.pushOwnedAssumeCapacity(array_value);
-        return;
-    }
+    // Miss continuation of `op_rest`: the realm has no initial array shape.
     // qjs OP_rest uses js_create_array → JS_NewArray (quickjs.c,
     // 5841-5844), whose shape proto is the realm Array.prototype. Rest arrays
     // must walk that real chain; the deleted class-name Get fallback is gone.
@@ -3518,15 +3339,12 @@ pub noinline fn dispatchNativeCall(
         const this_value = if (shape != .plain) stack.values[region_base] else core.JSValue.undefinedValue();
         result = builtin_dispatch.nativeFromBits(builtin_dispatch.callRecordFromVmInRealm(
             ctx,
-            vm.output,
             vm.global,
             func_obj,
             entry,
             target.realm,
             this_value,
             args,
-            vm.function,
-            frame,
         ));
         if (builtin_dispatch.nativeIsExc(ctx, result)) {
             return failureVm(vm, region_base, builtin_dispatch.nativeHostError(ctx));
@@ -3563,7 +3381,6 @@ pub inline fn methodManagedInlineEligible(rt: *const core.JSRuntime, entry: *con
 /// frame's handler (`.caught`) or the caller.
 pub noinline fn failure(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     stack: *stack_mod.Stack,
     frame: *frame_mod.Frame,
     catch_target: *?usize,
@@ -3572,7 +3389,7 @@ pub noinline fn failure(
     err: core.errors.HostError,
 ) core.errors.HostError!Outcome {
     call_runtime.popOwnedStackRegion(stack, region_base);
-    const caught = call_runtime.handleCatchableRuntimeError(ctx, output, stack, frame, catch_target, global, err) catch |handler_err|
+    const caught = call_runtime.handleCatchableRuntimeError(ctx, stack, frame, catch_target, global, err) catch |handler_err|
         return @errorCast(handler_err);
     if (caught) return .caught;
     return err;
@@ -3581,7 +3398,7 @@ pub noinline fn failure(
 /// `failure` with the Vm fields both call sites were threading through.
 /// `failure` itself stays `noinline` and keeps its signature.
 pub inline fn failureVm(vm: *Vm, region_base: usize, err: core.errors.HostError) core.errors.HostError!Outcome {
-    return failure(vm.ctx, vm.output, vm.stack, vm.frame, vm.catch_target, vm.global, region_base, err);
+    return failure(vm.ctx, vm.stack, vm.frame, vm.catch_target, vm.global, region_base, err);
 }
 
 // ----- RegExp literal creation -----
@@ -3637,30 +3454,6 @@ pub const DropResult = union(enum) {
     value,
     catch_target: ?usize,
 };
-pub fn pushInt32Operand(vm: *Vm) HostError!void {
-    const value = readInt(i32, vm.function.byteCode()[vm.frame.pc..][0..4]);
-    vm.frame.pc += 4;
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.int32(value));
-}
-
-pub fn pushBigIntI32Operand(vm: *Vm) HostError!void {
-    const value = readInt(i32, vm.function.byteCode()[vm.frame.pc..][0..4]);
-    vm.frame.pc += 4;
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.shortBigInt(value));
-}
-
-pub fn pushI16Operand(vm: *Vm) HostError!void {
-    const value = readInt(i16, vm.function.byteCode()[vm.frame.pc..][0..2]);
-    vm.frame.pc += 2;
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.int32(value));
-}
-
-pub fn pushI8Operand(vm: *Vm) HostError!void {
-    const value: i8 = @bitCast(vm.function.byteCode()[vm.frame.pc]);
-    vm.frame.pc += 1;
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.int32(value));
-}
-
 /// Plain immediate-integer push, no fusion of any kind.
 ///
 /// qjs has no runtime push+binop fusion: every push opcode is a standalone
@@ -3669,45 +3462,6 @@ pub fn pushI8Operand(vm: *Vm) HostError!void {
 /// pushes the immediate inline; this is the non-threaded fallback, kept
 /// byte-identical to it — a plain push, no stack-lhs fold.
 /// `push_minus1` .. `push_7`: the opcode number encodes the value.
-pub fn pushSmallInt(vm: *Vm, opc: u8) HostError!void {
-    const value: i32 = @as(i32, opc) - @as(i32, op.push_0);
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.int32(value));
-}
-
-pub fn pushUndefined(vm: *Vm) HostError!void {
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.undefinedValue());
-}
-
-pub fn pushNull(vm: *Vm) HostError!void {
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.nullValue());
-}
-
-/// `push_false` / `push_true`.
-pub fn pushBoolean(vm: *Vm, opc: u8) HostError!void {
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.boolean(opc == op.push_true));
-}
-
-pub noinline fn pushConst(vm: *Vm) HostError!void {
-    const index = readInt(u32, vm.function.byteCode()[vm.frame.pc..][0..4]);
-    vm.frame.pc += 4;
-    const value = vm.function.constantAt(index) orelse return error.TypeError;
-    vm.stack.pushAssumeCapacity(value);
-}
-
-pub noinline fn pushConst8(vm: *Vm) HostError!void {
-    const index = vm.function.byteCode()[vm.frame.pc];
-    vm.frame.pc += 1;
-    const value = vm.function.constantAt(index) orelse return error.TypeError;
-    vm.stack.pushAssumeCapacity(value);
-}
-
-pub fn pushAtomValue(vm: *Vm) HostError!void {
-    const atom_id = core.Atom.fromRaw(readInt(u32, vm.function.byteCode()[vm.frame.pc..][0..4]));
-    vm.frame.pc += 4;
-    const value = try vm.rt.atoms.toStringValue(vm.rt, atom_id);
-    vm.stack.pushOwnedAssumeCapacity(value);
-}
-
 pub noinline fn pushPrivateSymbol(ctx: *core.JSContext, stack: *stack_mod.Stack, function: *const bytecode.FunctionBytecode, frame: *frame_mod.Frame) !void {
     const template_atom = core.Atom.fromRaw(readInt(u32, function.byteCode()[frame.pc..][0..4]));
     frame.pc += 4;
@@ -3778,11 +3532,6 @@ pub noinline fn typeOf(vm: *Vm) HostError!void {
         core.atom.ids.type_object;
     const out = try vm.rt.atoms.toStringValue(vm.rt, atom_id);
     vm.stack.pushOwnedAssumeCapacity(out);
-}
-
-pub noinline fn typeOfIsUndefined(stack: *stack_mod.Stack) !void {
-    const value = try stack.pop();
-    stack.pushOwnedAssumeCapacity(core.JSValue.boolean(value.is(.undefined_value) or value_ops.isHTMLDDA(value)));
 }
 
 pub noinline fn typeOfIsFunction(stack: *stack_mod.Stack) !void {
@@ -3861,38 +3610,6 @@ pub fn nip(vm: *Vm) HostError!void {
     stack.pushOwnedAssumeCapacity(top);
 }
 
-pub fn dup2(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 2);
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushAssumeCapacity(a);
-    stack.pushAssumeCapacity(b);
-    stack.pushOwnedAssumeCapacity(a);
-    stack.pushOwnedAssumeCapacity(b);
-}
-
-pub fn dup1(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 2);
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushAssumeCapacity(a);
-    stack.pushOwnedAssumeCapacity(a);
-    stack.pushOwnedAssumeCapacity(b);
-}
-
-pub fn dup3(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 3);
-    const c = try stack.pop();
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushAssumeCapacity(a);
-    stack.pushAssumeCapacity(b);
-    stack.pushAssumeCapacity(c);
-    stack.pushOwnedAssumeCapacity(a);
-    stack.pushOwnedAssumeCapacity(b);
-    stack.pushOwnedAssumeCapacity(c);
-}
-
 pub fn insert2(vm: *Vm) HostError!void {
     const stack = vm.stack;
     try requireStackLen(stack, 2);
@@ -3915,19 +3632,6 @@ pub fn insert3(vm: *Vm) HostError!void {
     stack.pushOwnedAssumeCapacity(c);
 }
 
-pub fn insert4(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 4);
-    const d = try stack.pop();
-    const c = try stack.pop();
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushAssumeCapacity(d);
-    stack.pushOwnedAssumeCapacity(a);
-    stack.pushOwnedAssumeCapacity(b);
-    stack.pushOwnedAssumeCapacity(c);
-    stack.pushOwnedAssumeCapacity(d);
-}
-
 pub fn rot3l(vm: *Vm) HostError!void {
     const stack = vm.stack;
     try requireStackLen(stack, 3);
@@ -3936,42 +3640,6 @@ pub fn rot3l(vm: *Vm) HostError!void {
     const a = try stack.pop();
     stack.pushOwnedAssumeCapacity(b);
     stack.pushOwnedAssumeCapacity(c);
-    stack.pushOwnedAssumeCapacity(a);
-}
-
-pub fn rot3r(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 3);
-    const c = try stack.pop();
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushOwnedAssumeCapacity(c);
-    stack.pushOwnedAssumeCapacity(a);
-    stack.pushOwnedAssumeCapacity(b);
-}
-
-pub fn rot4l(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 4);
-    const d = try stack.pop();
-    const c = try stack.pop();
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushOwnedAssumeCapacity(b);
-    stack.pushOwnedAssumeCapacity(c);
-    stack.pushOwnedAssumeCapacity(d);
-    stack.pushOwnedAssumeCapacity(a);
-}
-
-pub fn rot5l(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 5);
-    const e = try stack.pop();
-    const d = try stack.pop();
-    const c = try stack.pop();
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushOwnedAssumeCapacity(b);
-    stack.pushOwnedAssumeCapacity(c);
-    stack.pushOwnedAssumeCapacity(d);
-    stack.pushOwnedAssumeCapacity(e);
     stack.pushOwnedAssumeCapacity(a);
 }
 
@@ -3999,56 +3667,8 @@ pub fn perm4(vm: *Vm) HostError!void {
     stack.pushOwnedAssumeCapacity(d);
 }
 
-pub fn perm5(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 5);
-    const e = try stack.pop();
-    const d = try stack.pop();
-    const c = try stack.pop();
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushOwnedAssumeCapacity(d);
-    stack.pushOwnedAssumeCapacity(a);
-    stack.pushOwnedAssumeCapacity(b);
-    stack.pushOwnedAssumeCapacity(c);
-    stack.pushOwnedAssumeCapacity(e);
-}
-
-pub fn swap2(stack: *stack_mod.Stack) !void {
-    try requireStackLen(stack, 4);
-    const d = try stack.pop();
-    const c = try stack.pop();
-    const b = try stack.pop();
-    const a = try stack.pop();
-    stack.pushOwnedAssumeCapacity(c);
-    stack.pushOwnedAssumeCapacity(d);
-    stack.pushOwnedAssumeCapacity(a);
-    stack.pushOwnedAssumeCapacity(b);
-}
-
-pub noinline fn isUndefinedOrNull(vm: *Vm) HostError!void {
-    const value = try vm.stack.pop();
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.boolean(value.is(.undefined_value) or value.is(.null_value)));
-}
-
-pub noinline fn isUndefined(stack: *stack_mod.Stack) !void {
-    const value = try stack.pop();
-    stack.pushOwnedAssumeCapacity(core.JSValue.boolean(value.is(.undefined_value)));
-}
-
-pub noinline fn isNull(vm: *Vm) HostError!void {
-    const value = try vm.stack.pop();
-    vm.stack.pushOwnedAssumeCapacity(core.JSValue.boolean(value.is(.null_value)));
-}
-
 fn requireStackLen(stack: *const stack_mod.Stack, required: usize) !void {
     if (stack.len() < required) return error.StackUnderflow;
-}
-
-fn expectStackInt32s(stack: *const stack_mod.Stack, expected: []const i32) !void {
-    try std.testing.expectEqual(expected.len, stack.len());
-    for (expected, 0..) |value, index| {
-        try std.testing.expectEqual(@as(?i32, value), stack.values[index].as(.int));
-    }
 }
 
 const functionObjectFromValue = object_ops.functionObjectFromValue;
@@ -4138,27 +3758,6 @@ test "push private symbol creates a fresh runtime atom per execution" {
     template_atom_released = true;
     _ = try rt.collectForTest();
     try std.testing.expect(rt.atoms.name(template_atom) == null);
-}
-
-test "stack rearrange opcodes validate depth before mutating stack" {
-    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
-    defer rt.destroy();
-    const ctx = try core.JSContext.create(rt, .{});
-    defer ctx.destroy();
-    var stack = stack_mod.Stack.init(rt, 8);
-    defer stack.deinit(rt);
-
-    try stack.pushOwned(core.JSValue.int32(1));
-    try stack.pushOwned(core.JSValue.int32(2));
-    try std.testing.expectError(error.StackUnderflow, dup3(&stack));
-    try expectStackInt32s(&stack, &.{ 1, 2 });
-
-    try stack.pushOwned(core.JSValue.int32(3));
-    try std.testing.expectError(error.StackUnderflow, insert4(&stack));
-    try expectStackInt32s(&stack, &.{ 1, 2, 3 });
-
-    try std.testing.expectError(error.StackUnderflow, swap2(&stack));
-    try expectStackInt32s(&stack, &.{ 1, 2, 3 });
 }
 
 test "push private symbol stack failure does not retain transient private atom" {
@@ -4284,7 +3883,6 @@ pub noinline fn createStackVm(vm: *Vm) HostError!void {
 
 pub noinline fn execVm(vm: *Vm) HostError!void {
     const ctx = vm.ctx;
-    const output = vm.output;
     const global = vm.global;
     const stack = vm.stack;
     const function = vm.function;
@@ -4326,55 +3924,19 @@ pub noinline fn execVm(vm: *Vm) HostError!void {
         // The final encoding of to_propkey (the direct id 112 is reclaimed;
         // only the parser's phase-1 stream still carries it).
         bytecode.opcode.ext0_sub.to_propkey => {
-            try vm_property.toPropKeyVm(ctx, output, global, stack, function, frame, catch_target);
+            try vm_property.toPropKeyVm(ctx, global, stack, frame, catch_target);
         },
         // The final encoding of set_name_computed. The opcode constant is
         // passed literally -- the shared setName helper selects its
         // computed arm from it, never from the stream byte.
         bytecode.opcode.ext0_sub.set_name_computed => {
-            try vm_property.setName(ctx, output, global, stack, function, frame, bytecode.opcode.op.set_name_computed);
+            try vm_property.setName(ctx, global, stack, function, frame, bytecode.opcode.op.set_name_computed);
         },
         bytecode.opcode.ext0_sub.set_proto => {
             try setProto(ctx, stack);
         },
         bytecode.opcode.ext0_sub.check_ctor_return => {
             try checkCtorReturnVm(vm);
-        },
-        bytecode.opcode.ext0_sub.is_undefined => {
-            try isUndefined(stack);
-        },
-        bytecode.opcode.ext0_sub.typeof_is_undefined => {
-            try typeOfIsUndefined(stack);
-        },
-        bytecode.opcode.ext0_sub.typeof_is_function => {
-            try typeOfIsFunction(stack);
-        },
-        bytecode.opcode.ext0_sub.insert4 => {
-            try insert4(stack);
-        },
-        bytecode.opcode.ext0_sub.rot5l => {
-            try rot5l(stack);
-        },
-        bytecode.opcode.ext0_sub.perm5 => {
-            try perm5(stack);
-        },
-        bytecode.opcode.ext0_sub.dup2 => {
-            try dup2(stack);
-        },
-        bytecode.opcode.ext0_sub.swap2 => {
-            try swap2(stack);
-        },
-        bytecode.opcode.ext0_sub.rot3r => {
-            try rot3r(stack);
-        },
-        bytecode.opcode.ext0_sub.rot4l => {
-            try rot4l(stack);
-        },
-        bytecode.opcode.ext0_sub.dup3 => {
-            try dup3(stack);
-        },
-        bytecode.opcode.ext0_sub.dup1 => {
-            try dup1(stack);
         },
         else => return error.InvalidBytecode,
     }
@@ -4393,8 +3955,8 @@ fn addResourceWithHint(vm: *Vm, hint_byte: u8) HostError!void {
     const args = stack.values[stack_len - 2 .. stack_len];
 
     _ = switch (hint) {
-        .sync => disposable_ops.usingAddSyncResource(ctx, vm.output, vm.global, args),
-        .async => disposable_ops.usingAddAsyncResource(ctx, vm.output, vm.global, args),
+        .sync => disposable_ops.usingAddSyncResource(ctx, vm.global, args),
+        .async => disposable_ops.usingAddAsyncResource(ctx, vm.global, args),
     } catch |err| {
         try popOwnedOperands(stack, 2);
         return err;
@@ -4404,7 +3966,6 @@ fn addResourceWithHint(vm: *Vm, hint_byte: u8) HostError!void {
 
 fn disposeStack(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     stack_value: core.JSValue,
     completion: ?core.JSValue,
@@ -4421,14 +3982,14 @@ fn disposeStack(
     if (!disposable_stack.disposableStackHasAsyncHint() and !async_started) {
         if (completion) |thrown| {
             const args = [_]core.JSValue{ stack_value, thrown };
-            _ = try disposable_ops.usingDisposeSyncStackForThrow(ctx, output, global, &args);
+            _ = try disposable_ops.usingDisposeSyncStackForThrow(ctx, global, &args);
         } else {
             const args = [_]core.JSValue{stack_value};
-            _ = try disposable_ops.usingDisposeSyncStack(ctx, output, global, &args);
+            _ = try disposable_ops.usingDisposeSyncStack(ctx, global, &args);
         }
         return stack_value;
     }
-    return disposable_ops.usingAsyncDisposeStep(ctx, output, global, disposable_stack, completion);
+    return disposable_ops.usingAsyncDisposeStep(ctx, global, disposable_stack, completion);
 }
 
 pub noinline fn disposeStackVm(vm: *Vm, disposition: DisposalDisposition) HostError!void {
@@ -4443,7 +4004,7 @@ pub noinline fn disposeStackVm(vm: *Vm, disposition: DisposalDisposition) HostEr
     const stack_value = stack.values[operand_base];
     const completion = if (disposition == .throw) stack.values[operand_base + 1] else null;
 
-    const result = disposeStack(vm.ctx, vm.output, vm.global, stack_value, completion) catch |err| {
+    const result = disposeStack(vm.ctx, vm.global, stack_value, completion) catch |err| {
         try popOwnedOperands(stack, operand_count);
         return err;
     };

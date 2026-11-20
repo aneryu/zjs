@@ -201,55 +201,19 @@ fn lowerScopeVarOpLocal(op_id: u8) u8 {
     };
 }
 
-/// Shortest-form local-slot opcode triple. Mirrors `put_short_code`:
-/// - `idx ∈ [0, 4)` → 1-byte short forms `get_loc0..3` / `put_loc0..3`
-///   / `set_loc0..3` (idx encoded in opcode id).
-/// - `idx ∈ [4, 256)` → 2-byte `get_loc8` / `put_loc8` / `set_loc8`
-///   (1-byte op + u8 idx).
-/// - `idx ∈ [256, 65536)` → 3-byte `get_loc` / `put_loc` / `set_loc`
-///   (1-byte op + u16 idx).
+/// The opcode a resolved slot access lowers to and its encoded length. Slot
+/// accesses are emitted in the 3-byte u16 form here; label resolution picks the
+/// short encodings later.
 const ShortLocForm = struct {
     /// Selected opcode id.
     op_id: u8,
-    /// Total byte length (1, 2, or 3) the encoder will produce.
+    /// Total encoded byte length.
     size: u8,
-    /// Operand byte width (0 for short, 1 for u8, 2 for u16).
+    /// Operand byte width (0 for none, 2 for u16).
     operand_size: u8,
 };
 
-fn selectShortLoc(base_op: u8, idx: u16) ShortLocForm {
-    if (idx < 4) {
-        const short_base: u8 = switch (base_op) {
-            opcode.op.get_loc => opcode.op.get_loc0,
-            opcode.op.put_loc => opcode.op.put_loc0,
-            opcode.op.set_loc => opcode.op.set_loc0,
-            else => unreachable,
-        };
-        return .{
-            .op_id = short_base + @as(u8, @intCast(idx)),
-            .size = 1,
-            .operand_size = 0,
-        };
-    }
-    if (idx < 256) {
-        const op_id: u8 = switch (base_op) {
-            opcode.op.get_loc => opcode.op.get_loc8,
-            opcode.op.put_loc => opcode.op.put_loc8,
-            opcode.op.set_loc => opcode.op.set_loc8,
-            else => unreachable,
-        };
-        return .{ .op_id = op_id, .size = 2, .operand_size = 1 };
-    }
-    return .{ .op_id = base_op, .size = 3, .operand_size = 2 };
-}
-
-fn shortOpcodesEnabled(ctx: *const JSContext) bool {
-    const fd = ctx.function_def orelse return false;
-    return fd.use_short_opcodes;
-}
-
-fn selectLocForm(ctx: *const JSContext, base_op: u8, idx: u16) ShortLocForm {
-    if (shortOpcodesEnabled(ctx)) return selectShortLoc(base_op, idx);
+fn wideForm(base_op: u8) ShortLocForm {
     return .{ .op_id = base_op, .size = 3, .operand_size = 2 };
 }
 
@@ -710,9 +674,9 @@ fn isPrivateSetterCompanionName(ctx: *const JSContext, private_atom: atom.Atom, 
         std.mem.eql(u8, candidate_name[private_name.len..], suffix);
 }
 
-fn writePrivateAccessor(ctx: *const JSContext, w: *AtomWriter, res: PrivateFieldResolution) void {
+fn writePrivateAccessor(w: *AtomWriter, res: PrivateFieldResolution) void {
     if (res.is_ref) {
-        const form = selectVarRefForm(ctx, opcode.op.get_var_ref, res.idx);
+        const form = wideForm(opcode.op.get_var_ref);
         w.op(form.op_id);
         switch (form.operand_size) {
             0 => {},
@@ -722,11 +686,10 @@ fn writePrivateAccessor(ctx: *const JSContext, w: *AtomWriter, res: PrivateField
         return;
     }
 
-    const form = selectLocForm(ctx, opcode.op.get_loc, res.idx);
+    const form = wideForm(opcode.op.get_loc);
     w.op(form.op_id);
     switch (form.operand_size) {
         0 => {},
-        1 => w.op(@intCast(res.idx)),
         2 => w.u16(res.idx),
         else => unreachable,
     }
@@ -749,17 +712,17 @@ fn writeLoweredPrivateField(
         opcode.op.scope_get_private_field, opcode.op.scope_get_private_field2 => switch (res.var_kind) {
             .private_field => {
                 if (op_id == opcode.op.scope_get_private_field2) w.op(opcode.op.dup);
-                writePrivateAccessor(ctx, w, res);
+                writePrivateAccessor(w, res);
                 w.op(opcode.op.get_private_field);
             },
             .private_method => {
-                writePrivateAccessor(ctx, w, res);
+                writePrivateAccessor(w, res);
                 w.op(opcode.op.check_brand);
                 if (op_id == opcode.op.scope_get_private_field) w.op(opcode.op.nip);
             },
             .private_getter, .private_getter_setter => {
                 if (op_id == opcode.op.scope_get_private_field2) w.op(opcode.op.dup);
-                writePrivateAccessor(ctx, w, res);
+                writePrivateAccessor(w, res);
                 w.op(opcode.op.check_brand);
                 writePrivateCallMethod(w, 0);
             },
@@ -768,13 +731,13 @@ fn writeLoweredPrivateField(
         },
         opcode.op.scope_put_private_field => switch (res.var_kind) {
             .private_field => {
-                writePrivateAccessor(ctx, w, res);
+                writePrivateAccessor(w, res);
                 w.op(opcode.op.put_private_field);
             },
             .private_method, .private_getter => writeThrowVarReadOnly(w, atom_id),
             .private_setter, .private_getter_setter => {
                 const setter = resolvePrivate(ctx, atom_id, scope_level, .setter) orelse return error.ClosureVarNotFound;
-                writePrivateAccessor(ctx, w, setter);
+                writePrivateAccessor(w, setter);
                 w.op(opcode.op.swap);
                 w.op(opcode.op.ext0);
                 w.op(opcode.ext0_sub.rot3r);
@@ -792,7 +755,7 @@ fn writeLoweredPrivateField(
                 resolvePrivate(ctx, atom_id, scope_level, .setter) orelse return error.ClosureVarNotFound
             else
                 res;
-            writePrivateAccessor(ctx, w, element);
+            writePrivateAccessor(w, element);
             w.op(opcode.op.private_in);
         },
         else => unreachable,
@@ -839,7 +802,7 @@ fn lowerEnterScope(ctx: *const JSContext, output: ?[]u8, out_idx: *usize, scope:
         const loc_idx: u16 = @intCast(idx);
         if (fd.arguments_arg_idx == null or idx != fd.arguments_arg_idx.?) {
             if (varNeedsScopeFunctionInit(vd)) {
-                const form = selectLocForm(ctx, opcode.op.put_loc, loc_idx);
+                const form = wideForm(opcode.op.put_loc);
                 if (output) |out| {
                     try emitFClosure(out, out_idx, vd.func_pool_idx.?);
                     writeSelectedLocForm(out, out_idx, form, loc_idx);
@@ -894,49 +857,6 @@ fn lowerScopeVarOpClosure(op_id: u8) u8 {
         opcode.op.scope_put_var_init => opcode.op.put_var_ref,
         else => unreachable,
     };
-}
-
-fn selectShortVarRef(base_op: u8, idx: u16) ShortLocForm {
-    if (idx < 4) {
-        const short_base: u8 = switch (base_op) {
-            opcode.op.get_var_ref => opcode.op.get_var_ref0,
-            opcode.op.put_var_ref => opcode.op.put_var_ref0,
-            opcode.op.set_var_ref => opcode.op.set_var_ref0,
-            else => return .{ .op_id = base_op, .size = 3, .operand_size = 2 },
-        };
-        return .{
-            .op_id = short_base + @as(u8, @intCast(idx)),
-            .size = 1,
-            .operand_size = 0,
-        };
-    }
-    return .{ .op_id = base_op, .size = 3, .operand_size = 2 };
-}
-
-fn selectVarRefForm(ctx: *const JSContext, base_op: u8, idx: u16) ShortLocForm {
-    if (shortOpcodesEnabled(ctx)) return selectShortVarRef(base_op, idx);
-    return .{ .op_id = base_op, .size = 3, .operand_size = 2 };
-}
-
-fn selectShortArg(base_op: u8, idx: u16) ShortLocForm {
-    if (idx < 4) {
-        const short_base: u8 = switch (base_op) {
-            opcode.op.get_arg => opcode.op.get_arg0,
-            opcode.op.put_arg => opcode.op.put_arg0,
-            else => unreachable,
-        };
-        return .{
-            .op_id = short_base + @as(u8, @intCast(idx)),
-            .size = 1,
-            .operand_size = 0,
-        };
-    }
-    return .{ .op_id = base_op, .size = 3, .operand_size = 2 };
-}
-
-fn selectArgForm(ctx: *const JSContext, base_op: u8, idx: u16) ShortLocForm {
-    if (shortOpcodesEnabled(ctx)) return selectShortArg(base_op, idx);
-    return .{ .op_id = base_op, .size = 3, .operand_size = 2 };
 }
 
 fn lookupArg(ctx: *const JSContext, atom_id: atom.Atom) ?u16 {
@@ -1000,7 +920,7 @@ const ScopeVarLookup = struct {
 /// QuickJS keeps `idx` from the one linked walk and tests ARG_SCOPE_END
 /// directly; losing it here used to make V2 walk the same chain again on
 /// every miss merely to decide whether formal arguments are visible.
-inline fn resolveScopeVarLookupImpl(
+noinline fn resolveScopeVarLookupImpl(
     comptime trust_final_scope_links: bool,
     ctx: *const JSContext,
     atom_id: atom.Atom,
@@ -1092,7 +1012,7 @@ const ScopeVarBinding = union(enum) {
     global: u16,
 };
 
-inline fn resolveLocalOrArgImpl(
+noinline fn resolveLocalOrArgImpl(
     comptime trust_final_scope_links: bool,
     ctx: *const JSContext,
     atom_id: atom.Atom,
@@ -1539,7 +1459,7 @@ fn evalVarObjectProbePlan(
     var with_iter = LocalWithProbeIterator.init(ctx, atom_id, scope_level);
     while (with_iter.next()) |idx| {
         plan.count += 1;
-        plan.prefix_size += evalVarObjectProbeAccessorSize(ctx, .{ .with_local = idx }) + probe_size;
+        plan.prefix_size += evalVarObjectProbeAccessorSize(.{ .with_local = idx }) + probe_size;
     }
     if (try staticBindingStopsDynamicEnvProbes(ctx, atom_id, scope_level)) {
         return if (plan.count == 0) null else plan;
@@ -1550,12 +1470,12 @@ fn evalVarObjectProbePlan(
     if (!scopeUsesArgumentEnvironmentOnly(fd, scope_level)) {
         if (fd.var_object_idx) |idx| {
             plan.count += 1;
-            plan.prefix_size += evalVarObjectProbeAccessorSize(ctx, .{ .local = idx }) + probe_size;
+            plan.prefix_size += evalVarObjectProbeAccessorSize(.{ .local = idx }) + probe_size;
         }
     }
     if (fd.arg_var_object_idx) |idx| {
         plan.count += 1;
-        plan.prefix_size += evalVarObjectProbeAccessorSize(ctx, .{ .local = idx }) + probe_size;
+        plan.prefix_size += evalVarObjectProbeAccessorSize(.{ .local = idx }) + probe_size;
     }
     if (resolveLocalOrArg(ctx, atom_id, scope_level)) |binding| switch (binding) {
         .local => |loc_idx| if (isLocalFunctionName(ctx, loc_idx)) return if (plan.count == 0) null else plan,
@@ -1564,7 +1484,7 @@ fn evalVarObjectProbePlan(
     var closure_iter = ClosureDynamicEnvProbeIterator.init(ctx, atom_id);
     while (closure_iter.next()) |idx| {
         plan.count += 1;
-        plan.prefix_size += evalVarObjectProbeAccessorSize(ctx, evalVarObjectClosureProbe(fd.closure_var[idx], idx)) + probe_size;
+        plan.prefix_size += evalVarObjectProbeAccessorSize(evalVarObjectClosureProbe(fd.closure_var[idx], idx)) + probe_size;
     }
     return if (plan.count == 0) null else plan;
 }
@@ -1629,7 +1549,7 @@ fn closureScopeVarAction(
         return if (assigning_strict) ScopeVarAction.throwReadonly(.{}) else ScopeVarAction.dropAction();
     }
     const ref_op = lowerScopeVarOpForClosure(ctx, atom_id, ref_idx, op_id);
-    return ScopeVarAction.form(selectVarRefForm(ctx, ref_op, ref_idx), ref_idx);
+    return ScopeVarAction.form(wideForm(ref_op), ref_idx);
 }
 
 /// Opcode half of QuickJS `resolve_scope_var` for an identity already
@@ -1645,7 +1565,7 @@ fn planResolvedScopeVarAction(
     return switch (binding) {
         .arg => |arg_idx| blk: {
             const arg_op = lowerScopeVarOpArg(op_id) orelse return error.InvalidBytecode;
-            break :blk ScopeVarAction.form(selectArgForm(ctx, arg_op, arg_idx), arg_idx);
+            break :blk ScopeVarAction.form(wideForm(arg_op), arg_idx);
         },
         .local => |loc_idx| blk: {
             if (op_id == opcode.op.scope_put_var) {
@@ -1665,7 +1585,7 @@ fn planResolvedScopeVarAction(
                 );
             }
             const local_op = lowerScopeVarOpLocal(op_id);
-            break :blk ScopeVarAction.form(selectLocForm(ctx, local_op, loc_idx), loc_idx);
+            break :blk ScopeVarAction.form(wideForm(local_op), loc_idx);
         },
         .closure => |ref_idx| closureScopeVarAction(ctx, atom_id, ref_idx, op_id),
         .global => |ref_idx| ScopeVarAction.form(
@@ -1695,10 +1615,10 @@ fn writeScopeVarAction(
     }
 }
 
-fn evalVarObjectProbeAccessorSize(ctx: *const JSContext, probe: EvalVarObjectProbe) usize {
+fn evalVarObjectProbeAccessorSize(probe: EvalVarObjectProbe) usize {
     return switch (probe) {
-        .local, .with_local => |idx| selectLocForm(ctx, opcode.op.get_loc, idx).size,
-        .ref, .with_ref => |idx| selectVarRefForm(ctx, opcode.op.get_var_ref, idx).size,
+        .local, .with_local => wideForm(opcode.op.get_loc).size,
+        .ref, .with_ref => wideForm(opcode.op.get_var_ref).size,
     };
 }
 
@@ -1745,16 +1665,16 @@ const GetRefPlan = union(enum) {
 
 fn loweredScopeGetRefPlan(ctx: *const JSContext, atom_id: atom.Atom, scope_level: i32) GetRefPlan {
     if (resolveLocalOrArg(ctx, atom_id, scope_level)) |binding| return switch (binding) {
-        .arg => |arg_idx| .{ .slot = .{ .form = selectArgForm(ctx, opcode.op.get_arg, arg_idx), .idx = arg_idx } },
+        .arg => |arg_idx| .{ .slot = .{ .form = wideForm(opcode.op.get_arg), .idx = arg_idx } },
         .local => |loc_idx| if (isEvalNonLexicalLocal(ctx, loc_idx))
             .global
         else if (isLexicalLocal(ctx, loc_idx))
             .{ .loc_check = loc_idx }
         else
-            .{ .slot = .{ .form = selectLocForm(ctx, opcode.op.get_loc, loc_idx), .idx = loc_idx } },
+            .{ .slot = .{ .form = wideForm(opcode.op.get_loc), .idx = loc_idx } },
     };
     if (lookupClosureVar(ctx, atom_id)) |ref_idx| {
-        return .{ .slot = .{ .form = selectVarRefForm(ctx, opcode.op.get_var_ref, ref_idx), .idx = ref_idx } };
+        return .{ .slot = .{ .form = wideForm(opcode.op.get_var_ref), .idx = ref_idx } };
     }
     return .global;
 }
@@ -1797,36 +1717,35 @@ fn loweredScopeMakeRefPlan(ctx: *const JSContext, atom_id: atom.Atom, scope_leve
         else if (localReadOnlyWrite(ctx, loc_idx)) |write|
             .{ .throw_read_only = write }
         else if (localIsFunctionName(ctx, loc_idx))
-            .{ .function_name = .{ .form = selectLocForm(ctx, opcode.op.get_loc, loc_idx), .idx = loc_idx } }
+            .{ .function_name = .{ .form = wideForm(opcode.op.get_loc), .idx = loc_idx } }
         else
             .{ .slot_ref = .{ .op_id = opcode.op.make_loc_ref, .idx = loc_idx } },
     };
     if (lookupClosureVar(ctx, atom_id)) |ref_idx| {
         if (closureVarReadOnlyWrite(ctx, ref_idx)) |write| return .{ .throw_read_only = write };
         if (closureVarKind(ctx, ref_idx) == .function_name) {
-            return .{ .function_name = .{ .form = selectVarRefForm(ctx, opcode.op.get_var_ref, ref_idx), .idx = ref_idx } };
+            return .{ .function_name = .{ .form = wideForm(opcode.op.get_var_ref), .idx = ref_idx } };
         }
         return .{ .slot_ref = .{ .op_id = opcode.op.make_var_ref_ref, .idx = ref_idx } };
     }
     return .dynamic;
 }
 
-fn writeEvalVarObjectProbeAccessor(ctx: *const JSContext, output: []u8, out_idx: *usize, probe: EvalVarObjectProbe) Error!void {
+fn writeEvalVarObjectProbeAccessor(output: []u8, out_idx: *usize, probe: EvalVarObjectProbe) Error!void {
     switch (probe) {
         .local, .with_local => |idx| {
-            const form = selectLocForm(ctx, opcode.op.get_loc, idx);
+            const form = wideForm(opcode.op.get_loc);
             if (out_idx.* + form.size > output.len) return error.InvalidBytecode;
             output[out_idx.*] = form.op_id;
             switch (form.operand_size) {
                 0 => {},
-                1 => output[out_idx.* + 1] = @intCast(idx),
                 2 => std.mem.writeInt(u16, output[out_idx.* + 1 ..][0..2], idx, .little),
                 else => unreachable,
             }
             out_idx.* += form.size;
         },
         .ref, .with_ref => |idx| {
-            const form = selectVarRefForm(ctx, opcode.op.get_var_ref, idx);
+            const form = wideForm(opcode.op.get_var_ref);
             if (out_idx.* + form.size > output.len) return error.InvalidBytecode;
             output[out_idx.*] = form.op_id;
             switch (form.operand_size) {
@@ -1971,7 +1890,7 @@ fn localWriteThrowsReadOnly(ctx: *const JSContext, loc_idx: u16) bool {
 ///   (the only lexical initialization QuickJS checks for re-entry).
 ///
 /// All check variants are 3-byte u16 forms (no short variants in
-/// QuickJS), so callers must NOT run `selectShortLoc` on the result.
+/// QuickJS).
 fn lowerScopeVarOpLexical(op_id: u8) u8 {
     return switch (op_id) {
         opcode.op.scope_get_var => opcode.op.get_loc_check,
@@ -1996,7 +1915,6 @@ fn writeSelectedLocForm(output: []u8, out_idx: *usize, form: ShortLocForm, loc_i
     output[out_idx.*] = form.op_id;
     switch (form.operand_size) {
         0 => {},
-        1 => output[out_idx.* + 1] = @intCast(loc_idx),
         2 => std.mem.writeInt(u16, output[out_idx.* + 1 ..][0..2], loc_idx, .little),
         else => unreachable,
     }

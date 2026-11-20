@@ -201,9 +201,8 @@ fn construct(c: *zjs.Call) !zjs.Value {
     const global = c.global() orelse return error.InvalidBuiltinRegistry;
     // WebIDL converts `message` then `name` with ToString (user code may run,
     // and prints through the invocation's writer).
-    const output = zjs.exec.builtin_dispatch.vmCallerView(c.ctx.core).output;
-    const message = if (c.arg(0).is(.undefined_value)) c.arg(0) else try zjs.exec.string_ops.toStringForAnnexB(c.ctx.core, output, global, c.arg(0), null, null);
-    const name = if (c.arg(1).is(.undefined_value)) c.arg(1) else try zjs.exec.string_ops.toStringForAnnexB(c.ctx.core, output, global, c.arg(1), null, null);
+    const message = if (c.arg(0).is(.undefined_value)) c.arg(0) else try zjs.exec.string_ops.toStringForAnnexB(c.ctx.core, global, c.arg(0));
+    const name = if (c.arg(1).is(.undefined_value)) c.arg(1) else try zjs.exec.string_ops.toStringForAnnexB(c.ctx.core, global, c.arg(1));
     return createDOMException(c.ctx.core, global, prototype, message, name);
 }
 
@@ -234,7 +233,7 @@ fn createDOMException(ctx: *core.JSContext, global: *core.Object, prototype: cor
 }
 
 fn legacyCode(rt: *core.JSRuntime, name_value: core.JSValue) !i32 {
-    var name = std.ArrayList(u8).empty;
+    var name = zjs.ByteList.empty;
     defer name.deinit(rt.nativeAllocator());
     try value_ops.appendRawString(rt, &name, name_value);
     for (dom_exception_names, 0..) |candidate, index| {

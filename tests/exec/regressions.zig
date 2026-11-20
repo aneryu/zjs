@@ -29,10 +29,10 @@ test "descriptor contract rejects malformed input before proxy or conversion cal
     const value = try global.getProperty(try rt.internAtom("reviewValue"));
     const bad = core.Descriptor{ .value_present = true, .value = value };
     const ops = zjs.exec.object_ops;
-    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.proxyDefineOwnProperty(js.context, null, global, proxy, core.atom.ids.name, bad, null, null));
-    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.defineOwnPropertyVm(js.context, null, global, proxy, core.atom.ids.name, bad, .return_false, null, null));
-    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.defineOwnPropertyVm(js.context, null, global, array, core.atom.ids.length, bad, .return_false, null, null));
-    try std.testing.expectError(error.InvalidPropertyDescriptor, zjs.exec.array_ops.typedArrayDefineOwnPropertyVm(js.context, null, global, typed, core.Atom.taggedInt(0), bad));
+    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.proxyDefineOwnProperty(js.context, global, proxy, core.atom.ids.name, bad));
+    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.defineOwnPropertyVm(js.context, global, proxy, core.atom.ids.name, bad, .return_false));
+    try std.testing.expectError(error.InvalidPropertyDescriptor, ops.defineOwnPropertyVm(js.context, global, array, core.atom.ids.length, bad, .return_false));
+    try std.testing.expectError(error.InvalidPropertyDescriptor, zjs.exec.array_ops.typedArrayDefineOwnPropertyVm(js.context, global, typed, core.Atom.taggedInt(0), bad));
     _ = try js.eval("assert.sameValue(reviewCalls, 0); assert.sameValue(reviewArray.length, 0); assert.sameValue(reviewTyped[0], 0);");
 }
 
@@ -3352,12 +3352,12 @@ test "an interrupt raised inside an iterator's return() during a throw is not sw
         var state = InterruptTestState{ .stop = true };
         js.runtime.setInterruptHandler(InterruptTestState.poll, &state);
         defer js.runtime.setInterruptHandler(null, null);
-        try std.testing.expectError(error.Interrupted, engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, null, global, core.JSValue.undefinedValue(), run, &.{}, null, null));
+        try std.testing.expectError(error.Interrupted, engine.exec.call_runtime.callValueOrBytecodeRoot(js.context, global, core.JSValue.undefinedValue(), run, &.{}));
         try std.testing.expect(js.context.exceptionIsUncatchable());
         _ = js.context.takeException();
         js.runtime.setInterruptHandler(null, null);
         const caught = try global.getProperty(try js.runtime.internAtom("caught"));
-        var buffer = std.ArrayList(u8).empty;
+        var buffer = zjs.ByteList.empty;
         defer buffer.deinit(js.runtime.nativeAllocator());
         try engine.exec.value_ops.appendRawString(js.runtime, &buffer, caught);
         try std.testing.expectEqualStrings("none", buffer.items);
@@ -9140,4 +9140,107 @@ test "global var stores of young objects into promoted cells survive a minor" {
         var expected: [96]u8 = undefined;
         _ = try js.eval(try std.fmt.bufPrint(&expected, "if (gv.i !== {d}) throw new Error('lost');", .{round}));
     }
+}
+
+test "radix formatting, apply-forwarding constructors and complex-parameter callbacks agree with QuickJS" {
+    // Paths that test262 and the benchmarks leave unexecuted: non-decimal
+    // Number.prototype.toString with a fraction, a constructor that forwards
+    // `arguments` through `initialize.apply` (inlined once hot, then
+    // invalidated by replacing the method), and array callbacks whose
+    // parameter list needs the owned-argument call route.
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+    try helpers.expectPrints(
+        \\print([(0.1).toString(3),(1e21).toString(7),(1e-7).toString(36),(123.456).toString(2),(-0.5).toString(5),(2**53).toString(3),(1/3).toString(36),(255.5).toString(16)].join('|'));
+        \\var Class = { create: function() { return function() { this.initialize.apply(this, arguments); } } };
+        \\var V = Class.create(); V.prototype = { initialize: function(x, y, z) { this.x = x; this.y = y; this.z = z; } };
+        \\function mk(i){ return new V(i, 2, 3); } var s = 0; for (var i = 0; i < 20000; i++) { var o = mk(i); s += o.x + o.y + o.z; } print(s);
+        \\V.prototype.initialize = function(x){ this.x = -x; this.y = 0; this.z = 0; }; print(mk(5).x);
+        \\var t=0; [1,2,3].map(function(a=1,...r){ t+=a+arguments.length+r.length; return a }); [3,1,2].sort(function(a,b=0){ t++; return a-b }); print(t);
+    ,
+        \\0.0022002200220022002200220022002201|5135235413265003023000000|0.000061oezo085tj|1111011.0111010010111100011010100111111011111001110111|-0.222222222222222222222222|1121202011211211122211100012101120|0.c|ff.8
+        \\200090000
+        \\-5
+        \\24
+        \\
+    );
+    _ = js;
+}
+
+test "mixed-width string equality, owned-argument Reflect.apply, huge exponents and fused-read TDZ agree with node" {
+    // Paths no other test or benchmark executes: equality between strings
+    // of different width or shape, Reflect.apply into a function whose
+    // parameter list needs the owned-argument route, decimal exponents past
+    // the fast parser, a branching constructor inlined at one hot site, a
+    // builtin accessor read from one hot site, for-of over a capturing
+    // next(), a fused closure-variable read in the temporal dead zone, and a
+    // statement that fails after its return expression was re-attributed.
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+    try helpers.expectPrints(
+        \\var out = [];
+        \\// equality between strings of different width or shape (rope vs flat)
+        \\function seq(a, b) { return a === b; } function sne(a, b) { return a !== b; }
+        \\function leq(a, b) { return a == b; } function lne(a, b) { return a != b; }
+        \\var wide = "Āb", narrow = "ab", rope = "x".repeat(300) + "y".repeat(300), flat = ("x".repeat(300) + "y".repeat(300)).split("").join("");
+        \\out.push(seq(wide, narrow), sne(wide, narrow), leq(wide, narrow), lne(wide, narrow));
+        \\out.push(seq(rope, flat), sne(rope, flat), leq(rope, flat), lne(rope, flat), leq(rope, "z"), lne(rope + "!", flat));
+        \\out.push(seq("aĀ".slice(0, 1), "a"), lne("Āā", "Āā"));
+        \\// a call through Reflect.apply into a function with a default parameter that reads `arguments`
+        \\function dflt(a = 0) { return arguments.length + a; }
+        \\out.push(Reflect.apply(dflt, undefined, [1, 2]), Reflect.apply(dflt, null, []), [3].map(function (v) { return Reflect.apply(dflt, null, [v, v, v]); })[0]);
+        \\// a decimal exponent beyond the fast parser
+        \\out.push(Number("1e99999999999"), Number("-1e99999999999"), Number("1e-99999999999"), Number("123456789012345678e-99999999999"));
+        \\// a constructor with a branch, called from one hot site
+        \\function P(x) { this.v = x ? 1 : 2; }
+        \\var sum = 0; for (var i = 0; i < 2000; i++) sum += new P(i & 1).v; out.push(sum);
+        \\// accessor on a builtin prototype read from one hot site
+        \\var re = /a/gi, src = ""; for (var j = 0; j < 2000; j++) src = re.source + re.flags; out.push(src);
+        \\// for-of over an iterator whose next() captures a variable
+        \\var it = { [Symbol.iterator]() { return this; }, i: 0, next() { let n = this.i++; const g = () => n; return { done: n > 2, value: g }; } };
+        \\var got = []; for (const f of it) got.push(f()); out.push(got.join(""));
+        \\// a fused closure-variable read that hits the temporal dead zone
+        \\function tdz() { var a, b, c, d, e = 1; return lateLet + e; }
+        \\var tdzResult; try { tdz(); tdzResult = "no throw"; } catch (err) { tdzResult = err.constructor.name; }
+        \\let lateLet = 1; out.push(tdzResult, tdz());
+        \\// a statement that fails after its return expression was re-attributed
+        \\var syn; try { Function("return g() x"); syn = "no throw"; } catch (err) { syn = err.constructor.name; } out.push(syn);
+        \\// an indirect-eval `var` over a global accessor that has no setter
+        \\Object.defineProperty(globalThis, "accOnly", { get() { return 1; }, configurable: true }); (0, eval)("var accOnly = 2"); out.push(typeof accOnly, accOnly);
+        \\print(JSON.stringify(out, function (k, v) { return typeof v === "number" && !isFinite(v) ? String(v) : v; }));
+    ,
+        \\[false,true,false,true,true,false,true,false,false,true,true,false,3,0,6,"Infinity","-Infinity",0,0,3000,"agi","012","ReferenceError",2,"SyntaxError","number",1]
+        \\
+    );
+    _ = js;
+}
+
+test "typed array default sort orders every element kind like node" {
+    // The storage is sorted as unsigned keys of the element width: signed
+    // and float kinds are mapped to keys and back. Pins the extremes of each
+    // kind, -0 before +0, every NaN last (including one with the sign bit
+    // set), and a view built from an unaligned copy.
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+    try helpers.expectPrints(
+        \\function chk(T, vals) { var a = new T(vals); a.sort(); return Array.from(a, function (v) { return Object.is(v, -0) ? "-0" : String(v); }).join(","); }
+        \\var out = [];
+        \\out.push(chk(Int8Array, [5, -128, 127, 0, -1, 3, -128]), chk(Uint8Array, [5, 255, 0, 128, 127]), chk(Uint8ClampedArray, [300, -5, 7, 128]));
+        \\out.push(chk(Int16Array, [5, -32768, 32767, 0, -1]), chk(Uint16Array, [5, 65535, 0, 32768]), chk(Int32Array, [5, -2147483648, 2147483647, 0, -1]), chk(Uint32Array, [5, 4294967295, 0, 2147483648]));
+        \\var f = [3.5, -0, 0, NaN, -Infinity, Infinity, -1.5, 0, -0, NaN, 1e-40, -1e-40, 2];
+        \\out.push(chk(Float16Array, f), chk(Float32Array, f), chk(Float64Array, f));
+        \\out.push(chk(BigInt64Array, [5n, -9223372036854775808n, 9223372036854775807n, 0n, -1n]), chk(BigUint64Array, [5n, 18446744073709551615n, 0n, 9223372036854775808n]));
+        \\// a negative NaN written through another view still sorts last
+        \\var buf = new ArrayBuffer(32), dv = new DataView(buf); dv.setFloat64(0, 1, true); dv.setUint32(12, 0xfff80000, true); dv.setFloat64(16, -1, true); dv.setFloat64(24, -Infinity, true);
+        \\out.push(chk(Float64Array, new Float64Array(buf)));
+        \\// an unaligned view
+        \\var u = new Uint8Array(41), odd = new DataView(u.buffer, 1, 40); for (var i = 0; i < 5; i++) odd.setFloat64(i * 8, [3, -2, NaN, -0, 0][i], true);
+        \\var copy = new Float64Array(5); var bytes = new Uint8Array(u.buffer.slice(1, 41)); copy = new Float64Array(bytes.buffer); out.push(chk(Float64Array, copy));
+        \\var big = new Int32Array(5000); for (var i = 0; i < 5000; i++) big[i] = (i * 7919) % 5003 - 2500; big.sort(); var ok = true; for (var i = 1; i < 5000; i++) if (big[i - 1] > big[i]) ok = false; out.push(ok);
+        \\print(out.join("|"));
+    ,
+        \\-128,-128,-1,0,3,5,127|0,5,127,128,255|0,7,128,255|-32768,-1,0,5,32767|0,5,32768,65535|-2147483648,-1,0,5,2147483647|0,5,2147483648,4294967295|-Infinity,-1.5,-0,-0,-0,0,0,0,2,3.5,Infinity,NaN,NaN|-Infinity,-1.5,-9.99994610111476e-41,-0,-0,0,0,9.99994610111476e-41,2,3.5,Infinity,NaN,NaN|-Infinity,-1.5,-1e-40,-0,-0,0,0,1e-40,2,3.5,Infinity,NaN,NaN|-9223372036854775808,-1,0,5,9223372036854775807|0,5,9223372036854775808,18446744073709551615|-Infinity,-1,1,NaN|-2,-0,0,3,NaN|true
+        \\
+    );
+    _ = js;
 }

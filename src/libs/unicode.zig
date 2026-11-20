@@ -3,6 +3,7 @@
 //! Tables come from `unicode_tables.bin`. Scalar lookups borrow them; allocating
 //! APIs return caller-owned buffers or explicitly deinitialized ranges.
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 const array_list_erased = @import("../core/array_list_erased.zig");
 
 const blob = @embedFile("unicode_tables.bin");
@@ -904,7 +905,6 @@ pub fn asciiCategory(c: u21) Category {
 
 pub const case_mapping_max_len = 3;
 const unicode_limit: u21 = 0x110000;
-const max_code_point: u21 = 0x10ffff;
 pub const char_range_sentinel: u32 = std.math.maxInt(u32);
 const high_surrogate_min: u21 = 0xd800;
 const high_surrogate_max: u21 = 0xdbff;
@@ -1179,7 +1179,7 @@ pub fn appendUtf16CodePoint(allocator: std.mem.Allocator, units: *std.ArrayList(
     try units.append(allocator, pair.low);
 }
 
-pub fn appendUtf8CodePoint(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), cp: u32) std.mem.Allocator.Error!void {
+pub fn appendUtf8CodePoint(allocator: std.mem.Allocator, buffer: *ByteList, cp: u32) std.mem.Allocator.Error!void {
     if (cp <= 0x7f) {
         try buffer.append(allocator, @intCast(cp));
     } else if (cp <= 0x7ff) {
@@ -1197,7 +1197,7 @@ pub fn appendUtf8CodePoint(allocator: std.mem.Allocator, buffer: *std.ArrayList(
     }
 }
 
-pub fn appendUtf16UnitsAsUtf8(allocator: std.mem.Allocator, buffer: *std.ArrayList(u8), units: []const u16) std.mem.Allocator.Error!void {
+pub fn appendUtf16UnitsAsUtf8(allocator: std.mem.Allocator, buffer: *ByteList, units: []const u16) std.mem.Allocator.Error!void {
     // Each unit encodes to at most three bytes (a surrogate pair's two units
     // to four), so reserving per 4096-unit stretch lets the loop write
     // without capacity checks while a huge string never reserves 3x at once.
@@ -1227,7 +1227,7 @@ pub fn appendUtf16UnitsAsUtf8(allocator: std.mem.Allocator, buffer: *std.ArrayLi
     }
 }
 
-fn appendUtf8CodePointAssumeCapacity(buffer: *std.ArrayList(u8), cp: u32) void {
+fn appendUtf8CodePointAssumeCapacity(buffer: *ByteList, cp: u32) void {
     if (cp <= 0x7f) {
         buffer.appendAssumeCapacity(@intCast(cp));
     } else if (cp <= 0x7ff) {
@@ -1933,7 +1933,7 @@ pub const CharRange = struct {
         return self.points.items;
     }
 
-    pub fn addInterval(self: *CharRange, lo: u32, hi: u32) std.mem.Allocator.Error!void {
+    pub noinline fn addInterval(self: *CharRange, lo: u32, hi: u32) std.mem.Allocator.Error!void {
         if (hi <= lo) return;
         try self.points.ensureUnusedCapacity(self.allocator, 2);
         self.points.appendAssumeCapacity(lo);
@@ -1948,7 +1948,7 @@ pub const CharRange = struct {
         try self.appendPoints(other.points.items);
     }
 
-    pub fn normalize(self: *CharRange) void {
+    pub noinline fn normalize(self: *CharRange) void {
         self.sortAndRemoveOverlap();
     }
 
@@ -1977,7 +1977,7 @@ pub const CharRange = struct {
         self.points.shrinkRetainingCapacity(write);
     }
 
-    pub fn sortAndRemoveOverlap(self: *CharRange) void {
+    pub noinline fn sortAndRemoveOverlap(self: *CharRange) void {
         insertionSortPointPairs(self.points.items);
         self.compressOverlapping();
     }
@@ -2850,7 +2850,7 @@ test "unicode UTF-16 append helper emits BMP units and surrogate pairs" {
 }
 
 test "unicode UTF-8 append helper preserves existing surrogate-half encoding" {
-    var out = std.ArrayList(u8).empty;
+    var out = ByteList.empty;
     defer out.deinit(std.testing.allocator);
 
     try appendUtf8CodePoint(std.testing.allocator, &out, 'A');
@@ -2870,7 +2870,7 @@ test "unicode UTF-8 append helper preserves existing surrogate-half encoding" {
 }
 
 test "unicode UTF-16 append helper combines surrogate pairs and preserves lone halves" {
-    var out = std.ArrayList(u8).empty;
+    var out = ByteList.empty;
     defer out.deinit(std.testing.allocator);
 
     try appendUtf16UnitsAsUtf8(std.testing.allocator, &out, &.{ 'A', 0x00e9, 0xd83d, 0xde00, 0xd800 });

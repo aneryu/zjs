@@ -5,7 +5,6 @@ const std = @import("std");
 const atom = @import("atom.zig");
 const block_heap = @import("gc_block_heap.zig");
 const class = @import("class.zig");
-const context_mod = @import("context.zig");
 const descriptor = @import("descriptor.zig");
 const gc = @import("gc.zig");
 const gc_visit = @import("gc_visit.zig");

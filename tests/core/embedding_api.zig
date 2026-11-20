@@ -1047,3 +1047,234 @@ test "unknown zig error names match on promise rejection and sync throw" {
     try expectOwnedUtf8(try ctx.eval("errmapAwaitOom", .{}), "InternalError:out of memory");
     try expectOwnedUtf8(try ctx.eval("errmapAwaitIo", .{}), "Error:FileNotFound");
 }
+
+const TypedLeafHost = struct {
+    var void_calls: u32 = 0;
+    var last_f64: f64 = 0;
+
+    fn bump() callconv(.c) void {
+        void_calls += 1;
+    }
+    fn negate(x: i32) callconv(.c) i32 {
+        return -%x;
+    }
+    fn sub(x: i32, y: i32) callconv(.c) i32 {
+        return x -% y;
+    }
+    fn half(x: f64) callconv(.c) f64 {
+        return x / 2;
+    }
+    fn hypot2(x: f64, y: f64) callconv(.c) f64 {
+        return x * x + y * y;
+    }
+    fn record(x: f64) callconv(.c) void {
+        last_f64 = x;
+    }
+    fn not(x: bool) callconv(.c) bool {
+        return !x;
+    }
+    const State = struct { sum: f64 = 0, base: i32 = 0 };
+    fn stateAdd(state: *anyopaque, x: f64) callconv(.c) void {
+        const s: *State = @ptrCast(@alignCast(state));
+        s.sum += x;
+    }
+    fn stateOffset(state: *anyopaque, x: i32) callconv(.c) i32 {
+        const s: *State = @ptrCast(@alignCast(state));
+        return s.base +% x;
+    }
+
+    fn spec(comptime sig: core.LeafSig, comptime arity: u8, comptime f: anytype) zjs.native.Spec {
+        return .{ .template = .{
+            .target = zjs.native.NativeEntry.code(f),
+            .kind = .leaf,
+            .sig = sig,
+            .arity = arity,
+        } };
+    }
+};
+
+test "typed leaf host functions marshal by tag and reject a mismatched argument" {
+    const rt = try zjs.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const ctx = try zjs.JSContext.create(rt, .{});
+    defer ctx.destroy();
+
+    const H = TypedLeafHost;
+    H.void_calls = 0;
+    H.last_f64 = 0;
+    var state: H.State = .{ .base = 100 };
+
+    _ = try ctx.defineFunction("bump", H.spec(.void_to_void, 0, &H.bump), .{});
+    _ = try ctx.defineFunction("negate", H.spec(.i32_to_i32, 1, &H.negate), .{});
+    _ = try ctx.defineFunction("sub", H.spec(.i32_i32_to_i32, 2, &H.sub), .{});
+    _ = try ctx.defineFunction("half", H.spec(.f64_to_f64, 1, &H.half), .{});
+    _ = try ctx.defineFunction("hypot2", H.spec(.f64_f64_to_f64, 2, &H.hypot2), .{});
+    _ = try ctx.defineFunction("record", H.spec(.f64_to_void, 1, &H.record), .{});
+    _ = try ctx.defineFunction("not", H.spec(.bool_to_bool, 1, &H.not), .{});
+    _ = try ctx.defineFunction("stateAdd", H.spec(.state_f64_to_void, 1, &H.stateAdd), .{ .state = @ptrCast(&state) });
+    _ = try ctx.defineFunction("stateOffset", H.spec(.state_i32_to_i32, 1, &H.stateOffset), .{ .state = @ptrCast(&state) });
+
+    // Each shape is called from a loop (the interpreter's call-site arm) and
+    // through Reflect.apply (the generic native call route).
+    const result = try ctx.eval(
+        \\var out = [];
+        \\for (var i = 0; i < 3; i++) bump();
+        \\out.push(bump(), Reflect.apply(bump, undefined, []));
+        \\out.push(negate(7), negate(3.0), Reflect.apply(negate, null, [2]));
+        \\out.push(sub(10, 4), sub(1, 2.0), Reflect.apply(sub, null, [5, 5]));
+        \\out.push(half(5), half(3.0), Reflect.apply(half, null, [1]));
+        \\out.push(hypot2(3, 4), Reflect.apply(hypot2, null, [1.5, 2]));
+        \\out.push(record(2.5), Reflect.apply(record, null, [4]));
+        \\out.push(not(true), not(false), Reflect.apply(not, null, [true]));
+        \\for (var j = 1; j <= 4; j++) stateAdd(j + 0.5);
+        \\out.push(stateOffset(1), Reflect.apply(stateOffset, null, [-100]));
+        \\function threw(f) { try { f(); return false; } catch (e) { return e instanceof TypeError && e.message === "argument type mismatch"; } }
+        \\out.push(
+        \\  threw(() => negate("7")), threw(() => negate(1.5)), threw(() => negate()), threw(() => negate(-0.0)),
+        \\  threw(() => sub(1)), threw(() => not(1)), threw(() => record({})),
+        \\  threw(() => stateOffset(2 ** 40)), (() => { try { new negate(1); return false; } catch (e) { return e instanceof TypeError; } })());
+        \\JSON.stringify(out);
+    , .{});
+    const text = try ctx.toOwnedUtf8(result, std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "[null,null,-7,-3,-2,6,-1,0,2.5,1.5,0.5,25,6.25,null,null,false,true,false,101,0,true,true,true,true,true,true,true,true,true]",
+        text,
+    );
+    try std.testing.expectEqual(@as(u32, 5), H.void_calls);
+    try std.testing.expectEqual(@as(f64, 4), H.last_f64);
+    try std.testing.expectEqual(@as(f64, 12), state.sum);
+}
+
+const TypedPoint = struct {
+    x: f64 = 0,
+    count: i32 = 0,
+    resets: u32 = 0,
+
+    fn getX(self: *anyopaque) callconv(.c) f64 {
+        return cast(self).x;
+    }
+    fn setX(self: *anyopaque, v: f64) callconv(.c) void {
+        cast(self).x = v;
+    }
+    fn getCount(self: *anyopaque) callconv(.c) i32 {
+        return cast(self).count;
+    }
+    fn setCount(self: *anyopaque, v: i32) callconv(.c) void {
+        cast(self).count = v;
+    }
+    fn addCount(self: *anyopaque, v: i32) callconv(.c) i32 {
+        cast(self).count +%= v;
+        return cast(self).count;
+    }
+    fn move(self: *anyopaque, dx: f64, scale: f64) callconv(.c) void {
+        cast(self).x = (cast(self).x + dx) * scale;
+    }
+    fn reset(self: *anyopaque) callconv(.c) void {
+        cast(self).* = .{ .resets = cast(self).resets + 1 };
+    }
+    fn cast(self: *anyopaque) *TypedPoint {
+        return @ptrCast(@alignCast(self));
+    }
+
+    /// K2 managed method: `self` unwrapped, arguments by value.
+    fn scaled(_: *core.JSContext, self: *anyopaque, _: zjs.JSValue, argv: [*]const zjs.JSValue, argc: u32, _: *const core.NativeEntry) callconv(.c) zjs.JSValue {
+        const factor: i32 = if (argc > 0) argv[0].as(.int) orelse 1 else 1;
+        return zjs.JSValue.int32(cast(self).count *% factor);
+    }
+    /// K3 untyped accessors: the receiver arrives as a value.
+    var untyped_store: i32 = 0;
+    fn getUntyped(_: *core.JSContext, _: zjs.JSValue, _: *const core.NativeEntry) callconv(.c) zjs.JSValue {
+        return zjs.JSValue.int32(untyped_store);
+    }
+    fn setUntyped(_: *core.JSContext, _: zjs.JSValue, new_value: zjs.JSValue, _: *const core.NativeEntry) callconv(.c) zjs.JSValue {
+        untyped_store = new_value.as(.int) orelse -1;
+        return zjs.JSValue.undefinedValue();
+    }
+
+    const Factory = struct {
+        native_type: *const core.native_object.NativeType,
+        point: *TypedPoint,
+
+        /// `makePoint(proto)`: a native instance over `point`.
+        fn make(c: *zjs.native.Call) !zjs.JSValue {
+            const self = c.state(Factory);
+            const proto = try core.Object.expect(c.args()[0]);
+            const obj = try core.native_object.create(c.runtime(), self.native_type, proto, self.point);
+            return obj.value();
+        }
+    };
+
+    fn spec(kind: core.native_entry.Kind, sig: core.LeafSig, arity: u8, class_id: core.ClassId, comptime f: anytype) zjs.native.Spec {
+        return .{ .template = .{
+            .target = zjs.native.NativeEntry.code(f),
+            .kind = kind,
+            .sig = sig,
+            .arity = arity,
+            .class_id = class_id,
+        } };
+    }
+};
+
+test "typed native class members unwrap self and reject foreign receivers and mismatched values" {
+    const rt = try zjs.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const ctx = try zjs.JSContext.create(rt, .{});
+    defer ctx.destroy();
+
+    const P = TypedPoint;
+    var point: P = .{};
+    const native_type = try core.native_object.registerType(rt, "Point", null);
+    const id = native_type.class_id;
+    var factory: P.Factory = .{ .native_type = native_type, .point = &point };
+
+    _ = try ctx.defineFunction("makePoint", zjs.native.managed(P.Factory.make), .{ .state = @ptrCast(&factory) });
+    _ = try ctx.defineFunction("getX", P.spec(.getter, .self_to_f64, 0, id, &P.getX), .{});
+    _ = try ctx.defineFunction("setX", P.spec(.setter, .self_f64_to_void, 1, id, &P.setX), .{});
+    _ = try ctx.defineFunction("getCount", P.spec(.getter, .self_to_i32, 0, id, &P.getCount), .{});
+    _ = try ctx.defineFunction("setCount", P.spec(.setter, .self_i32_to_void, 1, id, &P.setCount), .{});
+    _ = try ctx.defineFunction("addCount", P.spec(.method_leaf, .self_i32_to_i32, 1, id, &P.addCount), .{});
+    _ = try ctx.defineFunction("readCount", P.spec(.method_leaf, .self_to_i32, 0, id, &P.getCount), .{});
+    _ = try ctx.defineFunction("readX", P.spec(.method_leaf, .self_to_f64, 0, id, &P.getX), .{});
+    _ = try ctx.defineFunction("writeX", P.spec(.method_leaf, .self_f64_to_void, 1, id, &P.setX), .{});
+    _ = try ctx.defineFunction("writeCount", P.spec(.method_leaf, .self_i32_to_void, 1, id, &P.setCount), .{});
+    _ = try ctx.defineFunction("move", P.spec(.method_leaf, .self_f64_f64_to_void, 2, id, &P.move), .{});
+    _ = try ctx.defineFunction("reset", P.spec(.method_leaf, .self_to_void, 0, id, &P.reset), .{});
+    _ = try ctx.defineFunction("scaled", P.spec(.method_managed, .none, 1, id, &P.scaled), .{});
+    _ = try ctx.defineFunction("getUntyped", P.spec(.getter, .none, 0, 0, &P.getUntyped), .{});
+    _ = try ctx.defineFunction("setUntyped", P.spec(.setter, .none, 1, 0, &P.setUntyped), .{});
+    P.untyped_store = 0;
+
+    const result = try ctx.eval(
+        \\var proto = { addCount, readCount, readX, writeX, writeCount, move, reset, scaled };
+        \\Object.defineProperty(proto, "untyped", { get: getUntyped, set: setUntyped });
+        \\Object.defineProperty(proto, "x", { get: getX, set: setX });
+        \\Object.defineProperty(proto, "count", { get: getCount, set: setCount });
+        \\var p = makePoint(proto);
+        \\var out = [];
+        \\for (var i = 0; i < 3; i++) { p.x = i + 0.5; out.push(p.x); }
+        \\p.count = 4;
+        \\out.push(p.count, p.addCount(3), p.readCount(), p.addCount.call(p, 1.0));
+        \\out.push(p.writeX(1.5), p.readX(), p.move(0.5, 4), p.x, p.writeCount(9), p.count);
+        \\out.push(Reflect.get(proto, "x", p), Reflect.set(proto, "count", 11, p), p.count);
+        \\out.push(p.scaled(3), p.scaled.call(p), Reflect.apply(p.scaled, p, [2]));
+        \\for (var k = 0; k < 3; k++) { p.untyped = k + 5; out.push(p.untyped); }
+        \\out.push(Reflect.get(proto, "untyped", p), setUntyped.call(null, 40), getUntyped());
+        \\out.push(p.reset(), p.x, p.count);
+        \\function threw(f) { try { f(); return "no"; } catch (e) { return e instanceof TypeError ? e.message : "other"; } }
+        \\out.push(
+        \\  threw(() => proto.x), threw(() => { proto.x = 1; }), threw(() => p.addCount.call({}, 1)),
+        \\  threw(() => p.reset.call(1)), threw(() => { p.x = "1"; }), threw(() => { p.count = 1.5; }),
+        \\  threw(() => p.addCount("1")), threw(() => p.move(1)), threw(() => p.scaled.call({}, 1)));
+        \\JSON.stringify(out);
+    , .{});
+    const text = try ctx.toOwnedUtf8(result, std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "[0.5,1.5,2.5,4,7,7,8,null,1.5,null,8,null,9,8,true,11,33,11,22,5,6,7,7,null,40,null,0,0," ++
+            "\"Point object expected\",\"Point object expected\",\"Point object expected\",\"Point object expected\"," ++
+            "\"number expected\",\"int32 expected\",\"argument type mismatch\",\"argument type mismatch\",\"Point object expected\"]",
+        text,
+    );
+    try std.testing.expectEqual(@as(u32, 1), point.resets);
+}

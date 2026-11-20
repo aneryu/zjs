@@ -85,7 +85,6 @@ fn atomicsCall(
     std.debug.assert(realm.realm == host_call.ctx);
     return atomicsCallForNativeRecord(
         host_call.ctx,
-        host_call.output,
         realm.global,
         host_call.magic,
         host_call.args,
@@ -137,48 +136,44 @@ var atomics_waiters: ?*AtomicsWaiter = null;
 
 fn atomicsCallForNativeRecord(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     id: u32,
     args: []const core.JSValue,
 ) !core.JSValue {
     return switch (std.enums.fromInt(StaticMethod, id) orelse return error.TypeError) {
-        .is_lock_free => try atomicsIsLockFree(ctx, output, global, args),
-        .pause => try atomicsPause(ctx, output, global, args),
-        .notify => try atomicsNotify(ctx, output, global, args),
-        .wait => try atomicsWait(ctx, output, global, args),
-        .wait_async => try atomicsWaitAsync(ctx, output, global, args),
-        .store => try atomicsStore(ctx, output, global, args),
-        .load => try atomicsReadModifyWrite(ctx, output, global, args, .load),
-        .add => try atomicsReadModifyWrite(ctx, output, global, args, .add),
-        .@"and" => try atomicsReadModifyWrite(ctx, output, global, args, .@"and"),
-        .@"or" => try atomicsReadModifyWrite(ctx, output, global, args, .@"or"),
-        .sub => try atomicsReadModifyWrite(ctx, output, global, args, .sub),
-        .xor => try atomicsReadModifyWrite(ctx, output, global, args, .xor),
-        .exchange => try atomicsReadModifyWrite(ctx, output, global, args, .exchange),
-        .compare_exchange => try atomicsReadModifyWrite(ctx, output, global, args, .compareExchange),
+        .is_lock_free => try atomicsIsLockFree(ctx, global, args),
+        .pause => try atomicsPause(ctx, global, args),
+        .notify => try atomicsNotify(ctx, global, args),
+        .wait => try atomicsWait(ctx, global, args),
+        .wait_async => try atomicsWaitAsync(ctx, global, args),
+        .store => try atomicsStore(ctx, global, args),
+        .load => try atomicsReadModifyWrite(ctx, global, args, .load),
+        .add => try atomicsReadModifyWrite(ctx, global, args, .add),
+        .@"and" => try atomicsReadModifyWrite(ctx, global, args, .@"and"),
+        .@"or" => try atomicsReadModifyWrite(ctx, global, args, .@"or"),
+        .sub => try atomicsReadModifyWrite(ctx, global, args, .sub),
+        .xor => try atomicsReadModifyWrite(ctx, global, args, .xor),
+        .exchange => try atomicsReadModifyWrite(ctx, global, args, .exchange),
+        .compare_exchange => try atomicsReadModifyWrite(ctx, global, args, .compareExchange),
     };
 }
 
 fn atomicsIsLockFree(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     const size_value = value_ops.argOrUndefined(args, 0);
     // ToIntegerOrInfinity, not ToInt32: 2^32 + 4 is not a lock-free size.
-    const size = @trunc(try toNumberForAtomics(ctx, output, global, size_value));
+    const size = @trunc(try toNumberForAtomics(ctx, global, size_value));
     return core.JSValue.boolean(size == 1 or size == 2 or size == 4 or size == 8);
 }
 
 fn atomicsPause(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
-    _ = output;
     if (args.len >= 1 and !args[0].is(.undefined_value)) {
         const number = value_ops.numberValue(args[0]) orelse return throwAtomicsTypeError(ctx, global, "not an integral number");
         if (!std.math.isFinite(number) or @trunc(number) != number) return throwAtomicsTypeError(ctx, global, "not an integral number");
@@ -188,7 +183,6 @@ fn atomicsPause(
 
 fn atomicsReadModifyWrite(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
     atomic_op: AtomicsReadModifyOp,
@@ -196,20 +190,20 @@ fn atomicsReadModifyWrite(
     const view_value = value_ops.argOrUndefined(args, 0);
     const view = try atomicsTypedArray(ctx, global, view_value, false);
     const index_value = value_ops.argOrUndefined(args, 1);
-    const index = try atomicsGetBufIndex(ctx, output, global, view, index_value);
+    const index = try atomicsGetBufIndex(ctx, global, view, index_value);
 
     const is_bigint = view.typedArrayKind().isBigInt();
     const value_arg = value_ops.argOrUndefined(args, 2);
     const replacement_arg = value_ops.argOrUndefined(args, 3);
     const operand = if (atomic_op == .load) @as(u64, 0) else if (is_bigint)
-        try toBigIntBitsForAtomics(ctx, output, global, value_arg)
+        try toBigIntBitsForAtomics(ctx, global, value_arg)
     else
-        try toUint32ForAtomics(ctx, output, global, value_arg);
+        try toUint32ForAtomics(ctx, global, value_arg);
     const replacement = if (atomic_op == .compareExchange) blk: {
         break :blk if (is_bigint)
-            try toBigIntBitsForAtomics(ctx, output, global, replacement_arg)
+            try toBigIntBitsForAtomics(ctx, global, replacement_arg)
         else
-            try toUint32ForAtomics(ctx, output, global, replacement_arg);
+            try toUint32ForAtomics(ctx, global, replacement_arg);
     } else @as(u64, 0);
     // js_atomics_op: LOAD coerces no operand, so qjs skips
     // the post-coercion re-check for it; every other op re-validates after
@@ -225,21 +219,20 @@ fn atomicsReadModifyWrite(
 
 fn atomicsStore(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     const view_value = value_ops.argOrUndefined(args, 0);
     const view = try atomicsTypedArray(ctx, global, view_value, false);
     const index_value = value_ops.argOrUndefined(args, 1);
-    const index = try atomicsGetBufIndex(ctx, output, global, view, index_value);
+    const index = try atomicsGetBufIndex(ctx, global, view, index_value);
 
     const value_arg = value_ops.argOrUndefined(args, 2);
     const is_bigint = view.typedArrayKind().isBigInt();
     const stored_value = if (is_bigint)
-        try toBigIntValueForAtomics(ctx, output, global, value_arg)
+        try toBigIntValueForAtomics(ctx, global, value_arg)
     else
-        try toIntegerValueForAtomics(ctx, output, global, value_arg);
+        try toIntegerValueForAtomics(ctx, global, value_arg);
     const bits = if (is_bigint)
         try bigintBitsForAtomics(ctx.runtime, stored_value)
     else
@@ -255,7 +248,6 @@ fn atomicsStore(
 
 fn atomicsNotify(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
@@ -263,8 +255,8 @@ fn atomicsNotify(
     const view = try atomicsTypedArray(ctx, global, view_value, true);
     const buffer = try object_ops.atomicsBufferObject(view);
     const index_value = value_ops.argOrUndefined(args, 1);
-    const index = try atomicsValidateAccess(ctx, output, global, view, index_value);
-    const count = try atomicsNotifyCount(ctx, output, global, args);
+    const index = try atomicsValidateAccess(ctx, global, view, index_value);
+    const count = try atomicsNotifyCount(ctx, global, args);
     if (buffer.class_id != core.class.ids.shared_array_buffer or count == 0) return core.JSValue.int32(0);
     // Count coercion can run user code. Re-check detachment and bounds
     // before touching the element; a SharedArrayBuffer cannot be detached,
@@ -277,7 +269,6 @@ fn atomicsNotify(
 
 fn atomicsWait(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
@@ -285,14 +276,14 @@ fn atomicsWait(
     const view = try atomicsTypedArray(ctx, global, view_value, true);
     if ((try object_ops.atomicsBufferObject(view)).class_id != core.class.ids.shared_array_buffer) return throwAtomicsTypeError(ctx, global, "not a SharedArrayBuffer TypedArray");
     const index_value = value_ops.argOrUndefined(args, 1);
-    const index = try atomicsValidateAccess(ctx, output, global, view, index_value);
+    const index = try atomicsValidateAccess(ctx, global, view, index_value);
     const expected_arg = value_ops.argOrUndefined(args, 2);
     const expected = if (view.typedArrayKind().isBigInt())
-        try toBigIntBitsForAtomics(ctx, output, global, expected_arg)
+        try toBigIntBitsForAtomics(ctx, global, expected_arg)
     else
-        try toUint32ForAtomics(ctx, output, global, expected_arg);
+        try toUint32ForAtomics(ctx, global, expected_arg);
     const timeout_arg = if (args.len >= 4) args[3] else core.JSValue.float64(std.math.inf(f64));
-    const timeout = try toNumberForAtomics(ctx, output, global, timeout_arg);
+    const timeout = try toNumberForAtomics(ctx, global, timeout_arg);
     // Mirrors js_atomics_wait: the can-block check
     // runs after the operand coercions but BEFORE the memory load/compare, so
     // a non-blockable thread throws TypeError instead of returning
@@ -311,12 +302,11 @@ fn atomicsWait(
 
 fn atomicsNotifyCount(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !usize {
     if (args.len < 3 or args[2].is(.undefined_value)) return std.math.maxInt(usize);
-    const count_value = try toIntegerValueForAtomics(ctx, output, global, args[2]);
+    const count_value = try toIntegerValueForAtomics(ctx, global, args[2]);
     // toIntegerValueForAtomics yields a non-NaN number.
     const count_number = value_ops.numberValue(count_value).?;
     if (count_number <= 0) return 0;
@@ -809,7 +799,7 @@ test "waitAsync owner settlement OOM relinks the frozen completion outside the w
     }
     waiter_live = false;
     try std.testing.expect(promise.promiseResult() == null);
-    try std.testing.expect((try promise_ops.drainOnePendingJob(ctx, null)) == .success);
+    try std.testing.expect((try promise_ops.drainOnePendingJob(ctx)) == .success);
     try std.testing.expect(promise.promiseResult() != null);
     try std.testing.expect(!promise.promiseIsRejected());
 }
@@ -820,13 +810,12 @@ fn atomicsWaiterIo() std.Io {
 
 fn atomicsValidateAccess(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object: *core.Object,
     index_value: core.JSValue,
 ) !usize {
     const length = try core.typed_array.typedArrayLength(ctx.runtime, object);
-    const index = try toIndexForAtomics(ctx, output, global, index_value);
+    const index = try toIndexForAtomics(ctx, global, index_value);
     if (index >= length) {
         _ = try exception_ops.throwRangeErrorMessage(ctx, global, "out-of-bound access");
         unreachable;
@@ -848,13 +837,12 @@ fn atomicsValidateIndex(rt: *core.JSRuntime, object: *core.Object, index: usize)
 /// typed_array_is_oob (-> TypeError) and the fresh count (-> RangeError).
 fn atomicsGetBufIndex(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     view: *core.Object,
     index_value: core.JSValue,
 ) !usize {
     const old_len = try core.typed_array.typedArrayLength(ctx.runtime, view);
-    const index = try toIndexForAtomics(ctx, output, global, index_value);
+    const index = try toIndexForAtomics(ctx, global, index_value);
     if (index >= old_len) {
         _ = try exception_ops.throwRangeErrorMessage(ctx, global, "out-of-bound access");
         unreachable;
@@ -978,11 +966,10 @@ fn atomicsValueFromBits(rt: *core.JSRuntime, object: *core.Object, bits: u64) !c
 
 fn toIndexForAtomics(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !usize {
-    const number = try toNumberForAtomics(ctx, output, global, value);
+    const number = try toNumberForAtomics(ctx, global, value);
     if (std.math.isNan(number)) return 0;
     const truncated = @trunc(number);
     // ToIndex: RangeError outside [0, 2^53 - 1]; this also bounds the cast.
@@ -1019,11 +1006,10 @@ fn atomicsTypedArray(ctx: *core.JSContext, global: *core.Object, value: core.JSV
 
 fn toNumberForAtomics(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !f64 {
-    const primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, value);
+    const primitive = try value_ops.toPrimitiveForNumber(ctx, global, value);
     if (primitive.isBigInt()) return throwAtomicsTypeError(ctx, global, "cannot convert bigint to number");
     const number_value = try value_ops.toNumberValue(ctx.runtime, primitive);
     return value_ops.numberValue(number_value) orelse std.math.nan(f64);
@@ -1031,20 +1017,18 @@ fn toNumberForAtomics(
 
 fn toUint32ForAtomics(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !u64 {
-    return value_ops.toUint32Number(try toNumberForAtomics(ctx, output, global, value));
+    return value_ops.toUint32Number(try toNumberForAtomics(ctx, global, value));
 }
 
 fn toIntegerValueForAtomics(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !core.JSValue {
-    const number = try toNumberForAtomics(ctx, output, global, value);
+    const number = try toNumberForAtomics(ctx, global, value);
     if (std.math.isNan(number) or number == 0) return core.JSValue.int32(0);
     if (!std.math.isFinite(number)) return core.JSValue.float64(number);
     return value_ops.numberToValue(@trunc(number));
@@ -1056,11 +1040,10 @@ fn uint32FromIntegerValueForAtomics(value: core.JSValue) u64 {
 
 fn toBigIntValueForAtomics(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !core.JSValue {
-    const primitive = try value_ops.toPrimitiveForNumber(ctx, output, global, value);
+    const primitive = try value_ops.toPrimitiveForNumber(ctx, global, value);
     var big = value_ops.toBigIntValue(ctx.runtime, primitive) catch |err| switch (err) {
         error.TypeError => return throwAtomicsTypeError(ctx, global, "cannot convert to BigInt"),
         else => return err,
@@ -1071,11 +1054,10 @@ fn toBigIntValueForAtomics(
 
 fn toBigIntBitsForAtomics(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
 ) !u64 {
-    const bigint_value = try toBigIntValueForAtomics(ctx, output, global, value);
+    const bigint_value = try toBigIntValueForAtomics(ctx, global, value);
     return bigintBitsForAtomics(ctx.runtime, bigint_value);
 }
 
@@ -1143,11 +1125,10 @@ fn runAsyncWaiterCompletionRooted(ctx: *core.JSContext, payload: *const jobs_mod
 
 fn atomicsWaitAsync(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
-    return waitAsyncRooted(ctx, output, global, args) catch |err| switch (err) {
+    return waitAsyncRooted(ctx, global, args) catch |err| switch (err) {
         error.RootGenerationExhausted => error.OutOfMemory,
         error.RootAlreadyActive, error.RootMutationDuringCollection, error.WrongRuntime, error.InactiveRoot, error.InvalidRootIndex => std.debug.panic("waitAsync input root contract: {s}", .{@errorName(err)}),
         else => |other| other,
@@ -1156,7 +1137,6 @@ fn atomicsWaitAsync(
 
 fn waitAsyncRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
@@ -1177,14 +1157,14 @@ fn waitAsyncRooted(
     try timeout_root.set(rt, if (args.len >= 4) args[3] else core.JSValue.float64(std.math.nan(f64)));
     var view = try atomicsTypedArray(ctx, objectFromValue(try global_root.get(rt)).?, try view_root.get(rt), true);
     if ((try object_ops.atomicsBufferObject(view)).class_id != core.class.ids.shared_array_buffer) return throwAtomicsTypeError(ctx, objectFromValue(try global_root.get(rt)).?, "not a SharedArrayBuffer TypedArray");
-    const index = try atomicsValidateAccess(ctx, output, objectFromValue(try global_root.get(rt)).?, view, try index_root.get(rt));
+    const index = try atomicsValidateAccess(ctx, objectFromValue(try global_root.get(rt)).?, view, try index_root.get(rt));
     view = try atomicsTypedArray(ctx, objectFromValue(try global_root.get(rt)).?, try view_root.get(rt), true);
     const expected_arg = try expected_root.get(rt);
     const expected = if (view.typedArrayKind().isBigInt())
-        try toBigIntBitsForAtomics(ctx, output, objectFromValue(try global_root.get(rt)).?, expected_arg)
+        try toBigIntBitsForAtomics(ctx, objectFromValue(try global_root.get(rt)).?, expected_arg)
     else
-        try toUint32ForAtomics(ctx, output, objectFromValue(try global_root.get(rt)).?, expected_arg);
-    const timeout = try toNumberForAtomics(ctx, output, objectFromValue(try global_root.get(rt)).?, try timeout_root.get(rt));
+        try toUint32ForAtomics(ctx, objectFromValue(try global_root.get(rt)).?, expected_arg);
+    const timeout = try toNumberForAtomics(ctx, objectFromValue(try global_root.get(rt)).?, try timeout_root.get(rt));
     view = try atomicsTypedArray(ctx, objectFromValue(try global_root.get(rt)).?, try view_root.get(rt), true);
     try atomicsValidateIndex(ctx.runtime, view, index);
     const bytes = try atomicsElementBytes(view, index);

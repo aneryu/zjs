@@ -946,8 +946,6 @@ pub const Checkpoint = struct {
     reporting: bool = false,
     handler: ?ExceptionHandler = null,
     userdata: ?*anyopaque = null,
-    /// Borrowed only while an exec/host entry is on the stack.
-    output: ?*std.Io.Writer = null,
     /// WeakRef [[KeptAlive]]. Traced as a root and cleared when the
     /// checkpoint ends.
     weakref_kept_alive: std.ArrayListUnmanaged(core.JSValue) = .empty, // gc-slot: heap
@@ -969,7 +967,7 @@ pub const Checkpoint = struct {
 
     /// ClearKeptObjects: at the end of a checkpoint, of a standalone job, on
     /// termination discard, and at Runtime teardown.
-    pub fn clearKeptObjects(self: *Checkpoint, allocator: std.mem.Allocator) void {
+    pub noinline fn clearKeptObjects(self: *Checkpoint, allocator: std.mem.Allocator) void {
         self.weakref_kept_alive.clearAndFree(allocator);
         self.weakref_kept_identities.clearAndFree(allocator);
     }

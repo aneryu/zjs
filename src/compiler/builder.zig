@@ -290,7 +290,7 @@ pub const Builder = struct {
         self.bind_log = .empty;
     }
 
-    pub fn newLabel(self: *Builder) Error!LabelId {
+    pub noinline fn newLabel(self: *Builder) Error!LabelId {
         if (self.label_len == std.math.maxInt(u32)) return error.BytecodeOverflow;
         try reserveInBlock(
             labels.LabelSlot,
@@ -353,7 +353,7 @@ pub const Builder = struct {
 
     /// Bind `label` to the current temporary position. Double-bind and
     /// binding a foreign label fail closed.
-    pub fn bindLabel(self: *Builder, label: LabelId) Error!void {
+    pub noinline fn bindLabel(self: *Builder, label: LabelId) Error!void {
         if (label.index() >= self.label_len) return error.InvalidBytecode;
         const slot = &self.label_slots[label.index()];
         if (slot.flags.bound) return error.InvalidBytecode;
@@ -496,7 +496,7 @@ pub const Builder = struct {
         return null;
     }
 
-    pub fn emitOp(self: *Builder, op_id: u8) Error!void {
+    pub noinline fn emitOp(self: *Builder, op_id: u8) Error!void {
         try self.reserveCode(1);
 
         const opcode_offset = self.code_len;
@@ -506,7 +506,7 @@ pub const Builder = struct {
     }
 
     /// Emit an opcode with a u8 immediate operand (compact temp encoding).
-    pub fn emitOpU8(self: *Builder, op_id: u8, val: u8) Error!void {
+    pub noinline fn emitOpU8(self: *Builder, op_id: u8, val: u8) Error!void {
         try self.reserveCode(2);
 
         const opcode_offset = self.code_len;
@@ -518,7 +518,7 @@ pub const Builder = struct {
     }
 
     /// Emit an opcode with a u16 immediate operand (compact temp encoding).
-    pub fn emitOpU16(self: *Builder, op_id: u8, val: u16) Error!void {
+    pub noinline fn emitOpU16(self: *Builder, op_id: u8, val: u16) Error!void {
         try self.reserveCode(3);
 
         const opcode_offset = self.code_len;
@@ -530,7 +530,7 @@ pub const Builder = struct {
     }
 
     /// Emit an opcode with a u32 immediate operand (compact temp encoding).
-    pub fn emitOpU32(self: *Builder, op_id: u8, val: u32) Error!void {
+    pub noinline fn emitOpU32(self: *Builder, op_id: u8, val: u32) Error!void {
         try self.reserveCode(5);
 
         const opcode_offset = self.code_len;
@@ -542,7 +542,7 @@ pub const Builder = struct {
     }
 
     /// Emit an opcode with an i32 immediate operand (compact temp encoding).
-    pub fn emitOpI32(self: *Builder, op_id: u8, val: i32) Error!void {
+    pub noinline fn emitOpI32(self: *Builder, op_id: u8, val: i32) Error!void {
         try self.reserveCode(5);
 
         const opcode_offset = self.code_len;
@@ -783,7 +783,7 @@ pub const Builder = struct {
         self.last_opcode_pos = opcode_offset;
     }
 
-    pub fn addSourceMarker(self: *Builder, line: i32, col: i32) Error!void {
+    pub noinline fn addSourceMarker(self: *Builder, line: i32, col: i32) Error!void {
         if (line <= 0 or col <= 0) return;
         if (builtin.mode == .debug) {
             std.debug.assert(self.source_len == 0 or

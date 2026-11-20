@@ -8,6 +8,7 @@
 //! ABI and keep benchmark-hot string/RegExp arms out of shared cold bodies.
 
 const std = @import("std");
+const ByteList = @import("../core/byte_list.zig").ByteList;
 
 const bytecode = @import("../bytecode.zig");
 const builtin_dispatch = @import("builtin_dispatch.zig");
@@ -23,7 +24,6 @@ const regexp_ops = @import("regexp_ops.zig");
 const unicode_lib = @import("../libs/unicode.zig");
 const call_mod = @import("call.zig");
 const exception_ops = @import("exception_ops.zig");
-const frame_mod = @import("frame.zig");
 const iterator_ops = @import("iterator_ops.zig");
 const property_ops = @import("property_ops.zig");
 const value_ops = @import("value_ops.zig");
@@ -80,18 +80,15 @@ const uint32NumberValue = value_ops.uint32NumberValue;
 
 pub fn toStringForAnnexB(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // qjs `JS_ToString` on a symbol throws TypeError "cannot convert symbol to
     // string" (JS_ToStringInternal quickjs.c).
     if (value.is(.symbol)) return throwTypeErrorMessage(ctx, global, "cannot convert symbol to string");
     if (value.isString()) return value;
     const primitive = if (value.is(.object))
-        try toPrimitiveForString(ctx, output, global, value, caller_function, caller_frame)
+        try toPrimitiveForString(ctx, global, value)
     else
         value;
     if (primitive.is(.symbol)) return throwTypeErrorMessage(ctx, global, "cannot convert symbol to string");
@@ -109,30 +106,24 @@ pub fn toStringForAnnexB(
 /// coercion tower.
 pub fn toStringCheckObject(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (value.is(.null_value) or value.is(.undefined_value))
         return throwTypeErrorMessage(ctx, global, "null or undefined are forbidden");
-    return toStringForAnnexB(ctx, output, global, value, caller_function, caller_frame);
+    return toStringForAnnexB(ctx, global, value);
 }
 
 pub const toPrimitiveForString = value_ops.toPrimitiveForString;
 
 pub fn stringFunctionCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (args.len == 0) return value_ops.createStringValue(ctx.runtime, "");
     if (!args[0].is(.object)) return value_ops.toStringValue(ctx.runtime, args[0]);
-    return toStringForAnnexB(ctx, output, global, args[0], caller_function, caller_frame);
+    return toStringForAnnexB(ctx, global, args[0]);
 }
 
 // `RegExp` construction for string methods goes through the construct
@@ -144,14 +135,11 @@ const regexp_construct_ref = core.function.NativeBuiltinRef{
 
 pub fn stringConcat(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return stringConcatRooted(ctx, output, global, this_value, args, caller_function, caller_frame) catch |err| switch (err) {
+    return stringConcatRooted(ctx, global, this_value, args) catch |err| switch (err) {
         error.RootGenerationExhausted => error.OutOfMemory,
         error.RootAlreadyActive, error.RootMutationDuringCollection, error.WrongRuntime, error.InactiveRoot, error.InvalidRootIndex, error.ExpectedString => std.debug.panic("stringConcat value contract: {s}", .{@errorName(err)}),
         else => |other| other,
@@ -160,12 +148,9 @@ pub fn stringConcat(
 
 fn stringConcatRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value))
         return throwTypeErrorMessage(ctx, global, "null or undefined are forbidden");
@@ -192,7 +177,7 @@ fn stringConcatRooted(
     root.init(rt, &parts);
     defer root.deinit();
     for (0..parts.len) |index| {
-        parts[index] = try toStringForAnnexB(ctx, output, try expectObject(try global_root.get(rt)), parts[index], caller_function, caller_frame);
+        parts[index] = try toStringForAnnexB(ctx, try expectObject(try global_root.get(rt)), parts[index]);
     }
     if (parts.len == 1) return parts[0];
     // Empty parts drop out; one remaining part is the result itself (a
@@ -224,14 +209,11 @@ fn concatShouldFold(parts: []const core.JSValue) bool {
 
 pub fn stringReplace(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return stringReplaceCore(ctx, output, global, this_value, args, false, caller_function, caller_frame);
+    return stringReplaceCore(ctx, global, this_value, args, false);
 }
 
 /// `replace` with a string receiver, pattern and `$`-free replacement, all
@@ -277,29 +259,23 @@ fn stringReplaceFlatLatin1(rt: *core.JSRuntime, receiver: core.JSValue, search: 
 /// (measured +4.6% on charCodeAt).
 noinline fn stringReplaceCore(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
     is_replace_all: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (args.len >= 2) {
         if (try stringReplaceFlatLatin1(ctx.runtime, this_value, args[0], args[1], is_replace_all)) |result| return result;
     }
-    return stringReplaceCoreRooted(ctx, output, global, this_value, args, is_replace_all, caller_function, caller_frame);
+    return stringReplaceCoreRooted(ctx, global, this_value, args, is_replace_all);
 }
 
 fn stringReplaceCoreRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
     is_replace_all: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // js_string_replace: nullish receiver -> "cannot convert to object".
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) {
@@ -321,28 +297,28 @@ fn stringReplaceCoreRooted(
             // check_regexp_g_flag: undefined/null flags throw
             // TypeError "cannot convert to object"; a flags string without 'g'
             // throws TypeError "regexp must have the 'g' flag".
-            if (try isRegExpObservable(ctx, output, global, roots_values[1], caller_function, caller_frame)) {
+            if (try isRegExpObservable(ctx, global, roots_values[1])) {
                 const flags_atom = comptime core.atom.predefinedId("flags", .string).?;
-                roots_values[6] = try getValueProperty(ctx, output, global, roots_values[1], flags_atom, caller_function, caller_frame);
+                roots_values[6] = try getValueProperty(ctx, global, roots_values[1], flags_atom);
                 const flags = roots_values[6];
                 if (flags.is(.null_value) or flags.is(.undefined_value))
                     return throwTypeErrorMessage(ctx, global, "cannot convert to object");
-                roots_values[6] = try toStringForAnnexB(ctx, output, global, flags, caller_function, caller_frame);
-                var bytes = std.ArrayList(u8).empty;
+                roots_values[6] = try toStringForAnnexB(ctx, global, flags);
+                var bytes = ByteList.empty;
                 defer bytes.deinit(ctx.runtime.nativeAllocator());
                 try value_ops.appendRawString(ctx.runtime, &bytes, roots_values[6]);
                 if (std.mem.indexOfScalar(u8, bytes.items, 'g') == null)
                     return throwTypeErrorMessage(ctx, global, "regexp must have the 'g' flag");
             }
         }
-        if (try callStringReplaceMethod(ctx, output, global, roots_values[0], roots_values[1], roots_values[2], caller_function, caller_frame)) |value| return value;
+        if (try callStringReplaceMethod(ctx, global, roots_values[0], roots_values[1], roots_values[2])) |value| return value;
     }
 
-    roots_values[3] = try toStringForAnnexB(ctx, output, global, roots_values[0], caller_function, caller_frame);
-    roots_values[4] = try toStringForAnnexB(ctx, output, global, roots_values[1], caller_function, caller_frame);
+    roots_values[3] = try toStringForAnnexB(ctx, global, roots_values[0]);
+    roots_values[4] = try toStringForAnnexB(ctx, global, roots_values[1]);
     const functional_replace = isCallableValue(roots_values[2]);
     if (!functional_replace)
-        roots_values[5] = try toStringForAnnexB(ctx, output, global, roots_values[2], caller_function, caller_frame);
+        roots_values[5] = try toStringForAnnexB(ctx, global, roots_values[2]);
 
     // Complete all potentially collecting materialization before borrowing
     // any units. Reborrow from these roots after each user callback.
@@ -373,11 +349,11 @@ fn stringReplaceCoreRooted(
         try b.appendUnits(sp_data, end_of_last_match, pos - end_of_last_match);
 
         if (functional_replace) {
-            var replacement_call = CallSite.initInternal(ctx, output, global, core.JSValue.undefinedValue(), roots_values[2], caller_function, caller_frame);
+            var replacement_call = CallSite.initInternal(ctx, global, core.JSValue.undefinedValue(), roots_values[2]);
             replacement_call.activateRoots();
             defer replacement_call.deinit();
             roots_values[6] = try replacement_call.call(&.{ roots_values[4], core.JSValue.int32(@intCast(pos)), roots_values[3] });
-            roots_values[6] = try toStringForAnnexB(ctx, output, global, roots_values[6], caller_function, caller_frame);
+            roots_values[6] = try toStringForAnnexB(ctx, global, roots_values[6]);
             try ensureFlatSlot(rt, &roots_values[6]);
             const repl_data = core.string.asFlat(roots_values[6]).?.resolveData();
             try b.appendUnits(repl_data, 0, repl_data.len());
@@ -618,17 +594,14 @@ fn isIntrinsicRegExpSymbolMethod(method: core.JSValue, global: *core.Object, com
 
 pub fn callStringReplaceMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     search_value: core.JSValue,
     replace_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     if (!search_value.is(.object)) return null;
     const replace_atom = comptime core.atom.predefinedId("Symbol.replace", .symbol).?;
-    const replacer = try getValueProperty(ctx, output, global, search_value, replace_atom, caller_function, caller_frame);
+    const replacer = try getValueProperty(ctx, global, search_value, replace_atom);
     if (replacer.is(.undefined_value) or replacer.is(.null_value)) return null;
     if (!isCallableValue(replacer)) return error.NotAFunction;
     // TGC R1-c: NOT rooted. The sync-internal boundary does require rooted
@@ -649,17 +622,14 @@ pub fn callStringReplaceMethod(
     // instead of through the native call protocol.
     if (isIntrinsicRegExpSymbolMethod(replacer, global, .symbol_replace)) {
         try exception_ops.pollNativeLoop(ctx, global);
-        return try regExpSymbolReplace(ctx, output, global, search_value, &replace_args, caller_function, caller_frame);
+        return try regExpSymbolReplace(ctx, global, search_value, &replace_args);
     }
-    return try call_runtime.callValueOrBytecodeSyncInternalOutlined(
+    return try call_runtime.callValueOrBytecodeSyncInternal(
         ctx,
-        output,
         global,
         search_value,
         replacer,
         &replace_args,
-        caller_function,
-        caller_frame,
     );
 }
 
@@ -676,7 +646,7 @@ noinline fn errorStackStringValue(
     site_count: usize,
     kind: ErrorStackStringKind,
 ) !core.JSValue {
-    var bytes: std.ArrayList(u8) = .empty;
+    var bytes: ByteList = .empty;
     defer bytes.deinit(ctx.runtime.nativeAllocator());
     try bytes.ensureTotalCapacity(ctx.runtime.nativeAllocator(), 256);
     var emitted: usize = 0;
@@ -757,14 +727,13 @@ pub inline fn formatCapturedErrorStackStringValue(ctx: *core.JSContext, sites_va
 
 pub fn stringFromCodePoint(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
     var units = std.ArrayList(u16).empty;
     defer units.deinit(ctx.runtime.nativeAllocator());
     for (args) |value| {
-        const primitive = try toPrimitiveForNumber(ctx, output, global, value);
+        const primitive = try toPrimitiveForNumber(ctx, global, value);
         const number_value = try value_ops.toNumberValue(ctx.runtime, primitive);
         const number = value_ops.numberValue(number_value) orelse std.math.nan(f64);
         // js_string_fromCodePoint: out-of-range/non-integer
@@ -780,21 +749,18 @@ pub fn stringFromCodePoint(
 
 pub fn stringRaw(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const template_value = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     const cooked = try toObjectForStringRaw(ctx, global, template_value);
 
     const raw_atom = core.atom.ids.raw;
-    const raw_candidate = try getValueProperty(ctx, output, global, cooked, raw_atom, caller_function, caller_frame);
+    const raw_candidate = try getValueProperty(ctx, global, cooked, raw_atom);
     const raw = try toObjectForStringRaw(ctx, global, raw_candidate);
 
-    const length_value = try getValueProperty(ctx, output, global, raw, core.atom.ids.length, caller_function, caller_frame);
-    const length = try toLengthIndex(ctx, output, global, length_value);
+    const length_value = try getValueProperty(ctx, global, raw, core.atom.ids.length);
+    const length = try toLengthIndex(ctx, global, length_value);
 
     var out = std.ArrayList(u16).empty;
     defer out.deinit(ctx.runtime.nativeAllocator());
@@ -802,13 +768,13 @@ pub fn stringRaw(
     for (0..length) |index| {
         const key = try object_ops.propertyAtomFromLengthIndex(ctx.runtime, index);
         defer key.deinit(ctx.runtime);
-        const raw_part = try getValueProperty(ctx, output, global, raw, key.atom, caller_function, caller_frame);
-        const raw_string = try toStringForAnnexB(ctx, output, global, raw_part, caller_function, caller_frame);
+        const raw_part = try getValueProperty(ctx, global, raw, key.atom);
+        const raw_string = try toStringForAnnexB(ctx, global, raw_part);
         try appendStringValueUnits(ctx.runtime, &out, raw_string);
         if (out.items.len > js_string_len_max) return error.InvalidStringLength;
 
         if (index + 1 < length and index + 1 < args.len) {
-            const substitution = try toStringForAnnexB(ctx, output, global, args[index + 1], caller_function, caller_frame);
+            const substitution = try toStringForAnnexB(ctx, global, args[index + 1]);
             try appendStringValueUnits(ctx.runtime, &out, substitution);
         }
     }
@@ -826,7 +792,6 @@ pub fn toObjectForStringRaw(ctx: *core.JSContext, global: *core.Object, value: c
 
 pub fn stringFromCharCode(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     args: []const core.JSValue,
 ) !core.JSValue {
@@ -867,7 +832,7 @@ pub fn stringFromCharCode(
             units[index] = @truncate(@as(u32, @bitCast(code)));
             continue;
         }
-        const primitive = try toPrimitiveForNumber(ctx, output, global, value);
+        const primitive = try toPrimitiveForNumber(ctx, global, value);
         if (primitive.isBigInt()) return error.BigIntToNumber;
         const number_value = try value_ops.toNumberValue(ctx.runtime, primitive);
         const number = value_ops.numberValue(number_value) orelse std.math.nan(f64);
@@ -891,23 +856,20 @@ pub fn regExpAutoInitBuiltinMatches(info: core.property.AutoInit, expected_id: u
 
 pub fn regExpToString(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!this_value.is(.object)) return error.NotAnObject;
 
     const source_atom = core.atom.ids.source;
-    const source_value = try getValueProperty(ctx, output, global, this_value, source_atom, caller_function, caller_frame);
-    const source_string = try toStringForAnnexB(ctx, output, global, source_value, caller_function, caller_frame);
+    const source_value = try getValueProperty(ctx, global, this_value, source_atom);
+    const source_string = try toStringForAnnexB(ctx, global, source_value);
 
     const flags_atom = comptime core.atom.predefinedId("flags", .string).?;
-    const flags_value = try getValueProperty(ctx, output, global, this_value, flags_atom, caller_function, caller_frame);
-    const flags_string = try toStringForAnnexB(ctx, output, global, flags_value, caller_function, caller_frame);
+    const flags_value = try getValueProperty(ctx, global, this_value, flags_atom);
+    const flags_string = try toStringForAnnexB(ctx, global, flags_value);
 
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(ctx.runtime.nativeAllocator());
     try bytes.append(ctx.runtime.nativeAllocator(), '/');
     try value_ops.appendRawString(ctx.runtime, &bytes, source_string);
@@ -925,37 +887,28 @@ pub fn regexpInternalStringValue(rt: *core.JSRuntime, object: *core.Object, sour
 
 pub fn regExpSymbolSearch(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return regExpStringInputEntry(regExpSymbolSearchGeneric, ctx, output, global, this_value, args, caller_function, caller_frame);
+    return regExpStringInputEntry(regExpSymbolSearchGeneric, ctx, global, this_value, args);
 }
 
 pub fn regExpSymbolMatch(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return regExpStringInputEntry(regExpSymbolMatchGeneric, ctx, output, global, this_value, args, caller_function, caller_frame);
+    return regExpStringInputEntry(regExpSymbolMatchGeneric, ctx, global, this_value, args);
 }
 
 fn regExpStringInputEntry(
     comptime driver: anytype,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!this_value.is(.object)) return error.NotAnObject;
     var values = [_]core.JSValue{ global.value(), this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue() };
@@ -964,30 +917,24 @@ fn regExpStringInputEntry(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
-    return try driver(ctx, output, objectFromValue(values[0]).?, values[1], values[2], caller_function, caller_frame);
+    values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
+    return try driver(ctx, objectFromValue(values[0]).?, values[1], values[2]);
 }
 
 pub fn regExpSymbolMatchAll(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return regExpSymbolMatchAllRooted(ctx, output, global, this_value, args, caller_function, caller_frame);
+    return regExpSymbolMatchAllRooted(ctx, global, this_value, args);
 }
 
 fn regExpSymbolMatchAllRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!this_value.is(.object)) return error.NotAnObject;
     const rt = ctx.runtime;
@@ -1000,16 +947,16 @@ fn regExpSymbolMatchAllRooted(
     values[0] = global.value();
     values[1] = this_value;
     values[2] = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-    values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
-    values[3] = try regExpSpeciesConstructor(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
-    values[4] = try getRegExpFlagsString(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
+    values[3] = try regExpSpeciesConstructor(ctx, objectFromValue(values[0]).?, values[1]);
+    values[4] = try getRegExpFlagsString(ctx, objectFromValue(values[0]).?, values[1]);
     const global_flag = try stringValueContainsByte(rt, values[4], 'g');
     const unicode_flag = try regExpFlagsAreFullUnicode(rt, values[4]);
     const construct_args = [_]core.JSValue{ values[1], values[4] };
-    values[5] = try constructValueOrBytecode(ctx, output, objectFromValue(values[0]).?, values[3], &construct_args, caller_function, caller_frame);
-    values[6] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[1], core.atom.ids.lastIndex, caller_function, caller_frame);
-    const last_index = try toLengthIndex(ctx, output, objectFromValue(values[0]).?, values[6]);
-    try setValuePropertyStrict(ctx, output, objectFromValue(values[0]).?, values[5], core.atom.ids.lastIndex, lengthIndexValue(last_index), caller_function, caller_frame);
+    values[5] = try constructValueOrBytecode(ctx, objectFromValue(values[0]).?, values[3], &construct_args);
+    values[6] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[1], core.atom.ids.lastIndex);
+    const last_index = try toLengthIndex(ctx, objectFromValue(values[0]).?, values[6]);
+    try setValuePropertyStrict(ctx, objectFromValue(values[0]).?, values[5], core.atom.ids.lastIndex, lengthIndexValue(last_index));
 
     values[6] = (try regExpStringIteratorPrototype(ctx, objectFromValue(values[0]).?)).value();
     values[6] = (try core.Object.create(rt, core.class.ids.regexp_string_iterator, objectFromValue(values[6]).?)).value();
@@ -1024,12 +971,9 @@ fn regExpSymbolMatchAllRooted(
 
 pub fn stringMatchAll(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // Snapshot arguments before getters/coercions can reenter or collect.
     var values = [_]core.JSValue{ global.value(), this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
@@ -1042,7 +986,7 @@ pub fn stringMatchAll(
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "cannot convert to object");
     const match_all_atom = comptime core.atom.predefinedId("Symbol.matchAll", .symbol).?;
     if (values[2].is(.object)) {
-        if (try isRegExpObservable(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame)) {
+        if (try isRegExpObservable(ctx, objectFromValue(values[0]).?, values[2])) {
             // check_regexp_g_flag: undefined/null flags
             // -> "cannot convert to object"; missing 'g' -> "regexp must have the 'g' flag".
             const flags_atom = comptime core.atom.predefinedId("flags", .string).?;
@@ -1053,29 +997,29 @@ pub fn stringMatchAll(
                 // the string is the compiled flags, with no getter calls.
                 values[4] = try regexp_ops.flagsStringValueFromBytecode(ctx.runtime, compiled);
             } else {
-                values[4] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[2], flags_atom, caller_function, caller_frame);
+                values[4] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[2], flags_atom);
                 if (values[4].is(.undefined_value) or values[4].is(.null_value))
                     return throwTypeErrorMessage(ctx, objectFromValue(values[0]).?, "cannot convert to object");
-                values[4] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[4], caller_function, caller_frame);
+                values[4] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[4]);
             }
             if (!try stringValueContainsByte(ctx.runtime, values[4], 'g'))
                 return throwTypeErrorMessage(ctx, objectFromValue(values[0]).?, "regexp must have the 'g' flag");
         }
-        values[3] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[2], match_all_atom, caller_function, caller_frame);
+        values[3] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[2], match_all_atom);
         if (!values[3].is(.undefined_value) and !values[3].is(.null_value)) {
-            return callValueOrBytecodeRoot(ctx, output, objectFromValue(values[0]).?, values[2], values[3], &.{values[1]}, caller_function, caller_frame);
+            return callValueOrBytecodeRoot(ctx, objectFromValue(values[0]).?, values[2], values[3], &.{values[1]});
         }
     }
 
-    values[1] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    values[1] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[1]);
     // RegExpCreate uses RegExpInitialize, without another IsRegExp lookup.
     if (!values[2].is(.undefined_value))
-        values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+        values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
     values[4] = try value_ops.createStringValue(ctx.runtime, "g");
     const regexp_args = [_]core.JSValue{ values[2], values[4] };
-    values[2] = (try builtin_dispatch.callConstructRecordComptime(ctx, output, objectFromValue(values[0]).?, null, regexp_construct_ref, ctx.classPrototypeObject(core.class.ids.regexp), &regexp_args, caller_function, caller_frame)) orelse return error.TypeError;
-    values[3] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[2], match_all_atom, caller_function, caller_frame);
-    return callValueOrBytecodeRoot(ctx, output, objectFromValue(values[0]).?, values[2], values[3], &.{values[1]}, caller_function, caller_frame);
+    values[2] = (try builtin_dispatch.callConstructRecordComptime(ctx, objectFromValue(values[0]).?, null, regexp_construct_ref, ctx.classPrototypeObject(core.class.ids.regexp), &regexp_args)) orelse return error.TypeError;
+    values[3] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[2], match_all_atom);
+    return callValueOrBytecodeRoot(ctx, objectFromValue(values[0]).?, values[2], values[3], &.{values[1]});
 }
 
 /// %RegExpStringIteratorPrototype%: one per realm (§22.2.9.2), cached in
@@ -1100,12 +1044,9 @@ pub fn regExpStringIteratorPrototype(ctx: *core.JSContext, global: *core.Object)
 
 pub fn regExpSymbolReplace(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!this_value.is(.object)) return error.NotAnObject;
     var values = [_]core.JSValue{ global.value(), this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue(), if (args.len >= 2) args[1] else core.JSValue.undefinedValue() };
@@ -1114,20 +1055,17 @@ pub fn regExpSymbolReplace(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
-    return try regExpSymbolReplaceGeneric(ctx, output, objectFromValue(values[0]).?, values[1], values[2], values[3], caller_function, caller_frame);
+    values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
+    return try regExpSymbolReplaceGeneric(ctx, objectFromValue(values[0]).?, values[1], values[2], values[3]);
 }
 
 pub fn regExpSymbolSplit(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return regExpSymbolSplitEntryRooted(ctx, output, global, this_value, args, caller_function, caller_frame) catch |err| switch (err) {
+    return regExpSymbolSplitEntryRooted(ctx, global, this_value, args) catch |err| switch (err) {
         error.RootGenerationExhausted => error.OutOfMemory,
         error.RootAlreadyActive, error.RootMutationDuringCollection, error.WrongRuntime, error.InactiveRoot, error.InvalidRootIndex => std.debug.panic("regExpSymbolSplit entry contract: {s}", .{@errorName(err)}),
         else => |other| other,
@@ -1136,12 +1074,9 @@ pub fn regExpSymbolSplit(
 
 fn regExpSymbolSplitEntryRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!this_value.is(.object)) return error.NotAnObject;
     const rt = ctx.runtime;
@@ -1160,16 +1095,16 @@ fn regExpSymbolSplitEntryRooted(
     // Snapshot both arguments before ToString can reenter and reuse storage.
     try source.set(rt, if (args.len >= 1) args[0] else core.JSValue.undefinedValue());
     try limit_input.set(rt, if (args.len >= 2) args[1] else core.JSValue.undefinedValue());
-    try source.set(rt, try toStringForAnnexB(ctx, output, objectFromValue(try realm.get(rt)).?, try source.get(rt), caller_function, caller_frame));
-    try constructor.set(rt, try regExpSpeciesConstructor(ctx, output, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), caller_function, caller_frame));
-    try flags.set(rt, try regExpSplitFlags(ctx, output, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), caller_function, caller_frame));
+    try source.set(rt, try toStringForAnnexB(ctx, objectFromValue(try realm.get(rt)).?, try source.get(rt)));
+    try constructor.set(rt, try regExpSpeciesConstructor(ctx, objectFromValue(try realm.get(rt)).?, try receiver.get(rt)));
+    try flags.set(rt, try regExpSplitFlags(ctx, objectFromValue(try realm.get(rt)).?, try receiver.get(rt)));
     const unicode_matching = try regExpFlagsAreFullUnicode(rt, try flags.get(rt));
     const construct_args = [_]core.JSValue{ try receiver.get(rt), try flags.get(rt) };
-    try splitter.set(rt, try constructValueOrBytecode(ctx, output, objectFromValue(try realm.get(rt)).?, try constructor.get(rt), &construct_args, caller_function, caller_frame));
+    try splitter.set(rt, try constructValueOrBytecode(ctx, objectFromValue(try realm.get(rt)).?, try constructor.get(rt), &construct_args));
 
     var limit: u32 = std.math.maxInt(u32);
     if (!(try limit_input.get(rt)).is(.undefined_value)) {
-        try limit_input.set(rt, try toPrimitiveForNumber(ctx, output, objectFromValue(try realm.get(rt)).?, try limit_input.get(rt)));
+        try limit_input.set(rt, try toPrimitiveForNumber(ctx, objectFromValue(try realm.get(rt)).?, try limit_input.get(rt)));
         if ((try limit_input.get(rt)).isBigInt()) return error.BigIntToNumber;
         const number_value = try value_ops.toNumberValue(rt, try limit_input.get(rt));
         const number = value_ops.numberValue(number_value) orelse std.math.nan(f64);
@@ -1178,18 +1113,15 @@ fn regExpSymbolSplitEntryRooted(
     if (limit != 0 and core.string.stringValueLen(try source.get(rt)) != 0) {
         if (try regExpSplitUnobservableLoop(ctx, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), try splitter.get(rt), try source.get(rt), limit, unicode_matching)) |array| return array;
     }
-    return try regExpSymbolSplitGeneric(ctx, output, objectFromValue(try realm.get(rt)).?, try splitter.get(rt), try source.get(rt), limit, unicode_matching, caller_function, caller_frame);
+    return try regExpSymbolSplitGeneric(ctx, objectFromValue(try realm.get(rt)).?, try splitter.get(rt), try source.get(rt), limit, unicode_matching);
 }
 
 pub fn regExpSplitFlags(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    const flags_string = try getRegExpFlagsString(ctx, output, global, rx, caller_function, caller_frame);
+    const flags_string = try getRegExpFlagsString(ctx, global, rx);
     if (stringValueContainsUnitByte(flags_string, 'y')) return flags_string;
 
     // js_regexp_Symbol_split uses JS_ConcatString3(ctx, "", flags, "y"):
@@ -1203,7 +1135,7 @@ pub fn stringValueContainsByte(rt: *core.JSRuntime, string_value: core.JSValue, 
     // string_indexof_char by inspecting Latin-1/UTF-16 leaves without
     // materializing ropes; retain the generic non-string conversion fallback.
     if (string_value.isString()) return stringValueContainsUnitByte(string_value, needle);
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try value_ops.appendRawString(rt, &bytes, string_value);
     return std.mem.indexOfScalar(u8, bytes.items, needle) != null;
@@ -1211,16 +1143,13 @@ pub fn stringValueContainsByte(rt: *core.JSRuntime, string_value: core.JSValue, 
 
 pub fn regExpSymbolSplitGeneric(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     splitter: core.JSValue,
     string_value: core.JSValue,
     limit: u32,
     unicode_matching: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return regExpSymbolSplitRooted(ctx, output, global, splitter, string_value, limit, unicode_matching, caller_function, caller_frame) catch |err| switch (err) {
+    return regExpSymbolSplitRooted(ctx, global, splitter, string_value, limit, unicode_matching) catch |err| switch (err) {
         error.RootGenerationExhausted => error.OutOfMemory,
         error.RootAlreadyActive, error.RootMutationDuringCollection, error.WrongRuntime, error.InactiveRoot, error.InvalidRootIndex => std.debug.panic("regExpSymbolSplit value contract: {s}", .{@errorName(err)}),
         else => |other| other,
@@ -1229,14 +1158,11 @@ pub fn regExpSymbolSplitGeneric(
 
 fn regExpSymbolSplitRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     splitter: core.JSValue,
     string_value: core.JSValue,
     limit: u32,
     unicode_matching: bool,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (!string_value.isString()) return error.TypeError;
     const rt = ctx.runtime;
@@ -1258,7 +1184,7 @@ fn regExpSymbolSplitRooted(
     if (limit == 0) return out.get(rt);
 
     if (input_len == 0) {
-        try result.set(rt, try regExpExecGeneric(ctx, output, objectFromValue(try realm.get(rt)).?, try separator.get(rt), try source.get(rt), caller_function, caller_frame));
+        try result.set(rt, try regExpExecGeneric(ctx, objectFromValue(try realm.get(rt)).?, try separator.get(rt), try source.get(rt)));
         if ((try result.get(rt)).is(.null_value)) try defineSplitValueElement(rt, objectFromValue(try out.get(rt)).?, out_index, try source.get(rt));
         return out.get(rt);
     }
@@ -1266,15 +1192,15 @@ fn regExpSymbolSplitRooted(
     var start: usize = 0;
     var pos: usize = 0;
     while (pos < input_len) {
-        try setValuePropertyStrict(ctx, output, objectFromValue(try realm.get(rt)).?, try separator.get(rt), core.atom.ids.lastIndex, core.JSValue.int32(@intCast(pos)), caller_function, caller_frame);
-        try result.set(rt, try regExpExecGeneric(ctx, output, objectFromValue(try realm.get(rt)).?, try separator.get(rt), try source.get(rt), caller_function, caller_frame));
+        try setValuePropertyStrict(ctx, objectFromValue(try realm.get(rt)).?, try separator.get(rt), core.atom.ids.lastIndex, core.JSValue.int32(@intCast(pos)));
+        try result.set(rt, try regExpExecGeneric(ctx, objectFromValue(try realm.get(rt)).?, try separator.get(rt), try source.get(rt)));
         if ((try result.get(rt)).is(.null_value)) {
             pos = advanceStringIndexValue(try source.get(rt), pos, unicode_matching);
             continue;
         }
 
-        try temporary.set(rt, try getValueProperty(ctx, output, objectFromValue(try realm.get(rt)).?, try separator.get(rt), core.atom.ids.lastIndex, caller_function, caller_frame));
-        var end = try toLengthIndex(ctx, output, objectFromValue(try realm.get(rt)).?, try temporary.get(rt));
+        try temporary.set(rt, try getValueProperty(ctx, objectFromValue(try realm.get(rt)).?, try separator.get(rt), core.atom.ids.lastIndex));
+        var end = try toLengthIndex(ctx, objectFromValue(try realm.get(rt)).?, try temporary.get(rt));
         if (end > input_len) end = input_len;
         if (end == start) {
             pos = advanceStringIndexValue(try source.get(rt), pos, unicode_matching);
@@ -1287,11 +1213,11 @@ fn regExpSymbolSplitRooted(
         if (out_index >= limit) return out.get(rt);
         start = end;
 
-        try temporary.set(rt, try getValueProperty(ctx, output, objectFromValue(try realm.get(rt)).?, try result.get(rt), core.atom.ids.length, caller_function, caller_frame));
-        const capture_limit = try toLengthIndex(ctx, output, objectFromValue(try realm.get(rt)).?, try temporary.get(rt));
+        try temporary.set(rt, try getValueProperty(ctx, objectFromValue(try realm.get(rt)).?, try result.get(rt), core.atom.ids.length));
+        const capture_limit = try toLengthIndex(ctx, objectFromValue(try realm.get(rt)).?, try temporary.get(rt));
         var capture_index: usize = 1;
         while (capture_index < capture_limit) : (capture_index += 1) {
-            try temporary.set(rt, try getValueProperty(ctx, output, objectFromValue(try realm.get(rt)).?, try result.get(rt), core.Atom.taggedInt(@intCast(capture_index)), caller_function, caller_frame));
+            try temporary.set(rt, try getValueProperty(ctx, objectFromValue(try realm.get(rt)).?, try result.get(rt), core.Atom.taggedInt(@intCast(capture_index))));
             // CreateDataProperty consumes the capture value as-is. Custom exec
             // methods may return non-string captures, and QuickJS does not
             // coerce them in @@split.
@@ -1395,12 +1321,12 @@ fn regExpSplitUnobservableLoop(
     const borrowed_program = regExpSplitReceiverProgram(receiver_value, objectFromValue(splitter_value).?);
     if (borrowed_program == null) {
         const splitter_object = objectFromValue(splitter_value).?;
-        var pattern = std.ArrayList(u8).empty;
+        var pattern = ByteList.empty;
         defer pattern.deinit(rt.nativeAllocator());
         try value_ops.appendValueString(rt, &pattern, splitter_object.regexpSource().?);
         var flags = regexp_ops.flagsFromBytecode(splitter_object.regexpCompiledBytecode());
         flags.sticky = false;
-        var flag_bytes = std.ArrayList(u8).empty;
+        var flag_bytes = ByteList.empty;
         defer flag_bytes.deinit(rt.nativeAllocator());
         try regexp_ops.appendCanonicalFlags(rt.nativeAllocator(), &flag_bytes, flags);
         owned_program = regexp_ops.compileWithRuntime(rt, pattern.items, flag_bytes.items) catch |err| switch (err) {
@@ -1506,7 +1432,7 @@ fn regExpSplitUnobservableLoop(
     }
 
     const last_index_value = lengthIndexValue(last_index);
-    try regexp_ops.setRegExpLastIndexStrict(ctx, null, objectFromValue(try realm.get(rt)).?, try splitter.get(rt), objectFromValue(try splitter.get(rt)).?, last_index_value, null, null);
+    try regexp_ops.setRegExpLastIndexStrict(ctx, objectFromValue(try realm.get(rt)).?, try splitter.get(rt), objectFromValue(try splitter.get(rt)).?, last_index_value);
     if (matched) {
         const match_start = regexp_ops.captureSlotValue(last_match[0]) orelse 0;
         const match_end = regexp_ops.captureSlotValue(last_match[1]) orelse match_start;
@@ -1539,15 +1465,12 @@ pub fn advanceStringIndexUnits(units: []const u16, index: usize, unicode: bool) 
 
 pub fn regExpSymbolSearchGeneric(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (try regexp_ops.regExpSearchFast(ctx, global, rx, string_value)) |index| return index;
-    return regExpSymbolSearchRooted(ctx, output, global, rx, string_value, caller_function, caller_frame) catch |err| switch (err) {
+    return regExpSymbolSearchRooted(ctx, global, rx, string_value) catch |err| switch (err) {
         error.RootGenerationExhausted => error.OutOfMemory,
         error.RootAlreadyActive, error.RootMutationDuringCollection, error.WrongRuntime, error.InactiveRoot, error.InvalidRootIndex => std.debug.panic("regExpSymbolSearch value contract: {s}", .{@errorName(err)}),
         else => |other| other,
@@ -1556,12 +1479,9 @@ pub fn regExpSymbolSearchGeneric(
 
 fn regExpSymbolSearchRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
     var roots = core.runtime.ExactValueRoots(5){};
@@ -1575,35 +1495,32 @@ fn regExpSymbolSearchRooted(
     try realm.set(rt, global.value());
     try receiver.set(rt, rx);
     try source.set(rt, string_value);
-    try previous.set(rt, try getValueProperty(ctx, output, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), core.atom.ids.lastIndex, caller_function, caller_frame));
+    try previous.set(rt, try getValueProperty(ctx, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), core.atom.ids.lastIndex));
     if (!(try previous.get(rt)).sameValue(core.JSValue.int32(0))) {
-        try setValuePropertyStrict(ctx, output, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), core.atom.ids.lastIndex, core.JSValue.int32(0), caller_function, caller_frame);
+        try setValuePropertyStrict(ctx, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), core.atom.ids.lastIndex, core.JSValue.int32(0));
     }
 
-    try result.set(rt, try regExpExecGeneric(ctx, output, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), try source.get(rt), caller_function, caller_frame));
+    try result.set(rt, try regExpExecGeneric(ctx, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), try source.get(rt)));
 
-    const current = try getValueProperty(ctx, output, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), core.atom.ids.lastIndex, caller_function, caller_frame);
+    const current = try getValueProperty(ctx, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), core.atom.ids.lastIndex);
     if (!current.sameValue(try previous.get(rt))) {
-        try setValuePropertyStrict(ctx, output, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), core.atom.ids.lastIndex, try previous.get(rt), caller_function, caller_frame);
+        try setValuePropertyStrict(ctx, objectFromValue(try realm.get(rt)).?, try receiver.get(rt), core.atom.ids.lastIndex, try previous.get(rt));
     }
 
     if ((try result.get(rt)).is(.null_value)) return core.JSValue.int32(-1);
     if (!(try result.get(rt)).is(.object)) return error.TypeError;
     const index_atom = comptime core.atom.predefinedId("index", .string).?;
-    return getValueProperty(ctx, output, objectFromValue(try realm.get(rt)).?, try result.get(rt), index_atom, caller_function, caller_frame);
+    return getValueProperty(ctx, objectFromValue(try realm.get(rt)).?, try result.get(rt), index_atom);
 }
 
 pub fn regExpSymbolMatchGeneric(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (try regExpSymbolMatchGlobalFast(ctx, global, rx, string_value)) |result| return result;
-    return regExpSymbolMatchRooted(ctx, output, global, rx, string_value, caller_function, caller_frame);
+    return regExpSymbolMatchRooted(ctx, global, rx, string_value);
 }
 
 /// `RegExp.prototype[Symbol.match]` for a global standard RegExp whose flag
@@ -1641,12 +1558,9 @@ fn regExpSymbolMatchGlobalFast(ctx: *core.JSContext, global: *core.Object, rx: c
 
 fn regExpSymbolMatchRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const rt = ctx.runtime;
     var roots_values: [6]core.JSValue = @splat(core.JSValue.undefinedValue());
@@ -1667,16 +1581,16 @@ fn regExpSymbolMatchRooted(
         break :blk if (compiled.len != 0) regexp_ops.flagsFromBytecode(compiled) else null;
     } else null;
     const is_global = if (pristine_flags) |flags| flags.global else global_blk: {
-        roots_values[5] = try getRegExpFlagsString(ctx, output, objectFromValue(roots_values[0]).?, roots_values[1], caller_function, caller_frame);
+        roots_values[5] = try getRegExpFlagsString(ctx, objectFromValue(roots_values[0]).?, roots_values[1]);
         break :global_blk stringValueContainsUnitByte(roots_values[5], 'g');
     };
 
     if (!is_global) {
-        return regExpExecGeneric(ctx, output, objectFromValue(roots_values[0]).?, roots_values[1], roots_values[2], caller_function, caller_frame);
+        return regExpExecGeneric(ctx, objectFromValue(roots_values[0]).?, roots_values[1], roots_values[2]);
     }
 
     const full_unicode = if (pristine_flags) |flags| flags.unicode or flags.unicode_sets else try regExpFlagsAreFullUnicode(rt, roots_values[5]);
-    try setValuePropertyStrict(ctx, output, objectFromValue(roots_values[0]).?, roots_values[1], core.atom.ids.lastIndex, core.JSValue.int32(0), caller_function, caller_frame);
+    try setValuePropertyStrict(ctx, objectFromValue(roots_values[0]).?, roots_values[1], core.atom.ids.lastIndex, core.JSValue.int32(0));
 
     roots_values[3] = (try core.Object.createArray(rt, arrayPrototypeFromGlobal(rt, objectFromValue(roots_values[0]).?))).value();
     if (try regexp_ops.regExpGlobalMatchStandard(ctx, objectFromValue(roots_values[0]).?, roots_values[1], roots_values[2], roots_values[3], full_unicode)) |matched| {
@@ -1685,17 +1599,17 @@ fn regExpSymbolMatchRooted(
     }
     var count: u32 = 0;
     while (true) {
-        roots_values[4] = try regExpExecGeneric(ctx, output, objectFromValue(roots_values[0]).?, roots_values[1], roots_values[2], caller_function, caller_frame);
+        roots_values[4] = try regExpExecGeneric(ctx, objectFromValue(roots_values[0]).?, roots_values[1], roots_values[2]);
         if (roots_values[4].is(.null_value)) break;
-        roots_values[5] = try getValueProperty(ctx, output, objectFromValue(roots_values[0]).?, roots_values[4], core.Atom.taggedInt(0), caller_function, caller_frame);
-        if (!roots_values[5].isString()) roots_values[5] = try toStringForAnnexB(ctx, output, objectFromValue(roots_values[0]).?, roots_values[5], caller_function, caller_frame);
+        roots_values[5] = try getValueProperty(ctx, objectFromValue(roots_values[0]).?, roots_values[4], core.Atom.taggedInt(0));
+        if (!roots_values[5].isString()) roots_values[5] = try toStringForAnnexB(ctx, objectFromValue(roots_values[0]).?, roots_values[5]);
         const is_empty = isEmptyStringValue(rt, roots_values[5]);
         try defineSplitValueElement(rt, objectFromValue(roots_values[3]).?, count, roots_values[5]);
         count += 1;
         if (is_empty) {
-            roots_values[5] = try getValueProperty(ctx, output, objectFromValue(roots_values[0]).?, roots_values[1], core.atom.ids.lastIndex, caller_function, caller_frame);
-            const next = try advanceStringIndexNumber(ctx, output, objectFromValue(roots_values[0]).?, roots_values[2], roots_values[5], full_unicode);
-            try setValuePropertyStrict(ctx, output, objectFromValue(roots_values[0]).?, roots_values[1], core.atom.ids.lastIndex, next, caller_function, caller_frame);
+            roots_values[5] = try getValueProperty(ctx, objectFromValue(roots_values[0]).?, roots_values[1], core.atom.ids.lastIndex);
+            const next = try advanceStringIndexNumber(ctx, objectFromValue(roots_values[0]).?, roots_values[2], roots_values[5], full_unicode);
+            try setValuePropertyStrict(ctx, objectFromValue(roots_values[0]).?, roots_values[1], core.atom.ids.lastIndex, next);
         }
     }
     // Unpublished arrays are reclaimed by GC when the roots leave scope.
@@ -1757,13 +1671,10 @@ const ReplaceMatchRoots = struct {
 /// frame -- live under every callback -- does not reserve their locals.
 pub fn regExpSymbolReplaceGeneric(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
     replace_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), rx, string_value, replace_value, core.JSValue.undefinedValue(), core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     const slots: []core.JSValue = &values;
@@ -1776,7 +1687,7 @@ pub fn regExpSymbolReplaceGeneric(
     values[4] = if (functional_replace)
         core.JSValue.undefinedValue()
     else
-        try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[3], caller_function, caller_frame);
+        try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[3]);
 
     // Standard-regexp fast path (QuickJS js_is_standard_regexp -> js_regexp_replace),
     // probed BEFORE observing the flags getter -- exactly like QuickJS. The guard
@@ -1787,20 +1698,20 @@ pub fn regExpSymbolReplaceGeneric(
     if (objectFromValue(values[1])) |rx_object| {
         if (object_ops.regExpIsStandard(ctx.runtime, rx_object)) {
             if (!functional_replace) {
-                if (try regExpReplaceFast(ctx, output, objectFromValue(values[0]).?, values[1], values[2], values[4], caller_function, caller_frame)) |res| {
+                if (try regExpReplaceFast(ctx, objectFromValue(values[0]).?, values[1], values[2], values[4])) |res| {
                     return res;
                 }
-            } else if (try regExpReplaceFunctionalFast(ctx, output, objectFromValue(values[0]).?, values[1], values[2], values[3], caller_function, caller_frame)) |res| {
+            } else if (try regExpReplaceFunctionalFast(ctx, objectFromValue(values[0]).?, values[1], values[2], values[3])) |res| {
                 return res;
             }
         }
     }
 
-    values[5] = try getRegExpFlagsString(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    values[5] = try getRegExpFlagsString(ctx, objectFromValue(values[0]).?, values[1]);
     const is_global = try stringValueContainsByte(ctx.runtime, values[5], 'g');
     const full_unicode = try regExpFlagsAreFullUnicode(ctx.runtime, values[5]);
     if (is_global) {
-        try setValuePropertyStrict(ctx, output, objectFromValue(values[0]).?, values[1], core.atom.ids.lastIndex, core.JSValue.int32(0), caller_function, caller_frame);
+        try setValuePropertyStrict(ctx, objectFromValue(values[0]).?, values[1], core.atom.ids.lastIndex, core.JSValue.int32(0));
     }
 
     var matches = std.ArrayList(ReplaceMatch).empty;
@@ -1813,7 +1724,7 @@ pub fn regExpSymbolReplaceGeneric(
     defer match_roots.deactivate();
 
     while (true) {
-        values[6] = try regExpExecGeneric(ctx, output, objectFromValue(values[0]).?, values[1], values[2], caller_function, caller_frame);
+        values[6] = try regExpExecGeneric(ctx, objectFromValue(values[0]).?, values[1], values[2]);
         if (values[6].is(.null_value)) {
             break;
         }
@@ -1831,12 +1742,12 @@ pub fn regExpSymbolReplaceGeneric(
             .groups = core.JSValue.undefinedValue(),
         });
         if (!is_global) break;
-        const first = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[6], core.Atom.taggedInt(0), caller_function, caller_frame);
-        matches.items[matches.items.len - 1].matched = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, first, caller_function, caller_frame);
+        const first = try getValueProperty(ctx, objectFromValue(values[0]).?, values[6], core.Atom.taggedInt(0));
+        matches.items[matches.items.len - 1].matched = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, first);
         if (isEmptyStringValue(ctx.runtime, matches.items[matches.items.len - 1].matched)) {
-            values[5] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[1], core.atom.ids.lastIndex, caller_function, caller_frame);
-            const next = try advanceStringIndexNumber(ctx, output, objectFromValue(values[0]).?, values[2], values[5], full_unicode);
-            try setValuePropertyStrict(ctx, output, objectFromValue(values[0]).?, values[1], core.atom.ids.lastIndex, next, caller_function, caller_frame);
+            values[5] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[1], core.atom.ids.lastIndex);
+            const next = try advanceStringIndexNumber(ctx, objectFromValue(values[0]).?, values[2], values[5], full_unicode);
+            try setValuePropertyStrict(ctx, objectFromValue(values[0]).?, values[1], core.atom.ids.lastIndex, next);
         }
     }
     if (matches.items.len == 0) return values[2];
@@ -1853,7 +1764,7 @@ pub fn regExpSymbolReplaceGeneric(
     var next_source_position: usize = 0;
     for (matches.items) |*slot| {
         // Step 15.a-j: this result's length, "0", index, captures, and groups.
-        slot.* = try captureReplaceMatch(ctx, output, objectFromValue(values[0]).?, slot.result, values[2], caller_function, caller_frame);
+        slot.* = try captureReplaceMatch(ctx, objectFromValue(values[0]).?, slot.result, values[2]);
         const match = slot.*;
         const matched_len = core.string.stringValueLen(match.matched);
         const position = @min(match.index, source_units.items.len);
@@ -1862,16 +1773,16 @@ pub fn regExpSymbolReplaceGeneric(
         // use (step 15.m) depends on the position.
         const replacement = if (functional_replace) blk: {
             // Rebuild from updated roots after earlier callbacks and collections.
-            var replacer_call = CallSite.initInternal(ctx, output, objectFromValue(values[0]).?, core.JSValue.undefinedValue(), values[3], caller_function, caller_frame);
+            var replacer_call = CallSite.initInternal(ctx, objectFromValue(values[0]).?, core.JSValue.undefinedValue(), values[3]);
             replacer_call.activateRoots();
             defer replacer_call.deinit();
-            break :blk try callReplaceFunction(ctx, output, objectFromValue(values[0]).?, &replacer_call, match, values[2], caller_function, caller_frame);
+            break :blk try callReplaceFunction(ctx, objectFromValue(values[0]).?, &replacer_call, match, values[2]);
         } else if (replacement_is_empty and match.groups.is(.undefined_value))
             core.JSValue.undefinedValue()
         else if (replacement_is_literal and match.groups.is(.undefined_value))
             values[4]
         else
-            try getSubstitutionString(ctx, output, objectFromValue(values[0]).?, match, values[2], values[4], caller_function, caller_frame);
+            try getSubstitutionString(ctx, objectFromValue(values[0]).?, match, values[2], values[4]);
         if (position < next_source_position) continue;
         try ensureStringRoom(out.items.len, position - next_source_position);
         try out.appendSlice(ctx.runtime.nativeAllocator(), source_units.items[next_source_position..position]);
@@ -1900,26 +1811,20 @@ pub fn regExpSymbolReplaceGeneric(
 // coercible lastIndex required, or named groups present).
 pub noinline fn regExpReplaceFast(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
     replacement_string: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
-    return regExpReplaceFastRooted(ctx, output, global, rx, string_value, replacement_string, caller_function, caller_frame);
+    return regExpReplaceFastRooted(ctx, global, rx, string_value, replacement_string);
 }
 
 fn regExpReplaceFastRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
     replacement_string: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     var rx_object = objectFromValue(rx) orelse return null;
     if (rx_object.class_id != core.class.ids.regexp) return null;
@@ -2011,7 +1916,7 @@ fn regExpReplaceFastRooted(
         if (!is_global) {
             if (is_sticky) {
                 const next_value = lengthIndexValue(match_end);
-                try regexp_ops.setRegExpLastIndexStrict(ctx, output, objectFromValue(roots_values[3]).?, roots_values[0], rx_object, next_value, caller_function, caller_frame);
+                try regexp_ops.setRegExpLastIndexStrict(ctx, objectFromValue(roots_values[3]).?, roots_values[0], rx_object, next_value);
             }
             break;
         }
@@ -2047,13 +1952,10 @@ fn regExpReplaceFastRooted(
 /// done) when a precondition fails.
 noinline fn regExpReplaceFunctionalFast(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
     string_value: core.JSValue,
     replacer: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     var rx_object = objectFromValue(rx) orelse return null;
     if (rx_object.class_id != core.class.ids.regexp) return null;
@@ -2128,7 +2030,7 @@ noinline fn regExpReplaceFunctionalFast(
             if (!is_global) {
                 if (is_sticky) {
                     borrow.deactivate();
-                    try regexp_ops.setRegExpLastIndexStrict(ctx, output, objectFromValue(slots[0]).?, slots[1], objectFromValue(slots[1]).?, lengthIndexValue(match_end), caller_function, caller_frame);
+                    try regexp_ops.setRegExpLastIndexStrict(ctx, objectFromValue(slots[0]).?, slots[1], objectFromValue(slots[1]).?, lengthIndexValue(match_end));
                 }
                 break;
             }
@@ -2156,7 +2058,7 @@ noinline fn regExpReplaceFunctionalFast(
     }
 
     // Phase 2 (step 15): one replacer call per match, in order.
-    var replacer_call = CallSite.initInternal(ctx, output, objectFromValue(slots[0]).?, core.JSValue.undefinedValue(), slots[3], caller_function, caller_frame);
+    var replacer_call = CallSite.initInternal(ctx, objectFromValue(slots[0]).?, core.JSValue.undefinedValue(), slots[3]);
     replacer_call.activateRoots();
     defer replacer_call.deinit();
     var b = StringBuffer{ .allocator = allocator };
@@ -2177,7 +2079,7 @@ noinline fn regExpReplaceFunctionalFast(
         args[capture_count] = lengthIndexValue(match_start);
         args[capture_count + 1] = slots[2];
         replacement_slot.* = try replacer_call.call(args);
-        replacement_slot.* = try toStringForAnnexB(ctx, output, objectFromValue(slots[0]).?, replacement_slot.*, caller_function, caller_frame);
+        replacement_slot.* = try toStringForAnnexB(ctx, objectFromValue(slots[0]).?, replacement_slot.*);
         if (match_start >= next_src) {
             if (match_start > next_src) try b.appendUnits(core.string.asFlat(slots[2]).?.resolveData(), next_src, match_start - next_src);
             try b.appendStringValue(rt, replacement_slot.*);
@@ -2199,7 +2101,7 @@ fn advanceStringIndexData(data: core.string.String.ResolvedData, index: usize, u
 
 pub fn appendStringValueUnits(rt: *core.JSRuntime, out: *std.ArrayList(u16), value: core.JSValue) !void {
     if (!value.isString()) {
-        var bytes = std.ArrayList(u8).empty;
+        var bytes = ByteList.empty;
         defer bytes.deinit(rt.nativeAllocator());
         try value_ops.appendRawString(rt, &bytes, value);
         for (bytes.items) |byte| try out.append(rt.nativeAllocator(), byte);
@@ -2253,11 +2155,8 @@ pub fn stringValueUnitsEqualBytes(value: core.JSValue, expected: []const u8) boo
 
 pub noinline fn getRegExpFlagsString(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     rx: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const flags_atom = comptime core.atom.predefinedId("flags", .string).?;
     if (objectFromValue(rx)) |rx_object| {
@@ -2272,30 +2171,24 @@ pub noinline fn getRegExpFlagsString(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    values[2] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[1], flags_atom, caller_function, caller_frame);
-    return toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+    values[2] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[1], flags_atom);
+    return toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
 }
 
 pub noinline fn captureReplaceMatch(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     result: core.JSValue,
     string_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !ReplaceMatch {
-    return captureReplaceMatchRooted(ctx, output, global, result, string_value, caller_function, caller_frame);
+    return captureReplaceMatchRooted(ctx, global, result, string_value);
 }
 
 fn captureReplaceMatchRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     result: core.JSValue,
     string_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !ReplaceMatch {
     // Property access and coercion can call JS. Keep the actual slots visible
     // through every callback, including the final groups getter.
@@ -2310,16 +2203,16 @@ fn captureReplaceMatchRooted(
     live_values[0] = result;
     live_values[1] = string_value;
     // RegExp.prototype[@@replace] step 15.a-e: length, then "0", then "index".
-    live_values[3] = try getValueProperty(ctx, output, objectFromValue(live_values[4]).?, live_values[0], core.atom.ids.length, caller_function, caller_frame);
-    const length = try toLengthIndex(ctx, output, objectFromValue(live_values[4]).?, live_values[3]);
+    live_values[3] = try getValueProperty(ctx, objectFromValue(live_values[4]).?, live_values[0], core.atom.ids.length);
+    const length = try toLengthIndex(ctx, objectFromValue(live_values[4]).?, live_values[3]);
 
-    live_values[2] = try getValueProperty(ctx, output, objectFromValue(live_values[4]).?, live_values[0], core.Atom.taggedInt(0), caller_function, caller_frame);
-    live_values[2] = try toStringForAnnexB(ctx, output, objectFromValue(live_values[4]).?, live_values[2], caller_function, caller_frame);
+    live_values[2] = try getValueProperty(ctx, objectFromValue(live_values[4]).?, live_values[0], core.Atom.taggedInt(0));
+    live_values[2] = try toStringForAnnexB(ctx, objectFromValue(live_values[4]).?, live_values[2]);
 
     const index_atom = comptime core.atom.predefinedId("index", .string).?;
-    live_values[3] = try getValueProperty(ctx, output, objectFromValue(live_values[4]).?, live_values[0], index_atom, caller_function, caller_frame);
+    live_values[3] = try getValueProperty(ctx, objectFromValue(live_values[4]).?, live_values[0], index_atom);
     const string_len = core.string.stringValueLen(live_values[1]);
-    const index = @min(try toLengthIndex(ctx, output, objectFromValue(live_values[4]).?, live_values[3]), string_len);
+    const index = @min(try toLengthIndex(ctx, objectFromValue(live_values[4]).?, live_values[3]), string_len);
     const capture_count = if (length == 0) 0 else length - 1;
     var captures: []core.JSValue = &.{};
     errdefer if (captures.len != 0) ctx.runtime.nativeAllocator().free(captures);
@@ -2332,18 +2225,18 @@ fn captureReplaceMatchRooted(
         var initialized: usize = 0;
         while (initialized < capture_count) {
             const capture_index = initialized;
-            captures[capture_index] = try getValueProperty(ctx, output, objectFromValue(live_values[4]).?, live_values[0], core.Atom.taggedInt(@intCast(capture_index + 1)), caller_function, caller_frame);
+            captures[capture_index] = try getValueProperty(ctx, objectFromValue(live_values[4]).?, live_values[0], core.Atom.taggedInt(@intCast(capture_index + 1)));
             initialized += 1;
             rooted_captures = captures[0..initialized];
             if (!captures[capture_index].is(.undefined_value)) {
-                const capture_string = try toStringForAnnexB(ctx, output, objectFromValue(live_values[4]).?, captures[capture_index], caller_function, caller_frame);
+                const capture_string = try toStringForAnnexB(ctx, objectFromValue(live_values[4]).?, captures[capture_index]);
                 captures[capture_index] = capture_string;
             }
         }
     }
 
     const groups_atom = comptime core.atom.predefinedId("groups", .string).?;
-    const groups = try getValueProperty(ctx, output, objectFromValue(live_values[4]).?, live_values[0], groups_atom, caller_function, caller_frame);
+    const groups = try getValueProperty(ctx, objectFromValue(live_values[4]).?, live_values[0], groups_atom);
     return .{ .result = live_values[0], .matched = live_values[2], .index = index, .captures = captures, .groups = groups };
 }
 
@@ -2355,13 +2248,10 @@ pub fn freeReplaceMatches(rt: *core.JSRuntime, matches: []ReplaceMatch) void {
 
 pub fn callReplaceFunction(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     replacer_call: *CallSite,
     match: ReplaceMatch,
     string_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), core.JSValue.undefinedValue() };
     const slots: []core.JSValue = &values;
@@ -2379,18 +2269,15 @@ pub fn callReplaceFunction(
     args[2 + match.captures.len] = string_value;
     if (!match.groups.is(.undefined_value)) args[3 + match.captures.len] = match.groups;
     values[1] = try replacer_call.call(args);
-    return toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    return toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[1]);
 }
 
 pub noinline fn getSubstitutionString(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     match: ReplaceMatch,
     string_value: core.JSValue,
     replacement_string: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var values = [_]core.JSValue{ global.value(), match.groups, string_value, match.matched, replacement_string, core.JSValue.undefinedValue() };
     const slots: []core.JSValue = &values;
@@ -2466,7 +2353,7 @@ pub noinline fn getSubstitutionString(
                 }
             },
             '<' => {
-                if (try appendNamedCaptureSubstitution(ctx, output, objectFromValue(values[0]).?, values[5], replacement.items, &index, &out, caller_function, caller_frame)) continue;
+                if (try appendNamedCaptureSubstitution(ctx, objectFromValue(values[0]).?, values[5], replacement.items, &index, &out)) continue;
                 try out.append(ctx.runtime.nativeAllocator(), '$');
             },
             else => try out.append(ctx.runtime.nativeAllocator(), '$'),
@@ -2574,7 +2461,7 @@ pub fn isEmptyStringValue(rt: *core.JSRuntime, value: core.JSValue) bool {
     // String and rope headers both carry the length; this branch needs no
     // materialization. Non-string callers retain the legacy conversion path.
     if (value.isString()) return core.string.stringValueLenUnchecked(value) == 0;
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     value_ops.appendRawString(rt, &bytes, value) catch return false;
     return bytes.items.len == 0;
@@ -2582,7 +2469,6 @@ pub fn isEmptyStringValue(rt: *core.JSRuntime, value: core.JSValue) bool {
 
 pub fn advanceStringIndexNumber(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     string_value: core.JSValue,
     index_value: core.JSValue,
@@ -2594,7 +2480,7 @@ pub fn advanceStringIndexNumber(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    const index_number = try toLengthNumber(ctx, output, objectFromValue(values[0]).?, values[2]);
+    const index_number = try toLengthNumber(ctx, objectFromValue(values[0]).?, values[2]);
     if (!unicode or index_number >= @as(f64, @floatFromInt(std.math.maxInt(usize)))) {
         return value_ops.numberToValue(index_number + 1);
     }
@@ -2641,7 +2527,7 @@ pub fn callStringBody(
     args: []const core.JSValue,
 ) !core.JSValue {
     const native_ref = core.function.NativeBuiltinRef{ .domain = .string, .id = string_id_lookup.encodePrototypeMethodId(decoded_method_id) orelse return error.TypeError };
-    return (try builtin_dispatch.callInternalRecord(ctx, null, null, &.{}, null, string_value, native_ref, args, null, null)) orelse error.TypeError;
+    return (try builtin_dispatch.callInternalRecord(ctx, null, &.{}, null, string_value, native_ref, args)) orelse error.TypeError;
 }
 
 /// Route `String.prototype.charAt` (decoded id 0, the `charAtValue` body)
@@ -2657,13 +2543,10 @@ pub fn callStringCharAtBody(
 
 pub fn stringPrototypeMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method_id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // The RegExp-coupled methods (search/match/split/replaceAll/matchAll) start
     // with `JS_ThrowTypeError(ctx, "cannot convert to object")` on a nullish
@@ -2674,30 +2557,30 @@ pub fn stringPrototypeMethod(
     const legacy = stringLegacyId(method_id);
     if (legacy) |method| {
         switch (method) {
-            .split => return stringSplit(ctx, output, global, this_value, args, caller_function, caller_frame),
-            .search => return stringSearch(ctx, output, global, this_value, args, caller_function, caller_frame),
-            .match => return stringMatch(ctx, output, global, this_value, args, caller_function, caller_frame),
-            .replace => return stringReplace(ctx, output, global, this_value, args, caller_function, caller_frame),
-            .replace_all => return stringReplaceAll(ctx, output, global, this_value, args, caller_function, caller_frame),
-            .match_all => return stringMatchAll(ctx, output, global, this_value, args, caller_function, caller_frame),
+            .split => return stringSplit(ctx, global, this_value, args),
+            .search => return stringSearch(ctx, global, this_value, args),
+            .match => return stringMatch(ctx, global, this_value, args),
+            .replace => return stringReplace(ctx, global, this_value, args),
+            .replace_all => return stringReplaceAll(ctx, global, this_value, args),
+            .match_all => return stringMatchAll(ctx, global, this_value, args),
             else => {},
         }
     }
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "null or undefined are forbidden");
     if (legacy) |method| {
         switch (method) {
-            .concat => return stringConcat(ctx, output, global, this_value, args, caller_function, caller_frame),
-            .pad_start, .pad_end => return stringPad(ctx, output, global, this_value, method_id, args, caller_function, caller_frame),
+            .concat => return stringConcat(ctx, global, this_value, args),
+            .pad_start, .pad_end => return stringPad(ctx, global, this_value, method_id, args),
             .anchor, .big, .blink, .bold, .fixed, .fontcolor, .fontsize, .italics, .link, .small, .strike, .sub, .sup => {
-                return stringHtmlMethod(ctx, output, global, this_value, method_id, args, caller_function, caller_frame);
+                return stringHtmlMethod(ctx, global, this_value, method_id, args);
             },
-            .normalize => return stringNormalize(ctx, output, global, this_value, args, caller_function, caller_frame),
-            .locale_compare => return stringLocaleCompare(ctx, output, global, this_value, args, caller_function, caller_frame),
+            .normalize => return stringNormalize(ctx, global, this_value, args),
+            .locale_compare => return stringLocaleCompare(ctx, global, this_value, args),
             .index_of, .includes, .starts_with, .ends_with, .last_index_of => {
-                return stringSearchPositionMethod(ctx, output, global, this_value, method_id, args, caller_function, caller_frame);
+                return stringSearchPositionMethod(ctx, global, this_value, method_id, args);
             },
             .char_at, .substring, .substr, .char_code_at, .at, .code_point_at, .slice, .repeat => {
-                return stringNumericArgsMethod(ctx, output, global, this_value, method_id, args, caller_function, caller_frame);
+                return stringNumericArgsMethod(ctx, global, this_value, method_id, args);
             },
             // A string receiver needs no conversion: trim it in place.
             .trim => if (this_value.isString()) return trimStringValue(ctx.runtime, this_value, .both),
@@ -2706,7 +2589,7 @@ pub fn stringPrototypeMethod(
             else => {},
         }
     }
-    const string_value = try toStringForAnnexB(ctx, output, global, this_value, caller_function, caller_frame);
+    const string_value = try toStringForAnnexB(ctx, global, this_value);
     return callStringBody(ctx, string_value, method_id, args);
 }
 pub fn appendUtf32FromStringValue(rt: *core.JSRuntime, out: *std.ArrayList(u32), value: core.JSValue) !void {
@@ -2766,13 +2649,10 @@ pub fn appendUtf16CodePoint(rt: *core.JSRuntime, out: *std.ArrayList(u16), code_
 }
 pub fn stringSearchPositionMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method_id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return error.TypeError;
     // String receiver, string needle, and a position that is absent or an
@@ -2805,16 +2685,16 @@ pub fn stringSearchPositionMethod(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    values[1] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    values[1] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[1]);
     if (stringLegacyId(method_id)) |method| if (method == .includes or method == .starts_with or method == .ends_with) {
         // js_string_includes: a regexp search argument to
         // includes/startsWith/endsWith throws TypeError "regexp not supported".
-        if (try isRegExpObservable(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame))
+        if (try isRegExpObservable(ctx, objectFromValue(values[0]).?, values[2]))
             return throwTypeErrorMessage(ctx, objectFromValue(values[0]).?, "regexp not supported");
     };
-    values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+    values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
     if (!values[3].is(.undefined_value)) {
-        values[3] = try toPrimitiveForNumber(ctx, output, objectFromValue(values[0]).?, values[3]);
+        values[3] = try toPrimitiveForNumber(ctx, objectFromValue(values[0]).?, values[3]);
         if (values[3].isBigInt()) return error.BigIntToNumber;
         const number_value = try value_ops.toNumberValue(ctx.runtime, values[3]);
         values[3] = value_ops.numberToValue(value_ops.numberValue(number_value) orelse std.math.nan(f64));
@@ -2824,38 +2704,29 @@ pub fn stringSearchPositionMethod(
 
 pub fn stringReplaceAll(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return stringReplaceCore(ctx, output, global, this_value, args, true, caller_function, caller_frame);
+    return stringReplaceCore(ctx, global, this_value, args, true);
 }
 
 pub fn stringSearch(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return stringMatchOrSearch("Symbol.search", ctx, output, global, this_value, args, caller_function, caller_frame);
+    return stringMatchOrSearch("Symbol.search", ctx, global, this_value, args);
 }
 
 pub fn stringIteratorCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return error.NotAnObject;
-    const string_value = try toStringForAnnexB(ctx, output, global, this_value, caller_function, caller_frame);
+    const string_value = try toStringForAnnexB(ctx, global, this_value);
     const prototype = try stringIteratorPrototypeFromContext(ctx, global);
     const object = try core.Object.createIteratorShell(ctx.runtime, core.class.ids.string_iterator, prototype);
     errdefer core.Object.destroyFromHeader(ctx.runtime, object.gcHeader());
@@ -2879,14 +2750,11 @@ pub fn stringIteratorPrototypeFromContext(ctx: *core.JSContext, global: *core.Ob
 
 pub fn stringMatch(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    return stringMatchOrSearch("Symbol.match", ctx, output, global, this_value, args, caller_function, caller_frame);
+    return stringMatchOrSearch("Symbol.match", ctx, global, this_value, args);
 }
 
 /// String.prototype.match / search (§22.1.3.13, §22.1.3.21): an existing
@@ -2895,30 +2763,24 @@ pub fn stringMatch(
 fn stringMatchOrSearch(
     comptime symbol_name: []const u8,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // js_string_match: nullish receiver -> "cannot convert to object".
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "cannot convert to object");
     const regexp = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
-    if (try callStringWellKnownMethod(ctx, output, global, this_value, regexp, symbol_name, caller_function, caller_frame)) |value| return value;
-    const string_value = try toStringForAnnexB(ctx, output, global, this_value, caller_function, caller_frame);
-    return try stringRegExpCreateAndInvoke(ctx, output, global, string_value, regexp, symbol_name, caller_function, caller_frame);
+    if (try callStringWellKnownMethod(ctx, global, this_value, regexp, symbol_name)) |value| return value;
+    const string_value = try toStringForAnnexB(ctx, global, this_value);
+    return try stringRegExpCreateAndInvoke(ctx, global, string_value, regexp, symbol_name);
 }
 
 pub fn stringRegExpCreateAndInvoke(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     string_value: core.JSValue,
     regexp: core.JSValue,
     symbol_name: []const u8,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const constructor = if (global.cachedRealmValue(ctx.runtime, .regexp_constructor)) |stored|
         stored
@@ -2934,11 +2796,11 @@ pub fn stringRegExpCreateAndInvoke(
     // [@@match|@@search, @@toPrimitive]).
     // A RegExp whose @@match/@@search was removed is ToStringed too.
     const pattern = if (regexp.is(.object))
-        try toStringForAnnexB(ctx, output, global, regexp, caller_function, caller_frame)
+        try toStringForAnnexB(ctx, global, regexp)
     else
         regexp;
-    const rx = try regExpConstructCall(ctx, output, global, objectFromValue(constructor), constructor, &.{pattern}, caller_function, caller_frame);
-    if (try callStringWellKnownMethod(ctx, output, global, string_value, rx, symbol_name, caller_function, caller_frame)) |value| return value;
+    const rx = try regExpConstructCall(ctx, global, objectFromValue(constructor), constructor, &.{pattern});
+    if (try callStringWellKnownMethod(ctx, global, string_value, rx, symbol_name)) |value| return value;
     // Mirrors js_string_match: the tail is
     // JS_InvokeFree(ctx, rx, atom, 1, &S) which throws TypeError when the
     // freshly constructed rx has no callable @@match/@@search; there is no
@@ -2948,38 +2810,32 @@ pub fn stringRegExpCreateAndInvoke(
 
 pub fn callStringWellKnownMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     candidate: core.JSValue,
     symbol_name: []const u8,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
     if (!candidate.is(.object)) return null;
     const symbol_atom = core.atom.predefinedId(symbol_name, .symbol) orelse return error.TypeError;
-    const method = try getValueProperty(ctx, output, global, candidate, symbol_atom, caller_function, caller_frame);
+    const method = try getValueProperty(ctx, global, candidate, symbol_atom);
     if (method.is(.undefined_value) or method.is(.null_value)) return null;
     if (!isCallableValue(method)) return error.NotAFunction;
     const method_args = [_]core.JSValue{this_value};
-    return try callValueOrBytecodeRoot(ctx, output, global, candidate, method, &method_args, caller_function, caller_frame);
+    return try callValueOrBytecodeRoot(ctx, global, candidate, method, &method_args);
 }
 
 pub fn stringSplit(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // js_string_split: nullish receiver -> "cannot convert to object".
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "cannot convert to object");
     const separator = if (args.len >= 1) args[0] else core.JSValue.undefinedValue();
     if (separator.is(.object)) {
         const split_atom = comptime core.atom.predefinedId("Symbol.split", .symbol).?;
-        const splitter = try getValueProperty(ctx, output, global, separator, split_atom, caller_function, caller_frame);
+        const splitter = try getValueProperty(ctx, global, separator, split_atom);
         if (!splitter.is(.undefined_value) and !splitter.is(.null_value)) {
             if (!isCallableValue(splitter)) return error.NotAFunction;
             const split_limit = if (args.len >= 2) args[1] else core.JSValue.undefinedValue();
@@ -2997,23 +2853,23 @@ pub fn stringSplit(
             // directly instead of through the native call protocol.
             if (isIntrinsicRegExpSymbolMethod(splitter, global, .symbol_split)) {
                 try exception_ops.pollNativeLoop(ctx, global);
-                return regExpSymbolSplit(ctx, output, global, separator, &split_args, caller_function, caller_frame);
+                return regExpSymbolSplit(ctx, global, separator, &split_args);
             }
-            return callValueOrBytecodeRoot(ctx, output, global, separator, splitter, &split_args, caller_function, caller_frame);
+            return callValueOrBytecodeRoot(ctx, global, separator, splitter, &split_args);
         }
     }
 
     if (args.len == 1 or (args.len >= 2 and args[1].is(.undefined_value))) {
         if (try stringSplitFlatLatin1(ctx.runtime, global, this_value, args[0])) |array| return array;
     }
-    const string_value = try toStringForAnnexB(ctx, output, global, this_value, caller_function, caller_frame);
+    const string_value = try toStringForAnnexB(ctx, global, this_value);
     if (args.len == 0) return stringSplitBuiltinArray(ctx, global, string_value, &.{});
 
     var coerced: [2]core.JSValue = .{ core.JSValue.undefinedValue(), core.JSValue.undefinedValue() };
     var count: usize = 1;
 
     if (args.len >= 2 and !args[1].is(.undefined_value)) {
-        const primitive = try toPrimitiveForNumber(ctx, output, global, args[1]);
+        const primitive = try toPrimitiveForNumber(ctx, global, args[1]);
         if (primitive.isBigInt()) return error.BigIntToNumber;
         const number_value = try value_ops.toNumberValue(ctx.runtime, primitive);
         const number = value_ops.numberValue(number_value) orelse std.math.nan(f64);
@@ -3030,7 +2886,7 @@ pub fn stringSplit(
     if (args[0].is(.undefined_value)) {
         coerced[0] = core.JSValue.undefinedValue();
     } else {
-        coerced[0] = try toStringForAnnexB(ctx, output, global, args[0], caller_function, caller_frame);
+        coerced[0] = try toStringForAnnexB(ctx, global, args[0]);
     }
 
     return stringSplitBuiltinArray(ctx, global, string_value, coerced[0..count]);
@@ -3461,10 +3317,6 @@ pub fn updateRegExpLegacyStaticsLazyForMatch(rt: *core.JSRuntime, global: *core.
     return true;
 }
 
-pub fn appendUtf8CodePointForRegExpName(rt: *core.JSRuntime, out: *std.ArrayList(u8), cp: u21) !void {
-    return unicode_lib.appendUtf8CodePoint(rt.nativeAllocator(), out, cp);
-}
-
 pub fn isHighSurrogateCodePoint(cp: u21) bool {
     return unicode_lib.isHighSurrogateCodePoint(cp);
 }
@@ -3497,19 +3349,14 @@ pub fn getStringPrototypeMethodId(function_object: *core.Object) ?u32 {
 
 pub fn bigIntPrototypeToString(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     primitive: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
-    _ = caller_function;
-    _ = caller_frame;
     const radix: u8 = if (args.len == 0 or args[0].is(.undefined_value))
         10
     else blk: {
-        const radix_primitive = try toPrimitiveForNumber(ctx, output, global, args[0]);
+        const radix_primitive = try toPrimitiveForNumber(ctx, global, args[0]);
         if (radix_primitive.isBigInt()) return error.BigIntToNumber;
         if (radix_primitive.is(.symbol)) return error.SymbolToNumber;
         const radix_value = try value_ops.toNumberValue(ctx.runtime, radix_primitive);
@@ -3532,26 +3379,23 @@ pub fn bigIntPrototypeToString(
 
 pub fn errorToStringCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     _ = objectFromValue(this_value) orelse return exception_ops.throwTypeErrorMessage(ctx, global, "not an object");
 
-    const name_value = try getValueProperty(ctx, output, global, this_value, core.atom.ids.name, caller_function, caller_frame);
+    const name_value = try getValueProperty(ctx, global, this_value, core.atom.ids.name);
     const name_string = if (name_value.is(.undefined_value))
         try value_ops.createStringValue(ctx.runtime, "Error")
     else
-        try toStringForAnnexB(ctx, output, global, name_value, caller_function, caller_frame);
+        try toStringForAnnexB(ctx, global, name_value);
 
     const message_atom = (comptime core.atom.predefinedId("message", .string)).?;
-    const message_value = try getValueProperty(ctx, output, global, this_value, message_atom, caller_function, caller_frame);
+    const message_value = try getValueProperty(ctx, global, this_value, message_atom);
     const message_string = if (message_value.is(.undefined_value))
         try value_ops.createStringValue(ctx.runtime, "")
     else
-        try toStringForAnnexB(ctx, output, global, message_value, caller_function, caller_frame);
+        try toStringForAnnexB(ctx, global, message_value);
 
     // Steps 7-9: an empty name or message yields the other string itself;
     // otherwise name, ": " and message are joined as strings, with no native
@@ -3576,19 +3420,16 @@ pub fn errorToStringCall(
 
 pub fn toStringBytesForSymbol(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) ![]u8 {
     if (value.is(.symbol)) return error.SymbolToString;
     const string_value = if (value.isString())
         value
     else
-        try toStringForAnnexB(ctx, output, global, value, caller_function, caller_frame);
+        try toStringForAnnexB(ctx, global, value);
 
-    var buffer = std.ArrayList(u8).empty;
+    var buffer = ByteList.empty;
     errdefer buffer.deinit(ctx.runtime.nativeAllocator());
     try value_ops.appendRawString(ctx.runtime, &buffer, string_value);
     return buffer.toOwnedSlice(ctx.runtime.nativeAllocator());
@@ -3604,21 +3445,21 @@ pub fn thrownValueMatchesConstructor(rt: *core.JSRuntime, thrown_value: core.JSV
     }
     const name_value = try thrown_object.getProperty(core.atom.ids.name);
     if (!name_value.isString()) return false;
-    var name_bytes = std.ArrayList(u8).empty;
+    var name_bytes = ByteList.empty;
     defer name_bytes.deinit(rt.nativeAllocator());
     try value_ops.appendRawString(rt, &name_bytes, name_value);
     return std.mem.eql(u8, name_bytes.items, expected_name);
 }
 
-pub fn uint8ArrayStringBytes(rt: *core.JSRuntime, value: core.JSValue) !std.ArrayList(u8) {
+pub fn uint8ArrayStringBytes(rt: *core.JSRuntime, value: core.JSValue) !ByteList {
     if (!value.isString()) return error.NotAString;
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     errdefer bytes.deinit(rt.nativeAllocator());
     try value_ops.appendRawString(rt, &bytes, value);
     return bytes;
 }
 
-pub fn appendSourceStringUtf8(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) !void {
+pub fn appendSourceStringUtf8(rt: *core.JSRuntime, buffer: *ByteList, value: core.JSValue) !void {
     // Eval and Function constructor source conversion use
     // JS_ToCStringLen's non-CESU-8 mode in QuickJS: a valid UTF-16 surrogate
     // pair becomes one four-byte UTF-8 scalar, while an unmatched surrogate is
@@ -3631,13 +3472,10 @@ pub fn appendSourceStringUtf8(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), v
 
 pub fn regExpStringIteratorNext(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?core.JSValue {
-    return regExpStringIteratorNextImpl(false, ctx, output, global, receiver, caller_function, caller_frame);
+    return regExpStringIteratorNextImpl(false, ctx, global, receiver);
 }
 
 /// One step of %RegExpStringIteratorPrototype%.next as the raw pair, without
@@ -3647,11 +3485,10 @@ const RegExpStringIteratorStep = struct { value: core.JSValue, done: bool };
 
 pub fn regExpStringIteratorStep(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
 ) !?RegExpStringIteratorStep {
-    return regExpStringIteratorNextImpl(true, ctx, output, global, receiver, null, null);
+    return regExpStringIteratorNextImpl(true, ctx, global, receiver);
 }
 
 pub fn isRegExpStringIteratorNextFunction(function_object: *const core.Object) bool {
@@ -3671,11 +3508,8 @@ inline fn stepResult(comptime raw: bool, rt: *core.JSRuntime, realm: *core.Objec
 fn regExpStringIteratorNextImpl(
     comptime raw: bool,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     receiver: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !?(if (raw) RegExpStringIteratorStep else core.JSValue) {
     var iterator = objectFromValue(receiver) orelse return null;
     if (iterator.class_id != core.class.ids.regexp_string_iterator) return null;
@@ -3700,7 +3534,7 @@ fn regExpStringIteratorNextImpl(
         else => return try stepResult(raw, rt, objectFromValue(values[0]).?, core.JSValue.undefinedValue(), true),
     }
     iterator.iteratorIndexSlot().* = regexp_iterator_running;
-    return regExpStringIteratorRunningStep(raw, ctx, output, &values, caller_function, caller_frame) catch |err| {
+    return regExpStringIteratorRunningStep(raw, ctx, &values) catch |err| {
         objectFromValue(values[1]).?.iteratorIndexSlot().* = if (err == error.OutOfMemory) regexp_iterator_active else regexp_iterator_done;
         return err;
     };
@@ -3711,10 +3545,7 @@ fn regExpStringIteratorNextImpl(
 fn regExpStringIteratorRunningStep(
     comptime raw: bool,
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     values: *[6]core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !(if (raw) RegExpStringIteratorStep else core.JSValue) {
     const rt = ctx.runtime;
     var iterator = objectFromValue(values[1]).?;
@@ -3730,7 +3561,7 @@ fn regExpStringIteratorRunningStep(
     };
     // These snapshots must survive even if a reentrant call clears the
     // iterator's target/data slots before the outer operation resumes.
-    values[4] = try regExpExecGeneric(ctx, output, objectFromValue(values[0]).?, values[2], values[3], caller_function, caller_frame);
+    values[4] = try regExpExecGeneric(ctx, objectFromValue(values[0]).?, values[2], values[3]);
     if (values[4].is(.null_value)) {
         const done_result = try stepResult(raw, rt, objectFromValue(values[0]).?, core.JSValue.undefinedValue(), true);
         iterator = objectFromValue(values[1]).?;
@@ -3746,12 +3577,12 @@ fn regExpStringIteratorRunningStep(
         iterator.iteratorIndexSlot().* = regexp_iterator_done;
         return try stepResult(raw, rt, objectFromValue(values[0]).?, values[4], false);
     }
-    values[5] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[4], core.Atom.taggedInt(0), caller_function, caller_frame);
-    values[5] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[5], caller_function, caller_frame);
+    values[5] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[4], core.Atom.taggedInt(0));
+    values[5] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[5]);
     if (isEmptyStringValue(rt, values[5])) {
-        values[5] = try getValueProperty(ctx, output, objectFromValue(values[0]).?, values[2], core.atom.ids.lastIndex, caller_function, caller_frame);
-        const next = try advanceStringIndexNumber(ctx, output, objectFromValue(values[0]).?, values[3], values[5], flags.unicode);
-        try setValuePropertyStrict(ctx, output, objectFromValue(values[0]).?, values[2], core.atom.ids.lastIndex, next, caller_function, caller_frame);
+        values[5] = try getValueProperty(ctx, objectFromValue(values[0]).?, values[2], core.atom.ids.lastIndex);
+        const next = try advanceStringIndexNumber(ctx, objectFromValue(values[0]).?, values[3], values[5], flags.unicode);
+        try setValuePropertyStrict(ctx, objectFromValue(values[0]).?, values[2], core.atom.ids.lastIndex, next);
     }
     const yielded = try stepResult(raw, rt, objectFromValue(values[0]).?, values[4], false);
     objectFromValue(values[1]).?.iteratorIndexSlot().* = regexp_iterator_active;
@@ -3825,45 +3656,36 @@ pub fn getStringIndexValue(rt: *core.JSRuntime, value: core.JSValue, atom_id: co
 
 pub fn objectToLocaleStringCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const to_string_key = core.atom.ids.toString;
-    const method = try getValueProperty(ctx, output, global, this_value, to_string_key, caller_function, caller_frame);
-    return try callValueOrBytecodeRoot(ctx, output, global, this_value, method, &.{}, caller_function, caller_frame);
+    const method = try getValueProperty(ctx, global, this_value, to_string_key);
+    return try callValueOrBytecodeRoot(ctx, global, this_value, method, &.{});
 }
 
 pub fn objectToStringCall(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.undefined_value)) return try objectTagString(ctx.runtime, "Undefined");
     if (this_value.is(.null_value)) return try objectTagString(ctx.runtime, "Null");
     const object_value = if (this_value.is(.object)) this_value else try primitiveObjectForAccess(ctx.runtime, global, this_value);
-    return try objectToStringIntrinsic(ctx, output, global, object_value, caller_function, caller_frame);
+    return try objectToStringIntrinsic(ctx, global, object_value);
 }
 
 pub fn objectToStringIntrinsic(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     object_value: core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     const object = try property_ops.expectObject(object_value);
     const builtin_tag = try defaultObjectToStringTag(object);
     const tag_atom = comptime core.atom.predefinedId("Symbol.toStringTag", .symbol).?;
-    const tag_value = try getValueProperty(ctx, output, global, object_value, tag_atom, caller_function, caller_frame);
+    const tag_value = try getValueProperty(ctx, global, object_value, tag_atom);
     if (tag_value.isString()) {
-        var tag = std.ArrayList(u8).empty;
+        var tag = ByteList.empty;
         defer tag.deinit(ctx.runtime.nativeAllocator());
         try value_ops.appendRawString(ctx.runtime, &tag, tag_value);
         return try objectTagString(ctx.runtime, tag.items);
@@ -3888,7 +3710,7 @@ pub fn objectTagString(rt: *core.JSRuntime, tag: []const u8) !core.JSValue {
         small[prefix.len + tag.len] = ']';
         return value_ops.createStringValue(rt, small[0 .. prefix.len + tag.len + 1]);
     }
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try bytes.appendSlice(rt.nativeAllocator(), "[object ");
     try bytes.appendSlice(rt.nativeAllocator(), tag);
@@ -3951,10 +3773,10 @@ pub fn stringObjectHasIndexProperty(rt: *core.JSRuntime, object: *core.Object, a
 
 // String unit/byte classification helpers (moved from the VM call runtime).
 
-pub fn appendUtf16UnitsAsUtf8(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), units: []const u16) !void {
+pub fn appendUtf16UnitsAsUtf8(rt: *core.JSRuntime, buffer: *ByteList, units: []const u16) !void {
     return unicode_lib.appendUtf16UnitsAsUtf8(rt.nativeAllocator(), buffer, units);
 }
-pub fn appendAsciiUnits(rt: *core.JSRuntime, out: *std.ArrayList(u16), bytes: []const u8) !void {
+pub noinline fn appendAsciiUnits(rt: *core.JSRuntime, out: *std.ArrayList(u16), bytes: []const u8) !void {
     for (bytes) |byte| try out.append(rt.nativeAllocator(), byte);
 }
 
@@ -4000,7 +3822,7 @@ fn ensureStringRoom(len: usize, additional: usize) error{StringTooLong}!void {
 /// js_string_pad and js_string_replace mirrors.
 const StringBuffer = struct {
     allocator: std.mem.Allocator,
-    latin1: std.ArrayList(u8) = .empty,
+    latin1: ByteList = .empty,
     wide: std.ArrayList(u16) = .empty,
     is_wide: bool = false,
 
@@ -4025,7 +3847,7 @@ const StringBuffer = struct {
 
     /// Copy a prefix in code units, including lone surrogates. Only native
     /// storage grows; no leaf view survives this no-GC window.
-    fn appendStringPrefix(self: *StringBuffer, rt: *core.JSRuntime, value: core.JSValue, count: usize) !void {
+    noinline fn appendStringPrefix(self: *StringBuffer, rt: *core.JSRuntime, value: core.JSValue, count: usize) !void {
         std.debug.assert(value.isString());
         std.debug.assert(count <= core.string.stringValueLenUnchecked(value));
         var borrow = core.runtime.NoGcScope{};
@@ -4115,13 +3937,10 @@ const StringBuffer = struct {
 
 pub fn stringPad(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method_id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     // String receiver, int32 length, fill absent or a string: nothing to
     // convert, so the padding is assembled without the rooted staging.
@@ -4168,18 +3987,15 @@ pub fn stringPad(
         if (!pad_end) try buffer.appendStringValue(rt, this_value);
         return buffer.finish(rt);
     }
-    return stringPadRooted(ctx, output, global, this_value, method_id, args, caller_function, caller_frame);
+    return stringPadRooted(ctx, global, this_value, method_id, args);
 }
 
 fn stringPadRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method_id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "null or undefined are forbidden");
     const rt = ctx.runtime;
@@ -4196,15 +4012,15 @@ fn stringPadRooted(
 
     // All original arguments are registered before the first observable
     // conversion. No caller-owned argument slice or heap view is reused.
-    roots_values[0] = try toStringForAnnexB(ctx, output, try expectObject(roots_values[3]), roots_values[0], caller_function, caller_frame);
-    const target_length = try value_ops.toLengthIndex(ctx, output, try expectObject(roots_values[3]), roots_values[1]);
+    roots_values[0] = try toStringForAnnexB(ctx, try expectObject(roots_values[3]), roots_values[0]);
+    const target_length = try value_ops.toLengthIndex(ctx, try expectObject(roots_values[3]), roots_values[1]);
     const source_len = core.string.stringValueLenUnchecked(roots_values[0]);
     if (target_length <= source_len) return roots_values[0];
 
     roots_values[2] = if (roots_values[2].is(.undefined_value))
         (try rt.singleByteString(' ')).value()
     else
-        try toStringForAnnexB(ctx, output, try expectObject(roots_values[3]), roots_values[2], caller_function, caller_frame);
+        try toStringForAnnexB(ctx, try expectObject(roots_values[3]), roots_values[2]);
     const fill_len = core.string.stringValueLenUnchecked(roots_values[2]);
     if (fill_len == 0) return roots_values[0];
 
@@ -4241,12 +4057,9 @@ fn stringPadRooted(
 
 pub fn stringNormalize(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "null or undefined are forbidden");
     var values = [_]core.JSValue{ global.value(), this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue() };
@@ -4255,10 +4068,10 @@ pub fn stringNormalize(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    values[1] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
+    values[1] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[1]);
 
     const form: unicode_lib.NormalizationForm = if (values[2].is(.undefined_value)) .nfc else blk: {
-        values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+        values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
         const form_name: []const u8 = if (core.string.asFlat(values[2])) |flat_form|
             (if (flat_form.isWide()) "" else flat_form.latin1())
         else
@@ -4269,7 +4082,7 @@ pub fn stringNormalize(
         if (std.mem.eql(u8, form_name, "NFKD")) break :blk unicode_lib.NormalizationForm.nfkd;
         if (core.string.asFlat(values[2]) == null or core.string.asFlat(values[2]).?.isWide()) {
             // A rope or a wide string can still spell a form name.
-            var form_bytes = std.ArrayList(u8).empty;
+            var form_bytes = ByteList.empty;
             defer form_bytes.deinit(ctx.runtime.nativeAllocator());
             try value_ops.appendRawString(ctx.runtime, &form_bytes, values[2]);
             if (std.mem.eql(u8, form_bytes.items, "NFC")) break :blk unicode_lib.NormalizationForm.nfc;
@@ -4320,12 +4133,9 @@ pub fn stringNormalize(
 
 pub fn stringLocaleCompare(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "null or undefined are forbidden");
     var values = [_]core.JSValue{ global.value(), this_value, if (args.len >= 1) args[0] else core.JSValue.undefinedValue() };
@@ -4334,8 +4144,8 @@ pub fn stringLocaleCompare(
     var roots = core.runtime.ValueRootFrame{ .slices = &slices };
     roots.activate(ctx.runtime);
     defer roots.deactivate(ctx.runtime);
-    values[1] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[1], caller_function, caller_frame);
-    values[2] = try toStringForAnnexB(ctx, output, objectFromValue(values[0]).?, values[2], caller_function, caller_frame);
+    values[1] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[1]);
+    values[2] = try toStringForAnnexB(ctx, objectFromValue(values[0]).?, values[2]);
 
     // Every code point below U+0300 is its own NFC form and a single code
     // unit, so two Latin-1 strings compare exactly as their normalized
@@ -4388,13 +4198,10 @@ fn normalizedUtf32(rt: *core.JSRuntime, value: core.JSValue, form: unicode_lib.N
 
 pub fn stringNumericArgsMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method_id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (try fastStringRangeMethod(ctx.runtime, this_value, method_id, args)) |value| return value;
     // `repeat` on a string primitive with a small non-negative int32 count:
@@ -4408,7 +4215,7 @@ pub fn stringNumericArgsMethod(
             }
         };
     }
-    return stringNumericArgsMethodRooted(ctx, output, global, this_value, method_id, args, caller_function, caller_frame) catch |err| switch (err) {
+    return stringNumericArgsMethodRooted(ctx, global, this_value, method_id, args) catch |err| switch (err) {
         error.RootGenerationExhausted => error.OutOfMemory,
         error.RootAlreadyActive, error.RootMutationDuringCollection, error.WrongRuntime, error.InactiveRoot, error.InvalidRootIndex => std.debug.panic("stringNumericArgsMethod value contract: {s}", .{@errorName(err)}),
         else => |other| other,
@@ -4463,13 +4270,10 @@ fn fastStringRangeMethod(rt: *core.JSRuntime, this_value: core.JSValue, method_i
 
 fn stringNumericArgsMethodRooted(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method_id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return throwTypeErrorMessage(ctx, global, "null or undefined are forbidden");
     const rt = ctx.runtime;
@@ -4493,7 +4297,7 @@ fn stringNumericArgsMethodRooted(
     // call JS. Converted indices are immediate numbers/undefined.
     const inputs = [_]core.runtime.MutableRootedValueRef{ try roots.ref(2), try roots.ref(3) };
     for (args[0..count], 0..) |arg, index| try inputs[index].set(rt, arg);
-    try source.set(rt, try toStringForAnnexB(ctx, output, try expectObject(try global_root.get(rt)), try source.get(rt), caller_function, caller_frame));
+    try source.set(rt, try toStringForAnnexB(ctx, try expectObject(try global_root.get(rt)), try source.get(rt)));
     for (0..count) |index| {
         const arg = try inputs[index].get(rt);
         coerced[index] = if (arg.is(.undefined_value))
@@ -4501,11 +4305,10 @@ fn stringNumericArgsMethodRooted(
         else if (arg.isNumber())
             arg
         else
-            try value_ops.toNumberRejectingBigInt(ctx, output, try expectObject(try global_root.get(rt)), arg);
+            try value_ops.toNumberRejectingBigInt(ctx, try expectObject(try global_root.get(rt)), arg);
     }
     const string_value = try source.get(rt);
     switch (stringLegacyId(method_id) orelse .concat) {
-        .substring => if (try fastLatin1Substring(ctx.runtime, string_value, coerced[0..count])) |value| return value,
         .char_at => {
             const index = if (count >= 1) coerced[0] else core.JSValue.int32(0);
             return callStringCharAtBody(ctx, string_value, index);
@@ -4514,29 +4317,6 @@ fn stringNumericArgsMethodRooted(
         else => {},
     }
     return callStringBody(ctx, string_value, method_id, coerced[0..count]);
-}
-
-fn fastLatin1Substring(rt: *core.JSRuntime, string_value: core.JSValue, args: []const core.JSValue) !?core.JSValue {
-    if (!string_value.isString() or args.len > 2) return null;
-    const string = core.string.asFlat(string_value) orelse return null;
-    if (string.isWide()) return null;
-    const len: i64 = @intCast(string.len());
-    const start_raw = if (args.len >= 1) int32OrUndefinedStringIndex(args[0]) orelse return null else 0;
-    const end_raw = if (args.len >= 2 and !args[1].is(.undefined_value)) int32OrUndefinedStringIndex(args[1]) orelse return null else len;
-    const start: usize = @intCast(@max(@as(i64, 0), @min(start_raw, len)));
-    const end: usize = @intCast(@max(@as(i64, 0), @min(end_raw, len)));
-    const lo = @min(start, end);
-    const hi = @max(start, end);
-    if (lo == hi) {
-        const empty = try rt.emptyString();
-        return empty.value();
-    }
-    return try stringSliceValue(rt, string_value, lo, hi - lo);
-}
-
-fn int32OrUndefinedStringIndex(value: core.JSValue) ?i64 {
-    if (value.is(.undefined_value)) return null;
-    return if (value.as(.int)) |int_value| @as(i64, int_value) else null;
 }
 
 /// The receiver and both arguments are already coerced by
@@ -4576,16 +4356,13 @@ pub fn stringSubstr(
 
 pub fn stringHtmlMethod(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     method_id: u32,
     args: []const core.JSValue,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     if (this_value.is(.null_value) or this_value.is(.undefined_value)) return error.TypeError;
-    const string_value = try toStringForAnnexB(ctx, output, global, this_value, caller_function, caller_frame);
+    const string_value = try toStringForAnnexB(ctx, global, this_value);
 
     var string_units = std.ArrayList(u16).empty;
     defer string_units.deinit(ctx.runtime.nativeAllocator());
@@ -4594,7 +4371,7 @@ pub fn stringHtmlMethod(
     const legacy = stringLegacyId(method_id) orelse return error.TypeError;
     const wrap = htmlWrap(legacy) orelse return error.TypeError;
     const attr_value = if (wrap.attr.len != 0 and args.len >= 1) args[0] else core.JSValue.undefinedValue();
-    return stringCreateHtml(ctx, string_units.items, wrap.tag, wrap.attr, attr_value, wrap.attr.len != 0, output, global, caller_function, caller_frame);
+    return stringCreateHtml(ctx, string_units.items, wrap.tag, wrap.attr, attr_value, wrap.attr.len != 0, global);
 }
 
 const HtmlWrap = struct {
@@ -4634,17 +4411,14 @@ fn stringCreateHtml(
     attr: []const u8,
     attr_value: core.JSValue,
     has_attr: bool,
-    output: ?*std.Io.Writer,
     global: *core.Object,
-    caller_function: ?*const bytecode.FunctionBytecode,
-    caller_frame: ?*frame_mod.Frame,
 ) !core.JSValue {
     var out = std.ArrayList(u16).empty;
     defer out.deinit(ctx.runtime.nativeAllocator());
     try appendAsciiUnits(ctx.runtime, &out, "<");
     try appendAsciiUnits(ctx.runtime, &out, tag);
     if (has_attr) {
-        const value = try toStringForAnnexB(ctx, output, global, attr_value, caller_function, caller_frame);
+        const value = try toStringForAnnexB(ctx, global, attr_value);
         var attr_units = std.ArrayList(u16).empty;
         defer attr_units.deinit(ctx.runtime.nativeAllocator());
         try appendStringValueUnits(ctx.runtime, &attr_units, value);
@@ -4780,8 +4554,7 @@ noinline fn stringPrototypeDirect(
     if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, stringCall(ctx, this_value, args, entry.magic));
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
     const method_id = decodePrototypeMethodId(entry.magic) orelse return builtin_dispatch.hostErrorToValue(ctx, global, error.TypeError);
-    const view = builtin_dispatch.vmCallerView(ctx);
-    return builtin_dispatch.hostResultToValue(ctx, stringPrototypeMethod(ctx, view.output, global, this_value, method_id, args, view.caller_function, view.caller_frame));
+    return builtin_dispatch.hostResultToValue(ctx, stringPrototypeMethod(ctx, global, this_value, method_id, args));
 }
 
 fn stringDirectEntry(
@@ -5067,8 +4840,7 @@ fn stringFromCharCodeDirect(
 ) callconv(.c) core.JSValue {
     const args = argv[0..argc];
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const output = builtin_dispatch.vmCallerView(ctx).output;
-    const result = stringFromCharCode(ctx, output, global, args) catch |err| {
+    const result = stringFromCharCode(ctx, global, args) catch |err| {
         return builtin_dispatch.hostErrorToValue(ctx, global, @as(HostError, @errorCast(err)));
     };
     return result;
@@ -5082,7 +4854,7 @@ fn stringFromCharCodeCall(
 ) HostError!core.JSValue {
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const global = try builtin_dispatch.activeGlobal(host_call);
-    return stringFromCharCode(host_call.ctx, host_call.output, global, host_call.args) catch |err| return @as(HostError, @errorCast(err));
+    return stringFromCharCode(host_call.ctx, global, host_call.args) catch |err| return @as(HostError, @errorCast(err));
 }
 
 // --- Lane K prim_self leaf targets (`builtin_dispatch.LeafStringI32ToI32`) ---
@@ -5133,34 +4905,23 @@ fn stringCharCodeAtDirect(
 ) callconv(.c) core.JSValue {
     const args = argv[0..argc];
     const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-    const caller = builtin_dispatch.vmCallerView(ctx);
-    const output = caller.output;
-    const caller_function = caller.caller_function;
-    const caller_frame = caller.caller_frame;
     return builtin_dispatch.hostResultToValue(ctx, stringCharCodeAtDirectHost(
         ctx,
-        output,
         global,
         this_value,
         args,
-        caller_function,
-        caller_frame,
     ));
 }
 
 inline fn stringCharCodeAtDirectHost(
     ctx: *core.JSContext,
-    output: ?*std.Io.Writer,
     global: *core.Object,
     this_value: core.JSValue,
     args: []const core.JSValue,
-    caller_function: ?*const builtin_dispatch.Bytecode,
-    caller_frame: ?*builtin_dispatch.Frame,
 ) HostError!core.JSValue {
     const host_call = NativeCall{
         .ctx = ctx,
         .callable_realm = null,
-        .output = output,
         .global = global,
         .globals = &.{},
         .func_obj = null,
@@ -5169,8 +4930,6 @@ inline fn stringCharCodeAtDirectHost(
         .magic = @backingInt(PrototypeMethod.char_code_at),
         .is_constructor = false,
         .new_target = null,
-        .caller_function = caller_function,
-        .caller_frame = caller_frame,
     };
     if (try stringPrimitiveIndexRead(host_call, .char_code_at)) |value| return value;
     // Do not bounce through `stringPrototypeMethod` / `callStringBody`:
@@ -5186,11 +4945,8 @@ inline fn stringCharCodeAtDirectHost(
     defer roots.deactivate(ctx.runtime);
     values[3] = toStringCheckObject(
         ctx,
-        output,
         global,
         values[1],
-        caller_function,
-        caller_frame,
     ) catch |err| return @as(HostError, @errorCast(err));
     // Preserve the converted input as well as its cached flat child until
     // index conversion has finished.
@@ -5200,7 +4956,7 @@ inline fn stringCharCodeAtDirectHost(
     else if (stringPrimitiveInt32Sat(values[2])) |index|
         index
     else blk: {
-        const numeric = value_ops.toNumberRejectingBigInt(ctx, output, global, values[2]) catch |err| return @as(HostError, @errorCast(err));
+        const numeric = value_ops.toNumberRejectingBigInt(ctx, global, values[2]) catch |err| return @as(HostError, @errorCast(err));
         break :blk stringPrimitiveInt32Sat(numeric) orelse return error.TypeError;
     };
     const string_value = values[3];
@@ -5256,10 +5012,9 @@ fn stringStaticDirect(comptime which: enum { from_code_point, raw }) fn (*core.J
         ) callconv(.c) core.JSValue {
             const args = argv[0..argc];
             const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-            const caller = builtin_dispatch.vmCallerView(ctx);
             const result = switch (which) {
-                .from_code_point => stringFromCodePoint(ctx, caller.output, global, args),
-                .raw => stringRaw(ctx, caller.output, global, args, caller.caller_function, caller.caller_frame),
+                .from_code_point => stringFromCodePoint(ctx, global, args),
+                .raw => stringRaw(ctx, global, args),
             };
             return result catch |err| builtin_dispatch.hostErrorToValue(ctx, global, @as(HostError, @errorCast(err)));
         }
@@ -5279,8 +5034,7 @@ fn stringCaseDirect(comptime to_lower: bool) fn (*core.JSContext, core.JSValue, 
             _: ?*core.Object,
         ) callconv(.c) core.JSValue {
             const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
-            const caller = builtin_dispatch.vmCallerView(ctx);
-            const string_value = toStringCheckObject(ctx, caller.output, global, this_value, caller.caller_function, caller.caller_frame) catch |err|
+            const string_value = toStringCheckObject(ctx, global, this_value) catch |err|
                 return builtin_dispatch.hostErrorToValue(ctx, global, @as(HostError, @errorCast(err)));
             return unicodeCaseString(ctx.runtime, string_value, to_lower) catch |err|
                 builtin_dispatch.hostErrorToValue(ctx, global, @as(HostError, @errorCast(err)));
@@ -5297,15 +5051,10 @@ fn stringCaseCall(
     const host_call = builtin_dispatch.nativeCall(native_ctx, native_this, native_args, native_magic) orelse return error.TypeError;
     const to_lower = host_call.magic == @backingInt(PrototypeMethod.to_lower_case);
     const global = try builtin_dispatch.activeGlobal(host_call);
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
     const string_value = try toStringCheckObject(
         host_call.ctx,
-        host_call.output,
         global,
         host_call.this_value,
-        caller_function,
-        caller_frame,
     );
 
     return unicodeCaseString(host_call.ctx.runtime, string_value, to_lower) catch |err| return @as(HostError, @errorCast(err));
@@ -5342,10 +5091,6 @@ fn stringCall(
         return constructWithPrototype(ctx.runtime, args, host_call.new_target);
     }
 
-    const output = host_call.output;
-    const caller_function = builtin_dispatch.callerBytecode(host_call);
-    const caller_frame = builtin_dispatch.callerFrame(host_call);
-
     // Engine-internal dispatch arm: `callStringBody` callers in this file
     // (`stringPrototypeMethod`, `stringSearchPositionMethod`,
     // `stringNumericArgsMethod`, `stringSplitBuiltinArray`) have already
@@ -5369,14 +5114,14 @@ fn stringCall(
 
     const active_global = try builtin_dispatch.activeGlobal(host_call);
     return switch (id) {
-        @backingInt(ConstructorMethod.call) => stringFunctionCall(ctx, output, active_global, args, caller_function, caller_frame),
-        @backingInt(StaticMethod.from_char_code) => stringFromCharCode(ctx, output, active_global, args),
-        @backingInt(StaticMethod.from_code_point) => stringFromCodePoint(ctx, output, active_global, args),
-        @backingInt(StaticMethod.raw) => stringRaw(ctx, output, active_global, args, caller_function, caller_frame),
-        @backingInt(PrototypeMethod.iterator) => stringIteratorCall(ctx, output, active_global, this_value, caller_function, caller_frame),
+        @backingInt(ConstructorMethod.call) => stringFunctionCall(ctx, active_global, args),
+        @backingInt(StaticMethod.from_char_code) => stringFromCharCode(ctx, active_global, args),
+        @backingInt(StaticMethod.from_code_point) => stringFromCodePoint(ctx, active_global, args),
+        @backingInt(StaticMethod.raw) => stringRaw(ctx, active_global, args),
+        @backingInt(PrototypeMethod.iterator) => stringIteratorCall(ctx, active_global, this_value),
         else => {
             const method_id = decodePrototypeMethodId(id) orelse return error.TypeError;
-            return stringPrototypeMethod(ctx, output, active_global, this_value, method_id, args, caller_function, caller_frame);
+            return stringPrototypeMethod(ctx, active_global, this_value, method_id, args);
         },
     };
 }
@@ -5806,7 +5551,7 @@ fn unicodeCaseRootedString(rt: *core.JSRuntime, primitive: core.JSValue, to_lowe
     }
     try core.string.ensureFlat(rt, source.readOnly(), source);
 
-    var latin1 = std.ArrayList(u8).empty;
+    var latin1 = ByteList.empty;
     defer latin1.deinit(rt.nativeAllocator());
     var wide = std.ArrayList(u16).empty;
     defer wide.deinit(rt.nativeAllocator());
@@ -6130,7 +5875,7 @@ fn flatStringSearchBodies(rt: *core.JSRuntime, haystack: *core.string.String, ne
 
 fn stringValueFromSearchArgument(rt: *core.JSRuntime, value: core.JSValue) !core.JSValue {
     if (value.isString()) return value;
-    var bytes = std.ArrayList(u8).empty;
+    var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
     try appendValueString(rt, &bytes, value);
     return createStringValue(rt, bytes.items);
@@ -6308,7 +6053,7 @@ fn isTrimCodeUnit(unit: u16) bool {
 }
 
 /// This file's policy for the shared bare-runtime ToString owner.
-fn appendValueString(rt: *core.JSRuntime, buffer: *std.ArrayList(u8), value: core.JSValue) AppendStringError!void {
+fn appendValueString(rt: *core.JSRuntime, buffer: *ByteList, value: core.JSValue) AppendStringError!void {
     return core.value_string.appendValueString(rt, buffer, value, .{ .unwrap_wrappers = true });
 }
 
