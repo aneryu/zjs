@@ -366,8 +366,9 @@ ABI 只含指针与出口协议,不编码值内部;`can_gc` helper 边界 = 发�
 - 站点数组(`FunctionBytecode.prop_sites` FAM 尾)
   **登记为「非 GC 边」**:槽内没有任何堆指针(`PropSiteCache`)。
 - 站点索引的**唯一性是命中臂的前提**(命中臂不重比 atom):一个
-  `cache_idx` 只能属于一个函数的一条指令。`small_inline` 的特化副本因此
-  在内联进来的 callee 体上把 `cache_idx` 全部清成 `no_cache_idx`。
+  `cache_idx` 只能属于一个函数的一条指令。`small_inline` 的特化副本保留
+  调用者的索引，给每份内联函数体中的属性指令依次分配后续槽位。
+  0 到 254 号槽用尽后，其余指令使用 `no_cache_idx`。
 
 ### 5.3 Phase 2(baseline JIT)与 AOT 发射
 

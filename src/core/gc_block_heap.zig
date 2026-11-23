@@ -1200,39 +1200,34 @@ pub const Heap = struct {
 
     /// Fixed-size twin used by typed Object allocation. The caller's type
     /// proves the payload at comptime, so runtime size classification would be
-    /// duplicate work on every cell. Keep its entry on an instruction-cache
-    /// line: the active-block pop is the allocation front end for every Object.
+    /// duplicate work on every cell. Share the active-block pop and prefix
+    /// publication with callers that classified a variable-sized request.
     /// `class_idx` / `cell_size` are the already-proven class, not a second
     /// `classIndexForPayload` walk (do not fold this through `allocCell`).
     pub noinline fn allocCellFixedPtr(self: *Heap, class_idx: usize, cell_size: u32) align(64) ?[*]u8 {
-        return self.allocSmallCell(class_idx, cell_size) catch return null;
+        var active = self.active[class_idx];
+        while (true) {
+            if (active) |block| {
+                if (self.popTrackedCell(block)) |index| {
+                    setBitPlain(block.bitmaps().alloc, index);
+                    if (block.allocated_count == 0) self.noteNonemptyBlock(block);
+                    block.allocated_count += 1;
+                    const ptr = block.cellPtr(index);
+                    std.mem.writeInt(u16, ptr[0..2], @intCast(index), .little);
+                    return ptr;
+                }
+            }
+            // Offer the OOM injection before changing the active block, once
+            // per refill. A reused block can contain retired generation slots.
+            if (injectedCellFailure()) return null;
+            self.active[class_idx] = null;
+            active = self.openBlock(class_idx, cell_size) catch return null;
+            self.active[class_idx] = active;
+        }
     }
 
     pub inline fn allocSmallCell(self: *Heap, class_idx: usize, cell_size: u32) std.mem.Allocator.Error![*]u8 {
-        // Both `orelse` arms are the slow path -- the active block is missing
-        // or exhausted and a block has to be opened. The injection question is
-        // asked before any heap state moves, so a refusal is indistinguishable
-        // from the block open having failed, and the fast arm (pop a cell from
-        // the active block) stays untouched in test builds too.
-        var block = self.active[class_idx] orelse blk: {
-            if (injectedCellFailure()) return error.OutOfMemory;
-            const opened = try self.openBlock(class_idx, cell_size);
-            self.active[class_idx] = opened;
-            break :blk opened;
-        };
-        const index = self.popTrackedCell(block) orelse blk: {
-            if (injectedCellFailure()) return error.OutOfMemory;
-            self.active[class_idx] = null;
-            block = try self.openBlock(class_idx, cell_size);
-            self.active[class_idx] = block;
-            break :blk self.popTrackedCell(block).?;
-        };
-        setBitPlain(block.bitmaps().alloc, index);
-        if (block.allocated_count == 0) self.noteNonemptyBlock(block);
-        block.allocated_count += 1;
-        const ptr = block.cellPtr(index);
-        std.mem.writeInt(u16, ptr[0..2], @intCast(index), .little);
-        return ptr;
+        return self.allocCellFixedPtr(class_idx, cell_size) orelse error.OutOfMemory;
     }
 
     pub fn free(self: *Heap, ptr: [*]u8) void {
@@ -3906,6 +3901,23 @@ test "string extents: a failed page fan-out falls back to the exact linear probe
     try std.testing.expectEqual(indexed_base, heap.extentContaining(indexed_base).?);
     heap.free(indexed.ptr);
     try heap.verifyExtentPageIndex();
+}
+
+test "fixed and variable small cell entries share the active block across a refill" {
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const class_idx = space.classIndexForPayload(80).?;
+    const size: u32 = @intCast(space.classes[class_idx]);
+    const first = heap.allocCellFixedPtr(class_idx, size).?;
+    const block = Block.fromCellTrusted(@intFromPtr(first));
+    for (1..block.cell_count) |i| {
+        const cell = if (i % 2 == 0) heap.allocCellFixedPtr(class_idx, size).? else (try heap.allocCell(80)).?;
+        try std.testing.expectEqual(block, Block.fromCellTrusted(@intFromPtr(cell)));
+        try std.testing.expectEqual(block.cellIndex(@intFromPtr(cell)).?, std.mem.readInt(u16, cell[0..2], .little));
+    }
+    const next = try heap.allocSmallCell(class_idx, size);
+    try std.testing.expect(block != Block.fromCellTrusted(@intFromPtr(next)));
+    try std.testing.expectEqual(block.cell_count, block.allocated_count);
 }
 
 test "block-cell generation packs incarnation and non-wrapping reuse sequence" {

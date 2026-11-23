@@ -335,13 +335,22 @@ pub fn createModuleBytecodeFunctionShell(
 /// realm before allocating the closure object. The three non-ordinary
 /// function prototypes are lazily built by zjs; once built, publish them in
 /// the same RealmContext class-prototype table used by constructor fallback.
-fn bytecodeFunctionPrototypeForRealm(
+inline fn bytecodeFunctionPrototypeForRealm(
     ctx: *core.JSContext,
     realm: *core.JSContext,
     class_id: core.ClassId,
     kind: bytecode.function_bytecode.FunctionKind,
 ) !*core.Object {
     if (realm.classPrototypeObject(class_id)) |prototype| return prototype;
+    return initializeBytecodeFunctionPrototype(ctx, realm, class_id, kind);
+}
+
+noinline fn initializeBytecodeFunctionPrototype(
+    ctx: *core.JSContext,
+    realm: *core.JSContext,
+    class_id: core.ClassId,
+    kind: bytecode.function_bytecode.FunctionKind,
+) !*core.Object {
     const global = realm.global orelse return error.InvalidBuiltinRegistry;
     const prototype = switch (kind) {
         .normal => functionPrototypeForRealm(ctx.runtime, global) orelse return error.InvalidBuiltinRegistry,

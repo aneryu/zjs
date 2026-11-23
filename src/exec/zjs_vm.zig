@@ -300,6 +300,7 @@ pub noinline fn preflightResidentEntry(
     precharged: bool,
 ) !?vm_opcodes.CallDepthGuard {
     const call_depth_guard = try enterCallDepthUnlessPrecharged(ctx, global, 0, precharged);
+    errdefer if (call_depth_guard) |guard| guard.deinit();
     try exception_ops.pollInterrupt(ctx, global);
     return call_depth_guard;
 }
@@ -503,7 +504,7 @@ fn runWithArgsState(env: CallEnv) HostError!core.JSValue {
         .current_backtrace_view = &root_backtrace_view,
     };
     invocation.previous = env.ctx.runtime.execution.enterInvocation(&invocation);
-    defer env.ctx.runtime.execution.leaveInvocation(invocation.previous);
+    defer invocation.leave(env.ctx.runtime);
     // Register last so inline frames are drained while both the invocation
     // authority and its backtrace view remain observable.
     defer machine.deinit();
@@ -1067,7 +1068,7 @@ pub const ResidentGeneratorRun = struct {
         defer rt.execution.popBacktrace(&run.backtrace_frame);
         run.invocation.current_backtrace_view = &run.root_view;
         run.invocation.previous = rt.execution.enterInvocation(&run.invocation);
-        defer rt.execution.leaveInvocation(run.invocation.previous);
+        defer run.invocation.leave(rt);
         defer run.machine.deinit();
 
         run.entry.frame.pc = 0;

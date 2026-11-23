@@ -47,10 +47,6 @@ pub const SpecialHandlers = struct {
     op_return: Handler,
     op_return_undef: Handler,
     op_call: Handler,
-    op_call0: Handler,
-    op_call1: Handler,
-    op_call2: Handler,
-    op_call3: Handler,
     op_call_method: Handler,
     op_call_method_apply_fwd: Handler,
     op_apply: Handler,
@@ -250,10 +246,7 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     t[op.return_undef] = s.op_return_undef;
     t[op.return_async] = s.op_return;
     t[op.call] = s.op_call;
-    t[op.call0] = s.op_call0;
-    t[op.call1] = s.op_call1;
-    t[op.call2] = s.op_call2;
-    t[op.call3] = s.op_call3;
+    for (op.call0..op.call3 + 1) |code| t[code] = s.op_call;
     t[op.call_method] = s.op_call_method;
     t[op.call_method_apply_fwd] = s.op_call_method_apply_fwd;
     t[op.tail_call] = s.op_tail_call;

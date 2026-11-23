@@ -695,6 +695,7 @@ pub const special_object_subtype = struct {
     pub const home_object: u8 = 4;
     pub const var_object: u8 = 5;
     pub const import_meta: u8 = 6;
+    pub const arguments_length: u8 = 7;
 };
 
 /// Final-view lookup, for bytecode after `resolve_labels`: ids in the
@@ -766,7 +767,8 @@ pub fn formatOf(op_id: u8) Format {
 /// True when the opcode's final form carries a trailing W1
 /// property-site `cache_idx` byte (`Format.atom_cache_u8`). The phase-1
 /// stream writes a `PropSiteCache.no_cache_idx` placeholder there;
-/// `resolve_labels` is the single writer of real indices.
+/// `resolve_labels` assigns indices when finalizing a function. Runtime
+/// inlining assigns fresh indices to instructions appended to a copy.
 ///
 /// Derived tables, not `formatOf*` calls: both predicates sit on the
 /// per-instruction emit path, and `phase1Info` walks the

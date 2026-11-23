@@ -24,11 +24,28 @@ pub const performance_descriptor: core.property.AutoInit = .{
     .materialize_host = materializePerformance,
 };
 
+const dom_exception_descriptor: core.property.AutoInit = .{
+    .name = "DOMException",
+    .length = 0,
+    .materialize_host = materializeDOMException,
+};
+
 pub fn install(ctx: *core.JSContext, global: *core.Object) !void {
     const rt = ctx.runtime;
     try global.defineAutoInitPropertyFromDescriptor(rt, core.atom.predefinedId("performance", .string).?, core.property.Flags.data(.method), global, &performance_descriptor);
     try global.defineAutoInitPropertyFromDescriptor(rt, core.atom.predefinedId("navigator", .string).?, core.property.Flags.data(.{ .enumerable = true, .configurable = true }), global, &navigator_descriptor);
-    try installDOMException(ctx, global);
+    if (global.hasOwnProperty(core.atom.ids.DOMException)) {
+        // A host-provided property still goes through ordinary redefinition.
+        var target: ?*core.Object = global;
+        var roots = core.runtime.rootObjects(.{&target});
+        roots.activate(rt);
+        defer roots.deactivate(rt);
+        const realm = rt.contexts.forGlobal(global, .include_constructing) orelse return error.InvalidBuiltinRegistry;
+        const constructor = try materializeDOMException(&realm.header);
+        try target.?.defineOwnProperty(rt, core.atom.ids.DOMException, core.Descriptor.data(constructor, .method));
+    } else {
+        try global.defineAutoInitPropertyFromDescriptor(rt, core.atom.ids.DOMException, core.property.Flags.data(.method), global, &dom_exception_descriptor);
+    }
 }
 
 fn realmOf(header: *core.gc.Header) *core.JSContext {
@@ -158,22 +175,22 @@ const dom_exception_names = [_]?[]const u8{
     "DataCloneError",
 };
 
-fn installDOMException(ctx: *core.JSContext, global: *core.Object) !void {
+fn materializeDOMException(header: *core.gc.Header) zjs.RuntimeError!core.JSValue {
+    const ctx = realmOf(header);
     const rt = ctx.runtime;
     // 0: target global, 1: Error.prototype, 2: constructor, 3: prototype, 4: scratch.
     var roots: core.runtime.ExactValueRoots(5) = .{};
-    try roots.activate(rt);
+    roots.activate(rt) catch |err| return engineError(err);
     defer roots.deactivate();
     const slots = &roots.storage;
-    slots[0] = global.value();
+    slots[0] = (ctx.global orelse return error.InvalidBuiltinRegistry).value();
 
     // The intrinsic %Error.prototype% of `global`'s own Realm, independent of
     // the mutable global `Error` binding.
-    const realm = rt.contexts.forGlobal(global, .include_constructing) orelse return error.InvalidBuiltinRegistry;
-    slots[1] = (realm.nativeErrorPrototypeObject(.error_) orelse return error.InvalidBuiltinRegistry).value();
+    slots[1] = (ctx.nativeErrorPrototypeObject(.error_) orelse return error.InvalidBuiltinRegistry).value();
 
     var facade = zjs.borrowContext(ctx);
-    slots[2] = try facade.createFunction("DOMException", zjs.native.managed(construct), .{ .length = 0, .constructor = true, .realm_global = slots[0] });
+    slots[2] = facade.createFunction("DOMException", zjs.native.managed(construct), .{ .length = 0, .constructor = true, .realm_global = slots[0] }) catch |err| return engineError(err);
     slots[3] = (try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.object, objectAt(slots[1]), 2 + dom_exception_constants.len)).value();
     try objectAt(slots[3]).defineOwnPropertyAssumingNew(rt, core.atom.ids.constructor, core.Descriptor.data(slots[2], .method));
     try objectAt(slots[2]).defineOwnPropertyAssumingNew(rt, core.atom.ids.prototype, core.Descriptor.data(slots[3], .none));
@@ -189,7 +206,7 @@ fn installDOMException(ctx: *core.JSContext, global: *core.Object) !void {
         try objectAt(slots[2]).defineOwnPropertyAssumingNew(rt, key, core.Descriptor.data(value, .{ .enumerable = true }));
         try objectAt(slots[3]).defineOwnPropertyAssumingNew(rt, key, core.Descriptor.data(value, .{ .enumerable = true }));
     }
-    try objectAt(slots[0]).defineOwnProperty(rt, core.atom.ids.DOMException, core.Descriptor.data(slots[2], .method));
+    return slots[2];
 }
 
 /// `new DOMException(message = "", name = "Error")`. `this` is the instance

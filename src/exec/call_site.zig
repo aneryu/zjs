@@ -837,7 +837,7 @@ pub const HostInvocation = struct {
     pub inline fn unpublish(self: *HostInvocation, rt: *core.JSRuntime) void {
         std.debug.assert(self.published);
         std.debug.assert(self.machine.depth == 0);
-        rt.execution.leaveInvocation(null);
+        self.invocation.leave(rt);
         rt.execution.popBacktrace(&self.backtrace_frame);
         // The idle Machine is not traced; a result left here would dangle by
         // the next publish, which traces it again.

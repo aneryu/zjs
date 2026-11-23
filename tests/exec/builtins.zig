@@ -2142,6 +2142,40 @@ test "Annex B: a block function named arguments in a sloppy arrow binds the arro
     try std.testing.expect(!js.context.hasException());
 }
 
+test "host DOMException materializes once with the original Error prototype" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    _ = try js.eval("var originalErrorPrototype = Error.prototype; globalThis.Error = null;");
+    const global = try engine.exec.zjs_vm.contextGlobal(js.context);
+    const slot = global.findProperty(core.atom.ids.DOMException).?;
+    try std.testing.expect(global.isAutoInitAt(slot));
+    _ = try js.eval(
+        \\var dom = Object.getOwnPropertyDescriptor(globalThis, "DOMException");
+        \\assert.sameValue(dom.value, DOMException);
+        \\assert.sameValue(dom.writable, true);
+        \\assert.sameValue(dom.enumerable, false);
+        \\assert.sameValue(dom.configurable, true);
+        \\assert.sameValue(Object.getPrototypeOf(dom.value.prototype), originalErrorPrototype);
+        \\assert.sameValue(new dom.value("x", "AbortError").code, 20);
+    );
+}
+
+test "host DOMException installation redefines an existing configurable property" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    const global = try engine.exec.zjs_vm.contextGlobal(js.context);
+    try global.defineOwnProperty(js.runtime, core.atom.ids.DOMException, core.Descriptor.data(core.JSValue.int32(1), .{ .configurable = true }));
+    _ = try js.eval(
+        \\const d = Object.getOwnPropertyDescriptor(globalThis, "DOMException");
+        \\assert.sameValue(typeof d.value, "function");
+        \\assert.sameValue(d.value, DOMException);
+        \\assert.sameValue(d.writable, true);
+        \\assert.sameValue(d.enumerable, false);
+        \\assert.sameValue(d.configurable, true);
+        \\assert.sameValue(new DOMException("", "DataCloneError").code, 25);
+    );
+}
+
 test "host DOMException keeps WebIDL construction, codes, and subclassing" {
     const js = helpers.sharedTestEngine();
     defer helpers.endSharedTest();
@@ -7988,6 +8022,19 @@ test "a for-of steps a parked generator as a frame of its own loop: yields, retu
         \\print(out.join('|'));
     ,
         \\4950|1,2,c:boom,f|1,2,c:boom,f|1,2,t3,thrower|1,2,{"done":true}|cleanup|cleanup|{"done":true}|a,b,r,1,2,0,1|0,1,10,11,20,21|TypeError|0,1,n2,3,4|50/2,4,6/caught|stackIn>consumer|0,1,2|159600|3,3,object|7,8|1,{"done":true},1,|500500|5,4,3,2,1|40|1,i2|0:0,1:0,2:0|0:0,1:0,2:0
+        \\
+    );
+}
+
+test "plain call arities resume after nested fixed and wide operand calls" {
+    try helpers.expectPrintsFresh(
+        \\function count() { return arguments.length; }
+        \\function pair(a, b) { return 10 * a + b; }
+        \\function forward(a, b, c) { 'use strict'; return count(c, b, a); }
+        \\const wide = 'count(' + Array(257).fill('0').join(',') + ')';
+        \\print(eval(wide + ' + pair(forward(1, 2, 3), count()) + count(4)'));
+    ,
+        \\288
         \\
     );
 }

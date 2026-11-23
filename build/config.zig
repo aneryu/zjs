@@ -41,7 +41,9 @@ pub fn runArtifactOnCpus(b: *std.Build, cpus: []const u8, exe: *std.Build.Step.C
 /// module cannot silently be given a subset.
 pub const EngineOptionInputs = struct {
     enable_opcode_profile: bool,
+    bolt_input: bool = false,
     compiler_layout: []const u8,
+    scalar_arguments_length: bool,
     oom_coverage: bool,
     /// Route the block heap's superblock/extent backing and the small-object
     /// slab arena refills through `MemoryAccount.backing_allocator`, so the
@@ -80,7 +82,9 @@ pub const EngineOptionInputs = struct {
 pub fn addEngineOptions(b: *std.Build, in: EngineOptionInputs) *std.Build.Step.Options {
     const options = b.addOptions();
     options.addOption(bool, "zjs_enable_opcode_profile", in.enable_opcode_profile);
+    options.addOption(bool, "zjs_bolt_input", in.bolt_input);
     options.addOption([]const u8, "zjs_compiler_layout", in.compiler_layout);
+    options.addOption(bool, "zjs_scalar_arguments_length", in.scalar_arguments_length);
     options.addOption(bool, "zjs_oom_coverage", in.oom_coverage);
     options.addOption(bool, "zjs_oom_injection", in.oom_injection);
     options.addOption(bool, "zjs_unified_test_suite", in.unified_test_suite);

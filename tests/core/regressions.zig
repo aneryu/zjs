@@ -135,6 +135,41 @@ test "the minor audit reports an old owner holding an unbarriered young child" {
     try std.testing.expect(core.gc.forensics.audit_reports > reports_before);
 }
 
+test "cached prototype append remembers a young realm on an old holder" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const first_realm = try core.JSContext.create(rt, .{});
+    defer first_realm.destroy();
+    const warm = try core.Object.createPlainObject(rt, null);
+    var warm_root = try core.JSValueHandle.init(rt, warm.value());
+    defer warm_root.deinit();
+    const holder = try core.Object.createPlainObject(rt, null);
+    var holder_root = try core.JSValueHandle.init(rt, holder.value());
+    defer holder_root.deinit();
+    const name = core.Descriptor.data(core.JSValue.int32(1), .{ .configurable = true });
+    try warm.defineOwnProperty(rt, core.atom.ids.name, name);
+    try holder.defineOwnProperty(rt, core.atom.ids.name, name);
+    const flags = core.property.Flags.data(.{ .writable = true });
+    try warm.defineFunctionPrototypeAutoInit(rt, first_realm, flags);
+    _ = try rt.collectFull();
+    const owner = core.Object.fromHeader(holder_root.get().refHeader().?);
+    try std.testing.expect(!owner.gcHeader().metaConst().flags.young);
+    try std.testing.expect(!rt.gc.generation.isRemembered(owner.gcHeader()));
+
+    {
+        const realm = try core.JSContext.create(rt, .{});
+        defer realm.destroy();
+        try std.testing.expect(realm.header.metaConst().flags.young);
+        try owner.defineFunctionPrototypeAutoInit(rt, realm, flags);
+        try std.testing.expectEqual(core.Object.fromHeader(warm_root.get().refHeader().?).shape_ref, owner.shape_ref);
+        try std.testing.expect(rt.gc.generation.isRemembered(owner.gcHeader()));
+    }
+    _ = try core.gc_trace_stw.collectMinor(rt, .declared_only);
+    const kept = core.Object.fromHeader(holder_root.get().refHeader().?);
+    const slot = kept.propertyEntry(kept.findProperty(core.atom.ids.prototype).?).slot.auto_init;
+    try std.testing.expect(rt.gc.containsHeader(slot.realm_and_id.realmHeader().?));
+}
+
 test "dense array in-capacity append remembers an old array" {
     const saved_forensics = core.gc.forensics;
     defer core.gc.forensics = saved_forensics;

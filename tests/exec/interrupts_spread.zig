@@ -295,6 +295,58 @@ test "fused cmp_if_false8 interrupt poll stays uncatchable in a for loop" {
     try std.testing.expect(!js.context.exceptionIsUncatchable());
 }
 
+test "generator yield polls the consumer branch before entering the for-of body" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    var state = InterruptTestState{ .stop = true };
+    defer js.runtime.setInterruptHandler(null, null);
+    const Arm = struct {
+        fn call(ptr: *anyopaque, invocation: core.host_function.ExternalCall) anyerror!core.JSValue {
+            invocation.realm.runtime.setInterruptHandler(InterruptTestState.poll, ptr);
+            invocation.realm.interrupt_counter = 1;
+            return core.JSValue.int32(2);
+        }
+    };
+    try js.defineGlobalExternalHostFunction("armYieldInterrupt", 0, &state, Arm.call, null);
+    try std.testing.expectError(error.Interrupted, js.eval(
+        \\globalThis.visits = 0;
+        \\function* values() { yield 1; yield armYieldInterrupt(); }
+        \\for (const value of values()) visits += value;
+    ));
+    try std.testing.expectEqual(@as(usize, 1), state.hits);
+    try std.testing.expect(js.context.exceptionIsUncatchable());
+    _ = js.context.takeException();
+    const global = try engine.exec.zjs_vm.contextGlobal(js.context);
+    const visits = try global.getProperty(try js.runtime.internAtom("visits"));
+    try std.testing.expectEqual(@as(?i32, 1), visits.as(.int));
+}
+
+test "generator receiver slot after a loop local preserves the caller's preflight interrupt" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    _ = try js.eval("globalThis.scan = ({ *scan() { for (const v of this.items) yield v; } }).scan;");
+    const global = try engine.exec.zjs_vm.contextGlobal(js.context);
+    const method = try global.getProperty(try js.runtime.internAtom("scan"));
+    const native_depth = js.runtime.stack.native_call_depth;
+    const call_depth = js.runtime.stack.call_depth;
+    var state = InterruptTestState{ .stop = true };
+    js.runtime.setInterruptHandler(InterruptTestState.poll, &state);
+    defer js.runtime.setInterruptHandler(null, null);
+    js.context.interrupt_counter = 1;
+    try std.testing.expectError(error.Interrupted, engine.exec.call_runtime.callSyncGeneratorFunctionDirectAfterInterruptPoll(
+        js.context,
+        global,
+        global.value(),
+        method,
+        &.{},
+    ));
+    try std.testing.expectEqual(native_depth, js.runtime.stack.native_call_depth);
+    try std.testing.expectEqual(call_depth, js.runtime.stack.call_depth);
+    try std.testing.expectEqual(@as(usize, 1), state.hits);
+    try std.testing.expect(js.context.exceptionIsUncatchable());
+    _ = js.context.takeException();
+}
+
 test "interrupt budget survives Machine replacement and bypasses catch markers" {
     // Exact interrupt-poll arithmetic; `ZJS_GC_STRESS` overrides the cadence.
     if (core.gc.forensics.stressing()) return error.SkipZigTest;

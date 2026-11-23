@@ -870,24 +870,113 @@ pub fn execApplyEval(
     try stack.push(result);
 }
 
-fn directEval(
+/// A published VM invocation owns this table until it leaves. Only the
+/// compiled program, its caller and the realm global are roots. Each execution resolves its
+/// closure cells, this value and new.target against the current frame.
+pub const DirectEvalCache = struct {
+    const max_source_bytes = 128;
+    const Key = struct {
+        caller: core.JSValue,
+        global: core.JSValue,
+        scope_head: i32,
+        locals: usize,
+        args: usize,
+        global_vars: bool,
+    };
+    const Entry = struct {
+        key: Key,
+        source: [max_source_bytes]u8,
+        len: usize,
+        program: core.JSValue,
+    };
+    entries: [16]Entry = undefined,
+    count: usize = 0,
+    next: usize = 0,
+
+    fn lookup(self: *const DirectEvalCache, key: Key, source: []const u8) ?core.JSValue {
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.len == source.len and std.meta.eql(entry.key, key) and
+                std.mem.eql(u8, entry.source[0..entry.len], source)) return entry.program;
+        }
+        return null;
+    }
+
+    fn remember(self: *DirectEvalCache, key: Key, source: []const u8, program: core.JSValue) void {
+        const entry = &self.entries[self.next];
+        entry.key = key;
+        entry.program = program;
+        @memcpy(entry.source[0..source.len], source);
+        entry.len = source.len;
+        self.count = @max(self.count, self.next + 1);
+        self.next = (self.next + 1) % self.entries.len;
+    }
+
+    pub fn trace(self: *DirectEvalCache, visitor: *core.runtime.RootVisitor) core.runtime.RootTraceError!void {
+        for (self.entries[0..self.count]) |*entry| {
+            try visitor.value(&entry.key.caller);
+            try visitor.value(&entry.key.global);
+            try visitor.value(&entry.program);
+        }
+    }
+};
+
+fn compileDirectEval(
     ctx: *core.JSContext,
     global: *core.Object,
-    args: []const core.JSValue,
+    source: []const u8,
     caller_function: *const bytecode.FunctionBytecode,
     caller_frame: *frame_mod.Frame,
     eval_scope_head: i32,
     caller_eval_global_var_bindings: bool,
 ) !core.JSValue {
-    if (args.len == 0) return core.JSValue.undefinedValue();
-    if (!args[0].isString()) return args[0];
-    var source = ByteList.empty;
-    defer source.deinit(ctx.runtime.nativeAllocator());
-    try appendSourceStringUtf8(ctx.runtime, &source, args[0]);
+    // Synthetic frames can point to native fixture storage. Only a published
+    // bytecode body with an owning realm can be installed as a traced key.
+    const invocation = inline_calls.activeInvocation(ctx.runtime);
+    if (invocation == null or source.len > DirectEvalCache.max_source_bytes or
+        ctx.global != global or caller_function.realm.borrow() != ctx or
+        !ctx.runtime.gc.address_registry.containsHeader(&caller_function.header))
+        return parseDirectEval(ctx, global, source, caller_function, caller_frame, eval_scope_head, caller_eval_global_var_bindings);
+    const active = invocation.?;
+    const key = DirectEvalCache.Key{
+        .caller = core.JSValue.functionBytecode(@constCast(&caller_function.header)),
+        .global = global.value(),
+        .scope_head = eval_scope_head,
+        .locals = caller_frame.locals.len,
+        .args = caller_frame.args.len,
+        .global_vars = caller_eval_global_var_bindings,
+    };
+    if (active.direct_eval_cache) |cache| {
+        if (cache.lookup(key, source)) |program| return program;
+    }
+    const program = try parseDirectEval(ctx, global, source, caller_function, caller_frame, eval_scope_head, caller_eval_global_var_bindings);
+    const function = functionBytecodeFromValue(program) orelse return error.InvalidBytecode;
+    // A constant pool can contain tagged template objects or child programs
+    // with their own template sites. A fresh parse must give those new sites
+    // fresh identities. Bound the retained program size independently of text.
+    if (function.cpool_count != 0 or function.heapByteSize() > 8192) return program;
+    if (active.direct_eval_cache == null) {
+        // This optional table can fail to allocate after a successful compile.
+        const cache = ctx.runtime.nativeAllocator().create(DirectEvalCache) catch return program;
+        cache.* = .{};
+        active.direct_eval_cache = cache;
+    }
+    active.direct_eval_cache.?.remember(key, source, program);
+    return program;
+}
+
+fn parseDirectEval(
+    ctx: *core.JSContext,
+    global: *core.Object,
+    source: []const u8,
+    caller_function: *const bytecode.FunctionBytecode,
+    caller_frame: *frame_mod.Frame,
+    eval_scope_head: i32,
+    caller_eval_global_var_bindings: bool,
+) !core.JSValue {
     const caller_entry = caller_function.entryContract();
     const eval_seed = try createDirectEvalClosureSeed(ctx.runtime, caller_function, caller_frame, eval_scope_head);
     defer if (eval_seed.values.len != 0) ctx.runtime.nativeAllocator().free(eval_seed.values);
-    var compiled = try parser.compile(.{ .realm = ctx }, source.items, .{
+    var compiled = try parser.compile(.{ .realm = ctx }, source, .{
         .mode = .eval_direct,
         .filename = "<eval>",
         .script_or_module = caller_function.scriptOrModule(),
@@ -912,11 +1001,34 @@ fn directEval(
         const parse_filename = ctx.runtime.atoms.name(parse_error.filename) orelse "<eval>";
         return exception_ops.throwParseSyntaxError(ctx, global, parse_filename, parse_error.position.line, parse_error.position.column, parse_error.message);
     }
-    const compiled_function = compiled.functionBytecode() orelse return error.InvalidBytecode;
+    return compiled.takeFunctionBytecodeValue() orelse error.InvalidBytecode;
+}
+
+fn directEval(
+    ctx: *core.JSContext,
+    global: *core.Object,
+    args: []const core.JSValue,
+    caller_function: *const bytecode.FunctionBytecode,
+    caller_frame: *frame_mod.Frame,
+    eval_scope_head: i32,
+    caller_eval_global_var_bindings: bool,
+) !core.JSValue {
+    if (args.len == 0) return core.JSValue.undefinedValue();
+    if (!args[0].isString()) return args[0];
+    var source = ByteList.empty;
+    defer source.deinit(ctx.runtime.nativeAllocator());
+    try appendSourceStringUtf8(ctx.runtime, &source, args[0]);
+    var program = try compileDirectEval(ctx, global, source.items, caller_function, caller_frame, eval_scope_head, caller_eval_global_var_bindings);
+    var eval_function_value = core.JSValue.undefinedValue();
+    var root_values = [_]*core.JSValue{ &program, &eval_function_value };
+    var root_frame = core.runtime.ValueRootFrame{ .values = &root_values };
+    root_frame.activate(ctx.runtime);
+    defer root_frame.deactivate(ctx.runtime);
+    const compiled_function = functionBytecodeFromValue(program) orelse return error.InvalidBytecode;
     const eval_strict = compiled_function.isStrictMode();
     const eval_global_var_bindings = caller_eval_global_var_bindings and !eval_strict;
     const eval_this = try directEvalThisValue(ctx, global, caller_function, caller_frame);
-    const eval_new_target = if (caller_entry.new_target_allowed)
+    const eval_new_target = if (caller_function.entryContract().new_target_allowed)
         directEvalNewTargetValue(caller_function, caller_frame)
     else
         core.JSValue.undefinedValue();
@@ -925,21 +1037,12 @@ fn directEval(
         .caller_frame = caller_frame,
         .eval_global_var_bindings = eval_global_var_bindings,
     };
-    const owned_function = compiled.takeFunctionBytecodeValue() orelse return error.InvalidBytecode;
-    var eval_function_value = try object_ops.createRootBytecodeFunctionObject(
+    eval_function_value = try object_ops.createRootBytecodeFunctionObject(
         ctx,
         global,
-        owned_function,
+        program,
         .{ .custom = .{ .context = @ptrCast(&resolver_context), .resolve = resolveDirectEvalClosureCell } },
     );
-    var root_values = [_]*core.JSValue{
-        &eval_function_value,
-    };
-    var root_frame = core.runtime.ValueRootFrame{
-        .values = &root_values,
-    };
-    root_frame.activate(ctx.runtime);
-    defer root_frame.deactivate(ctx.runtime);
 
     const eval_function_object = objectFromValue(eval_function_value) orelse return error.InvalidBytecode;
     const function_value = eval_function_object.functionBytecode() orelse return error.InvalidBytecode;

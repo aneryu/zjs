@@ -692,10 +692,7 @@ fn publishLoweredMetadata(
     // and every identity consumer use this metadata; there is no
     // address-search or "extra capacity" fallback.
     //
-    // The only arguments-object producer is the S4 prologue, emitted from
-    // this exact QuickJS identity field.
-    const materializes_arguments_object = def.arguments_var_idx != null;
-    function.flags.materializes_arguments_object = materializes_arguments_object;
+    const materializes_arguments_object = function.flags.materializes_arguments_object;
     const mapped_arguments = !def.is_strict_mode and
         !function.flags.runtime_strict and
         def.has_simple_parameter_list and

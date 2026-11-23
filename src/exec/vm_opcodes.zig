@@ -797,7 +797,7 @@ pub const CallDepthGuard = struct {
         self.ctx.runtime.stack.leaveNativeFrame(self.planned_stack_bytes);
     }
 };
-pub fn enterCallDepth(
+pub noinline fn enterCallDepth(
     ctx: *core.JSContext,
     global: *core.Object,
     planned_stack_bytes: usize,
@@ -1942,19 +1942,12 @@ pub fn clearLiveExecutionViews(stack: *stack_mod.Stack, frame: *frame_mod.Frame)
     frame.open_var_refs = &.{};
 }
 
-/// Park live execution slices without moving the resident frame on the common
-/// path. QuickJS keeps one JSAsyncFunctionState backing allocation and changes
-/// only cur_sp/cur_pc at a suspension; this is the corresponding zjs seam.
-///
-/// A defensive frame-growth path can replace one of the combined windows. In
-/// that case publish the live descriptors once and return to the legacy
-/// transfer model. Normal compiled generator frames are sized exactly and stay
-/// on the descriptor-free resident path after their first suspension.
-/// Whether parking this frame stores a young or unpublished reference into
-/// the generator: every slot `GeneratorPayload.traceChildEdges` visits, plus
-/// the cells themselves. Same young test as `generationalBarrierSlow`.
-fn parkedFrameHoldsYoung(rt: *core.JSRuntime, stack: *stack_mod.Stack, frame: *frame_mod.Frame) bool {
-    _ = rt;
+/// Whether parking the frame needs a remembered-set entry. Check every
+/// edge traced by the parked frame, using the collector's young test.
+fn parkedFrameNeedsRemembering(owner: *const core.gc.Header, stack: *stack_mod.Stack, frame: *frame_mod.Frame) bool {
+    // A construction root traces a detached generator until publication.
+    // The collector only remembers published owners.
+    if (!owner.metaConst().alloc_info.heap_accounted) return false;
     const young = struct {
         inline fn header(h: *core.gc.Header) bool {
             const info = h.metaConst();
@@ -1981,6 +1974,14 @@ fn parkedFrameHoldsYoung(rt: *core.JSRuntime, stack: *stack_mod.Stack, frame: *f
     return false;
 }
 
+/// Park live execution slices without moving the resident frame on the common
+/// path. QuickJS keeps one JSAsyncFunctionState backing allocation and changes
+/// only cur_sp/cur_pc at a suspension; this is the corresponding zjs seam.
+///
+/// A defensive frame-growth path can replace one of the combined windows. In
+/// that case publish the live descriptors once and return to the legacy
+/// transfer model. Normal compiled generator frames are sized exactly and stay
+/// on the descriptor-free resident path after their first suspension.
 fn parkGeneratorExecutionState(
     rt: *core.JSRuntime,
     stack: *stack_mod.Stack,
@@ -1999,7 +2000,7 @@ fn parkGeneratorExecutionState(
     // the same reason.
     // Only an old, unremembered owner can need the bit, and only when this
     // park stores a young or unpublished reference into it.
-    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameHoldsYoung(rt, stack, frame)) {
+    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameNeedsRemembering(generator.gcHeader(), stack, frame)) {
         rt.gc.rememberOwnerForBulkWrite(generator.gcHeader());
     }
     // An open cell borrows pvalue from this frame. Once a published generator
@@ -2419,7 +2420,7 @@ pub fn parkFreshGeneratorAtInitialYieldDirect(
     try frame.closeParameterEnvironmentVarRefs(rt);
     // As `parkGeneratorExecutionState`: the remembered-owner barrier and
     // the open-cell owner edges.
-    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameHoldsYoung(rt, stack, frame)) {
+    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameNeedsRemembering(generator.gcHeader(), stack, frame)) {
         rt.gc.rememberOwnerForBulkWrite(generator.gcHeader());
     }
     if (generator.gcHeader().metaConst().alloc_info.heap_accounted) {
@@ -2504,7 +2505,7 @@ inline fn parkResidentGeneratorYield(
     if (stack.values != parked_stack.values.ptr or stack.capacity != parked_stack.capacity) return false;
     if (!residentFrameViewsMatch(state, frame)) return false;
 
-    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameHoldsYoung(rt, stack, frame)) {
+    if (!rt.gc.barrierOwnerSkips(generator.gcHeader()) and parkedFrameNeedsRemembering(generator.gcHeader(), stack, frame)) {
         rt.gc.rememberOwnerForBulkWrite(generator.gcHeader());
     }
     if (generator.gcHeader().metaConst().alloc_info.heap_accounted) {
@@ -2640,7 +2641,7 @@ pub inline fn resumeGeneratorStepNext(stack: *stack_mod.Stack, frame: *frame_mod
     const resume_pc = state.pc;
     frame.pc = resume_pc;
     const base = parked.values.ptr + parked.values.len;
-    stack.installBacking(parked.values, parked.capacity);
+    // The retained stack still borrows this backing. Only its top changes.
     state.beginRunningAliases();
     base[0] = core.JSValue.undefinedValue();
     if (push_false) base[1] = core.JSValue.boolean(false);
@@ -3218,6 +3219,8 @@ pub noinline fn specialObject(vm: *Vm) HostError!void {
             }
         } else |_| {}
         try stack.pushOwned(core.JSValue.undefinedValue());
+    } else if (subtype == special_object_subtype.arguments_length) {
+        try stack.pushOwned(core.JSValue.number(@floatFromInt(frame.actual_arg_count)));
     } else if (subtype == special_object_subtype.import_meta) {
         const import_meta = try object_ops.importMetaObject(vm.ctx, vm.function);
         try stack.pushOwned(import_meta);

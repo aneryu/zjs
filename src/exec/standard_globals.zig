@@ -365,18 +365,31 @@ const ConstructorKind = enum {
 
 const constructor_kind_count = @typeInfo(ConstructorKind).@"enum".field_names.len;
 
-/// Record the realm's intrinsic typed-array constructor for `kind` (read by
-/// TypedArraySpeciesCreate / TypedArrayCreateSameType, which must not consult
-/// the mutable global binding).
-fn cacheTypedArrayConstructor(rt: *core.JSRuntime, global: *core.Object, kind: core.typed_array_names.Kind, constructor: *core.Object) !void {
-    const table = if (global.cachedRealmValue(rt, .typed_array_constructors)) |value|
-        core.value_semantics.objectFromValue(value) orelse return error.InvalidBuiltinRegistry
-    else table: {
-        const array = try core.Object.createArray(rt, null);
-        try global.setCachedRealmValue(rt, .typed_array_constructors, array.value());
-        break :table array;
+/// Publish all concrete intrinsics in one dense private array. Element zero
+/// corresponds to Kind.none. Species creation indexes it independently of the
+/// writable global bindings and prototype constructor properties.
+fn cacheTypedArrayConstructors(rt: *core.JSRuntime, global: *core.Object, constructors: []const ?*core.Object) !void {
+    const kinds = comptime mapping: {
+        var result: [typed_array_names.concrete.len]ConstructorKind = undefined;
+        for (typed_array_names.concrete) |entry| {
+            result[@backingInt(entry.element.kind) - 1] = @field(ConstructorKind, @tagName(entry.element.kind) ++ "_array");
+        }
+        break :mapping result;
     };
-    try table.defineOwnProperty(rt, core.Atom.taggedInt(@backingInt(kind)), core.Descriptor.data(constructor.value(), .all));
+    var entries: [kinds.len + 1]core.JSValue = undefined;
+    entries[0] = core.JSValue.undefinedValue();
+    for (kinds, entries[1..]) |kind, *entry| {
+        entry.* = (installedConstructor(constructors, kind) orelse return error.InvalidBuiltinRegistry).value();
+    }
+    var table_value = core.JSValue.undefinedValue();
+    const slots: []core.JSValue = &entries;
+    var roots = core.runtime.ValueRootFrame{ .slices = &.{.{ .mutable = &slots }}, .values = &.{&table_value} };
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    const table = try core.Object.createArray(rt, null);
+    table_value = table.value();
+    try table.initDenseArrayLiteralValuesOwnedTrusted(rt, &entries);
+    try global.setCachedRealmValue(rt, .typed_array_constructors, table_value);
 }
 
 fn nativeConstructorKind(kind: ConstructorKind) core.host_function.NativeConstructorKind {
@@ -692,9 +705,9 @@ fn defineNativeMethodsAssumingNewWithRealm(rt: *core.JSRuntime, target: *core.Ob
     // Translate to the on-disk property.Flags packed-struct representation that
     // the auto-init define below writes into the property table.
     const flags = core.property.Flags.data(method_flags);
-    try target.reserveOwnPropertyCapacityAssumingPlain(rt, target.shape_ref.prop_count + methods.len);
     const realm = try bootstrapPropertyRealm(rt, target, realm_global);
-    for (methods) |*method| {
+    const installed = try target.definePredefinedAutoInitPrefix(rt, flags, realm, methods);
+    for (methods[installed..]) |*method| {
         const key = try temporaryStringAtom(rt, method.name);
         defer freeTemporaryStringAtom(rt, key);
         try target.defineAutoInitPropertyFromDescriptorWithResolvedRealm(rt, key, flags, realm, method);
@@ -1004,16 +1017,14 @@ fn defineConstructor(
             prototype.value()
         else if (kind == .function)
             try core.function.nativeFunctionWithPrototypeAndCapacity(realm, prototype_parent, "", 0, prototype_capacity)
-        else if (kind == .array)
-            (try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.array, prototype_parent, prototype_capacity)).value()
-        else if (kind == .string)
-            (try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.string, prototype_parent, prototype_capacity)).value()
-        else if (kind == .number)
-            (try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.number, prototype_parent, prototype_capacity)).value()
-        else if (kind == .boolean)
-            (try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.boolean, prototype_parent, prototype_capacity)).value()
         else
-            (try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.object, prototype_parent, prototype_capacity)).value();
+            (try core.Object.createWithOwnPropertyCapacity(rt, switch (kind) {
+                .array => core.class.ids.array,
+                .string => core.class.ids.string,
+                .number => core.class.ids.number,
+                .boolean => core.class.ids.boolean,
+                else => core.class.ids.object,
+            }, prototype_parent, prototype_capacity)).value();
         const prototype = expectObjectAssumeBootstrap(prototype_value);
         // %Array.prototype% is a real Array whose named builtin properties use
         // the cold ordinary payload while it remains non-dense. This is class
@@ -1054,7 +1065,7 @@ fn defineConstructor(
         if (kind == .symbol) {
             try installWellKnownSymbolProperties(rt, constructor);
         }
-        if (typed_array_names.element(name)) |element| {
+        if (constructorElement(kind)) |element| {
             try installTypedArrayConstructorElementSize(rt, constructor, @intCast(element.size));
             if (kind == .uint8_array) try installUint8ArrayConstructorCodecExtras(rt, constructor);
         }
@@ -1112,22 +1123,6 @@ noinline fn constructorPrototypeObject(ctor: *core.Object) ?*core.Object {
     return null;
 }
 
-/// Install one explicitly named standard constructor. The caller supplies the
-/// domain-local function-list tables directly; installation order is expressed
-/// by `installStandardConstructors`, not by a generic descriptor registry.
-fn installStandardConstructor(
-    rt: *core.JSRuntime,
-    global: *core.Object,
-    constructors: *[constructor_kind_count]?*core.Object,
-    name: []const u8,
-    kind: ConstructorKind,
-    length: i32,
-    static_methods: []const Method,
-    prototype_methods: []const Method,
-) !void {
-    return installStandardConstructorWithPrototype(rt, global, constructors, name, kind, length, static_methods, prototype_methods, null);
-}
-
 fn installStandardConstructorWithPrototype(
     rt: *core.JSRuntime,
     global: *core.Object,
@@ -1144,7 +1139,7 @@ fn installStandardConstructorWithPrototype(
     const is_error_subclass = kind != .error_ and nativeErrorKind(kind) != null;
     const constructor_parent = if (is_error_subclass)
         installedConstructor(constructors, .error_) orelse return error.InvalidBuiltinRegistry
-    else if (isConcreteTypedArrayKind(kind))
+    else if (constructorElement(kind) != null)
         installedConstructor(constructors, .typed_array) orelse return error.InvalidBuiltinRegistry
     else
         function_proto;
@@ -1154,7 +1149,7 @@ fn installStandardConstructorWithPrototype(
     else if (is_error_subclass) blk: {
         const error_ctor = installedConstructor(constructors, .error_) orelse return error.InvalidBuiltinRegistry;
         break :blk constructorPrototypeObject(error_ctor) orelse return error.InvalidBuiltinRegistry;
-    } else if (isConcreteTypedArrayKind(kind)) blk: {
+    } else if (constructorElement(kind) != null) blk: {
         const typed_array_ctor = installedConstructor(constructors, .typed_array) orelse return error.InvalidBuiltinRegistry;
         break :blk constructorPrototypeObject(typed_array_ctor) orelse return error.InvalidBuiltinRegistry;
     } else blk: {
@@ -1201,7 +1196,7 @@ fn installStandardConstructorWithPrototype(
     if (constructorCacheSlot(kind)) |slot| {
         try global.setCachedRealmValue(rt, slot, constructor.value());
     }
-    try installConstructorKindExtras(rt, global, prototype, constructor, name, kind);
+    try installConstructorKindExtras(rt, global, prototype, constructor, kind);
 
     switch (kind) {
         .bigint, .promise, .weak_ref, .finalization_registry => try installPrototypeToStringTag(rt, global, name, constructor),
@@ -1256,7 +1251,6 @@ fn installConstructorKindExtras(
     global: *core.Object,
     prototype: ?*core.Object,
     constructor: *core.Object,
-    name: []const u8,
     kind: ConstructorKind,
 ) !void {
     switch (kind) {
@@ -1280,32 +1274,70 @@ fn installConstructorKindExtras(
         .array_buffer => try installArrayBufferExtras(rt, global, constructor),
         .shared_array_buffer => try installSharedArrayBufferExtras(rt, global, constructor),
         .data_view => try installDataViewExtras(rt, global, constructor),
-        .int8_array, .uint8_array, .uint8_clamped_array, .int16_array, .uint16_array, .int32_array, .uint32_array, .float16_array, .float32_array, .float64_array, .bigint64_array, .biguint64_array => try installConcreteTypedArrayExtras(rt, global, constructor, name, kind),
         .iterator => try installIteratorExtras(rt, global, constructor),
         .disposable_stack => try installDisposableStackExtras(rt, global, constructor),
         .async_disposable_stack => try installAsyncDisposableStackExtras(rt, global, constructor),
-        else => {},
+        else => if (constructorElement(kind)) |element| {
+            try installTypedArrayElementSize(rt, constructor, @intCast(element.size), element.kind);
+            if (kind == .uint8_array) try installUint8ArrayCodecExtras(rt, global, constructor);
+        },
     }
 }
 
-fn installConcreteTypedArrayExtras(
-    rt: *core.JSRuntime,
-    global: *core.Object,
-    constructor: *core.Object,
+/// Object and Function bootstrap each other's prototypes before these entries.
+const standard_constructors = [_]struct {
     name: []const u8,
     kind: ConstructorKind,
-) !void {
-    switch (kind) {
-        inline .int8_array, .uint8_array, .uint8_clamped_array, .int16_array, .uint16_array, .int32_array, .uint32_array, .float16_array, .float32_array, .float64_array, .bigint64_array, .biguint64_array => |tag| {
-            const tag_name = @tagName(tag);
-            try cacheTypedArrayConstructor(rt, global, @field(core.typed_array_names.Kind, tag_name[0 .. tag_name.len - "_array".len]), constructor);
-            const element = typed_array_names.element(name) orelse return error.InvalidBuiltinRegistry;
-            try installTypedArrayElementSize(rt, constructor, @intCast(element.size), element.kind);
-            if (tag == .uint8_array) try installUint8ArrayCodecExtras(rt, global, constructor);
-        },
-        else => unreachable,
-    }
-}
+    length: i32,
+    static_methods: []const Method = &.{},
+    prototype_methods: []const Method = &.{},
+}{
+    .{ .name = "Array", .kind = .array, .length = 1, .static_methods = &array_static, .prototype_methods = &array_prototype },
+    .{ .name = "String", .kind = .string, .length = 1, .static_methods = &string_static, .prototype_methods = &string_prototype },
+    .{ .name = "Number", .kind = .number, .length = 1, .static_methods = &number_static, .prototype_methods = &number_prototype },
+    .{ .name = "Boolean", .kind = .boolean, .length = 1, .prototype_methods = &boolean_prototype },
+    .{ .name = "Symbol", .kind = .symbol, .length = 0, .static_methods = &symbol_static, .prototype_methods = &symbol_prototype },
+    .{ .name = "BigInt", .kind = .bigint, .length = 1, .static_methods = &bigint_static, .prototype_methods = &bigint_prototype },
+    .{ .name = "Date", .kind = .date, .length = 7, .static_methods = &date_static, .prototype_methods = &date_prototype },
+    .{ .name = "RegExp", .kind = .regexp, .length = 2, .prototype_methods = &regexp_prototype },
+    .{ .name = "Error", .kind = .error_, .length = 1, .static_methods = &error_static, .prototype_methods = &error_prototype },
+    .{ .name = "EvalError", .kind = .eval_error, .length = 1 },
+    .{ .name = "RangeError", .kind = .range_error, .length = 1 },
+    .{ .name = "ReferenceError", .kind = .reference_error, .length = 1 },
+    .{ .name = "SyntaxError", .kind = .syntax_error, .length = 1 },
+    .{ .name = "TypeError", .kind = .type_error, .length = 1 },
+    .{ .name = "URIError", .kind = .uri_error, .length = 1 },
+    .{ .name = "InternalError", .kind = .internal_error, .length = 1 },
+    .{ .name = "AggregateError", .kind = .aggregate_error, .length = 2 },
+    .{ .name = "SuppressedError", .kind = .suppressed_error, .length = 3 },
+    .{ .name = "DisposableStack", .kind = .disposable_stack, .length = 0, .prototype_methods = &disposable_stack_prototype },
+    .{ .name = "AsyncDisposableStack", .kind = .async_disposable_stack, .length = 0, .prototype_methods = &async_disposable_stack_prototype },
+    .{ .name = "Promise", .kind = .promise, .length = 1, .static_methods = &promise_static, .prototype_methods = &promise_prototype },
+    .{ .name = "Map", .kind = .map, .length = 0, .static_methods = &map_static, .prototype_methods = &map_prototype },
+    .{ .name = "Set", .kind = .set, .length = 0, .prototype_methods = &set_prototype },
+    .{ .name = "WeakMap", .kind = .weak_map, .length = 0, .prototype_methods = &weak_map_prototype },
+    .{ .name = "WeakSet", .kind = .weak_set, .length = 0, .prototype_methods = &weak_set_prototype },
+    .{ .name = "WeakRef", .kind = .weak_ref, .length = 1, .prototype_methods = &weak_ref_prototype },
+    .{ .name = "FinalizationRegistry", .kind = .finalization_registry, .length = 1, .prototype_methods = &finalization_registry_prototype },
+    .{ .name = "ArrayBuffer", .kind = .array_buffer, .length = 1, .static_methods = &array_buffer_static, .prototype_methods = &buffer_prototype },
+    .{ .name = "SharedArrayBuffer", .kind = .shared_array_buffer, .length = 1, .prototype_methods = &shared_buffer_prototype },
+    .{ .name = "TypedArray", .kind = .typed_array, .length = 0, .static_methods = &typed_array_static, .prototype_methods = &typed_array_prototype },
+    .{ .name = "Int8Array", .kind = .int8_array, .length = 3 },
+    .{ .name = "Uint8Array", .kind = .uint8_array, .length = 3 },
+    .{ .name = "Uint8ClampedArray", .kind = .uint8_clamped_array, .length = 3 },
+    .{ .name = "Int16Array", .kind = .int16_array, .length = 3 },
+    .{ .name = "Uint16Array", .kind = .uint16_array, .length = 3 },
+    .{ .name = "Int32Array", .kind = .int32_array, .length = 3 },
+    .{ .name = "Uint32Array", .kind = .uint32_array, .length = 3 },
+    .{ .name = "Float16Array", .kind = .float16_array, .length = 3 },
+    .{ .name = "Float32Array", .kind = .float32_array, .length = 3 },
+    .{ .name = "Float64Array", .kind = .float64_array, .length = 3 },
+    .{ .name = "BigInt64Array", .kind = .bigint64_array, .length = 3 },
+    .{ .name = "BigUint64Array", .kind = .biguint64_array, .length = 3 },
+    .{ .name = "DataView", .kind = .data_view, .length = 1, .prototype_methods = &data_view_prototype },
+    .{ .name = "Proxy", .kind = .proxy, .length = 2, .static_methods = &proxy_static },
+    .{ .name = "Iterator", .kind = .iterator, .length = 0, .static_methods = &iterator_static, .prototype_methods = &iterator_prototype },
+};
 
 fn installStandardConstructors(
     rt: *core.JSRuntime,
@@ -1347,55 +1379,14 @@ fn installStandardConstructors(
 
     try installStandardConstructorWithPrototype(rt, global, constructors, "Object", .object, 1, &object_static, &object_prototype, object_proto);
     try installStandardConstructorWithPrototype(rt, global, constructors, "Function", .function, 1, &no_methods, &function_prototype, function_proto);
-    try installStandardConstructor(rt, global, constructors, "Array", .array, 1, &array_static, &array_prototype);
-    try installStandardConstructor(rt, global, constructors, "String", .string, 1, &string_static, &string_prototype);
-    try installStandardConstructor(rt, global, constructors, "Number", .number, 1, &number_static, &number_prototype);
-    try installStandardConstructor(rt, global, constructors, "Boolean", .boolean, 1, &no_methods, &boolean_prototype);
-    try installStandardConstructor(rt, global, constructors, "Symbol", .symbol, 0, &symbol_static, &symbol_prototype);
-    try installStandardConstructor(rt, global, constructors, "BigInt", .bigint, 1, &bigint_static, &bigint_prototype);
-    try installStandardConstructor(rt, global, constructors, "Date", .date, 7, &date_static, &date_prototype);
-    try installStandardConstructor(rt, global, constructors, "RegExp", .regexp, 2, &no_methods, &regexp_prototype);
-    try installStandardConstructor(rt, global, constructors, "Error", .error_, 1, &error_static, &error_prototype);
-    try installStandardConstructor(rt, global, constructors, "EvalError", .eval_error, 1, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "RangeError", .range_error, 1, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "ReferenceError", .reference_error, 1, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "SyntaxError", .syntax_error, 1, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "TypeError", .type_error, 1, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "URIError", .uri_error, 1, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "InternalError", .internal_error, 1, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "AggregateError", .aggregate_error, 2, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "SuppressedError", .suppressed_error, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "DisposableStack", .disposable_stack, 0, &no_methods, &disposable_stack_prototype);
-    try installStandardConstructor(rt, global, constructors, "AsyncDisposableStack", .async_disposable_stack, 0, &no_methods, &async_disposable_stack_prototype);
-    try installStandardConstructor(rt, global, constructors, "Promise", .promise, 1, &promise_static, &promise_prototype);
-    try installStandardConstructor(rt, global, constructors, "Map", .map, 0, &map_static, &map_prototype);
-    try installStandardConstructor(rt, global, constructors, "Set", .set, 0, &no_methods, &set_prototype);
-    try installStandardConstructor(rt, global, constructors, "WeakMap", .weak_map, 0, &no_methods, &weak_map_prototype);
-    try installStandardConstructor(rt, global, constructors, "WeakSet", .weak_set, 0, &no_methods, &weak_set_prototype);
-    try installStandardConstructor(rt, global, constructors, "WeakRef", .weak_ref, 1, &no_methods, &weak_ref_prototype);
-    try installStandardConstructor(rt, global, constructors, "FinalizationRegistry", .finalization_registry, 1, &no_methods, &finalization_registry_prototype);
-    try installStandardConstructor(rt, global, constructors, "ArrayBuffer", .array_buffer, 1, &array_buffer_static, &buffer_prototype);
-    try installStandardConstructor(rt, global, constructors, "SharedArrayBuffer", .shared_array_buffer, 1, &no_methods, &shared_buffer_prototype);
-    try installStandardConstructor(rt, global, constructors, "TypedArray", .typed_array, 0, &typed_array_static, &typed_array_prototype);
-    try installStandardConstructor(rt, global, constructors, "Int8Array", .int8_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Uint8Array", .uint8_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Uint8ClampedArray", .uint8_clamped_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Int16Array", .int16_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Uint16Array", .uint16_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Int32Array", .int32_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Uint32Array", .uint32_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Float16Array", .float16_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Float32Array", .float32_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Float64Array", .float64_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "BigInt64Array", .bigint64_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "BigUint64Array", .biguint64_array, 3, &no_methods, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "DataView", .data_view, 1, &no_methods, &data_view_prototype);
-    try installStandardConstructor(rt, global, constructors, "Proxy", .proxy, 2, &proxy_static, &no_methods);
-    try installStandardConstructor(rt, global, constructors, "Iterator", .iterator, 0, &iterator_static, &iterator_prototype);
+    for (&standard_constructors) |spec| {
+        try installStandardConstructorWithPrototype(rt, global, constructors, spec.name, spec.kind, spec.length, spec.static_methods, spec.prototype_methods, null);
+    }
 
     for (constructors) |constructor| {
         if (constructor == null) return error.InvalidBuiltinRegistry;
     }
+    try cacheTypedArrayConstructors(rt, global, constructors);
     try global.setCachedRealmValue(rt, .iterator_constructor, installedConstructor(constructors, .iterator).?.value());
 }
 
@@ -1501,23 +1492,16 @@ fn installTypedArrayIntrinsicExtras(rt: *core.JSRuntime, global: *core.Object, c
     try installTypedArrayPrototypeAccessors(rt, global, proto);
 }
 
-fn isConcreteTypedArrayKind(kind: ConstructorKind) bool {
-    return switch (kind) {
-        .int8_array,
-        .uint8_array,
-        .uint8_clamped_array,
-        .int16_array,
-        .uint16_array,
-        .int32_array,
-        .uint32_array,
-        .float16_array,
-        .float32_array,
-        .float64_array,
-        .bigint64_array,
-        .biguint64_array,
-        => true,
-        else => false,
+fn constructorElement(kind: ConstructorKind) ?typed_array_names.Element {
+    const elements = comptime table: {
+        var result: [constructor_kind_count]?typed_array_names.Element = @splat(null);
+        for (typed_array_names.concrete) |entry| {
+            const constructor = @field(ConstructorKind, @tagName(entry.element.kind) ++ "_array");
+            result[@backingInt(constructor)] = entry.element;
+        }
+        break :table result;
     };
+    return elements[@backingInt(kind)];
 }
 
 fn installMathConstants(rt: *core.JSRuntime, math: *core.Object) !void {
@@ -3231,5 +3215,56 @@ test "lazy builtin namespaces remain AUTOINIT after Realm bootstrap" {
         const atom_id = try temporaryStringAtom(rt, name);
         defer freeTemporaryStringAtom(rt, atom_id);
         try expectAutoInitOwnPropertyForTest(intrinsics.global, atom_id);
+    }
+}
+
+test "lazy builtin method tables preserve shared shapes and indexed suffixes" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var intrinsics = try Intrinsics.init(rt);
+    defer intrinsics.deinit();
+    const target = try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.object, null, 8);
+    var live_target = target.value();
+    var target_root = core.runtime.rootValues(.{&live_target});
+    target_root.activate(rt);
+    defer target_root.deactivate(rt);
+    const other = try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.object, null, 8);
+    var live_other = other.value();
+    var other_root = core.runtime.rootValues(.{&live_other});
+    other_root.activate(rt);
+    defer other_root.deactivate(rt);
+    try std.testing.expectEqual(other.shape_ref, target.shape_ref);
+    const methods = &struct {
+        const entries = [_]Method{
+            .{ .name = "abs", .length = 1 },
+            .{ .name = "floor", .length = 1 },
+            .{ .name = "17", .length = 0 },
+            .{ .name = "afterStaticPrefix", .length = 0 },
+        };
+    }.entries;
+    try defineNativeMethodsAssumingNewWithRealm(rt, target, methods, intrinsics.global);
+    try std.testing.expect(target.shape_ref != other.shape_ref);
+    try std.testing.expect(target.traceShapeSummaryMatches());
+    try std.testing.expect(target.flags.may_have_indexed_properties);
+    for (methods, 0..) |method, index| {
+        const key = try rt.internAtom(method.name);
+        try std.testing.expectEqual(@as(?usize, index), target.findProperty(key));
+        try expectAutoInitOwnPropertyForTest(target, key);
+        try std.testing.expect(!other.hasOwnProperty(key));
+    }
+}
+
+test "typed array intrinsic table holds every constructor in dense element storage" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var intrinsics = try Intrinsics.init(rt);
+    defer intrinsics.deinit();
+    const cached = intrinsics.global.cachedRealmValue(rt, .typed_array_constructors).?;
+    const table = core.value_semantics.objectFromValue(cached).?;
+    try std.testing.expectEqual(typed_array_names.concrete.len + 1, table.fastArrayCount());
+    for (typed_array_names.concrete) |entry| {
+        const expected = intrinsics.global.getOwnDataPropertyValue(try rt.internAtom(entry.name)).?;
+        const actual = table.fastArrayElement(@backingInt(entry.element.kind)).?;
+        try std.testing.expectEqual(expected.refHeader(), actual.refHeader());
     }
 }

@@ -5001,6 +5001,32 @@ test "bytecode closures reuse the final function-prototype shape" {
     try std.testing.expect(!second.flags.is_borrowed_reference_holder);
 }
 
+test "bytecode closures follow replacements of the realm class prototype" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+
+    const cases = [_]struct { expression: []const u8, class_id: core.ClassId }{
+        .{ .expression = "(function example() {})", .class_id = core.class.ids.bytecode_function },
+        .{ .expression = "(function* example() {})", .class_id = core.class.ids.generator_function },
+        .{ .expression = "(async function example() {})", .class_id = core.class.ids.async_function },
+        .{ .expression = "(async function* example() {})", .class_id = core.class.ids.async_generator_function },
+    };
+    const opts: core.context.ContextEvalOptions = .{ .filename = "<repl>" };
+    for (cases) |case| {
+        const first = try core.Object.expect(try js.evalWithOptions(case.expression, opts));
+        const intrinsic = first.getPrototype().?;
+        var saved = try js.createPersistentValue(intrinsic.value());
+        defer saved.deinit();
+        const replacement = try core.Object.create(js.runtime, core.class.ids.object, null);
+        try js.context.setClassPrototype(case.class_id, replacement);
+        const changed = try core.Object.expect(try js.evalWithOptions(case.expression, opts));
+        try std.testing.expectEqual(replacement, changed.getPrototype().?);
+        try js.context.setClassPrototype(case.class_id, intrinsic);
+        const restored = try core.Object.expect(try js.evalWithOptions(case.expression, opts));
+        try std.testing.expectEqual(intrinsic, restored.getPrototype().?);
+    }
+}
+
 test "escaped closure keeps its compile realm after facade destruction" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();

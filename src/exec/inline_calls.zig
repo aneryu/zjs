@@ -65,7 +65,7 @@ pub const RegionLayout = enum {
     method,
 };
 
-/// Compile-time `this` arm of an empty-leaf frame constructor. The published
+/// Receiver policy of a leaf frame constructor. The published
 /// leaf bit is mode-independent; the call adapter picks the arm from the call
 /// shape (plain vs method region) and the function's strict-mode flags,
 /// mirroring qjs JS_CallInternal where `this_obj` is the caller-supplied
@@ -1014,6 +1014,17 @@ pub const ActiveInvocation = struct {
     machine: *Machine,
     current_backtrace_view: *MachineBacktraceView,
     previous: ?*ActiveInvocation = null,
+    direct_eval_cache: ?*@import("eval_entry.zig").DirectEvalCache = null,
+
+    pub inline fn leave(self: *ActiveInvocation, rt: *core.JSRuntime) void {
+        if (self.direct_eval_cache) |cache| self.releaseDirectEvalCache(rt, cache);
+        rt.execution.leaveInvocation(self.previous);
+    }
+
+    noinline fn releaseDirectEvalCache(self: *ActiveInvocation, rt: *core.JSRuntime, cache: *@import("eval_entry.zig").DirectEvalCache) void {
+        rt.nativeAllocator().destroy(cache);
+        self.direct_eval_cache = null;
+    }
 };
 
 /// Copy one 8-byte JSValue slot. AArch64 pins `ldr`/`str` so LLVM does not
@@ -2450,7 +2461,7 @@ pub const Machine = struct {
         if (open_n != 0) {
             const open_bytes = slab_values[var_count + stack_count ..][0..open_slots];
             open_var_refs = std.mem.bytesAsSlice(?*core.VarRef, std.mem.sliceAsBytes(open_bytes))[0..open_n];
-            storeOpenVarRefNulls(open_var_refs);
+            storeOpenVarRefNulls(@import("build_options").zjs_bolt_input, open_var_refs);
         }
 
         // R13-A / R-A1: assign live fields only. A whole-struct Frame
@@ -2748,7 +2759,7 @@ pub const Machine = struct {
         return self.finishCaptureLeafFrame(leaf_this, rt, entry, global, function, captures, region_start, stack_window, storage_on_heap, planned_stack_bytes, self.callerResumePc());
     }
 
-    /// Debug-only proof that the comptime `this` arm matches the published
+    /// Debug-only proof that the `this` arm matches the published
     /// per-policy eligibility bit and the callee's frame-`this` policy: the
     /// sloppy arm substitutes the realm global and the raw arm preserves
     /// undefined for strict functions (the same is_strict|runtime_strict
@@ -2756,49 +2767,49 @@ pub const Machine = struct {
     /// Arrow lexical `this` is a capture cell, independent of this policy.
     /// The receiver arm is policy-independent: every leaf transfers the raw
     /// receiver.
-    inline fn assertLeafEligible(comptime leaf_this: LeafThis, function: *const bytecode.FunctionBytecode, call_facts: bytecode.CallFacts) void {
+    inline fn assertLeafEligible(leaf_this: LeafThis, function: *const bytecode.FunctionBytecode, call_facts: bytecode.CallFacts) void {
         const execution = call_facts.execution;
-        switch (comptime leaf_this) {
+        switch (leaf_this) {
             .sloppy_global => std.debug.assert(execution.simple_inline_empty_leaf),
             .raw_undefined => std.debug.assert(execution.raw_this_inline_empty_leaf),
             .receiver => std.debug.assert(execution.simple_inline_empty_leaf or
                 execution.raw_this_inline_empty_leaf),
         }
-        if (comptime leaf_this != .receiver) {
+        if (leaf_this != .receiver) {
             std.debug.assert((function.isStrictMode() or function.runtimeStrictMode()) == (leaf_this == .raw_undefined));
         }
     }
 
     /// Exact-args twin of `assertLeafEligible` against the O1 policy bytes.
-    inline fn assertExactArgsLeafEligible(comptime leaf_this: LeafThis, function: *const bytecode.FunctionBytecode, call_facts: bytecode.CallFacts) void {
+    inline fn assertExactArgsLeafEligible(leaf_this: LeafThis, function: *const bytecode.FunctionBytecode, call_facts: bytecode.CallFacts) void {
         const execution = call_facts.execution;
-        switch (comptime leaf_this) {
+        switch (leaf_this) {
             .sloppy_global => std.debug.assert(execution.simple_inline_exact_args_leaf),
             .raw_undefined => std.debug.assert(execution.raw_this_inline_exact_args_leaf),
             .receiver => std.debug.assert(execution.simple_inline_exact_args_leaf or
                 execution.raw_this_inline_exact_args_leaf),
         }
-        if (comptime leaf_this != .receiver) {
+        if (leaf_this != .receiver) {
             std.debug.assert((function.isStrictMode() or function.runtimeStrictMode()) == (leaf_this == .raw_undefined));
         }
     }
 
     /// Capture-leaf twin of `assertLeafEligible` against the O2 fused kind
     /// byte (the sole published eligibility carrier for this family).
-    inline fn assertCaptureLeafEligible(comptime leaf_this: LeafThis, function: *const bytecode.FunctionBytecode, call_facts: bytecode.CallFacts) void {
+    inline fn assertCaptureLeafEligible(leaf_this: LeafThis, function: *const bytecode.FunctionBytecode, call_facts: bytecode.CallFacts) void {
         const capture_kind = call_facts.execution.capture_leaf_kind;
-        switch (comptime leaf_this) {
+        switch (leaf_this) {
             .sloppy_global => std.debug.assert(capture_kind == .sloppy),
             .raw_undefined => std.debug.assert(capture_kind == .raw_this),
             .receiver => std.debug.assert(capture_kind != .none),
         }
-        if (comptime leaf_this != .receiver) {
+        if (leaf_this != .receiver) {
             std.debug.assert((function.isStrictMode() or function.runtimeStrictMode()) == (leaf_this == .raw_undefined));
         }
     }
 
-    inline fn leafThisValue(comptime leaf_this: LeafThis, region_start: [*]core.JSValue, global: *core.Object) core.JSValue {
-        return switch (comptime leaf_this) {
+    inline fn leafThisValue(leaf_this: LeafThis, region_start: [*]core.JSValue, global: *core.Object) core.JSValue {
+        return switch (leaf_this) {
             .receiver => takeSourceSlot(&region_start[0]),
             .raw_undefined => core.JSValue.undefinedValue(),
             .sloppy_global => global.value(),
@@ -2821,7 +2832,7 @@ pub const Machine = struct {
     /// `this` remains in its capture cell under either frame policy.
     inline fn finishEmptyLeafFrame(
         self: *Machine,
-        comptime leaf_this: LeafThis,
+        leaf_this: LeafThis,
         rt: *core.JSRuntime,
         entry: *Entry,
         global: *core.Object,
@@ -2832,7 +2843,7 @@ pub const Machine = struct {
         planned_stack_bytes: usize,
         resume_pc: [*]const u8,
     ) *Entry {
-        const method_receiver = comptime leaf_this == .receiver;
+        const method_receiver = leaf_this == .receiver;
         std.debug.assert(rt == self.ctx.runtime);
         const callable_slot = &region_start[@intFromBool(method_receiver)];
         // K1 single pricing, extended through publication: the constructor's
@@ -2878,7 +2889,7 @@ pub const Machine = struct {
     /// args values exactly once and never frees their borrowed backing).
     inline fn finishExactArgsLeafFrame(
         self: *Machine,
-        comptime leaf_this: LeafThis,
+        leaf_this: LeafThis,
         /// `Function.prototype.call` / `.apply` forwarding (design section
         /// 5.4): the 16-byte slot this shape normally uses for the {resume
         /// pc, resume sp} record carries the skipped native record instead,
@@ -2900,8 +2911,8 @@ pub const Machine = struct {
         resume_pc: [*]const u8,
         native_caller: core.JSValue,
     ) *Entry {
-        comptime std.debug.assert(!forwarded or leaf_this == .receiver);
-        const method_receiver = comptime leaf_this == .receiver;
+        if (forwarded) std.debug.assert(leaf_this == .receiver);
+        const method_receiver = leaf_this == .receiver;
         std.debug.assert(rt == self.ctx.runtime);
         const callable_slot = &region_start[@intFromBool(method_receiver)];
         const args_window: []core.JSValue =
@@ -2976,7 +2987,7 @@ pub const Machine = struct {
     /// both established tails (see `pushExactArgsLeafFrame`).
     inline fn finishCaptureLeafFrame(
         self: *Machine,
-        comptime leaf_this: LeafThis,
+        leaf_this: LeafThis,
         rt: *core.JSRuntime,
         entry: *Entry,
         global: *core.Object,
@@ -2988,7 +2999,7 @@ pub const Machine = struct {
         planned_stack_bytes: usize,
         resume_pc: [*]const u8,
     ) *Entry {
-        const method_receiver = comptime leaf_this == .receiver;
+        const method_receiver = leaf_this == .receiver;
         std.debug.assert(rt == self.ctx.runtime);
         const callable_slot = &region_start[@intFromBool(method_receiver)];
         // K1 single pricing, extended through publication (see
@@ -3095,7 +3106,7 @@ pub const Machine = struct {
     /// without reloading frame state.
     pub inline fn tryPushEmptyLeafCallFast(
         self: *Machine,
-        comptime leaf_this: LeafThis,
+        leaf_this: LeafThis,
         rt: *core.JSRuntime,
         global: *core.Object,
         caller_stack: *stack_mod.Stack,
@@ -3137,7 +3148,7 @@ pub const Machine = struct {
     /// switching, heap fallback, OOM, or stack-overflow handling.
     pub inline fn tryPushExactArgsLeafCallFast(
         self: *Machine,
-        comptime leaf_this: LeafThis,
+        leaf_this: LeafThis,
         rt: *core.JSRuntime,
         global: *core.Object,
         caller_stack: *stack_mod.Stack,
@@ -3217,7 +3228,7 @@ pub const Machine = struct {
     /// `pushExactArgsLeafFrame`).
     pub inline fn tryPushCaptureLeafCallFast(
         self: *Machine,
-        comptime leaf_this: LeafThis,
+        leaf_this: LeafThis,
         rt: *core.JSRuntime,
         global: *core.Object,
         caller_stack: *stack_mod.Stack,
@@ -3481,9 +3492,23 @@ pub const Machine = struct {
     /// pointer stores keep this Fast leaf free of `compiler_rt.memset`.
     const fast_open_var_ref_max: usize = 16;
 
-    inline fn storeOpenVarRefNulls(dst: []?*core.VarRef) void {
+    inline fn storeOpenVarRefNulls(comptime bolt_input: bool, dst: []?*core.VarRef) void {
         const n = dst.len;
         std.debug.assert(n >= 1 and n <= fast_open_var_ref_max);
+        if (comptime bolt_input) {
+            // BOLT 19 cannot recover the AArch64 jump table produced by the
+            // per-length stores below. Two fixed-width ranges cover the same
+            // slots (possibly overlapping) with direct conditional branches.
+            comptime var width: usize = 1;
+            inline while (width < fast_open_var_ref_max) : (width *= 2) {
+                if (n <= 2 * width) {
+                    @memset(dst[0..width], null);
+                    @memset(dst[n - width ..][0..width], null);
+                    return;
+                }
+            }
+            unreachable;
+        }
         const p = dst.ptr;
         comptime var k: usize = 1;
         inline while (k <= fast_open_var_ref_max) : (k += 1) {
@@ -5662,6 +5687,22 @@ pub const Store = struct {
         self.chunks = null;
     }
 };
+
+test "fast method frame clears exactly its open var-ref window" {
+    var marker: core.VarRef = undefined;
+    var slots: [Machine.fast_open_var_ref_max + 2]?*core.VarRef = undefined;
+    inline for (.{ false, true }) |bolt_input| {
+        for (1..Machine.fast_open_var_ref_max + 1) |count| {
+            @memset(&slots, &marker);
+            Machine.storeOpenVarRefNulls(bolt_input, slots[1..][0..count]);
+            for (slots, 0..) |slot, i| {
+                const expected: ?*core.VarRef = if (i > 0 and i <= count) null else &marker;
+                try std.testing.expectEqual(expected, slot);
+            }
+        }
+    }
+}
+
 test "no-suspend async overflow allocation failure leaves published roots intact" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
@@ -5693,6 +5734,7 @@ const RootVisitor = core.runtime.RootVisitor;
 pub fn traceRoots(innermost: *ActiveInvocation, visitor: *RootVisitor) RootTraceError!void {
     var current: ?*ActiveInvocation = innermost;
     while (current) |invocation| {
+        if (invocation.direct_eval_cache) |cache| try cache.trace(visitor);
         try traceMachine(invocation.machine, visitor);
         current = invocation.previous;
     }

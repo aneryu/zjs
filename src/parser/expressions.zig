@@ -701,12 +701,9 @@ pub fn parseLogicalAndOr(s: *State, op_kind: tok.Kind, flags: ParseFlags) Error!
 }
 
 /// `js_parse_expr_binary`: binary expression up to precedence `level` (1 binds tightest; 0 is a
-/// unary operand). Precedence climbing: one unary operand, then each level's
-/// operators from tightest to loosest. Every right operand is parsed at the
-/// next tighter level and so consumes all tighter operators, so once a
-/// level's loop stops no tighter operator can follow. One native frame per
-/// nesting (not one per level) keeps deep parenthesization within the
-/// parser's native stack budget.
+/// unary operand). The right operand consumes operators tighter than the
+/// current token. Continuing the loop at that token's level makes operators
+/// of equal precedence left associative.
 pub fn parseExprBinary(s: *State, level: u32, flags: ParseFlags) Error!void {
     if (level >= 4 and flags.in_accepted and s.peekKind() == .private_name and try s.peekNextKind() == .kw_in) {
         // `#x in o` is itself a RelationalExpression (level 4): further
@@ -733,46 +730,51 @@ pub fn parseExprBinary(s: *State, level: u32, flags: ParseFlags) Error!void {
     return parseBinaryOperators(s, 1, level, flags);
 }
 
-/// The operator loops of binary levels `min_level..max_level`, tightest
-/// first, with the left operand already on the stack.
+/// Consume operators in range with the left operand already on the stack.
 fn parseBinaryOperators(s: *State, min_level: u32, max_level: u32, flags: ParseFlags) Error!void {
     var level = min_level;
-    while (level <= max_level) : (level += 1) {
-        while (true) {
-            if (level == 4 and typescript.tsAtAsOrSatisfies(s)) {
-                // TypeScript `x as T` / `x as const` / `x satisfies T` bind at
-                // relational precedence and erase to their operand.
-                try s.advance();
-                if (s.peekKind() == .kw_const) {
-                    try s.advance();
-                } else {
-                    try typescript.tsParseTypeAllowConditional(s);
-                }
-                // `x as T!`: a non-null assertion on the assertion erases too.
-                while (s.peekKind() == .bang and !s.gotLineTerminator()) try s.advance();
-                // `x as T ** 2`: exponentiation is tighter still, and right
-                // associative like the unary-level `**` it mirrors.
-                try parsePowTail(s, .{ .in_accepted = flags.in_accepted, .pow_allowed = true });
-                // tsc keeps consuming tighter operators with the asserted value
-                // as their left operand: `y as number + 1` is `(y as number) + 1`.
-                try parseBinaryOperators(s, 1, 3, flags);
-                continue;
-            }
-            const op_byte = matchBinaryOp(s.peekKind(), level, flags);
-            if (op_byte == opcode.op.invalid) break;
-            const operator_source = s.currentSourcePosition();
-            const literal_left = if (op_byte == opcode.op.add) trailingStringLiteral(s) else null;
-            try s.advance();
-            if (s.ctx.in_generator and s.peekKind() == .kw_yield) return s.failUnexpectedToken();
-            try parseExprBinary(s, level - 1, flags);
-            if (literal_left) |left| {
-                if (try foldStringLiteralAdd(s, left)) continue;
-            }
-            // qjs js_parse_expr_binary pins the selected operator to its token
-            // after parsing the RHS.
-            try Emitter.opAt(s, op_byte, operator_source.line_num, operator_source.col_num);
+    while (level <= max_level) {
+        const kind = s.peekKind();
+        const binary = binaryOperator(kind);
+        if (binary.level < level or binary.level > max_level) return;
+        level = binary.level;
+        if (kind == .ident) {
+            if (!typescript.tsAtAsOrSatisfies(s)) return;
+            try parseBinaryAssertion(s, flags);
+            continue;
         }
+        if (kind == .kw_in and !flags.in_accepted) return;
+        const operator_source = s.currentSourcePosition();
+        const literal_left = if (binary.op == opcode.op.add) trailingStringLiteral(s) else null;
+        try s.advance();
+        if (s.ctx.in_generator and s.peekKind() == .kw_yield) return s.failUnexpectedToken();
+        try parseExprBinary(s, level - 1, flags);
+        if (literal_left) |left| {
+            if (try foldStringLiteralAdd(s, left)) continue;
+        }
+        // qjs js_parse_expr_binary pins the selected operator to its token
+        // after parsing the RHS.
+        try Emitter.opAt(s, binary.op, operator_source.line_num, operator_source.col_num);
     }
+}
+
+noinline fn parseBinaryAssertion(s: *State, flags: ParseFlags) Error!void {
+    // TypeScript `x as T` / `x as const` / `x satisfies T` bind at
+    // relational precedence and erase to their operand.
+    try s.advance();
+    if (s.peekKind() == .kw_const) {
+        try s.advance();
+    } else {
+        try typescript.tsParseTypeAllowConditional(s);
+    }
+    // `x as T!`: a non-null assertion on the assertion erases too.
+    while (s.peekKind() == .bang and !s.gotLineTerminator()) try s.advance();
+    // `x as T ** 2`: exponentiation is tighter still, and right
+    // associative like the unary-level `**` it mirrors.
+    try parsePowTail(s, .{ .in_accepted = flags.in_accepted, .pow_allowed = true });
+    // tsc keeps consuming tighter operators with the asserted value
+    // as their left operand: `y as number + 1` is `(y as number) + 1`.
+    try parseBinaryOperators(s, 1, 3, flags);
 }
 
 const StringLiteralOperand = struct { pos: u32, atom: Atom };
@@ -796,7 +798,8 @@ fn trailingStringLiteral(s: *State) ?StringLiteralOperand {
 /// nothing changed, when the right operand is not one literal right after
 /// the left one or either side encodes a surrogate half (joining WTF-8
 /// halves would not form the pair the UTF-16 concatenation does).
-fn foldStringLiteralAdd(s: *State, left: StringLiteralOperand) Error!bool {
+/// Keep the concatenation buffer out of the recursive binary parser's frame.
+noinline fn foldStringLiteralAdd(s: *State, left: StringLiteralOperand) Error!bool {
     const right = trailingStringLiteral(s) orelse return false;
     if (right.pos != left.pos + 5) return false;
     const left_bytes = s.atoms.name(left.atom) orelse return false;
@@ -3051,55 +3054,36 @@ pub fn logicalAssignKind(k: tok.Kind) ?LogicalAssignKind {
     };
 }
 
-/// Mirror `quickjs.c` — token-to-opcode level table.
-fn matchBinaryOp(k: tok.Kind, level: u32, flags: ParseFlags) u8 {
-    return switch (level) {
-        1 => switch (k) {
-            .star => opcode.op.mul,
-            .slash => opcode.op.div,
-            .percent => opcode.op.mod,
-            else => opcode.op.invalid,
-        },
-        2 => switch (k) {
-            .plus => opcode.op.add,
-            .minus => opcode.op.sub,
-            else => opcode.op.invalid,
-        },
-        3 => switch (k) {
-            .shl => opcode.op.shl,
-            .sar => opcode.op.sar,
-            .shr => opcode.op.shr,
-            else => opcode.op.invalid,
-        },
-        4 => switch (k) {
-            .lt => opcode.op.lt,
-            .gt => opcode.op.gt,
-            .lte => opcode.op.lte,
-            .gte => opcode.op.gte,
-            .kw_instanceof => opcode.op.instanceof,
-            .kw_in => if (flags.in_accepted) opcode.op.in else opcode.op.invalid,
-            else => opcode.op.invalid,
-        },
-        5 => switch (k) {
-            .eq => opcode.op.eq,
-            .neq => opcode.op.neq,
-            .strict_eq => opcode.op.strict_eq,
-            .strict_neq => opcode.op.strict_neq,
-            else => opcode.op.invalid,
-        },
-        6 => switch (k) {
-            .amp => opcode.op.@"and",
-            else => opcode.op.invalid,
-        },
-        7 => switch (k) {
-            .caret => opcode.op.xor,
-            else => opcode.op.invalid,
-        },
-        8 => switch (k) {
-            .pipe => opcode.op.@"or",
-            else => opcode.op.invalid,
-        },
-        else => opcode.op.invalid,
+const BinaryOperator = struct {
+    level: u8 = 0,
+    op: u8 = opcode.op.invalid,
+};
+
+fn binaryOperator(k: tok.Kind) BinaryOperator {
+    return switch (k) {
+        .star => .{ .level = 1, .op = opcode.op.mul },
+        .slash => .{ .level = 1, .op = opcode.op.div },
+        .percent => .{ .level = 1, .op = opcode.op.mod },
+        .plus => .{ .level = 2, .op = opcode.op.add },
+        .minus => .{ .level = 2, .op = opcode.op.sub },
+        .shl => .{ .level = 3, .op = opcode.op.shl },
+        .sar => .{ .level = 3, .op = opcode.op.sar },
+        .shr => .{ .level = 3, .op = opcode.op.shr },
+        .lt => .{ .level = 4, .op = opcode.op.lt },
+        .gt => .{ .level = 4, .op = opcode.op.gt },
+        .lte => .{ .level = 4, .op = opcode.op.lte },
+        .gte => .{ .level = 4, .op = opcode.op.gte },
+        .kw_instanceof => .{ .level = 4, .op = opcode.op.instanceof },
+        .kw_in => .{ .level = 4, .op = opcode.op.in },
+        .eq => .{ .level = 5, .op = opcode.op.eq },
+        .neq => .{ .level = 5, .op = opcode.op.neq },
+        .strict_eq => .{ .level = 5, .op = opcode.op.strict_eq },
+        .strict_neq => .{ .level = 5, .op = opcode.op.strict_neq },
+        .amp => .{ .level = 6, .op = opcode.op.@"and" },
+        .caret => .{ .level = 7, .op = opcode.op.xor },
+        .pipe => .{ .level = 8, .op = opcode.op.@"or" },
+        .ident => .{ .level = 4 }, // Contextual TypeScript assertions.
+        else => .{},
     };
 }
 

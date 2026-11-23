@@ -8,6 +8,7 @@
 
 const atom = @import("atom.zig");
 const property = @import("property.zig");
+const shape = @import("shape.zig");
 const JSValue = @import("value.zig").JSValue;
 const Object = @import("object.zig").Object;
 const Descriptor = @import("descriptor.zig").Descriptor;
@@ -146,33 +147,25 @@ fn isAsciiBuiltinName(bytes: []const u8) bool {
     return true;
 }
 
-fn nativeFunctionWithClass(
-    rt: *JSRuntime,
-    class_id: class.ClassId,
-    prototype: ?*Object,
-    name: []const u8,
-    length: i32,
-) !JSValue {
-    var values = [_]JSValue{if (prototype) |object| object.value() else JSValue.nullValue()};
-    const slots: []JSValue = &values;
-    const slices = [_]runtime.ValueRootSlice{.{ .mutable = &slots }};
-    var roots = runtime.ValueRootFrame{ .slices = &slices };
-    roots.activate(rt);
-    defer roots.deactivate(rt);
-    const function_object = try Object.createWithOwnPropertyCapacity(rt, class_id, if (values[0].is(.object)) Object.fromHeader(values[0].refHeader().?) else null, 2);
-    return publishNativeFunctionMetadata(rt, function_object, name, length);
+fn nativeMetadataShape(rt: *JSRuntime, prototype: ?*Object, capacity: usize) !*shape.Shape {
+    const flags = comptime property.Flags.data(.{ .configurable = true }).bits();
+    const properties = [_]shape.InitialProperty{
+        .{ .atom_id = atom.ids.length, .flags = flags },
+        .{ .atom_id = atom.ids.name, .flags = flags },
+    };
+    if (capacity == properties.len)
+        return rt.shapes.sharedShapeFor(rt, .native_closure, prototype, &properties);
+    return rt.shapes.sharedShapeWithProperties(rt, prototype, &properties, capacity - properties.len);
 }
 
-/// Construct a true QuickJS C_FUNCTION. The realm owner is installed before
-/// any fallible metadata work, so a successfully published native function can
-/// never exist without its construction RealmRef.
+/// Construct a C_FUNCTION with its construction Realm and Function.prototype.
 pub fn nativeFunction(realm: *RealmContext, name: []const u8, length: i32) !JSValue {
     const function_proto = realm.cached_function_proto orelse return error.InvalidBuiltinRegistry;
     return nativeFunctionWithPrototypeAndCapacity(realm, function_proto, name, length, 2);
 }
 
 /// Construct a true C function with its final `[[Prototype]]` and RealmRef in
-/// place before any fallible metadata publication. Bootstrap uses the explicit
+/// place before returning the function. Bootstrap uses the explicit
 /// prototype form because Function.prototype itself must initially inherit
 /// from Object.prototype; ordinary post-bootstrap producers pass the realm's
 /// Function.prototype.
@@ -184,35 +177,37 @@ pub fn nativeFunctionWithPrototypeAndCapacity(
     capacity: usize,
 ) !JSValue {
     std.debug.assert(capacity >= 2);
-    const rt = realm.runtime;
-    var values = [_]JSValue{if (prototype) |object| object.value() else JSValue.nullValue()};
-    const slots: []JSValue = &values;
-    const slices = [_]runtime.ValueRootSlice{.{ .mutable = &slots }};
-    const headers = [_]runtime.HeaderRootValue{.{ .header = &realm.header }};
-    var roots = runtime.ValueRootFrame{ .slices = &slices, .headers = &headers };
-    roots.activate(rt);
-    defer roots.deactivate(rt);
-    const function_object = try Object.createWithOwnPropertyCapacity(rt, class.ids.c_function, if (values[0].is(.object)) Object.fromHeader(values[0].refHeader().?) else null, capacity);
-    function_object.setNativeFunctionRealm(realm);
-    return publishNativeFunctionMetadata(rt, function_object, name, length);
+    return nativeFunctionWithClass(realm.runtime, class.ids.c_function, realm, prototype, name, length, capacity);
 }
 
-/// Metadata publication can collect. Root the function and its name in all
-/// builds, refresh the owner after allocation, and return the updated value.
-fn publishNativeFunctionMetadata(
+/// Create the function with its two configurable own data properties already
+/// in enumeration order. Keep the function rooted while allocating its name
+/// and interning its dispatch atom, including heap-limit collection retries.
+fn nativeFunctionWithClass(
     rt: *JSRuntime,
-    function_object: *Object,
+    comptime class_id: class.ClassId,
+    realm: ?*RealmContext,
+    prototype: ?*Object,
     name: []const u8,
     length: i32,
+    capacity: usize,
 ) !JSValue {
-    var values = [_]JSValue{ function_object.value(), JSValue.undefinedValue() };
+    const entries = [_]property.Entry{
+        .{ .slot = .{ .data = JSValue.int32(length) } },
+        .{ .slot = .{ .data = JSValue.undefinedValue() } },
+    };
+    var values = [_]JSValue{if (prototype) |object| object.value() else JSValue.nullValue()};
     const slots: []JSValue = &values;
-    const slices = [_]runtime.ValueRootSlice{.{ .mutable = &slots }};
-    var roots = runtime.ValueRootFrame{ .slices = &slices };
+    var roots = runtime.ValueRootFrame{
+        .slices = &.{.{ .mutable = &slots }},
+        .headers = if (realm) |r| &.{.{ .header = &r.header }} else &.{},
+    };
     roots.activate(rt);
     defer roots.deactivate(rt);
-    const length_key = atom.predefinedId("length", .string).?;
-    try Object.fromHeader(values[0].refHeader().?).defineOwnPropertyAssumingNew(rt, length_key, Descriptor.data(JSValue.int32(length), .{ .configurable = true }));
+    const layout = try nativeMetadataShape(rt, if (values[0].is(.object)) Object.fromHeader(values[0].refHeader().?) else null, capacity);
+    const function_object = try Object.createFromShape(rt, class_id, layout, &entries);
+    if (realm) |r| function_object.setNativeFunctionRealm(r);
+    values[0] = function_object.value();
 
     const name_string = if (name.len == 0)
         try rt.emptyString()
@@ -220,10 +215,10 @@ fn publishNativeFunctionMetadata(
         try string.String.createAscii(rt, name)
     else
         try string.String.createUtf8(rt, name);
-    values[1] = name_string.value();
-
-    const name_key = atom.predefinedId("name", .string).?;
-    try Object.fromHeader(values[0].refHeader().?).defineOwnPropertyAssumingNew(rt, name_key, Descriptor.data(values[1], .{ .configurable = true }));
+    const owner = Object.fromHeader(values[0].refHeader().?);
+    std.debug.assert(owner.shape_ref.props()[1].atom_id == atom.ids.name);
+    owner.propertyEntry(1).slot.data = name_string.value();
+    rt.gc.generationalBarrierValue(owner.gcHeader(), name_string.value());
 
     const dispatch_atom = try rt.internAtom(name);
     // TGC S3 §2.3: this stores an atom id into a published function payload.
@@ -241,7 +236,37 @@ pub fn nativeDataFunctionWithPrototype(
     name: []const u8,
     length: i32,
 ) !JSValue {
-    return nativeFunctionWithClass(rt, class.ids.c_function_data, prototype, name, length);
+    return nativeFunctionWithClass(rt, class.ids.c_function_data, null, prototype, name, length, 2);
+}
+
+test "native metadata shapes keep property order, capacity and independent values" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const realm = try RealmContext.create(rt, .{});
+    defer realm.destroy();
+    var first_value = try nativeFunctionWithPrototypeAndCapacity(realm, null, "測試", 3, 8);
+    var first_root = runtime.rootValues(.{&first_value});
+    first_root.activate(rt);
+    defer first_root.deactivate(rt);
+    var second_value = try nativeFunctionWithPrototypeAndCapacity(realm, null, "other", 1, 8);
+    var second_root = runtime.rootValues(.{&second_value});
+    second_root.activate(rt);
+    defer second_root.deactivate(rt);
+    const first = Object.fromHeader(first_value.refHeader().?);
+    const second = Object.fromHeader(second_value.refHeader().?);
+    try std.testing.expectEqual(first.shape_ref, second.shape_ref);
+    try std.testing.expect(first.shape_ref.prop_size >= 8);
+    try std.testing.expectEqual(@as(?usize, 0), first.findProperty(atom.ids.length));
+    try std.testing.expectEqual(@as(?usize, 1), first.findProperty(atom.ids.name));
+    for (0..2) |i| try std.testing.expectEqual(property.Flags.data(.{ .configurable = true }).bits(), first.propFlagsAt(i).bits());
+    try std.testing.expectEqual(@as(?i32, 3), first.getOwnDataPropertyValue(atom.ids.length).?.as(.int));
+    try std.testing.expectEqual(@as(?i32, 1), second.getOwnDataPropertyValue(atom.ids.length).?.as(.int));
+    try std.testing.expectEqualStrings("測試", rt.atoms.name(first.nativeDispatchName()).?);
+    const expected = try string.String.createUtf8(rt, "測試");
+    try std.testing.expectEqual(@as(?i32, 0), string.compareStringValues(first.getOwnDataPropertyValue(atom.ids.name).?, expected.value()));
+    try std.testing.expect(try first.deleteProperty(rt, atom.ids.name));
+    try std.testing.expect(second.hasOwnProperty(atom.ids.name));
+    try std.testing.expectEqual(realm, second.nativeFunctionRealm().?);
 }
 
 /// A nameless C_FUNCTION_DATA callable (`name` is the empty string) born in
@@ -250,11 +275,7 @@ pub fn nativeDataFunctionWithPrototype(
 /// definitions. The layout is the one those two definitions produce.
 pub fn nativeClosureWithPrototype(rt: *JSRuntime, prototype: *Object, length: i32) !JSValue {
     const empty_name = try rt.emptyString();
-    const configurable_data = comptime property.Flags.data(.{ .configurable = true }).bits();
-    const closure_shape = try rt.shapes.sharedShapeFor(rt, .native_closure, prototype, &.{
-        .{ .atom_id = comptime atom.predefinedId("length", .string).?, .flags = configurable_data },
-        .{ .atom_id = comptime atom.predefinedId("name", .string).?, .flags = configurable_data },
-    });
+    const closure_shape = try nativeMetadataShape(rt, prototype, 2);
     const entries = [_]property.Entry{
         .{ .slot = .{ .data = JSValue.int32(length) } },
         .{ .slot = .{ .data = empty_name.value() } },

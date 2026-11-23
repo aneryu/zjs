@@ -103,6 +103,15 @@ pub fn addEngineArtifacts(ctx: config.Ctx) Artifacts {
     const zjs_size = addCli(ctx, "zjs-size", "src/cli/zjs.zig", engine, host, .hot);
     addInstallStep(b, "zjs-size", "Build zjs-size: same engine as zjs under a second install name (follows -Doptimize)", zjs_size.install);
 
+    if (ctx.target.result.cpu.arch == .aarch64 and ctx.target.result.os.tag == .linux) {
+        var inputs = ctx.engine_inputs;
+        inputs.bolt_input = true;
+        const bolt_engine = addEngine(ctx, config.addEngineOptions(b, inputs), omit_frames);
+        const input = addCli(ctx, "zjs-bolt-input", "src/cli/zjs.zig", bolt_engine, config.addHost(ctx, bolt_engine), .default);
+        input.exe.link_emit_relocs = true;
+        addInstallStep(b, "zjs-bolt-input", "Build the relocatable-code input for tools/perf/bolt_layout.py", input.install);
+    }
+
     // Same engine with per-opcode dispatch scopes compiled in.
     // A separate artifact so the default zjs binary never carries profiling code.
     var profile_engine_inputs = ctx.engine_inputs;

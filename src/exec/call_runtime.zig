@@ -2040,7 +2040,7 @@ fn derivedConstructorSizingBytecode(new_target_object: *core.Object) ?*const byt
 
 const max_ctor_alloc_capacity = bytecode.function_bytecode.max_ctor_alloc_capacity;
 
-fn createProfiledConstructorInstance(
+pub fn createProfiledConstructorInstance(
     rt: *core.JSRuntime,
     prototype: *core.Object,
     fb: ?*const bytecode.FunctionBytecode,

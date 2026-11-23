@@ -279,15 +279,8 @@ pub const BigInt = struct {
     /// Short BigInts are expanded into `scratch`. Heap limbs are borrowed.
     pub fn partsFromValue(value: JSValue, scratch: *[2]Limb) ?Parts {
         if (value.as(.short_big_int)) |short| {
-            const signed: i128 = short;
-            var magnitude: u128 = if (signed < 0) @intCast(-signed) else @intCast(signed);
-            var len: usize = 0;
-            while (magnitude != 0) {
-                scratch[len] = @truncate(magnitude);
-                magnitude >>= @bitSizeOf(Limb);
-                len += 1;
-            }
-            return .{ .negative = short < 0, .limbs = scratch[0..len] };
+            scratch[0] = @abs(short);
+            return .{ .negative = short < 0, .limbs = scratch[0..@intFromBool(short != 0)] };
         }
         const big = fromValue(value) orelse return null;
         return .{ .negative = big.negative(), .limbs = big.limbs() };
@@ -638,6 +631,19 @@ fn makeLockstepOperand(
         .allocator = rt.nativeAllocator(),
     };
     return BigInt.createFromBigInt(rt, owned);
+}
+
+test "short BigInt parts expose normalized magnitude at both signed limits" {
+    var scratch: [2]Limb = undefined;
+    for ([_]i64{ JSValue.short_big_int_min, -1, 0, 1, JSValue.short_big_int_max }) |n| {
+        const parts = BigInt.partsFromValue(JSValue.shortBigInt(n), &scratch).?;
+        try std.testing.expectEqual(n < 0, parts.negative);
+        if (n == 0) {
+            try std.testing.expectEqual(@as(usize, 0), parts.limbs.len);
+        } else {
+            try std.testing.expectEqualSlices(Limb, &.{@abs(n)}, parts.limbs);
+        }
+    }
 }
 
 test "heap BigInt value uses reserved QuickJS tag" {

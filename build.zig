@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) void {
     const engine_option_inputs: config.EngineOptionInputs = .{
         .enable_opcode_profile = zjs_enable_opcode_profile,
         .compiler_layout = zjs_compiler_layout,
+        .scalar_arguments_length = b.option(bool, "zjs_scalar_arguments_length", "Compile private strict arguments.length reads to the actual arity in short layout") orelse false,
         .oom_coverage = zjs_oom_coverage,
         .force_gc = zjs_force_gc,
         .ownership_audit = zjs_ownership_audit,

@@ -3428,6 +3428,22 @@ test "setFromBase64 follows FromBase64: read counts trailing whitespace, '=' is 
     , "5 6 3 SyntaxError SyntaxError true true TypeError len+RangeError\n");
 }
 
+test "private strict arguments length observes actual arity through calls and construction" {
+    try helpers.expectPrints(
+        \\function count(a,b) { 'use strict'; return a ? arguments.length : arguments.length+10; }
+        \\class Parent { constructor(n) { this.n=n; } }
+        \\class Child extends Parent { constructor(x,y) { super(arguments.length); } }
+        \\function alias(){'use strict'; const a=arguments; a.length=9; return arguments.length}
+        \\function closure(){'use strict'; const f=()=>arguments; delete f().length; return arguments.length}
+        \\function dynamic(){'use strict'; eval('arguments.length = 11'); return arguments.length}
+        \\function merged(x){'use strict'; return (x ? {length:17} : arguments).length}
+        \\function both(x){'use strict'; return arguments.length + x.length + arguments.length}
+        \\print([count(), count(1), count(1,undefined), count.apply(null,[1,2,3]),
+        \\       count.bind(null,1)(2), new Child().n, new Child(1,2,3).n,
+        \\       alias(1), typeof closure(2), dynamic(3), merged(1), merged(0,0), both('abc',1)].join(' '));
+    , "10 1 2 3 2 0 3 9 undefined 11 17 2 7\n");
+}
+
 test "a bound function's combined argument list obeys the argument cap" {
     try helpers.expectPrints(
         \\function F() { return arguments.length; }
@@ -5293,6 +5309,31 @@ test "source text and line tables outlive the compile arena" {
         \\77|186|class K { x = 1; #y = 2; static s = 3; m(){ return this.x + this.#y; } }|13|function anonymous(a,b ) { return a*b + 1; }|7|function evf(z){ for (let k=0;k<2;k++) z++; return z; }|true|16|true|17
         \\
     , &.{.{ "n < 50000; n++) junk.push", "n < 5000; n++) junk.push" }}, &.{});
+}
+
+test "generator parameter captures survive collection before publication and after parking" {
+    try helpers.expectPrintsFresh(
+        \\let read, readLocal;
+        \\function* make(value = {n: 17}, save = (read = () => value),
+        \\               collect = $262.gc()) {
+        \\    const local = yield value;
+        \\    readLocal = () => local;
+        \\    yield local;
+        \\}
+        \\let it = make();
+        \\$262.gc();
+        \\print(it.next().value === read());
+        \\$262.gc();
+        \\print(it.next({n: 42}).value === readLocal());
+        \\it = null;
+        \\$262.gc();
+        \\print(read().n, readLocal().n);
+    ,
+        \\true
+        \\true
+        \\17 42
+        \\
+    );
 }
 
 test "nested generator construction roots stay protected until their shells finish" {

@@ -1946,6 +1946,18 @@ test "F4: parentheses override precedence" {
     try expectOpcodeSequence(fn_bc.code, &.{ op.push_1, op.push_2, op.add, op.push_3, op.mul });
 }
 
+test "F4: binary precedence climbs through all eight levels" {
+    var env = try ParserTestEnv.init();
+    defer env.deinit();
+    var fn_bc = try parseExpr(&env, "0 | 1 ^ 2 & 3 == 4 < 5 << 6 + 7 * 1");
+    defer fn_bc.deinit(env.rt);
+
+    try expectOpcodeSequence(fn_bc.code, &.{
+        op.push_0, op.push_1, op.push_2, op.push_3, op.push_4, op.push_5, op.push_6, op.push_7, op.push_1,
+        op.mul,    op.add,    op.shl,    op.lt,     op.eq,     op.@"and", op.xor,    op.@"or",
+    });
+}
+
 test "F4: comparison operators map to op.lt/op.lte/op.eq/op.strict_eq" {
     var env = try ParserTestEnv.init();
     defer env.deinit();
@@ -2040,22 +2052,17 @@ test "F4: unary +/-/~/! lower to plus/neg/not/lnot" {
     try std.testing.expectEqual(op.lnot, lnot_bc.code[lnot_bc.code.len - 1]);
 }
 
-// P7-61 pin: op.lnot has a dedicated hot dispatch handler, so the shapes that do
-// and do not reach it are load-bearing. zjs (like qjs, quickjs.c) folds no
-// negation into branch context: `if (!x)` really does execute one OP_lnot, while a
-// bare condition or a comparison executes none. A future peephole that changed
-// this would silently stop exercising that handler; this test fails first.
-test "F4: `!` emits exactly one lnot; plain and comparison conditions emit none" {
+test "F4: negation reverses a conditional branch and materializes a boolean in value context" {
     var env = try ParserTestEnv.init();
     defer env.deinit();
 
-    const cases = [_]struct { src: []const u8, hits: usize }{
-        .{ .src = "if (x) { y(); }", .hits = 0 },
+    const cases = [_]struct { src: []const u8, hits: usize, branch: ?u8 = null }{
+        .{ .src = "if (x) { y(); }", .hits = 0, .branch = op.if_false },
         .{ .src = "if (x !== 0) { y(); }", .hits = 0 },
         .{ .src = "while (x) { y(); }", .hits = 0 },
-        .{ .src = "if (!x) { y(); }", .hits = 1 },
-        .{ .src = "while (!x) { y(); }", .hits = 1 },
-        .{ .src = "for (; !x; ) { y(); }", .hits = 1 },
+        .{ .src = "if (!x) { y(); }", .hits = 0, .branch = op.if_true },
+        .{ .src = "while (!x) { y(); }", .hits = 0 },
+        .{ .src = "for (; !x; ) { y(); }", .hits = 0 },
         .{ .src = "u = !x;", .hits = 1 },
         .{ .src = "u = !!x;", .hits = 2 },
     };
@@ -2063,6 +2070,7 @@ test "F4: `!` emits exactly one lnot; plain and comparison conditions emit none"
         var bc = try parseStatement(&env, c.src);
         defer bc.deinit(env.rt);
         const hits = countOpcode(bc.code, op.lnot);
+        if (c.branch) |branch| try std.testing.expectEqual(@as(usize, 1), countSemanticOpcode(bc.code, branch));
         std.testing.expectEqual(c.hits, hits) catch |err| {
             std.debug.print("lnot count mismatch for `{s}`: expected {d}, got {d}\n", .{ c.src, c.hits, hits });
             return err;
@@ -3861,16 +3869,19 @@ test "F5: return method call folds to tail_call_method plus return" {
     var fn_bc = try parseFunctionBodyStatement(&env, "return obj.method(\"\");");
     defer fn_bc.deinit(env.rt);
 
+    const string_op = if (engine.compiler.resolve_labels.default_layout == .short) op.push_empty_string else op.push_atom_value;
     try expectOpcodeSequence(fn_bc.code, &.{
         op.get_var,
         op.get_field2,
-        op.push_empty_string,
+        string_op,
         op.tail_call_method,
         op.@"return",
     });
-    const call_pc = engine.bytecode.opcode.sizeOf(op.get_var) +
-        engine.bytecode.opcode.sizeOf(op.get_field2) +
-        engine.bytecode.opcode.sizeOf(op.push_empty_string);
+    const string_pc = engine.bytecode.opcode.sizeOf(op.get_var) + engine.bytecode.opcode.sizeOf(op.get_field2);
+    if (string_op == op.push_atom_value) {
+        try std.testing.expectEqual(core.atom.ids.empty_string.raw(), readU32(fn_bc.code, string_pc + 1));
+    }
+    const call_pc = string_pc + engine.bytecode.opcode.sizeOf(string_op);
     try std.testing.expectEqual(@as(u16, 1), readU16AtOpcode(fn_bc.code, call_pc));
     try std.testing.expectEqual(@as(usize, 1), countOpcode(fn_bc.code, op.tail_call_method));
     try std.testing.expectEqual(@as(usize, 0), countOpcode(fn_bc.code, op.call_method));
@@ -13007,6 +13018,28 @@ test "QuickJS direct eval destructuring declares through the variable object" {
     try std.testing.expectEqual(binding_atom, arrow.closureVar()[1].var_name);
     try std.testing.expectEqual(function_def.ClosureType.global_ref, arrow.closureVar()[1].closureType());
     try std.testing.expectEqual(@as(u16, 1), arrow.closureVar()[1].var_idx);
+}
+
+test "private strict arguments length reads keep only the actual arity" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var compiled = try compileForTest(rt,
+        \\function read(x) { "use strict"; if (x) return arguments.length; return arguments.length + 1; }
+        \\function escape() { "use strict"; return [arguments.length, arguments]; }
+        \\function change() { "use strict"; arguments.length = 7; return arguments.length; }
+        \\function capture() { "use strict"; return [arguments.length, () => arguments]; }
+        \\function observed() { "use strict"; eval("arguments.length = 3"); return arguments.length; }
+        \\function merged(x) { "use strict"; return (x ? { length: 17 } : arguments).length; }
+    , .{ .mode = .script, .filename = "arity.js" });
+    defer compiled.deinit();
+    const scalar = engine.compiler.resolve_labels.default_layout == .short and engine.compiler.resolve_labels.scalar_arguments_length;
+    for ([_][]const u8{ "read", "escape", "change", "capture", "observed", "merged" }, 0..) |name, i| {
+        const child = findFunctionConstantNamed(&compiled, rt, name) orelse return error.TestExpectedEqual;
+        const optimized = scalar and i == 0;
+        const subtype = engine.bytecode.opcode.special_object_subtype;
+        try std.testing.expectEqual(@intFromBool(optimized), countSpecialObjectSubtype(child.byteCode(), subtype.arguments_length));
+        try std.testing.expectEqual(!optimized, child.executionFlags().snapshots_original_args);
+    }
 }
 
 test "parser accepts dynamic import call expressions" {

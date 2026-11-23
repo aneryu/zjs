@@ -31,6 +31,7 @@ pub const default_layout: LayoutMode = std.meta.stringToEnum(
     LayoutMode,
     @import("build_options").zjs_compiler_layout,
 ) orelse @compileError("invalid zjs_compiler_layout build option value");
+pub const scalar_arguments_length = @import("build_options").zjs_scalar_arguments_length;
 
 /// Stage 3/4 still own independent growable outputs. The geometric grow
 /// walk is the already-linked `builder.reserve` / `reserveSlow` body.
@@ -290,8 +291,11 @@ const Resolver = struct {
     /// takes the next `cache_idx` in emission order; sites past 255 get the
     /// no-cache index.
     prop_sites_emitted: u32 = 0,
+    arguments_length_reads: std.ArrayList(u32) = .empty,
+    arguments_length_cursor: usize = 0,
 
     fn deinit(self: *Resolver) void {
+        if (scalar_arguments_length) self.arguments_length_reads.deinit(self.memory);
         if (self.output_atom_capacity != 0)
             self.memory.free(self.output_atoms);
         if (self.output_capacity != 0) self.memory.free(self.output);
@@ -357,6 +361,9 @@ const Resolver = struct {
             fillLabelBind,
         );
         self.refreshBindFrontier();
+
+        if (layout == .short and scalar_arguments_length)
+            try self.findArgumentsLengthReads();
 
         if (self.product.jump_size != 0) {
             self.jump_slots = self.memory.alloc(JumpSlot, self.product.jump_size) catch
@@ -824,17 +831,16 @@ const Resolver = struct {
         try self.attachSource();
     }
 
-    /// The branch of a folded `strict_neq; if_X` (match.positions[1]),
-    /// emitted inverted after the caller's equality test bytes.
-    fn emitInvertedFoldedBranch(self: *Resolver, comptime layout: LayoutMode, position: u32, match: SeqMatch) Error!u32 {
-        const inverted = if (opcode.decode.matchesFormAt(self.code, match.positions[1], .if_false))
+    /// Consume a negation by branching on the opposite truth value.
+    fn emitInvertedFoldedBranch(self: *Resolver, comptime layout: LayoutMode, position: u32, branch_position: u32, end: u32) Error!u32 {
+        const inverted = if (opcode.decode.matchesFormAt(self.code, branch_position, .if_false))
             op.if_true
         else
             op.if_false;
         const label_index = try self.findFoldedBranchTarget(
-            try readU32At(self.code, match.positions[1], operand_off.jump_label),
+            try readU32At(self.code, branch_position, operand_off.jump_label),
         );
-        return self.emitHasLabel(layout, position, match.end, inverted, label_index);
+        return self.emitHasLabel(layout, position, end, inverted, label_index);
     }
 
     fn matchSeq(
@@ -1479,6 +1485,52 @@ const Resolver = struct {
         try self.putShortCode(layout, op.put_loc, slot);
     }
 
+    /// A fresh strict arguments object has an own length equal to the actual
+    /// arity. Store the arity in its private slot if every use reads only that
+    /// property and no other code can obtain the binding.
+    fn findArgumentsLengthReads(self: *Resolver) Error!void {
+        const fd = self.fd orelse return;
+        const slot = fd.arguments_var_idx orelse return;
+        if (!fd.is_strict_mode or fd.is_eval or fd.is_global_var or fd.func_kind != .normal or
+            fd.has_eval_call or !fd.has_simple_parameter_list or fd.arguments_arg_idx != null or
+            fd.child_list.len != 0 or slot >= fd.vars.len or fd.vars[slot].is_captured or
+            fd.hasExplicitArgumentsVar()) return;
+
+        var pc: u32 = 0;
+        while (pc < self.code.len) {
+            if (self.function.interrupt_runtime) |rt| try rt.interrupt.pollNativeWork();
+            const h = try decodeInstruction(self.code, pc);
+            pc = h.next_pc();
+            // These forms can expose a local by reference or by name.
+            switch (h.form) {
+                .make_loc_ref, .eval, .apply_eval, .dyn_env_probe => break,
+                else => {},
+            }
+            var used = false;
+            const operands = h.layout();
+            for (operands.slots[0..operands.len], 0..) |operand, i| {
+                if (operand.kind != .local_slot) continue;
+                const index = opcode.decode.operandAt(h, self.code, i, u32) catch return error.InvalidBytecode;
+                if (index == slot) used = true;
+            }
+            if (!used) continue;
+            if (h.form != .get_loc or pc >= self.code.len) break;
+            const field = try decodeInstruction(self.code, pc);
+            if (field.form != .get_field or self.hasBindInRange(pc, field.next_pc()) or
+                try readU32At(self.code, pc, operand_off.atom) != core.atom.ids.length.raw()) break;
+            try self.arguments_length_reads.append(self.memory, pc);
+            pc = field.next_pc();
+        } else return;
+        self.arguments_length_reads.clearRetainingCapacity();
+    }
+
+    fn isArgumentsLengthRead(self: *Resolver, pc: u32) bool {
+        const reads = self.arguments_length_reads.items;
+        while (self.arguments_length_cursor < reads.len and reads[self.arguments_length_cursor] < pc)
+            self.arguments_length_cursor += 1;
+        return self.arguments_length_cursor < reads.len and reads[self.arguments_length_cursor] == pc;
+    }
+
     /// qjs:34833-34896. Argument
     /// capture stays in zjs finalization and is deliberately absent here.
     fn emitFunctionPrologue(self: *Resolver, comptime layout: LayoutMode) Error!void {
@@ -1504,7 +1556,9 @@ const Resolver = struct {
         }
         if (fd.arguments_var_idx) |arguments_slot| {
             try self.appendByte(op.special_object);
-            try self.appendByte(if (fd.is_strict_mode or !fd.has_simple_parameter_list)
+            try self.appendByte(if (scalar_arguments_length and self.arguments_length_reads.items.len != 0)
+                special.arguments_length
+            else if (fd.is_strict_mode or !fd.has_simple_parameter_list)
                 special.arguments
             else
                 special.mapped_arguments);
@@ -2056,6 +2110,21 @@ const Resolver = struct {
                 // qjs:35099-35135.
                 .dyn_env_probe => try self.emitDynEnvProbe(position, position_next),
 
+                .lnot => {
+                    // A conditional immediately after yield selects the
+                    // generator completion protocol. Keep that boundary in
+                    // hand-built streams too. An operand ending in the same
+                    // byte only suppresses this optional fold.
+                    const after_yield = self.output_len != 0 and self.output[self.output_len - 1] == op.yield;
+                    const branch = if (after_yield) null else try self.matchSeq(position_next, &.{.{ .options = &.{ .if_false, .if_true } }});
+                    if (branch) |match| {
+                        self.absorbSources(match.end);
+                        position_next = try self.emitInvertedFoldedBranch(layout, position, match.positions[0], match.end);
+                    } else {
+                        try self.copyDefault(layout, position, instruction);
+                    }
+                },
+
                 // qjs:35136-35145.
                 .drop => {
                     if (try self.matchOne(position_next, .return_undef)) |match| {
@@ -2081,7 +2150,7 @@ const Resolver = struct {
                         self.absorbSources(match.end);
                         try self.attachSource();
                         try self.appendByte(op.is_null);
-                        position_next = try self.emitInvertedFoldedBranch(layout, position, match);
+                        position_next = try self.emitInvertedFoldedBranch(layout, position, match.positions[1], match.end);
                     } else if (try self.matchSeq(position_next, &.{
                         .{ .options = &.{ .if_false, .if_true } },
                     })) |match| {
@@ -2187,7 +2256,9 @@ const Resolver = struct {
 
                 // qjs:35264-35275.
                 .get_field => {
-                    if (layout == .short and
+                    if (layout == .short and scalar_arguments_length and self.isArgumentsLengthRead(position)) {
+                        try self.consumeAtomsRange(position, position_next, null);
+                    } else if (layout == .short and
                         try readU32At(self.code, position, operand_off.atom) == core.atom.ids.length.raw())
                     {
                         try self.attachSource();
@@ -2266,7 +2337,7 @@ const Resolver = struct {
                         try self.attachSource();
                         try self.appendByte(op.ext0);
                         try self.appendByte(opcode.ext0_sub.is_undefined);
-                        position_next = try self.emitInvertedFoldedBranch(layout, position, match);
+                        position_next = try self.emitInvertedFoldedBranch(layout, position, match.positions[1], match.end);
                     } else {
                         try self.copyDefault(layout, position, instruction);
                     }
@@ -2851,6 +2922,10 @@ pub fn run(
     // here while avoiding a duplicate code traversal.
     try resolver.validateFinalSources();
     resolver.commit();
+    if (fd) |def| {
+        function.flags.materializes_arguments_object = def.arguments_var_idx != null and
+            (!scalar_arguments_length or resolver.arguments_length_reads.items.len == 0);
+    }
     std.debug.assert(resolver.output_capacity == 0 and
         resolver.output_atom_capacity == 0 and resolver.output_source_capacity == 0);
 }
@@ -3619,6 +3694,40 @@ test "compiler.resolve_labels: folded nullish branches thread through dead goto"
         expected[i + 7] = op.@"return";
         try std.testing.expectEqualSlices(u8, expected, harness.function.code);
         try std.testing.expectEqual(@as(u32, 0), product.label_slots[through.index()].ref_count);
+    }
+}
+
+test "compiler.resolve_labels: logical negation inverts conditional branches within a block" {
+    for ([_]u8{ op.if_true, op.if_false }) |branch| {
+        for ([_]enum { ordinary, merge, generator }{ .ordinary, .merge, .generator }) |context| {
+            var harness: ResolveLabelsTestHarness = undefined;
+            try harness.init(std.testing.allocator);
+            defer harness.deinit();
+            const input = harness.input();
+            const target = try input.newLabel();
+            try input.emitOpU16(op.get_arg, 0);
+            if (context == .generator) try input.emitOp(op.yield);
+            try input.emitOp(op.lnot);
+            if (context == .merge) try input.bindLabelMatchBarrier(try input.newLabel());
+            try input.emitJump(branch, target);
+            try input.emitOpU16(op.get_arg, 1);
+            try input.emitOp(op.@"return");
+            try input.bindLabel(target);
+            try input.emitOpU16(op.get_arg, 2);
+            try input.emitOp(op.@"return");
+            var product = try harness.resolve();
+            defer product.deinitUncommitted();
+            try run(.short, &harness.function, null, &product);
+            const code = harness.function.code;
+            const pos: usize = if (context == .generator) 2 else 1;
+            const direct = if (branch == op.if_true) op.if_true8 else op.if_false8;
+            const inverted = if (branch == op.if_true) op.if_false8 else op.if_true8;
+            if (context == .ordinary) {
+                try std.testing.expectEqualSlices(u8, &.{ inverted, 3 }, code[pos..][0..2]);
+            } else {
+                try std.testing.expectEqualSlices(u8, &.{ op.lnot, direct, 3 }, code[pos..][0..3]);
+            }
+        }
     }
 }
 

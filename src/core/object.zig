@@ -7688,6 +7688,48 @@ pub const Object = extern struct {
         return property.AutoInitSlot.initProp(&realm.header, stored);
     }
 
+    /// Install consecutive predefined names from a fresh method table. All
+    /// descriptors outlive their slots. The caller handles the suffix starting
+    /// at the first name that requires interning or array-index semantics.
+    pub fn definePredefinedAutoInitPrefix(
+        self: *Object,
+        rt: *JSRuntime,
+        flags: property.Flags,
+        realm: *context_mod.RealmContext,
+        descriptors: []const property.AutoInit,
+    ) !usize {
+        self.assertPlainAppendTarget();
+        std.debug.assert(realm.runtime == rt);
+        const first: usize = self.shape_ref.prop_count;
+        if (descriptors.len > shape.no_property_index - first) return error.OutOfMemory;
+        if (descriptors.len == 0) return 0;
+        const headers = [_]runtime_mod.HeaderRootValue{.{ .header = &realm.header }};
+        const values = [_]JSValue{self.value()};
+        var roots = runtime_mod.ValueRootFrame{ .headers = &headers, .slices = &.{.{ .borrowed = &values }} };
+        roots.activate(rt);
+        defer roots.deactivate(rt);
+        const needed = first + descriptors.len;
+        try self.reserveOwnPropertyCapacityAssumingPlain(rt, needed);
+        try self.ensureUniqueShapeForMutation(rt);
+
+        const entry_flags = flags.withKind(.auto_init);
+        const entries = self.propertyStorageEntries(needed)[first..];
+        var installed: usize = 0;
+        for (descriptors, entries) |*info, *entry| {
+            const key = atom.predefinedId(info.name, .string) orelse break;
+            rt.shapes.appendReservedUniqueProperty(self.shape_ref, key, entry_flags.bits());
+            entry.* = .{ .slot = .{ .auto_init = property.AutoInitSlot.initProp(&realm.header, info) } };
+            installed += 1;
+        }
+        // No safepoint occurs in the append loop. Publish the trace projection
+        // and remember the common Realm edge before returning to the caller.
+        if (installed != 0) {
+            self.refreshTraceShapeSummary();
+            rt.gc.generationalBarrier(self.gcHeader(), &realm.header);
+        }
+        return installed;
+    }
+
     /// Installs a PROP placeholder backed directly by an immutable descriptor
     /// whose lifetime dominates the property. Standard tables pass pointers to
     /// static entries; dynamic host callers use the Runtime arena path below.
@@ -9082,9 +9124,9 @@ pub const Object = extern struct {
 
     /// Remember this object as the owner of whatever a property slot holds.
     ///
-    /// Every kind but `auto_init` carries a traced reference, and a slot write
-    /// on a long-lived object is an old-to-young edge the minor cannot
-    /// rediscover -- its sticky marks stop the trace at the owner. Callers that
+    /// A slot write on a long-lived object can install an old-to-young edge,
+    /// including the realm of a lazy property. Sticky marks stop the minor
+    /// collector from tracing through the owner again. Callers that
     /// build a slot and publish it must go through here; the shape transition
     /// takes its own separate barrier for the Shape.
     inline fn barrierPropertySlot(self: *Object, rt: *JSRuntime, flags: property.Flags, slot: property.Slot) void {
@@ -9096,7 +9138,7 @@ pub const Object = extern struct {
                 if (slot.accessor.setter) |st| rt.gc.generationalBarrier(self.gcHeader(), st.gcHeader());
             },
             .var_ref => rt.gc.generationalBarrier(self.gcHeader(), &slot.var_ref.header),
-            .auto_init => {},
+            .auto_init => rt.gc.generationalBarrier(self.gcHeader(), slot.auto_init.realm_and_id.realmHeader()),
         }
     }
 

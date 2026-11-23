@@ -306,6 +306,11 @@ Other contracts: [documentation index](docs/README.md).
 
 ### B.8 Performance Investigation
 
+With short bytecode, `-Dzjs_scalar_arguments_length=true` lets strict functions
+that only read `arguments.length` use the actual argument count directly.
+The PGO builder accepts `--scalar-arguments-length` for the same optimization.
+Functions that expose the arguments object keep its usual allocation.
+
 Performance tools are diagnostic, not additional merge gates. For a claim,
 record source revision and dirty state, build configuration, immutable binary
 hashes, host/compiler, workload, output checksum, measurement window, raw
@@ -318,3 +323,55 @@ interference can invalidate attribution. Fewer instructions, smaller code,
 or a faster microbenchmark alone do not prove a workload-level speedup.
 Count event frequency and inspect call/address context before assigning cost
 to a symbol. Historical results and inconclusive runs are not current passes.
+
+On AArch64 Linux, build a separate ReleaseFast CLI for profile-guided code
+layout with LLVM BOLT. Supply representative classic scripts that exit on
+completion. The trainer runs each script once and uses its basic-block and
+call counts to place code. Measure the output on independent workloads.
+The tool uses GNU nm and objcopy, llvm-bolt, its instrumentation runtime,
+and merge-fdata (tested with LLVM 19). Both passes use BOLT strict mode on
+the compiler-produced input so register-indirect opcode tail calls can be
+profiled and laid out. Pass `--llvm-bin` when the LLVM tools are installed
+outside PATH.
+
+```sh
+mise exec -- zig build zjs-bolt-input -Doptimize=ReleaseFast
+python3 tools/perf/bolt_layout.py --input zig-out/bin/zjs-bolt-input \
+    --output zig-out/bin/zjs-bolt train-a.js train-b.js
+```
+
+For an instruction-cache-oriented native AArch64 Linux build, train LLVM
+before inlining. The builder uses the regular ReleaseFast/short module graph
+and linker inputs. It keeps indirect opcode dispatch and limits hot-callsite
+inlining. The default inputs exercise binary record streams and object
+indexing. To train on a particular application mix, pass standalone classic JS
+scripts after the options. Each script runs once and receives a weight based
+on its execution count. Measure the resulting CLI on separate workloads.
+
+Pass `--hfsort` to let LLD order individual opcode handlers and runtime
+functions using the trained call graph. The usual handler island stays in
+the instrumentation build. The final executable uses the profile-guided
+order. For a broader self-contained training run, pass the four scripts in
+`tools/perf/pgo_inputs/`, which also exercise audio mixing and expression
+evaluation. Compare both layouts on the target core and application mix.
+
+To rebuild a previously measured native layout, pass `--layout-profile DIR`
+and `--llvm-bin` to the same PGO builder. The directory contains the LLVM
+instrumentation profile (`training.profdata`), LLVM basic block clusters
+(`blocks.list`), an LLD section placement script (`layout.ld`), and
+`images.json`. Its `before` and `after` entries each record the virtual
+`address` and `sha256` of the ELF `.text` section. The builder checks the
+first HFSort link before applying the placement and checks the second link
+before installing the CLI. Use the source revision, target core and compiler
+from the measurement. Replay uses `llvm-readobj` from the matching LLVM tools.
+
+Use Python 3.12+, `strace`, and the LLVM tools and AArch64 profiling runtime
+matching the mise Zig compiler (`zig clang --version`). On a heterogeneous
+CPU, pin the build to the core type that will run the resulting executable.
+
+```sh
+taskset -c 7 mise exec -- python3 tools/perf/pgo_build.py \
+    --llvm-bin /usr/lib/llvm-22/bin \
+    --profile-runtime /usr/lib/llvm-22/lib/clang/22/lib/linux/libclang_rt.profile-aarch64.a \
+    --output zig-out/bin/zjs-pgo
+```

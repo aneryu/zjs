@@ -643,27 +643,11 @@ fn emitCallMethodApplyFwd(out: *Rewrite, argc: u16) bool {
     return emitSlice(out, &buf);
 }
 
-/// Overwrite every W1 property-site `cache_idx` operand in `code` with the
-/// no-cache index. Used on the inlined-callee region of a specialized copy;
-/// see the invariant note at the call site.
-fn clearPropSiteIndices(code: []u8) void {
-    var pc: usize = 0;
-    while (pc < code.len) {
-        const opc = code[pc];
-        const size: usize = bytecode.opcode.sizeOf(opc);
-        if (size == 0 or pc + size > code.len) return;
-        if (bytecode.opcode.carriesPropCacheIdx(opc))
-            code[pc + 5] = bytecode.PropSiteCache.no_cache_idx;
-        pc += size;
-    }
-}
-
 fn emitGetField2(out: *Rewrite, atom_id: core.Atom) bool {
     if (!emitByte(out, op.get_field2)) return false;
     var buf: [5]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], atom_id.raw(), .little);
-    // W1 `atom_cache_u8`: a callee-body site index would alias one of the
-    // caller's own property sites, so the rewritten read carries no cache slot.
+    // cloneAndExpand assigns the cache slot when it places this body.
     buf[4] = bytecode.PropSiteCache.no_cache_idx;
     return emitSlice(out, &buf);
 }
@@ -1030,6 +1014,8 @@ fn cloneAndExpand(
     };
     var pending: [max_sites]Pending = undefined;
 
+    const src_layout = caller.layout();
+    var next_prop_site: u8 = @intCast(src_layout.prop_site_count);
     var si: u8 = 0;
     while (si < site_n) : (si += 1) {
         const site_pc = pcs[si];
@@ -1045,20 +1031,18 @@ fn cloneAndExpand(
         const var_base: u16 = arg_base + extra_args;
         var rewritten = rewriteBody(callee, this_slot, arg_base, var_base, kind, site_argc) orelse return null;
         const after_body_rel: usize = rewritten.len;
-        // W1 invariant: a property-site `cache_idx` names one slot of ONE
-        // function, and the hit arm does not re-check the atom. The inlined
-        // callee body carries the CALLEE's indices, which would alias the
-        // caller's own sites in this specialized copy and let a guard-matching
-        // entry answer with a slot captured for a different property name.
-        // The copied body therefore runs uncached (the caller's own sites keep
-        // their indices; the callee's slots are its own FunctionBytecode's).
-        clearPropSiteIndices(rewritten.code[0..after_body_rel]);
         if (!emitGoto(&rewritten, 0)) return null;
         var rp: usize = 0;
-        while (rp + 5 <= after_body_rel) {
+        while (rp < after_body_rel) {
             const opc = rewritten.code[rp];
             const sz = bytecode.opcode.sizeOf(opc);
-            if (sz == 0) break;
+            if (sz == 0 or sz > after_body_rel - rp) return null;
+            // A site hit does not recheck the atom. Give each copied instruction
+            // its own slot after the caller's sites, including in sibling bodies.
+            if (bytecode.opcode.carriesPropCacheIdx(opc)) {
+                rewritten.code[rp + 5] = next_prop_site;
+                if (next_prop_site != bytecode.PropSiteCache.no_cache_idx) next_prop_site += 1;
+            }
             if (opc == op.goto) {
                 const cur = std.mem.readInt(i32, rewritten.code[rp + 1 ..][0..4], .little);
                 if (cur == 0) {
@@ -1093,7 +1077,6 @@ fn cloneAndExpand(
     const new_len = combined_len;
     if (budgetRemaining(rt) < new_len) return null;
 
-    const src_layout = caller.layout();
     // The sites below hold raw `callee_obj`/`proto`/`callee_fb` pointers.
     // Three trailing cpool slots per site (no bytecode names them) keep those
     // cells alive for the specialization's lifetime, so a collected callee's
@@ -1114,10 +1097,7 @@ fn cloneAndExpand(
         .var_count = new_var_count,
         .closure_var_count = src_layout.closure_var_count,
         .byte_code_len = new_len,
-        // The copy keeps the caller's property-site `cache_idx` operands byte
-        // for byte, so it needs the same slot count (its own fresh, empty
-        // slots).
-        .prop_site_count = src_layout.prop_site_count,
+        .prop_site_count = next_prop_site,
     }) catch return null;
 
     const spec = FunctionBytecode.createProductionShell(rt, new_layout) catch return null;
@@ -1480,19 +1460,14 @@ pub fn tryFusedConstructor(rt: *JSRuntime, site: *const InlinedSite, func: JSVal
     const stored = obj.asDataAt(site.proto_slot) orelse return null;
     const proto = object_ops.objectFromValue(stored) orelse return null;
     if (proto != expected_proto) return null;
-    // TGC R1: `createPlainObject` publishes a Shape, takes the pre-allocation
-    // collection boundary and then allocates the object cell -- three points
-    // where a minor can run -- while the prototype and the constructor it came
-    // from are held only as Zig locals of this frame. Name them. Production's
-    // container-only policy erases the scope, so the hot arm is unchanged;
-    // the declaration is what a precise-only root set needs (R3 item 2).
+    // Instance allocation can collect. Keep the validated prototype and its
+    // constructor live while allocating with the callee's learned field capacity.
     var proto_object: ?*Object = proto;
     var ctor_object: ?*Object = obj;
     var roots = core.runtime.rootObjects(.{ &proto_object, &ctor_object });
     roots.activate(rt);
     defer roots.deactivate(rt);
-    const instance = core.Object.createPlainObject(rt, proto_object) catch return null;
-    return instance.value();
+    return @import("call_runtime.zig").createProfiledConstructorInstance(rt, proto_object.?, site.callee_fb) catch null;
 }
 
 test "fillDefaultCallerState matches CallerState defaults" {

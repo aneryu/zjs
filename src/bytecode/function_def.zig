@@ -184,6 +184,7 @@ pub const FunctionDefImpl = struct {
     closure_row_next: std.ArrayList(u32) = .empty,
     closure_dynamic_env_rows: std.ArrayList(u16) = .empty,
     closure_rows_indexed_len: usize = 0,
+    closure_names_scanned: bool = false,
     /// Oldest `closure_var` row per (closure_type, var_idx), the identity
     /// QuickJS's get_closure_var matches on. Maintained like
     /// `closure_row_index`.
@@ -897,15 +898,27 @@ pub const FunctionDefImpl = struct {
     pub const ReusedVarOrigin = struct { name: atom.Atom, scope: i32 };
     pub const no_closure_row: u32 = std.math.maxInt(u32);
 
-    pub const ClosureRowIterator = struct {
-        next_rows: []const u32,
-        row: u32,
+    pub const ClosureRowIterator = union(enum) {
+        scan: struct { rows: []const ClosureVar, name: atom.Atom, pos: usize = 0 },
+        indexed: struct { next_rows: []const u32, row: u32 },
 
         pub fn next(self: *ClosureRowIterator) ?u16 {
-            if (self.row == no_closure_row) return null;
-            const row = self.row;
-            self.row = self.next_rows[row];
-            return @intCast(row);
+            switch (self.*) {
+                .scan => |*s| {
+                    while (s.pos < s.rows.len) {
+                        const row = s.pos;
+                        s.pos += 1;
+                        if (s.rows[row].var_name == s.name) return @intCast(row);
+                    }
+                    return null;
+                },
+                .indexed => |*s| {
+                    if (s.row == no_closure_row) return null;
+                    const row = s.row;
+                    s.row = s.next_rows[row];
+                    return @intCast(row);
+                },
+            }
         }
     };
 
@@ -951,11 +964,19 @@ pub const FunctionDefImpl = struct {
         return rows.first;
     }
 
-    /// Every `closure_var` row named `name`, oldest first.
+    /// Every `closure_var` row named `name`, oldest first. Consume the
+    /// borrowed iterator before appending more closure rows.
     pub fn closureRowsNamed(self: *FunctionDefImpl, name: atom.Atom) error{ OutOfMemory, BytecodeOverflow }!ClosureRowIterator {
+        // A single free name needs at most one scan of the closure rows.
+        // Build the index when another lookup can reuse it.
+        if (self.closure_rows_indexed_len == 0 and !self.closure_names_scanned and self.closure_var.len != 0) {
+            if (self.closure_var.len > std.math.maxInt(u16) + 1) return error.BytecodeOverflow;
+            self.closure_names_scanned = true;
+            return .{ .scan = .{ .rows = self.closure_var, .name = name } };
+        }
         try self.catchUpClosureRowIndex();
-        const rows = self.closure_row_index.get(name.raw()) orelse return .{ .next_rows = &.{}, .row = no_closure_row };
-        return .{ .next_rows = self.closure_row_next.items, .row = rows.first };
+        const rows = self.closure_row_index.get(name.raw());
+        return .{ .indexed = .{ .next_rows = self.closure_row_next.items, .row = if (rows) |r| r.first else no_closure_row } };
     }
 
     /// The oldest `closure_var` row of type `closure_type` whose `var_idx`
@@ -1139,6 +1160,33 @@ pub const FunctionDefImpl = struct {
 };
 
 pub const FunctionDef = FunctionDefImpl;
+
+test "closure name scans and the lazy index preserve shadowing order" {
+    const rt = try runtime.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var fd = FunctionDefImpl.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, atom.ids.name);
+    defer fd.deinit(rt);
+
+    for ([_]atom.Atom{ atom.ids.name, atom.ids.length, atom.ids.name }, 0..) |name, i| {
+        _ = try fd.addClosureVar(.{ .closure_type = .local, .var_name = name, .var_idx = @intCast(i) });
+    }
+    var scan = try fd.closureRowsNamed(atom.ids.name);
+    try std.testing.expectEqual(@as(?u16, 0), scan.next());
+    try std.testing.expectEqual(@as(?u16, 2), scan.next());
+    try std.testing.expectEqual(@as(?u16, null), scan.next());
+    try std.testing.expectEqual(0, fd.closure_row_index.count());
+
+    var indexed = try fd.closureRowsNamed(atom.ids.name);
+    try std.testing.expectEqual(@as(?u16, 0), indexed.next());
+    try std.testing.expectEqual(@as(?u16, 2), indexed.next());
+    try std.testing.expectEqual(@as(?u16, null), indexed.next());
+    _ = try fd.addClosureVar(.{ .closure_type = .arg, .var_name = atom.ids.name, .var_idx = 0 });
+    var appended = try fd.closureRowsNamed(atom.ids.name);
+    try std.testing.expectEqual(@as(?u16, 0), appended.next());
+    try std.testing.expectEqual(@as(?u16, 2), appended.next());
+    try std.testing.expectEqual(@as(?u16, 3), appended.next());
+    try std.testing.expectEqual(@as(?u16, null), appended.next());
+}
 
 test "findFunctionVar returns the newest scope-0 row through the lazy index" {
     const rt = try runtime.JSRuntime.create(std.testing.allocator, .{});

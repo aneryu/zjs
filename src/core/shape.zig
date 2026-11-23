@@ -58,7 +58,7 @@ pub const InitialProperty = struct {
 
 /// The fixed property lists `Registry.sharedShapeFor` remembers an answer for.
 pub const SharedShapeUse = enum {
-    /// `{length, name}` of a nameless native closure (`function.nativeClosureWithPrototype`).
+    /// The two-slot `{length, name}` layout used by native functions and closures.
     native_closure,
 
     pub const count = @typeInfo(SharedShapeUse).@"enum".field_names.len;
@@ -1262,15 +1262,23 @@ pub const Registry = struct {
         // All allocation happens before the atom/property commit. Callers that
         // already preflight a larger owner capacity hit this as a no-op.
         try self.reservePropertyAppend(rt, shape_ptr, @as(usize, shape_ptr.*.prop_count) + 1);
+        self.appendReservedProperty(shape_ptr.*, atom_id, flags);
+    }
 
-        const retained_atom = self.atoms.noteHolderStore(atom_id);
+    /// The caller owns this private layout and has reserved both the
+    /// descriptor and hash capacity for the entire sequence.
+    pub fn appendReservedUniqueProperty(self: *Registry, shape: *Shape, atom_id: atom.Atom, flags: u6) void {
+        std.debug.assert(!shape.isShared() and !shape.isHashed());
+        std.debug.assert(self.hasReservedOwnPropertyCapacity(shape, @as(usize, shape.prop_count) + 1));
+        self.appendReservedProperty(shape, atom_id, flags);
+    }
 
-        const shape = shape_ptr.*;
+    inline fn appendReservedProperty(self: *Registry, shape: *Shape, atom_id: atom.Atom, flags: u6) void {
         const index = shape.prop_count;
         shape.props()[index] = .{
             .hash_next = no_property_index,
             .flags = flags,
-            .atom_id = retained_atom,
+            .atom_id = self.atoms.noteHolderStore(atom_id),
         };
         shape.prop_count += 1;
         // PERF-SHAPE-ID: an in-place append is a new layout. This is the one

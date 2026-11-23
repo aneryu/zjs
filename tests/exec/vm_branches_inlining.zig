@@ -1324,6 +1324,49 @@ test "small-function-inlining: sibling constructor sites both specialize" {
     const state = zjs.exec.small_inline.callerState(both_fb);
     try std.testing.expect(state != null);
     try std.testing.expect(state.?.inlined_len >= 2);
+    // Two caller reads and two writes per copied Pair body each own a slot.
+    try std.testing.expectEqual(@as(usize, 6), both_fb.layout().prop_site_count);
+    try expectPropertySiteIndices(both_fb.byteCode(), &.{ 0, 1, 2, 3, 4, 5 });
+}
+
+fn expectPropertySiteIndices(code: []const u8, expected: []const u8) !void {
+    var found: usize = 0;
+    var pc: usize = 0;
+    while (pc < code.len) {
+        const size = zjs.bytecode.opcode.sizeOf(code[pc]);
+        try std.testing.expect(size != 0 and size <= code.len - pc);
+        if (zjs.bytecode.opcode.carriesPropCacheIdx(code[pc])) {
+            try std.testing.expect(found < expected.len);
+            try std.testing.expectEqual(expected[found], code[pc + 5]);
+            found += 1;
+        }
+        pc += size;
+    }
+    try std.testing.expectEqual(expected.len, found);
+}
+
+test "small-function-inlining: copied property sites saturate at the no-cache index" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    _ = try js.eval(
+        "function Triple(x, y, z) { this.x = x; this.y = y; this.z = z; }" ++
+            "function build(obj) { obj" ++ repeat(".self", 254) ++ "; return new Triple(17, 29, 3); }" ++
+            "const cyclic = {}; cyclic.self = cyclic;" ++
+            "for (let i = 0; i < 24; i++) { const p = build(cyclic); assert.sameValue(p.x + p.y + p.z, 49); }" ++
+            "globalThis.instance = build(cyclic);",
+    );
+    const global = try js.context.globalObject();
+    const func = try global.getProperty(try js.runtime.internAtom("build"));
+    const fb = zjs.exec.object_ops.plainBytecodeFunctionObjectFromValue(func).?.bytecodeArm().*.function_bytecode.?;
+    const state = zjs.exec.small_inline.callerState(fb).?;
+    try std.testing.expectEqual(@as(u8, 1), state.inlined_len);
+    try std.testing.expectEqual(@as(usize, 255), fb.layout().prop_site_count);
+    const site = state.inlined[0];
+    const body = fb.byteCode()[site.pc_lo..site.pc_hi];
+    const no_cache = zjs.bytecode.PropSiteCache.no_cache_idx;
+    try expectPropertySiteIndices(body, &.{ 254, no_cache, no_cache });
+    const instance = try global.getProperty(try js.runtime.internAtom("instance"));
+    try std.testing.expectEqual(core.Object.inline_capacity_wide, core.value_semantics.objectFromValue(instance).?.inlineCapacity());
 }
 
 test "small-function-inlining: proto replacement after specialize is observed" {

@@ -2935,6 +2935,39 @@ test "surviving var references keep resident local slots bare" {
     try std.testing.expect(completion.is(.undefined_value));
 }
 
+test "repeated direct eval resolves live cells and preserves template site identity" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    _ = try js.eval(
+        \\function run(x, source) { return eval(source); }
+        \\for (let i = 0; i < 32; i++) {
+        \\  assert.sameValue(run(i, "++x"), i + 1);
+        \\  assert.sameValue(run(i, "x+" + i), 2 * i);
+        \\  if (i % 8 === 0) $262.gc();
+        \\}
+        \\function scoped(x) {
+        \\  const fromArg = eval("x");
+        \\  { let x = 14; return fromArg + eval("x"); }
+        \\}
+        \\assert.sameValue(scoped(2), 16);
+        \\assert.sameValue(scoped(7), 21);
+        \\function throughWith(obj) { with (obj) { return eval("value"); } }
+        \\assert.sameValue(throughWith({value: 3}), 3);
+        \\assert.sameValue(throughWith({value: 5}), 5);
+        \\function tag(site) { return site; }
+        \\const template = "tag`a`";
+        \\assert.notSameValue(run(0, template), run(0, template));
+        \\const makeTag = "() => " + template;
+        \\const first = run(0, makeTag), second = run(0, makeTag);
+        \\assert.sameValue(first(), first());
+        \\assert.notSameValue(first(), second());
+        \\for (let i = 0; i < 2; i++) {
+        \\  assert.throws(SyntaxError, () => run(0, "let = )"));
+        \\  assert.throws(ReferenceError, () => run(0, "absentEvalBinding"));
+        \\}
+    );
+}
+
 test "direct eval captures only bindings visible at its call scope" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
@@ -4969,6 +5002,11 @@ test "strict plain tail_call recursion stays in constant stack" {
         \\function odd(n) { return n <= 0 ? "bar" : even(n - 1); }
         \\assert.sameValue(even(20000), "foo");
         \\assert.sameValue(even(20001), "bar");
+        \\function collect(a, b, c) { return arguments.length + ":" + [a,b,c].join(","); }
+        \\function tailThree() { return collect(1, 2, 3); }
+        \\function tailZero(a, b, c) { return collect(); }
+        \\assert.sameValue(tailThree(), "3:1,2,3");
+        \\assert.sameValue(tailZero(1, 2, 3, 4, 5), "0:,,");
     );
     try std.testing.expect(result.is(.undefined_value));
 }

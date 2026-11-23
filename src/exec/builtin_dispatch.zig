@@ -1202,28 +1202,17 @@ pub noinline fn invokeMethodLeafFastEntry(ctx: *core.JSContext, entry: *const co
     return invokeMethodLeafFast(ctx, entry, this_value, args);
 }
 
-/// K2 `prim_self` arm (design §4.3): receiver tag check in place of the
-/// class-id check, `self` = the flat string body, canonical i32 index, one
-/// direct C call, boxing. Null on any miss (non-string / unlinearized rope /
-/// Symbol receiver, non-int32 index, negative target result): the caller
-/// takes the entry's fallback, i.e. the legacy body with its full ToString /
-/// ToIntegerOrInfinity semantics.
+/// The primitive string arm borrows contiguous code units for one index
+/// read. A miss leaves conversion and out-of-range results to the fallback.
 inline fn invokeMethodLeafFast(ctx: *core.JSContext, entry: *const core.NativeEntry, this_value: core.JSValue, args: []const core.JSValue) ?core.JSValue {
     switch (entry.sig) {
-        sig_string_i32_to_i32 => {
+        sig_string_i32_to_i32, sig_string_i32_to_string => {
             const f: LeafStringI32ToI32 = @ptrCast(entry.target);
             const str = leafStringReceiver(this_value) orelse return null;
             const index = leafI32Arg(args, 0) orelse return null;
             const code = f(str, index);
             if (code < 0) return null;
-            return core.JSValue.int32(code);
-        },
-        sig_string_i32_to_string => {
-            const f: LeafStringI32ToI32 = @ptrCast(entry.target);
-            const str = leafStringReceiver(this_value) orelse return null;
-            const index = leafI32Arg(args, 0) orelse return null;
-            const code = f(str, index);
-            if (code < 0) return null;
+            if (entry.sig == sig_string_i32_to_i32) return core.JSValue.int32(code);
             return leafCodeUnitString(ctx.runtime, @intCast(code));
         },
         // Native-object receivers (lane D): SELF_* signatures.
@@ -1231,15 +1220,18 @@ inline fn invokeMethodLeafFast(ctx: *core.JSContext, entry: *const core.NativeEn
     }
 }
 
-/// `prim_self` receiver unwrap: a flat string, or a rope already linearized
-/// by an earlier read (the flat body cached in the node). Symbols share the
-/// body layout but must miss (ToString throws on them); ropes not yet
-/// linearized miss so the fallback linearizes once, as qjs
-/// js_linearize_string_rope does.
-inline fn leafStringReceiver(this_value: core.JSValue) ?*const core.string.String {
-    const tag = this_value.tagOf();
-    if (tag == core.value.Tag.string) return this_value.asStringBodyRaw().?;
-    if (tag == core.value.Tag.string_rope) return this_value.ropeBody().?.flatString();
+/// Borrowed until the leaf returns. A dependent rope view exposes only its
+/// own prefix. Tree ropes use the existing materializing fallback.
+inline fn leafStringReceiver(this_value: core.JSValue) ?LeafStringView {
+    if (this_value.is(.string)) return LeafStringView.fromFlat(this_value.asStringBodyRaw().?);
+    if (this_value.ropeBody()) |rope| {
+        if (rope.flatString()) |flat| return LeafStringView.fromFlat(flat);
+        const data = rope.bufferView() orelse return null;
+        return switch (data) {
+            .latin1 => |s| .{ .bytes = s.ptr, .meta = .{ .len = @intCast(s.len) } },
+            .utf16 => |s| .{ .bytes = @ptrCast(s.ptr), .meta = .{ .len = @intCast(s.len), .is_wide = true } },
+        };
+    }
     return null;
 }
 
@@ -1557,7 +1549,23 @@ const LeafF64ToVoid = *const fn (f64) callconv(.c) void;
 const LeafBoolToBool = *const fn (bool) callconv(.c) bool;
 const LeafStateF64ToVoid = *const fn (*anyopaque, f64) callconv(.c) void;
 const LeafStateI32ToI32 = *const fn (*anyopaque, i32) callconv(.c) i32;
-pub const LeafStringI32ToI32 = *const fn (*const core.string.String, i32) callconv(.c) i32;
+/// A contiguous prefix passed in registers at the private string leaf boundary.
+pub const LeafStringView = extern struct {
+    bytes: [*]const u8,
+    meta: core.string.String.LenMeta,
+
+    pub inline fn fromFlat(str: *const core.string.String) LeafStringView {
+        return .{ .bytes = str.inlineBytesPtr(), .meta = str.len_meta };
+    }
+
+    pub inline fn codeUnitAt(self: LeafStringView, index: usize) u16 {
+        std.debug.assert(index < self.meta.len);
+        if (!self.meta.is_wide) return self.bytes[index];
+        const units: [*]const u16 = @ptrCast(@alignCast(self.bytes));
+        return units[index];
+    }
+};
+pub const LeafStringI32ToI32 = *const fn (LeafStringView, i32) callconv(.c) i32;
 const LeafSelfToF64 = *const fn (*anyopaque) callconv(.c) f64;
 const LeafSelfF64ToVoid = *const fn (*anyopaque, f64) callconv(.c) void;
 const LeafSelfF64F64ToVoid = *const fn (*anyopaque, f64, f64) callconv(.c) void;

@@ -4476,7 +4476,7 @@ pub const internal_entries = stringEntries: {
         // Prototype methods (the set `prototypeMethodId` maps and
         // `decodePrototypeMethodId` decodes). `toString` / `valueOf` live in
         // the `.primitive` domain.
-        stringPrimLeafEntry("charAt", 1, @backingInt(PrototypeMethod.char_at), &stringCall, null, .string_i32_to_string, &stringCharAtLeaf),
+        stringPrimLeafEntry("charAt", 1, @backingInt(PrototypeMethod.char_at), &stringCall, null, .string_i32_to_string, &stringCodeUnitLeaf),
         stringProtoEntry("substring", 2, @backingInt(PrototypeMethod.substring)),
         stringExecDirectEntry("toUpperCase", 0, @backingInt(PrototypeMethod.to_upper_case), &stringCaseCall, &stringCaseDirect(false)),
         stringExecDirectEntry("toLowerCase", 0, @backingInt(PrototypeMethod.to_lower_case), &stringCaseCall, &stringCaseDirect(true)),
@@ -4490,7 +4490,7 @@ pub const internal_entries = stringEntries: {
         stringProtoEntry("trimEnd", 0, @backingInt(PrototypeMethod.trim_end)),
         stringProtoEntry("split", 2, @backingInt(PrototypeMethod.split)),
         stringProtoEntry("lastIndexOf", 1, @backingInt(PrototypeMethod.last_index_of)),
-        stringPrimLeafEntry("charCodeAt", 1, @backingInt(PrototypeMethod.char_code_at), &stringCharCodeAtCall, &stringCharCodeAtDirect, .string_i32_to_i32, &stringCharCodeAtLeaf),
+        stringPrimLeafEntry("charCodeAt", 1, @backingInt(PrototypeMethod.char_code_at), &stringCharCodeAtCall, &stringCharCodeAtDirect, .string_i32_to_i32, &stringCodeUnitLeaf),
         stringPrimLeafEntry("at", 1, @backingInt(PrototypeMethod.at), &stringAtCall, null, .string_i32_to_string, &stringAtLeaf),
         stringPrimLeafEntry("codePointAt", 1, @backingInt(PrototypeMethod.code_point_at), &stringCodePointAtCall, null, .string_i32_to_i32, &stringCodePointAtLeaf),
         stringProtoEntry("slice", 2, @backingInt(PrototypeMethod.slice)),
@@ -4582,7 +4582,7 @@ fn stringExecDirectEntry(
 }
 
 /// Lane K (design §4.3 `prim_self`): a `method_leaf` entry whose hot arm is
-/// the typed `leaf` target over a flat string receiver and an int32 index;
+/// the typed `leaf` target over contiguous string data and an int32 index;
 /// the declared handler (plus optional exec_direct body) is the tag-miss
 /// fallback, so coercing receivers / indices keep the legacy semantics.
 fn stringPrimLeafEntry(
@@ -4625,8 +4625,8 @@ fn testStringDeclById(comptime id: u32) core.host_function.InternalEntry {
 test "String index reads are prim_self method_leaf entries with their legacy bodies as fallback" {
     const Expect = struct { id: u32, sig: core.LeafSig, leaf: builtin_dispatch.LeafStringI32ToI32 };
     const expected = [_]Expect{
-        .{ .id = @backingInt(PrototypeMethod.char_code_at), .sig = builtin_dispatch.sig_string_i32_to_i32, .leaf = &stringCharCodeAtLeaf },
-        .{ .id = @backingInt(PrototypeMethod.char_at), .sig = builtin_dispatch.sig_string_i32_to_string, .leaf = &stringCharAtLeaf },
+        .{ .id = @backingInt(PrototypeMethod.char_code_at), .sig = builtin_dispatch.sig_string_i32_to_i32, .leaf = &stringCodeUnitLeaf },
+        .{ .id = @backingInt(PrototypeMethod.char_at), .sig = builtin_dispatch.sig_string_i32_to_string, .leaf = &stringCodeUnitLeaf },
         .{ .id = @backingInt(PrototypeMethod.at), .sig = builtin_dispatch.sig_string_i32_to_string, .leaf = &stringAtLeaf },
         .{ .id = @backingInt(PrototypeMethod.code_point_at), .sig = builtin_dispatch.sig_string_i32_to_i32, .leaf = &stringCodePointAtLeaf },
     };
@@ -4645,15 +4645,50 @@ test "String index reads are prim_self method_leaf entries with their legacy bod
     // The leaf targets own the index rule: negative = fallback.
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
-    const str = try core.string.String.createLatin1(rt, "abc");
-    try std.testing.expectEqual(@as(i32, 'b'), stringCharCodeAtLeaf(str, 1));
-    try std.testing.expectEqual(@as(i32, -1), stringCharCodeAtLeaf(str, 3));
-    try std.testing.expectEqual(@as(i32, -1), stringCharCodeAtLeaf(str, -1));
+    const str = builtin_dispatch.LeafStringView.fromFlat(try core.string.String.createLatin1(rt, "abc"));
+    try std.testing.expectEqual(@as(i32, 'b'), stringCodeUnitLeaf(str, 1));
+    try std.testing.expectEqual(@as(i32, -1), stringCodeUnitLeaf(str, 3));
+    try std.testing.expectEqual(@as(i32, -1), stringCodeUnitLeaf(str, -1));
     try std.testing.expectEqual(@as(i32, 'c'), stringAtLeaf(str, -1));
     try std.testing.expectEqual(@as(i32, -1), stringAtLeaf(str, -4));
-    const pair = try core.string.String.createUtf16(rt, &.{ 'a', 0xD83D, 0xDE00 });
+    const pair = builtin_dispatch.LeafStringView.fromFlat(try core.string.String.createUtf16(rt, &.{ 'a', 0xD83D, 0xDE00 }));
     try std.testing.expectEqual(@as(i32, 0x1F600), stringCodePointAtLeaf(pair, 1));
     try std.testing.expectEqual(@as(i32, 0xDE00), stringCodePointAtLeaf(pair, 2));
+}
+
+test "String index leaves read each shared buffer prefix without flattening" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const ctx = try core.JSContext.create(rt, .{});
+    defer ctx.destroy();
+    var roots = core.runtime.ExactValueRoots(4){};
+    try roots.activate(rt);
+    defer roots.deactivate();
+    const left = try roots.ref(0);
+    const right = try roots.ref(1);
+    const prefix = try roots.ref(2);
+    const extended = try roots.ref(3);
+
+    try left.set(rt, (try core.string.String.createLatin1(rt, "A")).value());
+    try right.set(rt, (try core.string.String.createUtf16(rt, &.{0xd83d})).value());
+    try prefix.set(rt, (try core.string.createTailBufferRope(rt, core.string.asFlat(try left.get(rt)).?, core.string.asFlat(try right.get(rt)).?)).value());
+    try right.set(rt, (try core.string.String.createUtf16(rt, &.{0xde00})).value());
+    try extended.set(rt, (try core.string.appendTailBufferRope(rt, (try prefix.get(rt)).ropeBody().?, core.string.asFlat(try right.get(rt)).?)).value());
+    const shorter = try prefix.get(rt);
+    const longer = try extended.get(rt);
+    const buffer = shorter.ropeBody().?.buffer.?;
+    try std.testing.expectEqual(buffer, longer.ropeBody().?.buffer.?);
+
+    const code_point = comptime builtin_dispatch.entryFromInternal(testStringDeclById(@backingInt(PrototypeMethod.code_point_at)));
+    const at = comptime builtin_dispatch.entryFromInternal(testStringDeclById(@backingInt(PrototypeMethod.at)));
+    const read = builtin_dispatch.invokeMethodLeafFastEntry;
+    try std.testing.expectEqual(@as(i32, 0xd83d), read(ctx, &code_point, shorter, &.{core.JSValue.int32(1)}).?.as(.int).?);
+    try std.testing.expectEqual(@as(i32, 0x1f600), read(ctx, &code_point, longer, &.{core.JSValue.int32(1)}).?.as(.int).?);
+    try std.testing.expect(read(ctx, &code_point, shorter, &.{core.JSValue.int32(2)}) == null);
+    const last = read(ctx, &at, shorter, &.{core.JSValue.int32(-1)}).?;
+    try std.testing.expectEqual(@as(u16, 0xd83d), core.string.stringValueCodeUnitAtUnchecked(last, 0));
+    try std.testing.expectEqual(buffer, (try prefix.get(rt)).ropeBody().?.buffer.?);
+    try std.testing.expect((try extended.get(rt)).ropeBody().?.isExtensibleView());
 }
 
 test "String.fromCharCode uses exec_direct and a dedicated handler" {
@@ -4860,31 +4895,25 @@ fn stringFromCharCodeCall(
 // --- Lane K prim_self leaf targets (`builtin_dispatch.LeafStringI32ToI32`) ---
 //
 // The arm (`builtin_dispatch.invokeMethodLeafFast`) has already established
-// a flat string receiver and an int32 index; these bodies own only the
-// per-method index rule and the code-unit read (`String.codeUnitAt`, the
-// same single access `stringValueCodeUnitAtUnchecked` ends in). A negative
+// contiguous code units and an int32 index; these bodies own only the
+// per-method index rule and the code-unit read. A negative
 // return sends the arm to the fallback, which recomputes the observable
 // out-of-range result (NaN / undefined / "").
 
-fn stringCharCodeAtLeaf(str: *const core.string.String, index: i32) callconv(.c) i32 {
-    if (index < 0 or @as(usize, @intCast(index)) >= str.len()) return -1;
+fn stringCodeUnitLeaf(str: builtin_dispatch.LeafStringView, index: i32) callconv(.c) i32 {
+    if (index < 0 or @as(usize, @intCast(index)) >= str.meta.len) return -1;
     return str.codeUnitAt(@intCast(index));
 }
 
-fn stringCharAtLeaf(str: *const core.string.String, index: i32) callconv(.c) i32 {
-    if (index < 0 or @as(usize, @intCast(index)) >= str.len()) return -1;
-    return str.codeUnitAt(@intCast(index));
-}
-
-fn stringAtLeaf(str: *const core.string.String, index: i32) callconv(.c) i32 {
-    const len: i64 = @intCast(str.len());
+fn stringAtLeaf(str: builtin_dispatch.LeafStringView, index: i32) callconv(.c) i32 {
+    const len: i64 = @intCast(str.meta.len);
     const relative: i64 = if (index < 0) len + index else index;
     if (relative < 0 or relative >= len) return -1;
     return str.codeUnitAt(@intCast(relative));
 }
 
-fn stringCodePointAtLeaf(str: *const core.string.String, index: i32) callconv(.c) i32 {
-    const len = str.len();
+fn stringCodePointAtLeaf(str: builtin_dispatch.LeafStringView, index: i32) callconv(.c) i32 {
+    const len = str.meta.len;
     if (index < 0 or @as(usize, @intCast(index)) >= len) return -1;
     const position: usize = @intCast(index);
     const unit = str.codeUnitAt(position);
