@@ -545,6 +545,10 @@ pub const State = struct {
     /// Owns every FunctionDef record of this parse (see
     /// `initWithFunctionDefAllocator`).
     function_def_allocator: std.mem.Allocator,
+    /// First-capacity Builder blocks that finished functions gave back
+    /// (`compactBuilderOf`), linked through their own first words. At most
+    /// one per level of function nesting.
+    spare_builder_blocks: ?*SpareBuilderBlock = null,
     /// Facade for FunctionDef var-index maps.
     artifacts: std.mem.Allocator,
     /// Limb allocator captured from `Runtime native allocator` at init.
@@ -916,6 +920,7 @@ pub const State = struct {
         self.truncateClassPrivateBoundNames(0);
         self.class_private_bound_names.deinit(self.scratch);
         self.function_def.deinit(rt);
+        self.freeSpareBuilderBlocks();
         if (self.module_record) |*record| record.deinit();
         self.module_record = null;
         // Last: the scope has to outlive every teardown step above, all of
@@ -1527,7 +1532,35 @@ pub const State = struct {
         source_end: usize,
     ) Error!void {
         if (source_end <= source_start or source_start > self.lex.source.len or source_end > self.lex.source.len) return;
-        try fd.replaceSourceText(self.lex.source[source_start..source_end]);
+        fd.source_range = .{
+            .start = std.math.cast(u32, source_start) orelse return,
+            .end = std.math.cast(u32, source_end) orelse return,
+        };
+    }
+
+    /// Turn the source ranges recorded while parsing into views of shared
+    /// text. Called once, when the whole compile unit has been parsed: the
+    /// outermost function of each nest gets a text holding its own range, and
+    /// every function inside it a view into that text instead of a copy.
+    pub fn assignFunctionSources(self: *State) Error!void {
+        for (self.function_def.child_list) |child| try self.assignFunctionSource(child, null);
+    }
+
+    const EnclosingSource = struct { text: *bytecode.SourceText, range: function_def_mod.FunctionDef.SourceRange };
+
+    fn assignFunctionSource(self: *State, fd: *function_def_mod.FunctionDef, enclosing: ?EnclosingSource) Error!void {
+        var inner = enclosing;
+        if (fd.source_range) |range| {
+            fd.source_range = null;
+            const outer = if (enclosing) |e| (if (range.start >= e.range.start and range.end <= e.range.end) e else null) else null;
+            if (outer) |e| {
+                fd.setSourceView(.{ .text = e.text.retain(), .off = range.start - e.range.start, .len = range.end - range.start });
+            } else if (try bytecode.SourceText.create(fd.artifacts, self.lex.source[range.start..range.end])) |text| {
+                fd.setSourceView(.{ .text = text, .off = 0, .len = text.len });
+                inner = .{ .text = text, .range = range };
+            }
+        }
+        for (fd.child_list) |child| try self.assignFunctionSource(child, inner);
     }
 
     pub fn setChildFunctionSourceByCpoolIndex(
@@ -2338,9 +2371,43 @@ pub const State = struct {
     /// Give `fd` its Builder (idempotent). Every FunctionDef emitted
     /// into during a parse owns one.
     pub fn ensureBuilderForFd(self: *State, fd: *function_def_mod.FunctionDef) compiler.builder.Error!void {
-        _ = self;
-        if (fd.builder == null) {
-            fd.builder = try compiler.Builder.createWithBlockMemory(fd.pipelineAllocator(), fd.allocator, fd.atoms);
+        if (fd.builder != null) return;
+        if (self.ownsBuilderBlocksOf(fd)) {
+            if (self.spare_builder_blocks) |spare| {
+                self.spare_builder_blocks = spare.next;
+                fd.builder = compiler.Builder.createInBlock(fd.pipelineAllocator(), fd.allocator, fd.atoms, spare.block());
+                return;
+            }
+        }
+        fd.builder = try compiler.Builder.createWithBlockMemory(fd.pipelineAllocator(), fd.allocator, fd.atoms);
+    }
+
+    /// Whether `fd`'s Builder block comes from this parse's FunctionDef
+    /// allocator, so a block it gives back can serve any other such function.
+    inline fn ownsBuilderBlocksOf(self: *const State, fd: *const function_def_mod.FunctionDef) bool {
+        return fd.allocator.ptr == self.function_def_allocator.ptr and fd.allocator.vtable == self.function_def_allocator.vtable;
+    }
+
+    /// `fd` has finished emitting: move its Builder into a block of exactly
+    /// its size and keep the first-capacity block it leaves for the next
+    /// function (`Builder.compact`). Every function of a script holds its
+    /// Builder until the script has parsed; only the ones on the function
+    /// stack need room to grow.
+    pub fn compactBuilderOf(self: *State, fd: *function_def_mod.FunctionDef) compiler.builder.Error!void {
+        const builder = fd.builder orelse return;
+        if (!self.ownsBuilderBlocksOf(fd)) return;
+        const compacted = try builder.compact();
+        fd.builder = compacted.builder;
+        const block = compacted.spare orelse return;
+        const spare: *SpareBuilderBlock = @ptrCast(block.ptr);
+        spare.* = .{ .next = self.spare_builder_blocks, .len = block.len };
+        self.spare_builder_blocks = spare;
+    }
+
+    fn freeSpareBuilderBlocks(self: *State) void {
+        while (self.spare_builder_blocks) |spare| {
+            self.spare_builder_blocks = spare.next;
+            self.function_def_allocator.free(spare.block());
         }
     }
 
@@ -2365,6 +2432,18 @@ pub const State = struct {
     }
     // ===== end Builder wrappers =====
 
+};
+
+/// A first-capacity Builder block between two functions; see
+/// `State.spare_builder_blocks`.
+const SpareBuilderBlock = struct {
+    next: ?*SpareBuilderBlock,
+    len: usize,
+
+    fn block(self: *SpareBuilderBlock) compiler.Builder.WorkingBlock {
+        const bytes: [*]align(@alignOf(SpareBuilderBlock)) u8 = @ptrCast(self);
+        return bytes[0..self.len];
+    }
 };
 
 /// Chain-exit label identity for `?.`.

@@ -68,7 +68,7 @@ that dies first destroys them by hand (`destroyIfReservedValue`). The qjs
 rc==1 in-place BigInt add is gone with the count.
 
 Since 2026-11-15 an inline BigInt whose wrapper and limbs fit a block cell
-(at most 463 limbs with the current 3760-byte top class) is a block cell of
+(at most 1135 limbs with the current 9136-byte top class) is a block cell of
 kind 7 instead (`BigInt.createInlineUninitialized` via `createStringCellAccounted`):
 no list link, no condemnation, reclaimed by the block bitmap like any leaf
 cell, with no finalizer bit because it owns nothing outside the cell. BigInt
@@ -364,17 +364,33 @@ edge would promote it to a strong one. Clearing is a separate phase
 After a major, `resetGrowthThreshold` (`gc_registry_diagnostics.zig`) sets
 the next threshold to `max(factor * live, live + small_heap_major_headroom_bytes)`.
 The factor is 2.0, and cycle peak/live is held at 2.0 (the §1.3 cap, owner
-2026-08-29). From 2026-11-16 a live heap of at least
-`large_heap_growth_min_live_bytes` (32 MiB) grows by 2.5 instead, and the cap
-is 2.5 there (owner decision): a whole-heap trace of a large live set is the
-expensive part. Measured at 12 iterations, splay -6.5% and
-json-parse-inspector -8.6% in time, +22% peak RSS on both (splay 237 -> 289
-MB, qjs 147 MB); every case below the tier is unchanged.
+2026-08-29). From 2026-11-16 to 2026-11-23 a live heap of 32 MiB or more grew
+by 2.5 instead (splay -6.5% and json-parse-inspector -8.6% in time, +22% peak
+RSS on both); the owner's goal since is memory at QuickJS's level, and the
+tier is gone: over 56 JetStream cases time +0.4% and peak RSS -0.5% in the
+mean, all of it in three cases -- splay 326 -> 252 MB for +17% time (0.92x
+QuickJS), threejs 492 -> 367 MB for +4.5%, json-parse-inspector 130 -> 116
+MB for +3%.
+
+The rule is the upper bound. From 2026-11-23 `completeMajor` hands its
+threshold to the pacer (`gc_pacer.zig`), which lowers it from what the cycle
+just closed cost and returned: the headroom at which the next major would
+take a target share of the time (3% after a major that freed under a tenth of
+the account, 10% after one that freed a third or more, linear between),
+changed by at most a factor of four per cycle, never under the small-heap
+floor, and never under the largest account a major has started from (memory
+already used). Measured on the 26 memory-heavy JetStream cases: peak RSS -7%,
+time +0.7%; typescript-octane no longer ratchets (254-427 MB from run to run
+became 150-230). The pacer reads `gc.schedulingNanos()` twice a major, so the
+collection schedule depends on the machine; it is off in test builds
+(`Pacer.enabled`), where thresholds stay a function of the heap alone.
 
 External allocations (`reportExternalAlloc`: ArrayBuffer and typed-array
 backing) also add `external_weight * bytes` of allocation debt, and a major is
 requested once the debt reaches `Registry.majorDebtThreshold`: the policy
-floor (`major_debt_threshold`, 64 MB) or, from 2026-11-16, `external_weight *
+floor (`major_debt_threshold`: 16 MB from 2026-11-23, i.e. 2 MiB allocated;
+64 MB before, which let gaussian-blur hold 11.6 MB of dead image buffers over
+a 0.7 MB heap) or, from 2026-11-16, `external_weight *
 live / 2` if larger (owner GC pacing decision). The fixed floor alone had a
 large heap pay a whole-heap trace per 8 MB of external churn: babylonjs-scene
 ran 36 of its 38 majors on debt at 60-150 MB live, and is 21% faster scaled,

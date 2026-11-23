@@ -206,8 +206,8 @@ pub const PromiseResolvingPairVm = struct {
 };
 
 /// The pair shares one [[AlreadyResolved]] record: the resolve function is
-/// its own `promise_resolving_state` and the reject function's, so the flag
-/// lives in the resolve function's rare payload and no state object exists.
+/// its own state and the reject function's, so the flag lives in the resolve
+/// function's capture record and no state object exists.
 pub fn createPromiseResolvingPair(rt: *core.JSRuntime, global: *core.Object, promise: core.JSValue) !PromiseResolvingPairVm {
     var resolve_val = core.JSValue.undefinedValue();
     var reject_val = core.JSValue.undefinedValue();
@@ -939,7 +939,7 @@ fn publishPromiseResolution(
     rejected: bool,
 ) HostError!void {
     if (!promiseSettlementMayAllocate(target)) {
-        if (state) |shared| (try shared.promiseAlreadyResolvedSlot(ctx.runtime)).* = true;
+        if (state) |shared| try shared.setPromiseAlreadyResolved();
         try promiseSettleValue(ctx, target, completion, rejected);
         return;
     }
@@ -947,7 +947,7 @@ fn publishPromiseResolution(
     try ctx.runtime.job_queue.reserveEntries(1);
     var slot_reserved = true;
     defer if (slot_reserved) ctx.runtime.job_queue.releaseReservedEntries(1);
-    if (state) |shared| (try shared.promiseAlreadyResolvedSlot(ctx.runtime)).* = true;
+    if (state) |shared| try shared.setPromiseAlreadyResolved();
     try settlePromiseResolutionWithReservedOwner(ctx, target, completion, rejected, &slot_reserved);
 }
 
@@ -1029,7 +1029,7 @@ fn resolvePromiseWithState(
     var thenable_slot_reserved = true;
     defer if (thenable_slot_reserved) ctx.runtime.job_queue.releaseReservedEntries(1);
 
-    if (state) |shared| (try shared.promiseAlreadyResolvedSlot(ctx.runtime)).* = true;
+    if (state) |shared| try shared.setPromiseAlreadyResolved();
     const then_value = getValueProperty(ctx, global, value, then_key) catch |err| {
         const reason = try promiseErrorValue(ctx, global, err);
         try settlePromiseResolutionWithReservedOwner(ctx, target, reason, true, &thenable_slot_reserved);
@@ -1792,7 +1792,7 @@ pub fn promiseCombinatorElementCall(
         },
         else => false,
     };
-    (try function_object.functionPromiseCombinatorCalledSlot(ctx.runtime)).* = true;
+    try function_object.setFunctionPromiseCombinatorCalled();
     if (shared_called) return core.JSValue.undefinedValue();
 
     switch (mode) {
@@ -2079,10 +2079,7 @@ pub fn promiseCombinatorCallback(
     index: u32,
 ) !core.JSValue {
     const callback_object = try builtin_glue.createInternalCallback(rt, global, 1, .promise_combinator_element);
-    (try callback_object.functionPromiseCombinatorModeSlot(rt)).* = @backingInt(mode);
-    try callback_object.setFunctionPromiseCombinatorState(rt, state.value());
-    (try callback_object.functionPromiseCombinatorIndexSlot(rt)).* = index;
-    (try callback_object.functionPromiseCombinatorCalledSlot(rt)).* = false;
+    try callback_object.initPromiseCombinatorElement(rt, state.value(), index, @backingInt(mode));
     return callback_object.value();
 }
 
@@ -3364,7 +3361,7 @@ pub fn asyncFromSyncIteratorCloseWrap(
     sync_iterator: core.JSValue,
 ) !core.JSValue {
     const callback_object = try builtin_glue.createInternalCallback(rt, global, 1, .async_from_sync_iterator_close_wrap);
-    try callback_object.setOptionalValueSlot(rt, try callback_object.functionAsyncContinuationSlot(rt), sync_iterator);
+    try callback_object.setFunctionAsyncContinuation(rt, sync_iterator);
     return callback_object.value();
 }
 
@@ -3599,7 +3596,7 @@ pub fn asyncFromSyncIteratorUnwrap(
     done: bool,
 ) !core.JSValue {
     const callback_object = try builtin_glue.createInternalCallback(rt, global, 1, .async_from_sync_iterator_unwrap);
-    (try callback_object.functionAsyncFromSyncUnwrapDoneSlot(rt)).* = @backingInt(if (done) AsyncFromSyncUnwrap.done_true else AsyncFromSyncUnwrap.done_false);
+    try callback_object.setFunctionAsyncFromSyncUnwrapDone(@backingInt(if (done) AsyncFromSyncUnwrap.done_true else AsyncFromSyncUnwrap.done_false));
     return callback_object.value();
 }
 
@@ -3607,7 +3604,7 @@ pub fn asyncFromSyncIteratorUnwrap(
 /// (§27.1.4.1 step 6.e): fulfils with undefined whatever `return()` gave.
 pub fn asyncIteratorDisposeUnwrap(rt: *core.JSRuntime, global: *core.Object) !core.JSValue {
     const callback_object = try builtin_glue.createInternalCallback(rt, global, 1, .async_from_sync_iterator_unwrap);
-    (try callback_object.functionAsyncFromSyncUnwrapDoneSlot(rt)).* = @backingInt(AsyncFromSyncUnwrap.to_undefined);
+    try callback_object.setFunctionAsyncFromSyncUnwrapDone(@backingInt(AsyncFromSyncUnwrap.to_undefined));
     return callback_object.value();
 }
 
@@ -3726,7 +3723,7 @@ pub fn promiseFinallyCallback(
     defer root_frame.deactivate(rt);
 
     const callback_object = try builtin_glue.createInternalCallback(rt, global, if (mode == .fulfill or mode == .reject) 1 else 0, .promise_finally_callback);
-    (try callback_object.functionPromiseFinallyModeSlot(rt)).* = @backingInt(mode);
+    try callback_object.setFunctionPromiseFinallyMode(@backingInt(mode));
     if (payload != null) try callback_object.setFunctionPromiseFinallyPayload(rt, rooted_payload);
     if (on_finally != null) try callback_object.setFunctionPromiseFinallyCallback(rt, rooted_on_finally);
     if (constructor_value != null) try callback_object.setFunctionPromiseFinallyConstructor(rt, rooted_constructor);

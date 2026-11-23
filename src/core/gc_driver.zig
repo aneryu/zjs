@@ -107,6 +107,7 @@ pub fn pollGC(self: *JSRuntime, mode: PollMode) gc.CollectionError!gc.Collection
                 .duration_ns = if (ended > started) ended - started else 0,
             };
             self.gc.recordMinor(result);
+            @import("execution.zig").releaseIdleCompileArena(self);
             // Deliberately NOT `resetGrowthThreshold()`. That sets the
             // major threshold to 1.5x the CURRENT footprint and
             // clears the allocation debt, and a minor has no claim
@@ -232,6 +233,7 @@ fn collectMajor(self: *JSRuntime, reason: gc.RequestReason, scan: gc.RootScan) g
     // The cycle's high-water is the account right now, at trigger time.
     native_allocation.samplePeakAtCollection(self);
     const start_ns = self.diagnosticNanos();
+    if (self.gc.pacer.enabled) self.gc.pacer.beginMajor(gc.schedulingNanos(), self.gc.heap_budget.bytes);
 
     self.gc.scheduler.beginMajorCycle(reason);
     const freed = @import("gc_trace_stw.zig").collectCycles(self, scan) catch |err| {
@@ -255,6 +257,7 @@ fn collectMajor(self: *JSRuntime, reason: gc.RequestReason, scan: gc.RootScan) g
         .duration_ns = elapsed -| census,
     };
     self.gc.completeMajor(result);
+    @import("execution.zig").releaseIdleCompileArena(self);
     return result;
 }
 

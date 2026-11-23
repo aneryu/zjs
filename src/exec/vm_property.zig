@@ -1563,6 +1563,21 @@ pub inline fn noPropSiteBase() [*]PropSiteCache {
     return &no_prop_sites;
 }
 
+/// What every site of a function resolves to until the function's own site
+/// array exists (`FunctionBytecode.materializePropSites`): empty, so no guard
+/// matches and the miss reaches the capture tail, which materializes the
+/// array before it writes. Nothing ever writes here.
+var unmaterialized_prop_sites: [256]PropSiteCache = @splat(.{});
+pub inline fn unmaterializedPropSiteBase() [*]PropSiteCache {
+    return &unmaterialized_prop_sites;
+}
+
+pub inline fn isUnmaterializedPropSite(site: *const PropSiteCache) bool {
+    const addr = @intFromPtr(site);
+    const base = @intFromPtr(&unmaterialized_prop_sites);
+    return addr >= base and addr < base + @sizeOf(@TypeOf(unmaterialized_prop_sites));
+}
+
 /// A guard miss may overwrite the entry (Hermes overwrites rather than
 /// locking a site monomorphic; the 2026-09-06 T-spike re-run priced permanent
 /// locking at -9.8% on `poly_stress`). After `miss_budget` overwrites, or on

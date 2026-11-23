@@ -391,8 +391,8 @@ fn isSingleDynamicFunction(root: *const bytecode.FunctionBytecode, expected_sour
         child = function;
     }
     const function = child orelse return false;
-    const debug = function.debugInfo() orelse return true;
-    return debug.source_ptr == null or @as(usize, @intCast(@max(debug.source_len, 0))) == expected_source_len;
+    const source = function.sourceText() orelse return true;
+    return source.len == expected_source_len;
 }
 
 pub fn constructDynamicFunctionFromSource(

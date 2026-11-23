@@ -3,7 +3,14 @@
 const gc_representation = @import("gc_representation_constants.zig");
 
 const block_bytes: usize = 64 * 1024;
-pub const min_cells_per_block: usize = 16;
+/// Fewest cells a class may have in a block. Seven admits the classes up to
+/// 9136 bytes and stops there on purpose: a class wastes its rounding (about
+/// 11% on a 5/4 series) plus the block's tail, a page run wastes the last
+/// page, and the two cross at about 9 KB. 9136 (7 cells, 1.5 KB of tail)
+/// still beats page runs, which round 8193..9136 bytes up to three pages;
+/// the next class, 11408, would leave 8 KB of tail for five cells and no
+/// longer does. It was 16, which ended the series at 3760.
+pub const min_cells_per_block: usize = 7;
 
 /// §4.3 large-object dedicated mapping floor. This is a space boundary, not
 /// the small-class cutoff.
@@ -16,16 +23,12 @@ pub const min_class_bytes: usize = 16;
 pub const linear_max_bytes: usize = 128;
 const linear_class_count: usize = linear_max_bytes / min_class_bytes;
 
-/// Smallest class that covers `coverage_hundredths` of sub-64 KiB publications
-/// in the frozen mixed workload, per the `cutoffForCoverage` rule. Not 4 KiB,
-/// and not a round number: it is the last member of `nextGeometricClass`'s
-/// series that still fits `min_cells_per_block` cells in a 64 KiB block
-/// (`block_bytes / (3760 + 8) = 17`; the successor 4688 would fit only 13).
+/// The largest small class: the last member of `nextGeometricClass`'s series
+/// that still fits `min_cells_per_block` cells in a 64 KiB block.
 ///
-/// TGC S2-f measurement (2026-09-04, ReleaseFast, `--gc-stats` allocation
-/// histogram, one fixed-work run each on CPU19). The pre-S2 freeze at 128 was
-/// taken from an OBJECT-ONLY publication mix; string bodies became collector
-/// carriers in S2, and the p99 moved by more than an order of magnitude:
+/// Until 2026-11-23 this was 3760, the answer of the `cutoffForCoverage`
+/// rule over the frozen mixed workload below, which saturated at the
+/// geometric cap of the time (16 cells a block):
 ///
 ///   workload      below-large pubs   p50   p95     p99    covered by 128
 ///   deltablue          19,981,642     64   160     160    18,208,272 (91.1%)
@@ -36,13 +39,14 @@ const linear_class_count: usize = linear_max_bytes / min_class_bytes;
 ///   pdfjs (zoo)        21,806,898     96  >4096  >4096    12,989,640 (59.6%)
 ///   pdfjs.fixed        21,806,899     96  >4096  >4096    12,989,639 (59.6%)
 ///
-/// `>4096` is the histogram's `over_fine` answer (`fine_bucket_limit`): more
-/// than 5% of pdfjs's sub-64 KiB publications are larger than 4 KiB, so its
-/// p99 is above every class this geometry can hold. The rule
-/// (`cutoffForCoverage`, max p99 over the set) therefore saturates at the
-/// geometric cap, 3760. That is the intended answer, not a fallback: pdfjs
-/// paid a whole 4 KiB page for each of its 8.8M 129..4095-byte string bodies.
-pub const measured_max_small_payload: usize = 3760;
+/// Coverage of publications was the wrong thing to stop at. What a payload
+/// just past the ceiling pays is a whole page run: a 512-element array body
+/// (4096 bytes and its 8-byte prefix) took two pages, and regexp's 4.4 KB
+/// subject strings took 8 KB each -- the medium space held 4.6 MB for 2.5 MB
+/// of them. With the classes 4688, 5856, 7312 and 9136, regexp-octane's peak
+/// RSS falls 12.7% (17.6 -> 15.4 MB) and it runs 2% faster; pdfjs 2% on both
+/// counts; the other JetStream cases do not move.
+pub const measured_max_small_payload: usize = 9136;
 
 fn nextGeometricClass(prev: usize) usize {
     // Round *5/4 to nearest, then down to 16 so the series stays in ~1.20-1.25

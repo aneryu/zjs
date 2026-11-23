@@ -2049,7 +2049,7 @@ pub fn createProfiledConstructorInstance(
         const profile = function.ctorAllocProfile() orelse break :blk 0;
         break :blk if (profile.state == .live) profile.capacity else 0;
     } else 0;
-    // Up to four observed writes take the inline layouts object literals
+    // Up to eight observed writes take the inline layouts object literals
     // use: the values live in the object's own cell, so the dominant small
     // constructor allocates no separate value buffer and never grows one.
     // More than that reserves an exact external buffer.

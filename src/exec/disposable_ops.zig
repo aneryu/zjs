@@ -436,8 +436,7 @@ pub fn asyncDisposableStackContinuation(
     rejected: bool,
 ) !core.JSValue {
     const callback_object = try builtin_glue.createInternalCallback(rt, global, 1, .async_disposable_stack_continuation);
-    try callback_object.setOptionalValueSlot(rt, try callback_object.functionAsyncDisposeStackSlot(rt), stack.value());
-    (try callback_object.functionAsyncDisposeRejectedSlot(rt)).* = rejected;
+    try callback_object.initAsyncDisposeContinuation(rt, stack.value(), rejected);
     return callback_object.value();
 }
 

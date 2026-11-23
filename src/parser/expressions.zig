@@ -2270,7 +2270,13 @@ fn parseRegExpLiteral(s: *State) Error!void {
     };
     try Emitter.pushConst(s, pattern_string.value());
 
-    var compiled = regexp_lib.compilePatternAndFlagsWithOptions(s.scratch, pattern, flags, .{
+    // Not the compile arena: the regexp compiler frees its working sets as
+    // it goes (a case-insensitive class builds ~20 KB of them), and the arena
+    // can only take back its most recent allocation. A bundle with a few
+    // hundred such literals left megabytes of them behind until the whole
+    // script had compiled.
+    const regexp_allocator = s.runtime.?.nativeAllocator();
+    var compiled = regexp_lib.compilePatternAndFlagsWithOptions(regexp_allocator, pattern, flags, .{
         .host = core.regexp.libraryHost(s.runtime.?),
     }) catch |err| switch (err) {
         error.OutOfMemory => return Error.OutOfMemory,
@@ -2278,7 +2284,7 @@ fn parseRegExpLiteral(s: *State) Error!void {
         error.StackOverflow => return Error.StackOverflow,
         else => return Error.InvalidRegExp,
     };
-    defer compiled.deinit(s.scratch);
+    defer compiled.deinit(regexp_allocator);
     // qjs compiles a literal once while parsing, stores the lre bytecode as
     // an 8-bit JSString constant, and lets OP_regexp share that immutable
     // string with each fresh RegExp instance (quickjs.c).
@@ -2774,15 +2780,15 @@ fn parseObjectLiteral(s: *State) Error!void {
     }
     try s.expectToken(.rbrace);
     if (capacity_hint.eligible and capacity_hint.unique_count != 0) {
-        s.activeBuilder().code[object_opcode_pos] = if (capacity_hint.unique_count <= 2)
-            opcode.op.object_slots2
+        s.activeBuilder().code[object_opcode_pos] = if (capacity_hint.unique_count <= 4)
+            opcode.op.object_slots4
         else
-            opcode.op.object_slots4;
+            opcode.op.object_slots8;
     }
 }
 
 const ObjectLiteralCapacityHint = struct {
-    atoms: [4]Atom = undefined,
+    atoms: [8]Atom = undefined,
     unique_count: u8 = 0,
     eligible: bool = true,
 

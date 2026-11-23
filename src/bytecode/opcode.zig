@@ -422,13 +422,13 @@ pub const op = struct {
     /// Emit-time fusion: `push_this` + `put_loc0`. Size/stack match
     /// `push_this`; the following `put_loc0` stays in the stream.
     pub const push_this_put_loc0: u8 = 252;
-    /// `object_slots2` for three or four unique static keys: a four-entry
+    /// `object_slots4` for five to eight unique static keys: an eight-entry
     /// trailing allocation.
-    pub const object_slots4: u8 = 253;
+    pub const object_slots8: u8 = 253;
     /// zjs-only object-literal capacity hint. The parser emits this only
     /// when all keys are static and the final unique named-property count
-    /// is one or two, allowing a Shape-sized two-entry trailing allocation.
-    pub const object_slots2: u8 = 254;
+    /// is one to four, allowing a Shape-sized four-entry trailing allocation.
+    pub const object_slots4: u8 = 254;
 
     // Temporary opcodes (phase-1 emit, erased before resolve_labels).
     // Ids overlap the short opcodes above; phase-1 streams and final
@@ -2387,7 +2387,10 @@ test "C0 closed: late-encoding end state, reclaimed id and decode fingerprint" {
     // 10.7 pin: reassigning the quarantined id, moving a resident or
     // changing any slot state must consciously update this number in
     // the same commit that earns it.
-    try std.testing.expectEqual(@as(u64, 0x6c0bffe604a8c74b), decode.fingerprint);
+    // 2026-11-23: `object_slots2`/`object_slots4` renamed `object_slots4`/
+    // `object_slots8` (the cells hold four and eight one-word entries); ids
+    // and slot states unchanged.
+    try std.testing.expectEqual(@as(u64, 0x2ce13613b702e553), decode.fingerprint);
 }
 
 test "physical ledger is derived, not asserted by hand" {

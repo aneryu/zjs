@@ -8,6 +8,7 @@ const gc = @import("../core/gc.zig");
 const runtime = @import("../runtime.zig");
 const engine_services = @import("../engine_services.zig");
 const JSValue = @import("../core/value.zig").JSValue;
+const SourceText = @import("source_text.zig").SourceText;
 const opcode = bytecode.opcode;
 const EntryContract = bytecode.EntryContract;
 const pipeline_pc2line = bytecode.pipeline.pc2line;
@@ -250,10 +251,13 @@ pub const DebugInfo = extern struct {
     filename: atom.Atom,
     source_len: i32,
     pc2line_len: i32,
-    _padding: u32,
+    /// Offset of this function's `source_len` bytes within `source`.
+    source_off: u32,
     pc2line_buf: ?[*]u8,
-    /// NUL-terminated allocation whose logical length is `source_len`.
-    source_ptr: ?[*:0]const u8,
+    /// The text this function's source is a range of, shared with the
+    /// functions it is nested in or that are nested in it. Holds one
+    /// reference; null when no source was captured.
+    source: ?*SourceText,
 
     comptime {
         std.debug.assert(@sizeOf(@This()) == 32);
@@ -261,11 +265,10 @@ pub const DebugInfo = extern struct {
         std.debug.assert(@offsetOf(@This(), "filename") == 0x00);
         std.debug.assert(@offsetOf(@This(), "source_len") == 0x04);
         std.debug.assert(@offsetOf(@This(), "pc2line_len") == 0x08);
-        std.debug.assert(@offsetOf(@This(), "_padding") == 0x0c);
+        std.debug.assert(@offsetOf(@This(), "source_off") == 0x0c);
         std.debug.assert(@offsetOf(@This(), "pc2line_buf") == 0x10);
-        std.debug.assert(@offsetOf(@This(), "source_ptr") == 0x18);
+        std.debug.assert(@offsetOf(@This(), "source") == 0x18);
         std.debug.assert(@sizeOf(?[*]u8) == @sizeOf(usize));
-        std.debug.assert(@sizeOf(?[*:0]const u8) == @sizeOf(usize));
     }
 };
 
@@ -372,8 +375,8 @@ pub const CtorAllocProfile = extern struct {
 ///     unless `.own`; `secondary_slot` is its receiver slot. Prototype
 ///     and native-getter arms never carry a secondary entry.
 /// Nothing here is a GC edge: no slot holds a heap pointer. Storage is
-/// the `prop_sites` FAM tail of the owning FunctionBytecode,
-/// zero-initialised with it and freed with it.
+/// the `prop_sites` array of the owning FunctionBytecode, allocated zeroed
+/// when the function first misses a site and freed with it.
 ///
 /// 32 bytes, i.e. a power of two, so site addressing is `base + (idx << 5)`
 /// instead of a multiply (PERF-T-SPIKE fairness rule 2: a 24-byte stride
@@ -475,10 +478,10 @@ pub const FunctionBytecodeHotExtension = extern struct {
     /// realm word, apply-forward memo byte); the rest of the original
     /// 32-byte pad now carries the W1 property-site array pointer below.
     _ctor_alloc_pad: [24]u8 = @splat(0),
-    /// Property-site cache slots: `prop_site_count` entries at the
-    /// aligned `prop_sites` FAM tail behind this extension (null when
-    /// zero). Written once by `FunctionLayout.seedHeader`; the layout
-    /// re-reads `prop_site_count` to size the allocation on teardown.
+    /// Property-site cache slots: `prop_site_count` entries in a native
+    /// allocation of their own, null until the function's first site miss
+    /// (`FunctionBytecode.materializePropSites`) and freed with the function.
+    /// `prop_site_count` is written once by `FunctionLayout.seedHeader`.
     prop_sites: ?[*]function_bytecode.PropSiteCache = null,
     prop_site_count: u16 = 0,
     _tail_pad: [6]u8 = @splat(0),
@@ -1003,13 +1006,27 @@ pub const FunctionBytecodeImpl = extern struct {
         const header = pipeline_pc2line.decodeHeader(bytes) catch return .{};
         return .{ .line_num = header.line_num, .col_num = header.col_num };
     }
-    /// Original source text, or `null` if none was captured. Materializes the
-    /// `[]const u8` from the boxed `source_ptr` + `source_len` pair.
-    pub inline fn sourceText(self: *const FunctionBytecodeImpl) ?[]const u8 {
+    /// This function's view of its shared source text, or `null` if no
+    /// source was captured.
+    pub inline fn sourceView(self: *const FunctionBytecodeImpl) ?SourceText.View {
         const dbg = self.debugInfo() orelse return null;
-        const ptr = dbg.source_ptr orelse return null;
+        const text = dbg.source orelse return null;
         std.debug.assert(dbg.source_len >= 0);
-        return ptr[0..@intCast(dbg.source_len)];
+        return .{ .text = text, .off = dbg.source_off, .len = @intCast(dbg.source_len) };
+    }
+
+    /// Original source text, or `null` if none was captured.
+    pub inline fn sourceText(self: *const FunctionBytecodeImpl) ?[]const u8 {
+        const view = self.sourceView() orelse return null;
+        return view.bytes();
+    }
+
+    /// Source bytes this function accounts for: the whole shared text when
+    /// it is the function the text was created for, nothing for a function
+    /// nested in that one.
+    pub fn ownedSourceBytes(self: *const FunctionBytecodeImpl) usize {
+        const view = self.sourceView() orelse return 0;
+        return if (view.isWhole()) view.text.allocationBytes() else 0;
     }
 
     pub inline fn scriptOrModule(self: *const FunctionBytecodeImpl) atom.Atom {
@@ -1026,10 +1043,35 @@ pub const FunctionBytecodeImpl = extern struct {
         return hot.prop_site_count;
     }
 
+    /// Give this function its property-site caches: `prop_site_count`
+    /// zeroed entries the extension owns from here on. The interpreter calls
+    /// this on a function's first site miss, so a function that never runs
+    /// -- most of a loaded bundle -- carries none: allocated with the
+    /// function they were a quarter of first-inspector-code-load's bytecode
+    /// bytes (890k sites, 28 MB, for 99k functions). The bytes are charged
+    /// to the heap budget here and discharged in `deinit`.
+    ///
+    /// Returns the existing array when there is one, and null when the
+    /// function has no sites or the allocation fails. Never collects.
+    pub fn materializePropSites(self: *FunctionBytecodeImpl, rt: *runtime.JSRuntime) ?[]function_bytecode.PropSiteCache {
+        const hot = self.layout().hotExtensionPtrMut(self) orelse return null;
+        const count: usize = hot.prop_site_count;
+        if (count == 0) return null;
+        if (hot.prop_sites) |sites| return sites[0..count];
+        const Site = function_bytecode.PropSiteCache;
+        const bytes = rt.allocNativeAlignedBytesNoTrigger(count * @sizeOf(Site), .of(Site)) catch return null;
+        const sites: []Site = @as([*]Site, @ptrCast(@alignCast(bytes.ptr)))[0..count];
+        @memset(sites, .{});
+        rt.gc.heap_budget.charge(bytes.len);
+        hot.prop_sites = sites.ptr;
+        return sites;
+    }
+
     /// The property-site slot a field instruction's `cache_idx` operand
-    /// names, or null for the no-cache index (255) and for indices past
+    /// names, or null for the no-cache index (255), for indices past
     /// the function's slot count (fixture streams carry placeholder
-    /// bytes). The resident handlers do not call this: they read
+    /// bytes) and for a function whose sites are not materialized yet.
+    /// The resident handlers do not call this: they read
     /// `Vm.prop_sites` (published per frame) so the hit path is one
     /// shifted index, no optional and no extension walk.
     pub inline fn propSiteCache(self: *const FunctionBytecodeImpl, idx: u8) ?*function_bytecode.PropSiteCache {
@@ -1290,18 +1332,23 @@ pub const FunctionBytecodeImpl = extern struct {
             dbg.pc2line_buf = null;
             dbg.pc2line_len = 0;
             if (pc2line_buf.len != 0) mem.freeNative(u8, pc2line_buf);
-            if (dbg.source_ptr) |src_ptr| {
-                std.debug.assert(dbg.source_len >= 0);
-                const logical_len: usize = @intCast(dbg.source_len);
-                const src = src_ptr[0 .. logical_len + 1];
-                dbg.source_ptr = null;
+            if (dbg.source) |text| {
+                dbg.source = null;
+                dbg.source_off = 0;
                 dbg.source_len = 0;
-                mem.freeNative(u8, @constCast(src));
+                if (text.release()) |allocation| mem.freeNativeAlignedBytes(allocation, SourceText.alignment);
             }
         }
 
         if (hot_extension_ptr) |hot| {
             hot.script_or_module = atom.null_atom;
+            if (hot.prop_sites) |sites| {
+                const Site = function_bytecode.PropSiteCache;
+                const bytes = @as([*]u8, @ptrCast(sites))[0 .. @as(usize, hot.prop_site_count) * @sizeOf(Site)];
+                hot.prop_sites = null;
+                rt.gc.heap_budget.discharge(bytes.len);
+                rt.freeNativeAlignedBytes(bytes, .of(Site));
+            }
         }
 
         // Pass B receives only the header pointer. Preserve the minimum
@@ -1323,7 +1370,7 @@ pub const FunctionBytecodeImpl = extern struct {
         var bytes: usize = layout_value.mainPayloadBytes();
         if (self.debugInfo()) |dbg| {
             bytes = addSliceBytes(bytes, u8, @intCast(dbg.pc2line_len));
-            if (dbg.source_ptr != null) bytes = addSaturating(bytes, @as(usize, @intCast(dbg.source_len)) + 1);
+            bytes = addSaturating(bytes, self.ownedSourceBytes());
         }
         return bytes;
     }
@@ -1352,10 +1399,6 @@ pub const FunctionLayout = struct {
     byte_code_off: usize,
     byte_code_end: usize,
     hot_off: ?usize,
-    /// Aligned start of the `PropSiteCache` array, or null when there are
-    /// no slots. Sits behind the hot extension so every QuickJS core
-    /// offset and the extension's exact-code_end placement are untouched.
-    prop_sites_off: ?usize,
     total_size: usize,
 
     pub const Shape = struct {
@@ -1401,14 +1444,9 @@ pub const FunctionLayout = struct {
             std.math.add(usize, offset, @sizeOf(FunctionBytecodeHotExtension)) catch return error.BytecodeOverflow
         else
             byte_code_end;
-        const prop_sites_off: ?usize = if (prop_site_count != 0)
-            std.mem.alignForward(usize, hot_end, @alignOf(function_bytecode.PropSiteCache))
-        else
-            null;
-        const total_size = if (prop_sites_off) |offset|
-            std.math.add(usize, offset, prop_site_count * @sizeOf(function_bytecode.PropSiteCache)) catch return error.BytecodeOverflow
-        else
-            hot_end;
+        // The property sites are not part of this allocation: they are
+        // materialized on first use (`materializePropSites`).
+        const total_size = hot_end;
 
         // The pinned QuickJS order is naturally aligned for both supported
         // JSValue representations; padding there would be a layout bug.
@@ -1432,7 +1470,6 @@ pub const FunctionLayout = struct {
             .byte_code_off = byte_code_off,
             .byte_code_end = byte_code_end,
             .hot_off = hot_off,
-            .prop_sites_off = prop_sites_off,
             .total_size = total_size,
         };
     }
@@ -1494,11 +1531,6 @@ pub const FunctionLayout = struct {
         return packedSlice(fb, u8, self.byte_code_off, self.byte_code_len, self.total_size);
     }
 
-    pub fn propSitesSliceMut(self: @This(), fb: *FunctionBytecodeImpl) []function_bytecode.PropSiteCache {
-        const offset = self.prop_sites_off orelse return &.{};
-        return packedSlice(fb, function_bytecode.PropSiteCache, offset, self.prop_site_count, self.total_size);
-    }
-
     pub fn hotExtensionPtrMut(self: @This(), fb: *FunctionBytecodeImpl) ?*align(1) FunctionBytecodeHotExtension {
         const offset = self.hot_off orelse return null;
         const bytes: [*]u8 = @ptrCast(fb);
@@ -1520,9 +1552,8 @@ pub const FunctionLayout = struct {
         fb.closure_var = if (closure_var.len == 0) null else closure_var.ptr;
         fb.byte_code = if (byte_code.len == 0) null else byte_code.ptr;
         if (self.hotExtensionPtrMut(fb)) |hot| {
-            const prop_sites = self.propSitesSliceMut(fb);
             hot.prop_site_count = @intCast(self.prop_site_count);
-            hot.prop_sites = if (prop_sites.len == 0) null else prop_sites.ptr;
+            hot.prop_sites = null;
         }
     }
 

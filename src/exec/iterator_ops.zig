@@ -3926,7 +3926,9 @@ noinline fn cacheIteratorResultShape(rt: *core.JSRuntime, ctx: *core.JSContext, 
         .{ .atom_id = core.atom.ids.value, .flags = data_all },
         .{ .atom_id = core.atom.ids.done, .flags = data_all },
     };
-    const shape_ref = try rt.shapes.sharedShapeWithProperties(rt, prototype, &properties, 0);
+    // Sized for the inline cell `createPlainObjectSlots2FromShape` gives the
+    // result: a shape's `prop_size` is its objects' capacity record.
+    const shape_ref = try rt.shapes.sharedShapeWithProperties(rt, prototype, &properties, core.Object.inline_capacity_narrow - properties.len);
     // The realm is a holder from here on: any object mutating its own copy
     // of this layout must clone first.
     shape_ref.markShared();

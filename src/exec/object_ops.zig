@@ -2348,10 +2348,17 @@ pub noinline fn createArgumentsObject(ctx: *core.JSContext, global: *core.Object
         // on a failed construction).
         const thrower = try throwTypeErrorIntrinsicForGlobal(ctx.runtime, global);
         const iterator_value = try argumentsIteratorValueOwned(ctx, global);
+        // The `callee` pair is a storage cell of its own, named by this frame
+        // alone until the object below takes it.
+        const callee = try core.Object.createAccessorPair(ctx.runtime, thrower, thrower);
+        const callee_headers = [_]core.runtime.HeaderRootValue{.{ .header = core.Object.accessorPairHeader(callee) }};
+        var callee_root = core.runtime.ValueRootFrame{ .headers = &callee_headers };
+        callee_root.activate(ctx.runtime);
+        defer callee_root.deactivate(ctx.runtime);
         const entries = [_]core.property.Entry{
             .{ .slot = .{ .data = core.JSValue.int32(@intCast(args.len)) } },
             .{ .slot = .{ .data = iterator_value } },
-            .{ .slot = .{ .accessor = core.property.Accessor.fromBorrowedValues(thrower, thrower) } },
+            .{ .slot = .{ .accessor = callee } },
         };
         break :blk try core.Object.createArgumentsFromShape(ctx.runtime, core.class.ids.arguments, initial_shape, &entries);
     };

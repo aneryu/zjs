@@ -18,6 +18,7 @@ pub const FunctionLayout = function_bytecode.FunctionLayout;
 pub const PropSiteCache = function_bytecode.PropSiteCache;
 pub const CallFacts = function_bytecode.CallFacts;
 pub const FunctionDef = function_def.FunctionDef;
+pub const SourceText = @import("bytecode/source_text.zig").SourceText;
 
 pub const pipeline = struct {
     pub const pc2line = @import("bytecode/pc2line.zig");
@@ -189,5 +190,6 @@ test "dynamic shape index preserves all declared effects and absent forms" {
 comptime {
     if (@import("builtin").is_test and @import("build_options").zjs_unified_test_suite) {
         _ = @import("bytecode/tests.zig");
+        _ = @import("bytecode/source_text.zig");
     }
 }

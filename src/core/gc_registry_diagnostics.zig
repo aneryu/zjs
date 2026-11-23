@@ -321,7 +321,9 @@ pub fn recordMinor(self: *Registry, result: CollectionResult) void {
     // the release is not part of the pause it reports. It also advances `Heap.clock_ns`, which is what makes
     // the idle gates measure real idleness again instead of
     // ageing against a clock that only ticked 24 times.
-    _ = self.block_heap.releaseFreeBlockPages(gc.schedulingNanos());
+    const now_ns = gc.schedulingNanos();
+    _ = self.block_heap.releaseFreeBlockPages(now_ns);
+    self.block_heap.trimProcessHeapIfDue(now_ns, gc.schedulingNanos);
     // A minor that precedes a major in the same poll contributes
     // its reclaim to the freed account but never its time to the
     // major's pause ring.
@@ -343,7 +345,18 @@ pub fn completeMajor(self: *Registry, result: CollectionResult) void {
     recordPauseSample(self, result.duration_ns);
     self.scheduler.endMajorCycle();
     self.resetGrowthThreshold();
-    _ = self.block_heap.releaseFreeBlockPages(gc.schedulingNanos());
+    const now_ns = gc.schedulingNanos();
+    if (self.pacer.enabled) {
+        const live = self.heap_budget.bytes;
+        const rule = self.heap_budget.gc_threshold;
+        const floor = @min(rule, live +| gc.small_heap_major_headroom_bytes);
+        const paced = self.pacer.endMajor(now_ns, live, rule, floor);
+        if (paced < rule) self.stats.threshold_paced_hits +|= 1;
+        self.heap_budget.gc_threshold = paced;
+    }
+    _ = self.block_heap.releaseFreeBlockPages(now_ns);
+    self.block_heap.trim_due = true;
+    self.block_heap.trimProcessHeapIfDue(now_ns, gc.schedulingNanos);
 }
 
 /// Close a failed major and ask for a retry.
@@ -357,9 +370,6 @@ pub fn failMajor(self: *Registry, err: CollectionError) void {
     self.requestGC(.collection_failed, .soon);
 }
 
-/// Live bytes from which a major's next threshold grows by 2.5x instead of 2x.
-pub const large_heap_growth_min_live_bytes: usize = 32 * 1024 * 1024;
-
 pub fn resetGrowthThreshold(self: *Registry) void {
     // qjs's rule (js_trigger_gc after JS_RunGC, quickjs.c) is
     // threshold = malloc_size + (malloc_size >> 1). The tracer uses 2x, and
@@ -372,25 +382,24 @@ pub fn resetGrowthThreshold(self: *Registry) void {
     // whole-heap majors at 1.5x).
     // JSC's precedent for a full-tracing heap is a growth factor of 2 on
     // small heaps (smallHeapGrowthFactor, OptionsList.h:219; "small" is
-    // heap < 25% of RAM). The factor here was 1.75 while §1.3 capped
+    // heap < 25% of RAM). The factor here was 1.75 while 1.3 capped
     // cycle peak/live at 1.8; the owner renegotiated that cap to 2.0 on
     // 2026-08-29 (ABBA n=16 pricing: splay cycles -7.25%, six-benchmark
     // geomean 0.9867, peak RSS +10-13%).
     // Steady-state cycle peak/live equals this factor by construction,
-    // so the constant and the §1.3 cap must move together.
-    // Large heaps grow by 2.5x (owner decision 2026-11-16, splay/GC pacing
-    // proposal): a whole-heap trace of a large live set is the expensive
-    // part, and measured peak RSS of the large-heap case (splay) did not move
-    // with the factor, while small heaps paid +11% (earley-boyer) for no
-    // time win. JSC likewise tiers its growth factor by heap size. Below the
-    // tier the §1.3 2.0 cap and factor stand unchanged; above it the cap is
-    // 2.5 (measured +22% peak RSS on splay and json-parse-inspector for
-    // -6.5% / -8.6% time). docs/gc-invariants.md "Major pacing".
+    // so the constant and the 1.3 cap must move together.
+    // From 2026-11-16 to 2026-11-23 a live heap of 32 MiB or more grew by
+    // 2.5x (splay -6.5% and json-parse-inspector -8.6% in time for +22% peak
+    // RSS). The owner's goal since is memory at QuickJS's level, and the
+    // pacer now lowers the threshold wherever a major is cheap, so what the
+    // tier still decided was the workloads where it is not, and the step a
+    // growing heap takes: one factor again. Measured over 56 JetStream
+    // cases: time +0.4% and peak RSS -0.5% in the mean, all of it in three
+    // cases: splay 326 -> 252 MB for +17% time (0.92x QuickJS), threejs
+    // 492 -> 367 MB for +4.5%, json-parse-inspector 130 -> 116 MB for +3%.
+    // docs/gc-invariants.md "Major pacing".
     const live_now = self.heap_budget.bytes;
-    const grown = if (live_now >= large_heap_growth_min_live_bytes)
-        std.math.add(usize, live_now, live_now + live_now / 2) catch std.math.maxInt(usize)
-    else
-        std.math.add(usize, live_now, live_now) catch std.math.maxInt(usize);
+    const grown = std.math.add(usize, live_now, live_now) catch std.math.maxInt(usize);
     // ...plus room for one nursery. Half of a small live set is less than
     // a nursery, and since the threshold is tested before a minor is
     // offered, such a threshold would be crossed first every time and
@@ -872,7 +881,7 @@ pub fn liveCountKind(self: *const Registry, kind: GcKind) usize {
     return count;
 }
 
-test "major threshold grows 2x below the large-heap tier and 2.5x from it" {
+test "major threshold is twice the live heap above the small-heap floor" {
     const rt = try JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
     const saved_bytes = rt.gc.heap_budget.bytes;
@@ -881,12 +890,15 @@ test "major threshold grows 2x below the large-heap tier and 2.5x from it" {
         rt.gc.heap_budget.bytes = saved_bytes;
         rt.gc.heap_budget.gc_threshold = saved_threshold;
     }
-    const tier = large_heap_growth_min_live_bytes;
-    // Large enough that the nursery-headroom floor never wins.
-    rt.gc.heap_budget.bytes = tier - 8;
+    // Large enough that the nursery-headroom floor never wins, on both
+    // sides of the size where a second factor used to start.
+    for ([_]usize{ 32 * 1024 * 1024 - 8, 32 * 1024 * 1024, 512 * 1024 * 1024 }) |live| {
+        rt.gc.heap_budget.bytes = live;
+        rt.gc.resetGrowthThreshold();
+        try std.testing.expectEqual(2 * live, rt.gc.heap_budget.gc_threshold);
+    }
+    // Under it the floor decides.
+    rt.gc.heap_budget.bytes = 64 * 1024;
     rt.gc.resetGrowthThreshold();
-    try std.testing.expectEqual(2 * (tier - 8), rt.gc.heap_budget.gc_threshold);
-    rt.gc.heap_budget.bytes = tier;
-    rt.gc.resetGrowthThreshold();
-    try std.testing.expectEqual(tier * 5 / 2, rt.gc.heap_budget.gc_threshold);
+    try std.testing.expectEqual(64 * 1024 + gc.small_heap_major_headroom_bytes, rt.gc.heap_budget.gc_threshold);
 }

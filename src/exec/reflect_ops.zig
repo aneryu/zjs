@@ -53,7 +53,7 @@ fn proxyRevocable(ctx: *core.JSContext, global: ?*core.Object, args: []const cor
     // Data carriers deliberately do not populate the true-C-function record
     // cache; dispatch decodes this stable id in the final caller-data arm.
     revoke_object.nativeFunctionIdSlot().* = core.function.nativeBuiltinId(.reflect, @backingInt(StaticMethod.proxy_revoke));
-    try revoke_object.setOptionalValueSlot(rt, try revoke_object.functionProxyRevokeTargetSlot(rt), proxy.value());
+    try revoke_object.setFunctionProxyRevokeTarget(rt, proxy.value());
     try defineObjectProperty(rt, object, core.atom.ids.revoke, revoke);
     return object.value();
 }
@@ -62,8 +62,7 @@ fn proxyRevocable(ctx: *core.JSContext, global: ?*core.Object, args: []const cor
 /// so subsequent trap lookups throw. Mirrors QuickJS `js_proxy_revoke`. The
 /// `.reflect` record handler (`reflectCall`) forwards the `proxy_revoke` id here.
 fn revokeProxy(rt: *core.JSRuntime, function_object: *core.Object) !core.JSValue {
-    const proxy_slot = try function_object.functionProxyRevokeTargetSlot(rt);
-    const proxy_value = function_object.takeOptionalValueSlot(proxy_slot) orelse return core.JSValue.undefinedValue();
+    const proxy_value = function_object.takeFunctionProxyRevokeTarget() orelse return core.JSValue.undefinedValue();
     const proxy = thisObject(proxy_value) orelse return core.JSValue.undefinedValue();
     proxy.clearOptionalValueSlot(rt, proxy.proxyHandlerSlot());
     return core.JSValue.undefinedValue();

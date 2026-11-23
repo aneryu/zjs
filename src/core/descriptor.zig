@@ -134,11 +134,17 @@ pub fn flagsFromDescriptor(desc: Descriptor) property.Flags {
 }
 
 /// Borrow the descriptor's values into a new slot; the object publishes edges.
-pub fn slotFromDescriptor(desc: Descriptor) property.Slot {
+/// An accessor slot points at `pair`, which this fills from the descriptor:
+/// a freshly minted pair cell for a slot that will be stored
+/// (`Object.createAccessorPair`), a local for a comparison.
+pub fn slotFromDescriptor(desc: Descriptor, pair: ?*property.Accessor) property.Slot {
     return switch (desc.kind) {
         .generic => .{ .data = JSValue.undefinedValue() },
         .data => .{ .data = desc.value },
-        .accessor => .{ .accessor = property.Accessor.fromBorrowedValues(desc.getter, desc.setter) },
+        .accessor => blk: {
+            pair.?.* = property.Accessor.fromBorrowedValues(desc.getter, desc.setter);
+            break :blk .{ .accessor = pair.? };
+        },
     };
 }
 
@@ -180,7 +186,8 @@ pub fn isCompatibleDescriptor(extensible: bool, current: ?Descriptor, desc: Desc
     // An absent kind behaves as data at this boundary. Preserve its value
     // and attributes, rather than applying new-property generic defaults.
     if (stored.kind == .generic) stored.kind = .data;
-    return isCompatible(flagsFromDescriptor(stored), slotFromDescriptor(stored), desc);
+    var pair: property.Accessor = .{};
+    return isCompatible(flagsFromDescriptor(stored), slotFromDescriptor(stored, &pair), desc);
 }
 
 /// Complete an update from an existing, materialized slot. Values are borrowed.

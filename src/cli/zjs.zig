@@ -17,6 +17,14 @@ pub const panic = switch (@import("builtin").mode) {
     .fast, .small => std.debug.simple_panic,
     else => std.debug.FullPanic(std.debug.defaultPanic),
 };
+/// The standard library gives every thread an alternate signal stack, a
+/// 256 KiB thread-local array, for the segfault handler to report a stack
+/// overflow from. The loader zero-fills thread-local storage, so that is a
+/// quarter megabyte resident in every process -- 7% of an empty script's
+/// peak. Builds that install no segfault handler have no use for it.
+pub const std_options: std.Options = .{
+    .signal_stack_size = if (std.debug.default_enable_segfault_handler) 1 << 18 else null,
+};
 const max_include_paths = 16;
 
 pub const CliError = error{
@@ -285,7 +293,27 @@ fn printUsage(io: std.Io) void {
     cli_process.printError(io, "usage: zjs" ++ usage_options ++ " -e <script>\n       zjs" ++ usage_options ++ " [-m|-s] <file.js> [args...]\n");
 }
 
+extern "c" fn mallopt(param: c_int, value: c_int) c_int;
+
+/// glibc serves a request of this size or more from its own mapping, and
+/// returns the mapping when it is freed.
+const libc_mmap_threshold_bytes: c_int = 256 * 1024;
+
+/// Pin glibc's mmap threshold. Left alone it follows the largest mapped
+/// chunk ever freed, up to 32 MiB: after the first big buffer is freed every
+/// later one comes out of the brk heap and stays resident when freed, grown
+/// by copying into fresh pages. `JSON.stringify` of a 7 MB document kept a
+/// 17 MB heap for its output buffer; a compilation's arena chunks stayed
+/// for the rest of the run. (The compile arena keeps its own chunk between
+/// back-to-back compilations, so pinning costs a compiling loop nothing.)
+fn pinLibcMmapThreshold() void {
+    if (comptime !@import("builtin").target.isGnuLibC()) return;
+    const m_mmap_threshold: c_int = -3;
+    _ = mallopt(m_mmap_threshold, libc_mmap_threshold_bytes);
+}
+
 pub fn main(init: std.process.Init) !void {
+    pinLibcMmapThreshold();
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     var problem: ?UsageProblem = null;
     var command = parseArgsExplained(argv[1..], &problem) catch {
@@ -623,11 +651,8 @@ fn fingerprintFunctionBytecode(hasher: *std.hash.Wyhash, fb: *const zjs.bytecode
             function_count.*,     code.len,       fb.arg_count, fb.var_count,   fb.defined_arg_count, fb.stack_size,
             fb.closure_var_count, fb.cpool_count, fb.js_mode,   fb.flag_byte17, fb.flag_byte18,
         });
-        if (fb.debugInfo()) |debug| {
-            if (debug.source_ptr) |source_ptr| {
-                const source_len: usize = @intCast(@max(debug.source_len, 0));
-                try out.print("    src: {s}\n", .{source_ptr[0..@min(source_len, 200)]});
-            }
+        if (fb.sourceText()) |source| {
+            try out.print("    src: {s}\n", .{source[0..@min(source.len, 200)]});
         }
         try out.print("    ", .{});
         for (code) |byte| try out.print("{x:0>2}", .{byte});
@@ -1102,12 +1127,11 @@ fn dumpGcBlockHeapStats(writer: *std.Io.Writer, registry: *const zjs.core.gc.Reg
         .{ ", young ", st.hot_publish_rejected_young },
         .{ ", listed ", st.hot_publish_rejected_listed },
         .{ ", decommitted ", st.hot_publish_rejected_decommitted },
-        .{ ", cached-k ", st.hot_publish_rejected_cached_k },
-        .{ ", k-rejected reopens ", st.hot_blocks_k_rejected },
     }, "\n");
     try writeCounterLine(writer, &.{
         .{ "gc: major threshold resets growth ", registry.stats.threshold_growth_hits },
         .{ ", small-heap-floor ", registry.stats.threshold_floor_hits },
+        .{ ", paced below the rule ", registry.stats.threshold_paced_hits },
     }, "\n");
     // TGC S4-d spec 2.4 deletion probe. The middle number is the one that
     // has to read 0 on every workload: a plain, payload-free, unstamped
@@ -1632,17 +1656,17 @@ test "zjs registry diagnostic panels preserve populated snapshot" {
     try dumpGcPauses(&writer, null);
     try dumpGcPauses(&writer, .{ .samples = 3, .p50_ns = 2, .p95_ns = 3, .p99_ns = 5, .max_ns = 7 });
     const expected =
-        \\gc: allocation histogram publications 3, payload bytes 70160, p50-below-large 32, p95-below-large 128, p99-below-large 128, max-small 3760, covered-by-small 2/2 below-large, large 1
+        \\gc: allocation histogram publications 3, payload bytes 70160, p50-below-large 32, p95-below-large 128, p99-below-large 128, max-small 9136, covered-by-small 2/2 below-large, large 1
         \\gc: block census classed superblocks 0, other 0, uninitialized slots 0
         \\gc: block census columns cell_bytes blocks cells allocated occ_x1000 empty lt10 lt50 ge50 young decommitted active hot free
         \\gc: block census total 0 0 0 0 0 0 0 0 0 0 0 0 0 0
         \\gc: block heap committed 101 live 0 committed/live-x1000 0 superblocks 103 large maps 104
-        \\gc: block heap hot reuse published 115, reopened 116, bitmap reclaimed cells 126
-        \\gc: block heap hot publish rejects empty 117, capacity 118, active 119, doomed 120, young 121, listed 122, decommitted 123, cached-k 124, k-rejected reopens 125
-        \\gc: major threshold resets growth 29, small-heap-floor 30
+        \\gc: block heap hot reuse published 115, reopened 116, bitmap reclaimed cells 124
+        \\gc: block heap hot publish rejects empty 117, capacity 118, active 119, doomed 120, young 121, listed 122, decommitted 123
+        \\gc: major threshold resets growth 29, small-heap-floor 30, paced below the rule 35
         \\gc: object destructor calls 32, plain-object calls 33, plain objects carrying the finalizer bit 34
         \\gc: block heap page returns cumulative decommitted 109, recommitted 110
-        \\gc: block heap medium superblocks returned 127, bytes 128
+        \\gc: block heap medium superblocks returned 125, bytes 126
         \\gc: block heap decommit checks 111, released blocks cumulative 0, current bytes 0, max batch bytes 112
         \\gc: process heap trim attempts 113, successes 114
         \\gc: collection entries total 321, major completed 322, minor completed 0, failed 326

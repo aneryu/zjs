@@ -297,6 +297,81 @@ pub const UnhandledRejectionEntry = struct {
     reason: JSValue = JSValue.undefinedValue(),
 };
 
+/// What a realm's auto-init property slots point at.
+pub const AutoInitState = struct {
+    /// The record of every function's lazy `prototype` slot (id PROTOTYPE):
+    /// the same two words for every function of the realm, so one record
+    /// serves them all and creating a function allocates none.
+    prototype: property.AutoInitSlot,
+    /// Records behind the PROP and MODULE_NS slots.
+    records: AutoInitRecords = .{},
+};
+
+/// Records behind a realm's auto-init property slots (`property.AutoInitSlot`).
+///
+/// A slot holds a pointer to its record, and the record names the realm, so
+/// the records live as long as the realm does and are freed with it. They are
+/// handed out from blocks: a method table installs its whole run at once
+/// (`reserve`), single definitions take the tail of the last block (`add`).
+/// Nothing here collects -- the bootstrap loops that install the slots have no
+/// safepoint.
+pub const AutoInitRecords = struct {
+    head: ?*Block = null,
+
+    const Block = extern struct {
+        next: ?*Block,
+        capacity: usize,
+        used: usize,
+
+        fn records(self: *Block) [*]property.AutoInitSlot {
+            const base: [*]u8 = @ptrCast(self);
+            return @ptrCast(@alignCast(base + @sizeOf(Block)));
+        }
+
+        fn bytes(self: *Block) []u8 {
+            const base: [*]u8 = @ptrCast(self);
+            return base[0 .. @sizeOf(Block) + self.capacity * @sizeOf(property.AutoInitSlot)];
+        }
+    };
+
+    const block_alignment: std.mem.Alignment = .of(Block);
+    const single_block_capacity: usize = 61;
+
+    /// `count` uninitialized records with stable addresses.
+    pub fn reserve(self: *AutoInitRecords, rt: *JSRuntime, count: usize) ![]property.AutoInitSlot {
+        if (count == 0) return &.{};
+        if (self.head) |block| {
+            if (block.capacity - block.used >= count) {
+                const run = block.records()[block.used..][0..count];
+                block.used += count;
+                return run;
+            }
+        }
+        const capacity = @max(count, single_block_capacity);
+        const size = @sizeOf(Block) + capacity * @sizeOf(property.AutoInitSlot);
+        const storage = try rt.allocNativeAlignedBytesNoTrigger(size, block_alignment);
+        const block: *Block = @ptrCast(@alignCast(storage.ptr));
+        block.* = .{ .next = self.head, .capacity = capacity, .used = count };
+        self.head = block;
+        return block.records()[0..count];
+    }
+
+    pub fn add(self: *AutoInitRecords, rt: *JSRuntime, record: property.AutoInitSlot) !*property.AutoInitSlot {
+        const run = try self.reserve(rt, 1);
+        run[0] = record;
+        return &run[0];
+    }
+
+    pub fn deinit(self: *AutoInitRecords, rt: *JSRuntime) void {
+        var cursor = self.head;
+        self.head = null;
+        while (cursor) |block| {
+            cursor = block.next;
+            rt.freeNativeAlignedBytes(block.bytes(), block_alignment);
+        }
+    }
+};
+
 pub const RealmContext = struct {
     pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.realm_context);
     pub const Options = ContextOptions;
@@ -305,13 +380,13 @@ pub const RealmContext = struct {
 
     comptime {
         std.debug.assert(@offsetOf(@This(), "header") == 0);
-        std.debug.assert(@sizeOf(@This()) == 1424);
+        std.debug.assert(@sizeOf(@This()) == 1440);
         std.debug.assert(@alignOf(@This()) == 16);
-        std.debug.assert(@offsetOf(@This(), "runtime") == 16);
-        std.debug.assert(@offsetOf(@This(), "modules") == 96);
-        std.debug.assert(@offsetOf(@This(), "publication_state") == 1415);
-        std.debug.assert(@offsetOf(@This(), "global") == 168);
-        std.debug.assert(trace_list_previous_offset == 1416);
+        std.debug.assert(@offsetOf(@This(), "runtime") == 1304);
+        std.debug.assert(@offsetOf(@This(), "modules") == 640);
+        std.debug.assert(@offsetOf(@This(), "publication_state") == 1420);
+        std.debug.assert(@offsetOf(@This(), "global") == 712);
+        std.debug.assert(trace_list_previous_offset == 1432);
         std.debug.assert(trace_list_previous_offset + @sizeOf(?*gc.Header) == @sizeOf(@This()));
         // The tail hole must not overlap a declared field.
         for (@typeInfo(@This()).@"struct".field_names, @typeInfo(@This()).@"struct".field_types) |field_name, field_type| {
@@ -344,6 +419,12 @@ pub const RealmContext = struct {
     /// The host API may release this create-ref exactly once; leftover
     /// `visitRealm` edges are ordinary RC, not a second `destroy`.
     host_api_release_consumed: bool = false,
+    /// The records this realm's auto-init property slots point at.
+    auto_init: *AutoInitState,
+    /// The declared fields would otherwise end exactly on the struct's
+    /// 16-byte alignment and leave no tail hole for the trace list link
+    /// (`trace_list_previous_offset`); this byte opens the next 16.
+    tail_hole_spacer: u8 = 0,
     /// Realm-local module map. Every linked record's list base-ref is an owned
     /// Context -> ModuleRecord GC edge; record addresses stay stable.
     modules: module.Registry,
@@ -408,7 +489,7 @@ pub const RealmContext = struct {
     host_scheduler: ?HostScheduler = null,
     module_source_loader: ?*const ModuleSourceLoader = null,
 
-    pub const trace_list_previous_offset: usize = 1416;
+    pub const trace_list_previous_offset: usize = 1432;
 
     /// O(1) list predecessor stored in the compact layout's tail hole.
     pub inline fn traceListPreviousPtr(self: *RealmContext) *?*gc.Header {
@@ -463,9 +544,13 @@ pub const RealmContext = struct {
 
     fn initConstructing(self: *RealmContext, rt: *JSRuntime, options: ContextOptions) !void {
         if (options.stack_size) |stack_size| rt.setStackSize(stack_size);
+        const auto_init = try rt.createNative(AutoInitState);
+        errdefer rt.destroyNative(AutoInitState, auto_init);
+        auto_init.* = .{ .prototype = property.AutoInitSlot.initPrototype(&self.header) };
         self.* = .{
             .header = .{},
             .runtime = rt,
+            .auto_init = auto_init,
             .track_unhandled_rejections = options.track_unhandled_rejections,
             .modules = module.Registry.init(rt, rt.atoms, rt.gc),
             .random_state = realmMathRandomSeed(options.math_random_seed),
@@ -825,6 +910,8 @@ pub const RealmContext = struct {
             self.regexp_legacy_statics = null;
         }
         self.deinitClassPrototypeSlots();
+        self.auto_init.records.deinit(rt);
+        rt.destroyNative(AutoInitState, self.auto_init);
     }
 
     /// Drop the host create-ref. The realm is tracer-owned: it stays alive
@@ -1313,3 +1400,26 @@ pub const RealmRef = extern struct {
         self.ptr = null;
     }
 };
+
+test "auto-init records keep their addresses across blocks and are freed with the realm" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const realm = try RealmContext.create(rt, .{});
+    defer realm.destroy();
+    const records = &realm.auto_init.records;
+    const before = rt.allocation_diagnostics.allocated_bytes;
+    const first = try records.add(rt, property.AutoInitSlot.initPrototype(&realm.header));
+    // A run larger than a block gets a block of its own; the earlier record
+    // does not move, and later single records fill the newest block.
+    const run = try records.reserve(rt, 200);
+    try std.testing.expectEqual(@as(usize, 200), run.len);
+    for (run) |*record| record.* = property.AutoInitSlot.initPrototype(&realm.header);
+    const second = try records.add(rt, property.AutoInitSlot.initPrototype(&realm.header));
+    try std.testing.expect(@intFromPtr(second) != @intFromPtr(first));
+    try std.testing.expectEqual(&realm.header, first.realm_and_id.realmHeader().?);
+    try std.testing.expectEqual(property.AutoInitId.prototype, run[199].realm_and_id.id());
+    try std.testing.expect(rt.allocation_diagnostics.allocated_bytes > before);
+    // The record every function's lazy `prototype` slot shares.
+    try std.testing.expectEqual(&realm.header, realm.auto_init.prototype.realm_and_id.realmHeader().?);
+    try std.testing.expectEqual(property.AutoInitId.prototype, realm.auto_init.prototype.realm_and_id.id());
+}

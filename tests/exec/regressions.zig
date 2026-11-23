@@ -9285,3 +9285,302 @@ test "typed array default sort orders every element kind like node" {
     );
     _ = js;
 }
+
+test "nested functions share their outermost function's source text" {
+    var engine_instance = try helpers.TestEngine.init(std.testing.allocator);
+    defer engine_instance.deinit();
+    const js = &engine_instance;
+    var output_buffer: [1024]u8 = undefined;
+    var output = std.Io.Writer.fixed(&output_buffer);
+    _ = try js.evalWithOutput(
+        \\function outer(x) { function inner(a) { return a + x; } var arrow = (b) => b * 2; class C { static s() {} m() { return () => 3; } } return [inner, arrow, C]; }
+        \\var parts = outer(1);
+        \\var deep = new parts[2]().m();
+        \\print([outer.toString().length, parts[0], parts[1], parts[2], parts[2].s, parts[2].prototype.m, deep].map(String).join(" | "));
+    , &output);
+    try std.testing.expectEqualStrings(
+        \\159 | function inner(a) { return a + x; } | (b) => b * 2 | class C { static s() {} m() { return () => 3; } } | s() {} | m() { return () => 3; } | () => 3
+        \\
+    , output.buffered());
+    // One text for the nest: `outer` views all of it, every function inside
+    // views a range of it and holds a reference.
+    const outer = try common.globalFunctionBytecode(js, "outer");
+    const outer_view = outer.sourceView().?;
+    try std.testing.expect(outer_view.isWhole());
+    try std.testing.expectEqual(@as(usize, 159), outer_view.len);
+    // outer, inner, arrow, the class constructor, s, m and m's arrow.
+    try std.testing.expectEqual(@as(u32, 7), outer_view.text.refs);
+    var nested: usize = 0;
+    for (outer.cpoolSlice()) |value| {
+        const child = zjs.exec.call_runtime.functionBytecodeFromValue(value) orelse continue;
+        const view = child.sourceView().?;
+        try std.testing.expectEqual(outer_view.text, view.text);
+        try std.testing.expect(!view.isWhole());
+        try std.testing.expectEqual(@as(usize, 0), child.ownedSourceBytes());
+        nested += 1;
+    }
+    try std.testing.expect(nested >= 3);
+    try std.testing.expectEqual(outer_view.text.allocationBytes(), outer.ownedSourceBytes());
+
+    // An inner function outlives the function it was nested in and still
+    // reads its text: the text goes with its last view, not with its owner.
+    _ = try js.eval(
+        \\var survivor = (function wrapper() { var pad = "0123456789"; return function kept() { return pad; }; })();
+    );
+    _ = try js.runtime.collectFull();
+    output = std.Io.Writer.fixed(&output_buffer);
+    _ = try js.evalWithOutput(
+        \\print(String(survivor), survivor());
+    , &output);
+    try std.testing.expectEqualStrings(
+        \\function kept() { return pad; } 0123456789
+        \\
+    , output.buffered());
+    const kept = try common.globalFunctionBytecode(js, "survivor");
+    try std.testing.expect(!kept.sourceView().?.isWhole());
+    try std.testing.expectEqual(@as(u32, 1), kept.sourceView().?.text.refs);
+
+    // Functions at the top level of a unit are each their own nest.
+    _ = try js.eval(
+        \\function first() {}
+        \\function second() {}
+    );
+    const first = try common.globalFunctionBytecode(js, "first");
+    const second = try common.globalFunctionBytecode(js, "second");
+    try std.testing.expect(first.sourceView().?.text != second.sourceView().?.text);
+    try std.testing.expect(first.sourceView().?.isWhole() and second.sourceView().?.isWhole());
+}
+
+test "an accessor slot points at an immutable getter/setter pair" {
+    var engine_instance = try helpers.TestEngine.init(std.testing.allocator);
+    defer engine_instance.deinit();
+    const js = &engine_instance;
+    const rt = js.runtime;
+    _ = try js.eval(
+        \\var calls = 0;
+        \\var holder = {};
+        \\Object.defineProperty(holder, "x", { get: function () { calls++; return 7; }, configurable: true });
+    );
+    const global = try zjs.exec.zjs_vm.contextGlobal(js.context);
+    const holder = try core.Object.expect(try global.getProperty(try rt.internAtom("holder")));
+    const index = holder.findProperty(try rt.internAtom("x")).?;
+    const first = holder.propertyEntry(index).slot.accessor;
+    try std.testing.expect(first.getter != null and first.setter == null);
+    try std.testing.expectEqual(core.gc.GcKind.property_storage, core.Object.accessorPairHeader(first).metaConst().flags.kind);
+
+    // Redefining mints a new pair and leaves the old one as it was: a slot
+    // copy may be sharing it.
+    _ = try js.eval(
+        \\Object.defineProperty(holder, "x", { set: function (v) { calls += v; } });
+    );
+    const second = holder.propertyEntry(index).slot.accessor;
+    try std.testing.expect(second != first);
+    try std.testing.expectEqual(first.getter, second.getter);
+    try std.testing.expect(second.setter != null and first.setter == null);
+
+    // The pair is a storage cell only its owner's trace marks. A long-lived
+    // owner that takes a fresh pair must keep it across collections that do
+    // not retrace the owner, and across a whole-heap one.
+    _ = try rt.collectFull();
+    _ = try js.eval(
+        \\Object.defineProperty(holder, "y", { get: function () { return 11; } });
+        \\var churn = [];
+        \\for (var i = 0; i < 200000; i++) churn = [{ i: i }, churn.length];
+        \\holder.x = 5;
+        \\assert.sameValue(holder.x, 7);
+        \\assert.sameValue(holder.y, 11);
+        \\assert.sameValue(calls, 6);
+    );
+    _ = try rt.collectFull();
+    _ = try js.eval(
+        \\assert.sameValue(holder.y, 11);
+        \\assert.sameValue(Object.getOwnPropertyDescriptor(holder, "x").set.length, 1);
+        \\// Strict arguments: `callee` is an accessor pair of its own.
+        \\(function () { "use strict"; var a = arguments; churn = null; assert.throws(TypeError, function () { return a.callee; }); })(1, 2);
+    );
+}
+
+test "object literals and small constructors keep up to eight properties in their own cell" {
+    var engine_instance = try helpers.TestEngine.init(std.testing.allocator);
+    defer engine_instance.deinit();
+    const js = &engine_instance;
+    const rt = js.runtime;
+    _ = try js.eval(
+        \\var three = { a: 1, b: 2, c: 3 };
+        \\var four = { a: 1, b: 2, c: 3, d: 4 };
+        \\var five = { a: 1, b: 2, c: 3, d: 4, e: 5 };
+        \\var eight = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+        \\var nine = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 };
+        \\function Six() { this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.e = 5; this.f = 6; }
+        \\for (var i = 0; i < 8; i++) var six = new Six();
+        \\assert.sameValue(three.a + four.d + five.e + eight.h + nine.i + six.f, 1 + 4 + 5 + 8 + 9 + 6);
+    );
+    const global = try zjs.exec.zjs_vm.contextGlobal(js.context);
+    const Expectation = struct { name: []const u8, capacity: ?usize };
+    for ([_]Expectation{
+        .{ .name = "three", .capacity = core.Object.inline_capacity_narrow },
+        .{ .name = "four", .capacity = core.Object.inline_capacity_narrow },
+        .{ .name = "five", .capacity = core.Object.inline_capacity_wide },
+        .{ .name = "eight", .capacity = core.Object.inline_capacity_wide },
+        .{ .name = "nine", .capacity = null },
+        .{ .name = "six", .capacity = core.Object.inline_capacity_wide },
+    }) |expected| {
+        const object = try core.Object.expect(try global.getProperty(try rt.internAtom(expected.name)));
+        if (expected.capacity) |capacity| {
+            try std.testing.expect(object.propertyStorageIsInline());
+            try std.testing.expectEqual(capacity, object.inlineCapacity());
+        } else {
+            try std.testing.expect(!object.propertyStorageIsInline());
+        }
+    }
+}
+
+test "an object created without a capacity takes the default root, whatever was reserved under its prototype" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const prototype = try core.Object.createPlainObject(rt, null);
+    // A 64-slot root under this prototype now exists in the shape table.
+    const reserved = try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.object, prototype, 64);
+    try std.testing.expectEqual(@as(u32, 64), reserved.shape_ref.prop_size);
+    const plain = try core.Object.create(rt, core.class.ids.object, prototype);
+    try std.testing.expectEqual(@as(u32, core.shape.initial_prop_size), plain.shape_ref.prop_size);
+    try plain.defineOwnProperty(rt, try rt.internAtom("value"), core.Descriptor.data(core.JSValue.int32(1), .all));
+    try std.testing.expectEqual(@as(u32, core.shape.initial_prop_size), plain.shape_ref.prop_size);
+}
+
+test "dead ArrayBuffers on a small heap are freed after two megabytes of them" {
+    var engine_instance = try helpers.TestEngine.init(std.testing.allocator);
+    defer engine_instance.deinit();
+    const js = &engine_instance;
+    const rt = js.runtime;
+    const majors_before = rt.gc.stats.cycle_gc_count;
+    // 64 one-megabyte buffers, each dead when the next is made. Their bytes
+    // are off the heap account, so only the external debt can ask for the
+    // major that frees them.
+    _ = try js.eval(
+        \\var sum = 0;
+        \\for (var i = 0; i < 64; i++) {
+        \\    var bytes = new Uint8Array(1 << 20);
+        \\    bytes[i] = i;
+        \\    sum += bytes[i];
+        \\}
+        \\assert.sameValue(sum, 2016);
+    );
+    try std.testing.expect(rt.gc.stats.cycle_gc_count - majors_before >= 16);
+    // Six megabytes at the high-water mark: the debt is posted two buffers
+    // in and served at the next allocation boundary, and a buffer that was
+    // alive at one major is only found dead by the next. The 64 MB debt
+    // floor let ten accumulate.
+    try std.testing.expect(rt.gc.stats.peak_external_bytes <= 7 * 1024 * 1024);
+}
+
+/// Live bytes and their high-water mark over a child allocator.
+const PeakAllocator = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *PeakAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn grew(self: *PeakAllocator, old_len: usize, new_len: usize) void {
+        self.live = self.live - old_len + new_len;
+        self.peak = @max(self.peak, self.live);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.grew(0, len);
+        return memory;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.grew(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.grew(memory.len, new_len);
+        return moved;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.live -= memory.len;
+    }
+};
+
+test "compiling case-insensitive regexp literals leaves no working sets in the compile arena" {
+    var counting: PeakAllocator = .{ .child = std.testing.allocator };
+    var engine_instance = try helpers.TestEngine.init(counting.allocator());
+    defer engine_instance.deinit();
+    const js = &engine_instance;
+
+    // 400 literals in a function that is compiled and never called. Each
+    // case-insensitive class canonicalization builds about 20 KB of range
+    // sets and frees them; an arena that cannot take them back held 8 MB of
+    // them for this script.
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    try source.appendSlice(std.testing.allocator, "function unused(s) { return [\n");
+    for (0..400) |i| try source.print(std.testing.allocator, "/[a-z]+{d}[^k-p]/i,\n", .{i});
+    try source.appendSlice(std.testing.allocator, "].length; }\n");
+
+    const before = counting.live;
+    counting.peak = before;
+    _ = try js.eval(source.items);
+    try std.testing.expect(counting.peak - before < 2 * 1024 * 1024);
+}
+
+test "a program that keeps compiling keeps its compile arena until it stops" {
+    var engine_instance = try helpers.TestEngine.init(std.testing.allocator);
+    defer engine_instance.deinit();
+    const js = &engine_instance;
+    const rt = js.runtime;
+    const idle_bytes = core.execution.idle_compile_arena_bytes;
+
+    // Enough functions that the arena outgrows what every compilation keeps,
+    // inside one that is never called: evaluating the script allocates one
+    // closure, so no collection runs before the test asks for one.
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    try source.appendSlice(std.testing.allocator, "function unused() {\n");
+    for (0..400) |i| try source.print(std.testing.allocator, "function f{d}(a, b) {{ return a + b + {d}; }}\n", .{ i, i });
+    try source.appendSlice(std.testing.allocator, "}\n");
+    rt.setGCThreshold(std.math.maxInt(usize) / 2);
+
+    // The scripts of a start-up are not a compiling loop: the first large
+    // compilations leave nothing more behind than a small one does.
+    for (1..core.execution.compile_run_min) |_| {
+        _ = try js.eval(source.items);
+        try std.testing.expect(rt.execution.spare_compile_arena.?.capacityBytes() <= idle_bytes);
+    }
+    // One more in the same run is: its largest chunk stays for the next,
+    // which starts in it, outgrows it once, and leaves a chunk the whole
+    // compilation fits (chunks double, so the largest is half the arena).
+    _ = try js.eval(source.items);
+    try std.testing.expect(rt.execution.spare_compile_arena.?.capacityBytes() > idle_bytes);
+    _ = try js.eval(source.items);
+    const kept = rt.execution.spare_compile_arena.?.capacityBytes();
+    _ = try js.eval(source.items);
+    try std.testing.expectEqual(kept, rt.execution.spare_compile_arena.?.capacityBytes());
+
+    // One collection after a compilation only notes that the arena is idle;
+    // a compilation before the next one keeps it.
+    _ = try rt.collectForTest();
+    try std.testing.expectEqual(kept, rt.execution.spare_compile_arena.?.capacityBytes());
+    _ = try js.eval("1 + 1");
+    _ = try rt.collectForTest();
+    try std.testing.expectEqual(kept, rt.execution.spare_compile_arena.?.capacityBytes());
+
+    // Two collections with nothing compiled between them: it is cut back.
+    _ = try rt.collectForTest();
+    try std.testing.expect(rt.execution.spare_compile_arena.?.capacityBytes() <= idle_bytes);
+}

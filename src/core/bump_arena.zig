@@ -26,7 +26,7 @@ pub const BumpArena = struct {
     };
 
     const header_size = std.mem.alignForward(usize, @sizeOf(Chunk), 16);
-    const min_chunk_size = 16 * 1024;
+    pub const min_chunk_size = 16 * 1024;
 
     pub fn init(child: Allocator) BumpArena {
         return .{ .child = child };
@@ -52,31 +52,40 @@ pub const BumpArena = struct {
         self.* = .{ .child = self.child };
     }
 
-    /// Drop every allocation. The oldest chunk is kept for reuse when it is
-    /// no larger than `retain_limit` bytes; every other chunk is freed.
+    /// Drop every allocation. The largest chunk of at most `retain_limit`
+    /// bytes is kept for reuse; every other chunk is freed. Chunks double,
+    /// so the largest is at least half of what the arena held and an arena
+    /// reused for the same work needs at most one chunk more.
     pub fn reset(self: *BumpArena, retain_limit: usize) void {
         var chunk = self.chunk;
-        var oldest: ?*Chunk = null;
+        var kept: ?*Chunk = null;
         while (chunk) |current| {
             chunk = current.previous;
-            if (current.previous == null) {
-                oldest = current;
+            if (current.size <= retain_limit and (kept == null or current.size > kept.?.size)) {
+                if (kept) |smaller| self.freeChunk(smaller);
+                kept = current;
             } else {
                 self.freeChunk(current);
             }
         }
-        if (oldest) |kept| {
-            if (kept.size <= retain_limit) {
-                self.chunk = kept;
-                self.cursor = @intFromPtr(kept) + header_size;
-                self.limit = @intFromPtr(kept) + kept.size;
-                return;
-            }
-            self.freeChunk(kept);
+        if (kept) |only| {
+            only.previous = null;
+            self.chunk = only;
+            self.cursor = @intFromPtr(only) + header_size;
+            self.limit = @intFromPtr(only) + only.size;
+            return;
         }
         self.chunk = null;
         self.cursor = 0;
         self.limit = 0;
+    }
+
+    /// Bytes the arena holds from its child allocator.
+    pub fn capacityBytes(self: *const BumpArena) usize {
+        var total: usize = 0;
+        var chunk = self.chunk;
+        while (chunk) |current| : (chunk = current.previous) total += current.size;
+        return total;
     }
 
     fn freeChunk(self: *BumpArena, chunk: *Chunk) void {
@@ -148,10 +157,24 @@ test "bump arena allocates, grows the last allocation in place and keeps its fir
     try std.testing.expect(@intFromPtr(aligned.ptr) % 64 == 0);
     const big = try a.alloc(u8, 100 * 1024);
     @memset(big, 2);
+    // The big chunk is over the limit; the first one is what stays.
     arena.reset(64 * 1024);
+    try std.testing.expectEqual(BumpArena.min_chunk_size, arena.capacityBytes());
     const again = try a.alloc(u8, 16);
     try std.testing.expect(arena.chunk != null);
     @memset(again, 3);
+    // With room for it, the largest chunk stays and the next round of the
+    // same work fits in it.
+    const big_again = try a.alloc(u8, 100 * 1024);
+    @memset(big_again, 4);
+    const largest = arena.chunk.?;
+    arena.reset(1024 * 1024);
+    try std.testing.expectEqual(largest, arena.chunk.?);
+    try std.testing.expectEqual(largest.size, arena.capacityBytes());
+    const refill = try a.alloc(u8, 100 * 1024);
+    try std.testing.expectEqual(largest, arena.chunk.?);
+    @memset(refill, 5);
     arena.reset(0);
     try std.testing.expect(arena.chunk == null);
+    try std.testing.expectEqual(@as(usize, 0), arena.capacityBytes());
 }

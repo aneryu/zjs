@@ -1076,53 +1076,20 @@ pub const RegExpLegacyStatics = struct {
     lazy_input_len: usize = 0,
 };
 
+/// Metadata few function objects carry: a source override, a realm global,
+/// and the markers bootstrap stamps on a handful of intrinsics. Allocated on
+/// first use; a bytecode function keeps it in its aux record.
 pub const FunctionRarePayload = struct {
     source: ?JSValue = null,
-    internal_callable_tag: host_function.InternalCallableTag = .none,
     array_builtin_marker: ArrayBuiltinMarker = .none,
     array_iterator_next: bool = false,
     generator_next: bool = false,
     throw_type_error_intrinsic: bool = false,
     collection_method_owner_class: class.ClassId = class.invalid_class_id,
-    typed_array_element_size: u32 = 0,
-    typed_array_kind: typed_array_names.Kind = .none,
-    async_from_sync_unwrap_done: u8 = 0,
     realm_global: ?JSValue = null,
-    proxy_revoke_target: ?JSValue = null,
-    promise_capability_slot: ?JSValue = null,
-    promise_resolving_target: ?JSValue = null,
-    promise_resolving_state: ?JSValue = null,
-    promise_resolving_reject: bool = false,
-    /// [[AlreadyResolved]] of a resolving pair, kept on its resolve function
-    /// (the pair's shared `promise_resolving_state`).
-    promise_already_resolved: bool = false,
-    promise_combinator_state: ?JSValue = null,
-    promise_combinator_index: u32 = 0,
-    promise_combinator_mode: u8 = 0,
-    promise_combinator_called: bool = false,
-    promise_finally_payload: ?JSValue = null,
-    promise_finally_callback: ?JSValue = null,
-    promise_finally_constructor: ?JSValue = null,
-    promise_finally_mode: u8 = 0,
-    async_dispose_stack: ?JSValue = null,
-    async_dispose_rejected: bool = false,
-    async_function_continuation: ?JSValue = null,
 
     pub const gc_edges: gc_visit.Edges = .{
-        .strong = &.{
-            "source",
-            "realm_global",
-            "proxy_revoke_target",
-            "promise_capability_slot",
-            "promise_resolving_target",
-            "promise_resolving_state",
-            "promise_combinator_state",
-            "promise_finally_payload",
-            "promise_finally_callback",
-            "promise_finally_constructor",
-            "async_dispose_stack",
-            "async_function_continuation",
-        },
+        .strong = &.{ "source", "realm_global" },
     };
 
     comptime {
@@ -1130,6 +1097,62 @@ pub const FunctionRarePayload = struct {
     }
 
     pub fn traceChildEdges(self: *FunctionRarePayload, visitor: anytype) !void {
+        try gc_visit.traceDeclared(self, visitor);
+    }
+};
+
+/// What an internal callable closes over: the data of a QuickJS
+/// `JSCFunctionDataRecord`. Every C_FUNCTION_DATA function has one, in the
+/// same allocation as its payload (`FunctionPayloadWithCapture`). Its
+/// `InternalCallableTag` fixes what the fields hold:
+///
+/// | tag                                   | first         | second    | third       | scalars                          |
+/// | ------------------------------------- | ------------- | --------- | ----------- | -------------------------------- |
+/// | `none` (the `Proxy.revocable` revoker) | proxy         |           |             |                                  |
+/// | `promise_resolving`                   | promise       | state     |             | `flag` reject, `already_resolved` |
+/// | `promise_capability_executor`         | capability    |           |             |                                  |
+/// | `promise_combinator_element`          | state         |           |             | `index`, `mode`, `flag` called   |
+/// | `promise_finally_callback`            | payload       | onFinally | constructor | `mode`                           |
+/// | `async_from_sync_iterator_unwrap`     |               |           |             | `mode`                           |
+/// | `async_from_sync_iterator_close_wrap` | sync iterator |           |             |                                  |
+/// | `async_disposable_stack_continuation` | stack         |           |             | `flag` rejected                  |
+///
+/// A resolving pair shares one [[AlreadyResolved]]: `state` is the pair's
+/// resolve function, and the flag lives in that function's record.
+pub const FunctionCapture = struct {
+    first: JSValue = absent,
+    second: JSValue = absent,
+    third: JSValue = absent,
+    index: u32 = 0,
+    mode: u8 = 0,
+    flag: bool = false,
+    already_resolved: bool = false,
+
+    /// An empty value field. No JS value is the uninitialized marker, so a
+    /// field holding it holds nothing.
+    pub const absent: JSValue = JSValue.uninitialized();
+
+    pub const Field = enum { first, second, third };
+
+    pub inline fn slot(self: *FunctionCapture, comptime field: Field) *JSValue {
+        return &@field(self, @tagName(field));
+    }
+
+    pub inline fn get(self: *const FunctionCapture, comptime field: Field) ?JSValue {
+        const stored = @field(self, @tagName(field));
+        return if (stored.is(.uninitialized)) null else stored;
+    }
+
+    pub const gc_edges: gc_visit.Edges = .{
+        .strong = &.{ "first", "second", "third" },
+    };
+
+    comptime {
+        gc_visit.assertClassified(@This());
+        std.debug.assert(@sizeOf(FunctionCapture) == 32);
+    }
+
+    pub fn traceChildEdges(self: *FunctionCapture, visitor: anytype) !void {
         try gc_visit.traceDeclared(self, visitor);
     }
 };
@@ -1162,22 +1185,37 @@ pub const FunctionPayload = struct {
     borrowed_holder_index_lo: u8 = 0,
     borrowed_holder_index_mid: u8 = 0,
     borrowed_holder_index_hi: u8 = 0,
-    /// `rare` lives in the same allocation (`FunctionPayloadWithRare`): it
-    /// is not freed on its own, and the allocation is released as that type.
-    rare_embedded: bool = false,
+    /// Which internal callable this is; `.none` for an ordinary native
+    /// function. Dispatch reads it on every call of an internal callback.
+    internal_callable_tag: host_function.InternalCallableTag = .none,
+    /// The allocation is a `FunctionPayloadWithCapture`, and is released as
+    /// that type.
+    has_capture: bool = false,
+
+    pub inline fn capture(self: *FunctionPayload) ?*FunctionCapture {
+        if (!self.has_capture) return null;
+        const combined: *FunctionPayloadWithCapture = @fieldParentPtr("base", self);
+        return &combined.capture;
+    }
+
+    pub inline fn captureConst(self: *const FunctionPayload) ?*const FunctionCapture {
+        if (!self.has_capture) return null;
+        const combined: *const FunctionPayloadWithCapture = @fieldParentPtr("base", self);
+        return &combined.capture;
+    }
 
     fn destroyRare(self: *FunctionPayload, rt: *JSRuntime) void {
         if (self.rare) |rare| {
             self.rare = null;
-            if (!self.rare_embedded) rt.destroyNative(FunctionRarePayload, rare);
+            rt.destroyNative(FunctionRarePayload, rare);
         }
     }
 
     /// Release the payload allocation itself, as the type it was created as.
     pub fn free(self: *FunctionPayload, rt: *JSRuntime) void {
-        if (self.rare_embedded) {
-            const combined: *FunctionPayloadWithRare = @fieldParentPtr("base", self);
-            rt.destroyNative(FunctionPayloadWithRare, combined);
+        if (self.has_capture) {
+            const combined: *FunctionPayloadWithCapture = @fieldParentPtr("base", self);
+            rt.destroyNative(FunctionPayloadWithCapture, combined);
         } else {
             rt.destroyNative(FunctionPayload, self);
         }
@@ -1201,13 +1239,17 @@ pub const FunctionPayload = struct {
     }
 };
 
-/// A native function payload born together with its rare record. Internal
-/// callbacks (C_FUNCTION_DATA: promise resolving functions, async resume
-/// steps, ...) always carry captured state in the rare record, so the pair
-/// is one allocation instead of two for every such function.
-pub const FunctionPayloadWithRare = struct {
+/// A C_FUNCTION_DATA payload: the native function record and what the
+/// callable closes over, in one allocation (QuickJS allocates the object and
+/// its `JSCFunctionDataRecord` the same way). 88 bytes; the general rare
+/// record these functions used to carry was 216 on its own.
+pub const FunctionPayloadWithCapture = struct {
     base: FunctionPayload = .{},
-    rare: FunctionRarePayload = .{},
+    capture: FunctionCapture = .{},
+
+    comptime {
+        std.debug.assert(@sizeOf(FunctionPayloadWithCapture) == 88);
+    }
 };
 
 /// Cold per-closure extension for zjs-only function metadata. The hot qjs

@@ -81,11 +81,17 @@ v2(2026-08-26)= FNABI ABI tuple 过渡 + layout_epoch 定义;v1
   layout_epoch 只在真实表示变化(布局 / tag 语义 / 地址稳定性 / 所有权
   语义)时递增,与本文档版号解耦。历史 FNABI §11.3 的编号规则已随
   该草案撤出树。
-- **`property.Slot` 16 字节不变**:`union { data: JSValue, accessor,
-  auto_init, var_ref: *VarRef }`(`src/core/property.zig:Slot`)。它现在是
-  Zig 裸 `union`(非 `extern`):16B 不变量只在 ReleaseFast/ReleaseSmall
-  由 comptime 断言钉住,Debug/ReleaseSafe 带隐藏安全 tag。每对象属性
-  存储只有值侧(`property.Entry = { slot }`),key atom 与 flags 在 Shape。
+- **`property.Slot` 为一个字(8 字节,自 2026-11-23)**:`union { data:
+  JSValue, accessor: *Accessor, auto_init: *AutoInitSlot, var_ref: *VarRef }`
+  (`src/core/property.zig:Slot`)。两个字的分支不再放在槽里:访问器槽指向
+  一个不可变的 getter/setter 对(叶子存储单元,`Object.createAccessorPair`;
+  重定义访问器总是新建一对,所以槽的拷贝可以共享它);auto-init 槽指向其
+  Realm 持有的记录(`RealmContext.auto_init`,函数的惰性 `prototype` 共用每
+  Realm 一条)。此前槽照搬 qjs `JSProperty` 的 16 字节,数据属性白付一个字:
+  typescript-octane 存活 155 MB 里属性存储占 112 MB。它是 Zig 裸 `union`
+  (非 `extern`):一个字的不变量只在 ReleaseFast/ReleaseSmall 由 comptime
+  断言钉住,Debug/ReleaseSafe 带隐藏安全 tag。每对象属性存储只有值侧
+  (`property.Entry = { slot }`),key atom 与 flags 在 Shape。
 
 ### 1.2 非搬移(non-moving)
 
@@ -148,10 +154,10 @@ offset 4  lifetime   : 4B    mark_epoch:u16 | object_shape_summary:u7+remembered
 ```text
 Object 头 24B:flags(u32)@0 | class_id@4 | shape_ref@8 | prop_values@16
 + class arm(窄 8B / 宽 24B,unionArmBytes(class_id))
-+ 可选 trailing 2 或 4 个 property.Entry(仅 ids.object,内联槽形态,@24;
++ 可选 trailing 4 或 8 个 property.Entry(仅 ids.object,内联槽形态,@24;
   `ObjectFlags.inline_slots` / `inline_slots_wide`,`Object.inlineCapacity()`)
-Metadata 8B + 普通对象 2 槽体 56B = 64B 块 cell(objectBodyBytes(ids.object,2)==56)
-Metadata 8B + 普通对象 4 槽体 88B = 96B 块 cell(objectBodyBytes(ids.object,4)==88)
+Metadata 8B + 普通对象 4 槽体 56B = 64B 块 cell(objectBodyBytes(ids.object,4)==56)
+Metadata 8B + 普通对象 8 槽体 88B = 96B 块 cell(objectBodyBytes(ids.object,8)==88)
 + Array 可选在宽臂之后带 4 个内联元素槽(`ObjectFlags.inline_elements`,
   `Object.inlineElementsBase()`):体 80B,落在 96B 块 cell;短数组字面量、`[]`、
   键值对与短 slice 用它,dense 臂的 `values` 指向这些槽直到数组长出去

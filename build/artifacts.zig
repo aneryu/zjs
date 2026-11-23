@@ -15,11 +15,24 @@ const Cli = struct {
     install: *std.Build.Step.InstallArtifact,
 };
 
-fn applyHotLayout(b: *std.Build, target: std.Build.ResolvedTarget, exe: *std.Build.Step.Compile) void {
+/// `-Dzjs_text_layout`: a linker script used instead of the checked-in text
+/// layout, for the profiling link of tools/perf/text_order.py.
+var text_layout_override: ?[]const u8 = null;
+
+fn applyHotLayout(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, exe: *std.Build.Step.Compile) void {
     // L-1: gather every dispatch Handler into `.text.zjs.op_handlers`
-    // (source order). Other targets keep the default layout.
+    // (source order), and place the functions every run executes ahead of
+    // the rest (`.text.zjs.ordered`). Other targets keep the default layout.
     if (target.result.cpu.arch == .aarch64 and target.result.ofmt == .elf) {
-        exe.setLinkerScript(b.path("src/exec/tail_hot_layout_aarch64.ld"));
+        // The ordered block names one section per function. Optimized
+        // builds only: the names are those of an optimized build's
+        // functions, and nobody measures a Debug executable's resident set.
+        exe.link_function_sections = optimize != .debug;
+        if (text_layout_override) |path| {
+            exe.setLinkerScript(.{ .cwd_relative = path });
+        } else {
+            exe.setLinkerScript(b.path("src/exec/tail_hot_layout_aarch64.ld"));
+        }
     }
 }
 
@@ -62,7 +75,7 @@ fn addCli(
     });
     config.forceLlvmBackendOnDebug(exe);
     if (host) |mod| exe.root_module.addImport("zjs_host", mod);
-    if (layout == .hot) applyHotLayout(b, ctx.target, exe);
+    if (layout == .hot) applyHotLayout(b, ctx.target, ctx.optimize, exe);
     return .{ .exe = exe, .install = b.addInstallArtifact(exe, .{}) };
 }
 
@@ -81,6 +94,7 @@ fn omitFramePointer(optimize: std.builtin.Optimize) bool {
 pub fn addEngineArtifacts(ctx: config.Ctx) Artifacts {
     const b = ctx.b;
     const omit_frames = omitFramePointer(ctx.optimize);
+    text_layout_override = b.option([]const u8, "zjs_text_layout", "Linker script replacing the checked-in text layout (see tools/perf/text_order.py)");
 
     // Named public module for downstream `@import("zjs")`. Not returned:
     // embedding tests build their own root, and no other helper reads it.

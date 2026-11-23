@@ -236,7 +236,7 @@ test "eval lazily materializes a bare core context global before root closure co
     try std.testing.expect(ctx.global != null);
 }
 
-test "object_slots2 literal allocation preserves data and accessor semantics" {
+test "object_slots4 literal allocation preserves data and accessor semantics" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
 
@@ -249,7 +249,7 @@ test "object_slots2 literal allocation preserves data and accessor semantics" {
         \\};
         \\accessor.x = pair.a + pair.b;
         \\pair.c = 5;
-        \\if (accessor.x + pair.c !== 12) throw new Error("object_slots2");
+        \\if (accessor.x + pair.c !== 12) throw new Error("object_slots4");
     );
     try std.testing.expect(result.is(.undefined_value));
 }
@@ -3496,6 +3496,34 @@ test "W1 two own layouts keep the VM property site active" {
     const many_site = &many_hot.prop_sites.?[0];
     try std.testing.expectEqual(engine.exec.vm_property_field.site_mega, many_site.state);
     try std.testing.expectEqual(@as(u64, 0), many_site.secondary_guard_key);
+}
+
+test "W1 a function gets its property sites on its first miss, not when it is created" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+    _ = try js.eval(
+        \\function neverCalled(o) { return o.a + o.b; }
+        \\function calledOnce(o) { return o.a + o.b; }
+        \\function noProperties(x) { return x + 1; }
+        \\assert.sameValue(calledOnce({ a: 1, b: 2 }), 3);
+        \\assert.sameValue(noProperties(1), 2);
+    );
+    const never = (try globalFunctionBytecode(js, "neverCalled")).hotExtension().?;
+    try std.testing.expectEqual(@as(u16, 2), never.prop_site_count);
+    try std.testing.expect(never.prop_sites == null);
+    const once = (try globalFunctionBytecode(js, "calledOnce")).hotExtension().?;
+    try std.testing.expectEqual(@as(u16, 2), once.prop_site_count);
+    try std.testing.expectEqual(engine.exec.vm_property_field.site_own, once.prop_sites.?[0].state);
+    try std.testing.expectEqual(engine.exec.vm_property_field.site_own, once.prop_sites.?[1].state);
+    const none = (try globalFunctionBytecode(js, "noProperties")).hotExtension().?;
+    try std.testing.expectEqual(@as(u16, 0), none.prop_site_count);
+    try std.testing.expect(none.prop_sites == null);
+    // The cache works from the second activation on as it did before.
+    _ = try js.eval(
+        \\var o = { a: 5, b: 6 };
+        \\for (var i = 0; i < 8; i++) assert.sameValue(neverCalled(o), 11);
+    );
+    try std.testing.expectEqual(engine.exec.vm_property_field.site_own, never.prop_sites.?[0].state);
 }
 
 test "W1 property sites stay correct across every shape mutation that invalidates them" {

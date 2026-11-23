@@ -2531,7 +2531,7 @@ test "F4: two-slot object literal carries its allocation capacity hint" {
     var fn_bc = try parseExpr(&env, "{ a: 1, b: 2 }");
     defer fn_bc.deinit(env.rt);
 
-    try expectOpcodeSequence(fn_bc.code, &.{ op.object_slots2, op.push_1, op.define_field, op.push_2, op.define_field });
+    try expectOpcodeSequence(fn_bc.code, &.{ op.object_slots4, op.push_1, op.define_field, op.push_2, op.define_field });
 }
 
 test "F4: object literal capacity hint counts unique static slots only" {
@@ -2543,29 +2543,33 @@ test "F4: object literal capacity hint counts unique static slots only" {
         "{ a: 1, a: 2 }",
         "{ __proto__: null, a: 1, b: 2 }",
         "{ get x() {}, set x(v) {} }",
-    };
-    for (hinted) |source| {
-        var fn_bc = try parseExpr(&env, source);
-        defer fn_bc.deinit(env.rt);
-        try std.testing.expectEqual(op.object_slots2, fn_bc.code[0]);
-    }
-
-    const hinted_wide = [_][]const u8{
         "{ a: 1, b: 2, c: 3 }",
         "{ a: 1, b: 2, c: 3, d: 4 }",
         "{ a: 1, b: 2, a: 3, c: 4, d: 5 }",
         "{ a: 1, b: 2, c() {}, get d() {} }",
     };
-    for (hinted_wide) |source| {
+    for (hinted) |source| {
         var fn_bc = try parseExpr(&env, source);
         defer fn_bc.deinit(env.rt);
         try std.testing.expectEqual(op.object_slots4, fn_bc.code[0]);
     }
 
+    const hinted_wide = [_][]const u8{
+        "{ a: 1, b: 2, c: 3, d: 4, e: 5 }",
+        "{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 }",
+        "{ a: 1, b: 2, a: 3, c: 4, d: 5, e: 6, e: 7 }",
+        "{ a: 1, b: 2, c() {}, get d() {}, set d(v) {}, e: 5 }",
+    };
+    for (hinted_wide) |source| {
+        var fn_bc = try parseExpr(&env, source);
+        defer fn_bc.deinit(env.rt);
+        try std.testing.expectEqual(op.object_slots8, fn_bc.code[0]);
+    }
+
     const unhinted = [_][]const u8{
         "{}",
         "{ __proto__: null }",
-        "{ a: 1, b: 2, c: 3, d: 4, e: 5 }",
+        "{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 }",
         "{ [x]: 1 }",
         "{ a: 1, ...x }",
         "{ a: 1, b: 2, c: 3, ...x }",
@@ -2596,7 +2600,7 @@ test "F4: shorthand object property { x } emits get_var x ; define_field x" {
     var fn_bc = try parseExpr(&env, "{ x }");
     defer fn_bc.deinit(env.rt);
 
-    try expectOpcodeSequence(fn_bc.code, &.{ op.object_slots2, op.get_var, op.define_field });
+    try expectOpcodeSequence(fn_bc.code, &.{ op.object_slots4, op.get_var, op.define_field });
 }
 
 test "M3.1 F4: computed object property emits define_array_el" {
@@ -2634,7 +2638,7 @@ test "M3.1 F4: keyword object property names parse as literal keys" {
     var fn_bc = try parseExpr(&env, "{ default: 1, while: 2 }");
     defer fn_bc.deinit(env.rt);
 
-    try std.testing.expectEqual(op.object_slots2, fn_bc.code[0]);
+    try std.testing.expectEqual(op.object_slots4, fn_bc.code[0]);
     try std.testing.expectEqual(@as(usize, 2), countOpcode(fn_bc.code, op.define_field));
 }
 
@@ -2658,7 +2662,7 @@ test "M3.1 F4: object method shorthand emits define_method" {
     // QuickJS leaves object method bytecode unnamed; OP_define_method assigns
     // the function object's visible name from the property key at runtime.
     try expectAtomName(&env, child.func_name, "");
-    try std.testing.expectEqual(op.object_slots2, fn_bc.code[0]);
+    try std.testing.expectEqual(op.object_slots4, fn_bc.code[0]);
     try std.testing.expect(std.mem.indexOfScalar(u8, fn_bc.code, op.define_method) != null);
 }
 
@@ -2766,7 +2770,7 @@ test "M3.1 F4: object string getter emits define_method getter flag" {
     var fn_bc = try parseExpr(&env, "{ get \"default\"() { return 1; } }");
     defer fn_bc.deinit(env.rt);
 
-    try std.testing.expectEqual(op.object_slots2, fn_bc.code[0]);
+    try std.testing.expectEqual(op.object_slots4, fn_bc.code[0]);
     const offset = std.mem.indexOfScalar(u8, fn_bc.code, op.define_method) orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(u8, 5), fn_bc.code[offset + 5]);
 }
@@ -2777,7 +2781,7 @@ test "M3.1 F4: object numeric setter emits define_method setter flag" {
     var fn_bc = try parseExpr(&env, "{ set 0(v) { x = v; } }");
     defer fn_bc.deinit(env.rt);
 
-    try std.testing.expectEqual(op.object_slots2, fn_bc.code[0]);
+    try std.testing.expectEqual(op.object_slots4, fn_bc.code[0]);
     const offset = std.mem.indexOfScalar(u8, fn_bc.code, op.define_method) orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(u8, 6), fn_bc.code[offset + 5]);
 }
@@ -3476,6 +3480,12 @@ test "prop-site cache: every final field instruction carries a cache_idx and the
     const child = try expectFunctionConstant(fn_bc, 0);
     const count = child.propSiteCount();
     try std.testing.expect(count >= 5);
+    // A function is created without its site array; the first miss of the
+    // first activation allocates it (`materializePropSites`).
+    try std.testing.expect(child.propSiteCache(0) == null);
+    const materialized = @constCast(child).materializePropSites(env.rt) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, count), materialized.len);
+    try std.testing.expectEqual(materialized.ptr, @constCast(child).materializePropSites(env.rt).?.ptr);
 
     const code = child.byteCode();
     var pc: usize = 0;
@@ -3522,6 +3532,7 @@ test "prop-site cache: sites past the 255-slot budget carry the no-cache index" 
     defer fn_bc.deinit(env.rt);
     const child = try expectFunctionConstant(fn_bc, 0);
     try std.testing.expectEqual(@as(u16, 255), child.propSiteCount());
+    try std.testing.expectEqual(@as(usize, 255), (@constCast(child).materializePropSites(env.rt) orelse return error.TestExpectedEqual).len);
 
     const code = child.byteCode();
     var pc: usize = 0;
@@ -6513,7 +6524,7 @@ test "Object literal: method shorthand" {
     var fn_bc = try parseExpr(&env, "{ method() {} }");
     defer fn_bc.deinit(env.rt);
 
-    try std.testing.expectEqual(op.object_slots2, fn_bc.code[0]);
+    try std.testing.expectEqual(op.object_slots4, fn_bc.code[0]);
     try expectOpcode(fn_bc.code, op.define_method);
 }
 
@@ -6542,7 +6553,7 @@ test "Object literal: get/set shorthand is accepted" {
     for (accepted) |src| {
         var fn_bc = try parseExpr(&env, src);
         defer fn_bc.deinit(env.rt);
-        try std.testing.expectEqual(op.object_slots2, fn_bc.code[0]);
+        try std.testing.expectEqual(op.object_slots4, fn_bc.code[0]);
         try expectOpcode(fn_bc.code, op.define_field);
     }
 }
@@ -11425,7 +11436,7 @@ test "quick parser emits basic array and object literals" {
 
     const new_array_count = countOpcode(parsed.byteCode(), engine.bytecode.opcode.op.array_from);
     const new_object_count = countOpcode(parsed.byteCode(), engine.bytecode.opcode.op.object) +
-        countOpcode(parsed.byteCode(), engine.bytecode.opcode.op.object_slots2);
+        countOpcode(parsed.byteCode(), engine.bytecode.opcode.op.object_slots4);
     const get_index_count = countOpcode(parsed.byteCode(), engine.bytecode.opcode.op.get_array_el);
     try std.testing.expect(new_array_count >= 1);
     try std.testing.expect(new_object_count >= 1);

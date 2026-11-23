@@ -1071,7 +1071,7 @@ test "inline BigInts that fit a block cell are bitmap-swept leaves" {
     );
 
     // Past the largest cell class the value keeps the list carrier.
-    var large_limbs: [600]Limb = undefined;
+    var large_limbs: [@import("gc_space.zig").max_small_payload / @sizeOf(Limb) + 1]Limb = undefined;
     for (&large_limbs, 0..) |*limb, i| limb.* = @intCast(i + 1);
     var large = (try BigInt.createInlineFromLimbs(rt, &large_limbs, false)).valueRef();
     var large_roots = roots_mod.rootValues(.{&large});

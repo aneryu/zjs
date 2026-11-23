@@ -296,8 +296,18 @@ pub const minor_crossing_young_floor: usize = minor_young_threshold / 16;
 /// minor at all, so the suspension flag is false for it and the condition
 /// would not fire where it is needed. (Adversarial review, codex,
 /// 2026-08-27.)
-pub const small_heap_major_headroom_bytes: usize =
-    minor_young_threshold * 96;
+///
+/// 768 KiB since 2026-11-23; it was `minor_young_threshold * 96`, 1.5 MiB.
+/// On a small heap this floor is the whole major cadence, and what waits for
+/// a major there is mostly native: Map and Set tables, function bytecode,
+/// ArrayBuffer backing stores, which no minor frees once their owner is old.
+/// Halving it took sync-fs from 21.1 to 16.1 MB, async-fs and proxy-vue 21%
+/// down, and 4% off the 28 JetStream cases under 32 MB, for 0.7% of their
+/// time (a major over a megabyte of live heap is a fraction of a
+/// millisecond; raytrace's doubled count does not show). A nursery still
+/// fits: 16k young objects of the median size are about a megabyte, and the
+/// threshold is tested with the minor offered first.
+pub const small_heap_major_headroom_bytes: usize = 768 * KB;
 
 const GenerationState = @import("gc_generation.zig").State;
 const PinLedger = registry_pins.Ledger;
@@ -326,7 +336,15 @@ pub const Policy = struct {
     large_object_threshold: usize = 8 * KB,
 
     external_weight: usize = 8,
-    major_debt_threshold: usize = 64 * MB,
+    /// Weighted external debt that asks for a major: 2 MiB of off-heap
+    /// allocation at the default weight. It was 64 MB (8 MiB allocated) until
+    /// 2026-11-23. A dead ArrayBuffer's backing store is only freed by the
+    /// collection that reclaims the buffer object, and for an old buffer
+    /// that is a major: gaussian-blur held 11.6 MB of dead image buffers over
+    /// a 0.7 MB heap where reference counting holds 4 MB. The floor only
+    /// decides for a heap under 4 MiB (`major_debt_scales_with_live_heap`
+    /// takes over above), where a major costs a fraction of a millisecond.
+    major_debt_threshold: usize = 16 * MB,
     /// Also require external churn of half the live heap before a debt
     /// major (`Registry.majorDebtThreshold`); false makes
     /// `major_debt_threshold` the whole rule.
@@ -1272,6 +1290,9 @@ pub const GeStats = struct {
     object_destructor_calls: usize = 0,
     plain_object_destructor_calls: usize = 0,
     plain_objects_with_finalizer_bit: usize = 0,
+    /// Majors after which the pacer set a threshold under the growth rule's.
+    /// Diagnostic.
+    threshold_paced_hits: usize = 0,
 };
 
 pub const Stats = struct {
@@ -1472,6 +1493,9 @@ pub const Registry = struct {
     /// Live JS heap charge and its limit. Declared last so it does not shift
     /// the hot prefix. Nursery cells are not charged.
     heap_budget: heap_budget.Budget = .{},
+    /// Lowers the growth rule's threshold from the last cycle's cost and
+    /// yield (`gc_pacer.zig`).
+    pacer: @import("gc_pacer.zig").Pacer = .{},
 
     /// Backing allocator for the block heap's 2 MiB superblocks, large
     /// extents and side tables.
@@ -2017,7 +2041,7 @@ pub const Registry = struct {
             // entry. `Heap.extent_pages` already resolves it exactly (and is
             // the authority `forEachTraceCandidateAt` consults first), so the
             // entry was a duplicate answer bought with a hash insert on every
-            // >3760-byte string body and a hash remove on every death --
+            // string body past the small classes and a hash remove on every death --
             // `Table.remove +308 / insert +61` of the S2/S3 close-out symbol
             // diff. The range gate those inserts also widened is now merged
             // from `Heap.extent_bounds_lo/hi` in `rebuildScanFilter`.

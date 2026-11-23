@@ -175,8 +175,8 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
 
     // --- literals / class ---
     t[op.object] = cold(vm_opcodes.objectLiteral);
-    t[op.object_slots2] = cold(vm_opcodes.objectInline(core.Object.inline_capacity_narrow));
-    t[op.object_slots4] = cold(vm_opcodes.objectInline(core.Object.inline_capacity_wide));
+    t[op.object_slots4] = cold(vm_opcodes.objectInline(core.Object.inline_capacity_narrow));
+    t[op.object_slots8] = cold(vm_opcodes.objectInline(core.Object.inline_capacity_wide));
     t[op.array_from] = cold(vm_opcodes.arrayFrom);
     t[op.define_field] = cold(vm_opcodes.defineField);
     t[op.set_home_object] = cold(object_ops.setHomeObject);
@@ -409,8 +409,8 @@ pub fn buildTable(s: SpecialHandlers, comptime fast: bool) BuiltTable {
     // Object/array-literal ops (qjs register-resident single-`bl` CASEs): fast handler
     // on the plain-data-add / OOM-free path; every exotic case falls to the cold h_* shell.
     t[op.object] = dispatch.op_object; // bare {} create; a failed allocation takes the cold objectLiteral
-    t[op.object_slots2] = dispatch.opObjectInline(core.Object.inline_capacity_narrow);
-    t[op.object_slots4] = dispatch.opObjectInline(core.Object.inline_capacity_wide);
+    t[op.object_slots4] = dispatch.opObjectInline(core.Object.inline_capacity_narrow);
+    t[op.object_slots8] = dispatch.opObjectInline(core.Object.inline_capacity_wide);
     t[op.define_field] = dispatch.op_define_field; // plain data add; array/private/proxy/setter → cold defineField
     t[op.array_from] = dispatch.op_array_from; // dense array build; OOM → cold arrayFrom
     t[op.add_loc] = dispatch.op_add_loc;

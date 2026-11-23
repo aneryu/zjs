@@ -350,9 +350,9 @@ test "FunctionBytecode uses the exact QJS base and optional inline tails" {
                 @intFromPtr(fb) + @sizeOf(bytecode.FunctionBytecode),
                 @intFromPtr(dbg),
             );
-            try std.testing.expectEqual(@as(u32, 0), dbg._padding);
+            try std.testing.expectEqual(@as(u32, 0), dbg.source_off);
             try std.testing.expect(dbg.pc2line_buf == null);
-            try std.testing.expect(dbg.source_ptr == null);
+            try std.testing.expect(dbg.source == null);
         }
         if (fb.hotExtension()) |hot| {
             const expected = @intFromPtr(fb) + fb.layout().hot_off.?;
@@ -868,7 +868,7 @@ test "FunctionBytecode FAM builder zeroes a reused slab payload without touching
     first.call_facts_mirror = @bitCast(@as(u16, 0xaaaa));
     @memset(&first._flag_padding, 0xaa);
     @memset(&first._realm_padding, 0xbb);
-    first.debugInfoMut().?._padding = 0xcccccccc;
+    first.debugInfoMut().?.source_off = 0xcccccccc;
     first.cpoolSlice()[0] = core.JSValue.int32(99);
     first.allVarDefs()[0].scope_next = 0x12345678;
     first.allVarDefs()[0].flags = 0xff;
@@ -896,7 +896,7 @@ test "FunctionBytecode FAM builder zeroes a reused slab payload without touching
     try std.testing.expectEqual(@as(u16, 0), @as(u16, @bitCast(second.call_facts_mirror)));
     try std.testing.expectEqualSlices(u8, &.{ 0, 0 }, &second._flag_padding);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0 }, &second._realm_padding);
-    try std.testing.expectEqual(@as(u32, 0), second.debugInfo().?._padding);
+    try std.testing.expectEqual(@as(u32, 0), second.debugInfo().?.source_off);
     try std.testing.expect(second.cpoolSlice()[0].is(.undefined_value));
     try std.testing.expectEqual(atom_module.null_atom, second.allVarDefs()[0].var_name);
     try std.testing.expectEqual(@as(i32, 0), second.allVarDefs()[0].scope_next);
@@ -1512,7 +1512,7 @@ test "createFunctionBytecode: moves final owners from FunctionDef without refcou
         .var_idx = 0,
         .var_name = captured_name,
     });
-    const source_owner_ptr = fd.source_text.?.ptr;
+    const source_owner_ptr = fd.source_text.?.text;
 
     const fb_slice = try createTestFunctionBytecode(&fd, rt);
     const fb = &fb_slice[0];
@@ -1535,8 +1535,10 @@ test "createFunctionBytecode: moves final owners from FunctionDef without refcou
         @intFromPtr(fb) + fb.layout().hot_off.?,
         @intFromPtr(fb.hotExtension().?),
     );
-    try std.testing.expectEqual(@intFromPtr(source_owner_ptr), @intFromPtr(fb.debugInfo().?.source_ptr.?));
-    try std.testing.expectEqual(@as(u8, 0), fb.debugInfo().?.source_ptr.?[@intCast(fb.debugInfo().?.source_len)]);
+    // The FB took over the FunctionDef's reference to the same text.
+    try std.testing.expectEqual(source_owner_ptr, fb.debugInfo().?.source.?);
+    try std.testing.expectEqual(@as(u32, 1), source_owner_ptr.refs);
+    try std.testing.expect(fb.sourceView().?.isWhole());
 
     // FunctionDef is now only a raw compile-storage shell. Destroy it before
     // consuming the FB to prove every moved owner survives independently.
@@ -1653,20 +1655,18 @@ test "FunctionDef source replacement preserves the prior NUL owner across OOM an
     var fd = function_def.FunctionDef.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, name);
     defer fd.deinit(rt);
     try fd.replaceSourceText("old source");
-    const old_ptr = fd.source_text.?.ptr;
+    const old_ptr = fd.source_text.?.text;
 
     rt.setNativeBytesLimitForTest(rt.allocation_diagnostics.allocated_bytes);
     defer rt.setNativeBytesLimitForTest(null);
     try std.testing.expectError(error.OutOfMemory, fd.replaceSourceText("replacement source"));
     rt.setNativeBytesLimitForTest(null);
 
-    try std.testing.expectEqual(@intFromPtr(old_ptr), @intFromPtr(fd.source_text.?.ptr));
-    try std.testing.expectEqualStrings("old source", fd.source_text.?);
-    try std.testing.expectEqual(@as(u8, 0), fd.source_text.?.ptr[fd.source_text.?.len]);
+    try std.testing.expectEqual(old_ptr, fd.source_text.?.text);
+    try std.testing.expectEqualStrings("old source", fd.sourceTextBytes().?);
 
     try fd.replaceSourceText("replacement source");
-    try std.testing.expectEqualStrings("replacement source", fd.source_text.?);
-    try std.testing.expectEqual(@as(u8, 0), fd.source_text.?.ptr[fd.source_text.?.len]);
+    try std.testing.expectEqualStrings("replacement source", fd.sourceTextBytes().?);
 }
 
 test "abrupt FunctionBytecode finalization leaves the same runtime reusable" {

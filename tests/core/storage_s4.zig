@@ -328,11 +328,12 @@ test "TGC S4-b: storage over the block-cell ceiling takes the extent route and i
     roots.activate(rt);
     defer roots.deactivate(rt);
 
-    // 3760 bytes is the small-class ceiling (TGC S2-f), so both of these run
-    // off the end of it and land in the block heap's extent tables instead.
-    try defineS4bNamedProperties(rt, owner_slot.?, "s4b-extent-", 200);
-    // 500 elements is 4000 bytes of JSValues whatever the growth sequence.
-    try fillS4bDenseArray(rt, array_slot.?, 500);
+    // One value more than the largest small class holds, so both of these
+    // run off the end of it and land in the block heap's extent tables
+    // instead, whatever the growth sequence.
+    const count: u32 = @intCast(core.gc_space.max_small_payload / @sizeOf(core.JSValue) + 1);
+    try defineS4bNamedProperties(rt, owner_slot.?, "s4b-extent-", count);
+    try fillS4bDenseArray(rt, array_slot.?, count);
 
     const property_storage: *core.gc.Header = @ptrCast(@alignCast(owner_slot.?.prop_values));
     const array_storage: *core.gc.Header = @ptrCast(@alignCast(array_slot.?.arrayElements().ptr));
@@ -345,9 +346,9 @@ test "TGC S4-b: storage over the block-cell ceiling takes the extent route and i
     // `storageCell` edge has to reach it, and `sweepExtents` has to give it
     // back on the kind-dispatched pure-memory arm.
     _ = try rt.collectForTest();
-    try expectS4bNamedProperties(rt, owner_slot.?, "s4b-extent-", 200);
-    try std.testing.expectEqual(@as(usize, 500), array_slot.?.arrayElements().len);
-    try std.testing.expectEqual(@as(?i32, 499), array_slot.?.arrayElements()[499].as(.int));
+    try expectS4bNamedProperties(rt, owner_slot.?, "s4b-extent-", count);
+    try std.testing.expectEqual(@as(usize, count), array_slot.?.arrayElements().len);
+    try std.testing.expectEqual(@as(?i32, @intCast(count - 1)), array_slot.?.arrayElements()[count - 1].as(.int));
 
     owner_slot = null;
     array_slot = null;
@@ -678,9 +679,10 @@ test "TGC S4-c: a payload slice over the block-cell ceiling takes the extent rou
     roots.activate(rt);
     defer roots.deactivate(rt);
 
-    // 3760 bytes is the small-class ceiling (TGC S2-f). The payload STRUCTS
-    // all fit a cell; only a subordinate slice can run off the end of it.
-    const args = try core.Object.createPayloadSliceCell(rt, core.JSValue, 500);
+    // The payload STRUCTS all fit a cell; only a subordinate slice can run
+    // off the end of the largest small class.
+    const count = core.gc_space.max_small_payload / @sizeOf(core.JSValue) + 1;
+    const args = try core.Object.createPayloadSliceCell(rt, core.JSValue, count);
     for (args) |*slot| slot.* = target_slot.?.value();
     bound_slot.?.boundArgsSlot().* = args;
 
@@ -693,8 +695,8 @@ test "TGC S4-c: a payload slice over the block-cell ceiling takes the extent rou
     // give it back on the pure-memory arm rather than reading it as a String.
     _ = try rt.collectForTest();
     try std.testing.expect(rt.gc.containsHeader(storage));
-    try std.testing.expectEqual(@as(usize, 500), bound_slot.?.boundArgs().len);
-    try std.testing.expect(bound_slot.?.boundArgs()[499].same(target_slot.?.value()));
+    try std.testing.expectEqual(count, bound_slot.?.boundArgs().len);
+    try std.testing.expect(bound_slot.?.boundArgs()[count - 1].same(target_slot.?.value()));
 
     bound_slot = null;
     target_slot = null;

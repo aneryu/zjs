@@ -2845,7 +2845,7 @@ pub noinline fn objectLiteral(vm: *Vm) HostError!void {
     try vm.stack.pushOwned(value);
 }
 
-/// Cold shell of `object_slots2` / `object_slots4`.
+/// Cold shell of `object_slots4` / `object_slots8`.
 pub fn objectInline(comptime capacity: usize) fn (*Vm) HostError!void {
     return struct {
         noinline fn handler(vm: *Vm) HostError!void {

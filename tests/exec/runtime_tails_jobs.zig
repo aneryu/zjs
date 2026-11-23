@@ -109,11 +109,11 @@ test "Promise reaction cycle is released by runtime cycle removal" {
     );
 }
 
-test "proxy revoke FunctionRare cycle is released by runtime cycle removal" {
+test "proxy revoke capture cycle is released by runtime cycle removal" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
 
-    // Pins FunctionRarePayload.proxy_revoke_target, object.zig:8561-8573.
+    // Pins the revoker's captured proxy (`FunctionCapture.first`).
     try expectEvalCycleReclaimed(
         &js,
         "(() => { Proxy.revocable({}, {}); })()",
@@ -121,11 +121,11 @@ test "proxy revoke FunctionRare cycle is released by runtime cycle removal" {
     );
 }
 
-test "Promise finally FunctionRare cycle is released by runtime cycle removal" {
+test "Promise finally capture cycle is released by runtime cycle removal" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
 
-    // Pins FunctionRarePayload.promise_finally_callback, object.zig:8561-8573.
+    // Pins the finally thunk's captured callback (`FunctionCapture.second`).
     try expectEvalCycleReclaimed(
         &js,
         "(() => { new Promise(() => {}).finally(() => {}); })()",

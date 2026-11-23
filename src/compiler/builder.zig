@@ -224,6 +224,17 @@ pub const Builder = struct {
     pub fn createWithBlockMemory(memory: std.mem.Allocator, block_memory: std.mem.Allocator, atoms: *core.atom.AtomTable) Error!*Builder {
         comptime std.debug.assert(@alignOf(Builder) <= block_alignment.toByteUnits());
         const block = block_memory.alignedAlloc(u8, block_alignment, block_bytes) catch return error.OutOfMemory;
+        return createInBlock(memory, block_memory, atoms, block);
+    }
+
+    /// A first-capacity block: what `createWithBlockMemory` allocates and
+    /// `compact` hands back.
+    pub const WorkingBlock = []align(block_alignment.toByteUnits()) u8;
+
+    /// `createWithBlockMemory` in a block an earlier Builder gave back
+    /// through `compact`; `block` came from `block_memory`.
+    pub fn createInBlock(memory: std.mem.Allocator, block_memory: std.mem.Allocator, atoms: *core.atom.AtomTable, block: WorkingBlock) *Builder {
+        std.debug.assert(block.len == block_bytes);
         const self: *Builder = @ptrCast(block.ptr);
         self.* = .{ .memory = memory, .block_memory = block_memory, .atoms = atoms, .block = block };
         self.code = block[code_offset..][0..code_min_capacity];
@@ -237,6 +248,73 @@ pub const Builder = struct {
         self.source_slots = carve(SourceSlot, block, source_offset);
         self.source_capacity = side_table_min_capacity;
         return self;
+    }
+
+    pub const Compacted = struct {
+        builder: *Builder,
+        /// The first-capacity block the Builder left, free for
+        /// `createInBlock`; null when there was nothing to move out of.
+        spare: ?WorkingBlock,
+    };
+
+    /// Move a Builder whose function has finished emitting into one block of
+    /// exactly the size its contents take, and release what it held before.
+    ///
+    /// A script's functions all keep their Builders until the whole script
+    /// has parsed, and nearly all of them are small: the first capacities are
+    /// sized so an ordinary body never regrows, which is 1.9 KB a function
+    /// while it is being emitted and was 94 MB of the compile arena for a
+    /// 50,000-function bundle. Only the functions on the parser's stack need
+    /// that room.
+    ///
+    /// The result is an ordinary Builder with no spare capacity; emitting
+    /// into it again regrows from `memory`. `self` is dead afterwards.
+    pub fn compact(self: *Builder) Error!Compacted {
+        // An `init` Builder owns no block, and one that is compact already
+        // has nothing to give back.
+        if (self.block.len != block_bytes) return .{ .builder = self, .spare = null };
+
+        const code_len: usize = self.code_len;
+        const atom_len: usize = self.atom_len;
+        const label_len: usize = self.label_len;
+        const reloc_len: usize = self.reloc_len;
+        const source_len: usize = self.source_len;
+        const code_at = @sizeOf(Builder);
+        const atom_at = std.mem.alignForward(usize, code_at + code_len, @alignOf(core.atom.Atom));
+        const label_at = std.mem.alignForward(usize, atom_at + atom_len * @sizeOf(core.atom.Atom), @alignOf(labels.LabelSlot));
+        const reloc_at = std.mem.alignForward(usize, label_at + label_len * @sizeOf(labels.LabelSlot), @alignOf(labels.RelocEntry));
+        const source_at = std.mem.alignForward(usize, reloc_at + reloc_len * @sizeOf(labels.RelocEntry), @alignOf(SourceSlot));
+        const total = source_at + source_len * @sizeOf(SourceSlot);
+
+        const block = self.block_memory.alignedAlloc(u8, block_alignment, total) catch return error.OutOfMemory;
+        const next: *Builder = @ptrCast(block.ptr);
+        next.* = self.*;
+        next.block = block;
+        next.code = moveInto(u8, block, code_at, self.code, code_len);
+        next.code_capacity = code_len;
+        next.atom_operands = moveInto(core.atom.Atom, block, atom_at, self.atom_operands, atom_len);
+        next.atom_capacity = atom_len;
+        next.label_slots = moveInto(labels.LabelSlot, block, label_at, self.label_slots, label_len);
+        next.label_capacity = label_len;
+        next.relocs = moveInto(labels.RelocEntry, block, reloc_at, self.relocs, reloc_len);
+        next.reloc_capacity = reloc_len;
+        next.source_slots = moveInto(SourceSlot, block, source_at, self.source_slots, source_len);
+        next.source_capacity = source_len;
+
+        // Buffers that had outgrown the old block go back to `memory`; the
+        // rest are the block itself.
+        self.freeOwned(u8, self.code, self.code_capacity);
+        self.freeOwned(core.atom.Atom, self.atom_operands, self.atom_capacity);
+        self.freeOwned(labels.LabelSlot, self.label_slots, self.label_capacity);
+        self.freeOwned(labels.RelocEntry, self.relocs, self.reloc_capacity);
+        self.freeOwned(SourceSlot, self.source_slots, self.source_capacity);
+        return .{ .builder = next, .spare = self.block };
+    }
+
+    fn moveInto(comptime T: type, block: []align(block_alignment.toByteUnits()) u8, offset: usize, from: []const T, used: usize) []T {
+        const ptr: [*]T = @ptrCast(@alignCast(block.ptr + offset));
+        @memcpy(ptr[0..used], from[0..used]);
+        return ptr[0..used];
     }
 
     fn carve(comptime T: type, block: []align(block_alignment.toByteUnits()) u8, offset: usize) []T {
@@ -1873,4 +1951,76 @@ test "compiler.builder: a created builder outgrows its shared block and releases
         try std.testing.expectEqual(core.atom.ids.length, big.atom_operands[index]);
     }
     try std.testing.expectEqual(@as(u8, 0x21), big.code[0]);
+}
+
+test "compiler.builder: compact keeps the contents in an exact block and hands the first block back" {
+    const acct = try runtime_owner.createAllocationTestRuntime(std.testing.allocator);
+    defer acct.destroy();
+    var table = core.atom.AtomTable.init(acct);
+    defer table.deinit();
+    const memory = acct.nativeAllocator();
+
+    // A small function: everything is still in the first block.
+    var small = try Builder.create(memory, &table);
+    const small_label = try small.newLabel();
+    try small.emitJump(0x21, small_label);
+    try small.bindLabel(small_label);
+    try small.addSourceMarker(7, 3);
+    try small.emitAtomOpOwned(0x22, core.atom.ids.length);
+    const small_code_len = small.code_len;
+    const first_block = small.block;
+
+    const compacted = try small.compact();
+    small = compacted.builder;
+    try std.testing.expectEqual(first_block.ptr, compacted.spare.?.ptr);
+    try std.testing.expectEqual(Builder.block_bytes, compacted.spare.?.len);
+    try std.testing.expect(small.block.len < Builder.block_bytes / 4);
+    try std.testing.expectEqual(small_code_len, small.code_len);
+    try std.testing.expectEqual(@as(usize, small_code_len), small.code_capacity);
+    try std.testing.expectEqual(@as(u8, 0x21), small.code[0]);
+    try std.testing.expectEqual(@as(u8, 0x22), small.code[5]);
+    try std.testing.expect(small.label_slots[small_label.index()].flags.bound);
+    try std.testing.expectEqual(@as(u32, 5), small.label_slots[small_label.index()].bound_offset);
+    try std.testing.expectEqual(@as(i32, 7), small.source_slots[0].line);
+    try std.testing.expectEqual(core.atom.ids.length, small.atom_operands[0]);
+    // A compact Builder is its own block's only tenant, and compacting it
+    // again changes nothing.
+    const again = try small.compact();
+    try std.testing.expectEqual(small, again.builder);
+    try std.testing.expect(again.spare == null);
+    // It still takes emission: the buffers regrow out of the exact block.
+    const late_label = try small.newLabel();
+    try small.emitJump(0x21, late_label);
+    try small.addSourceMarker(8, 1);
+    try std.testing.expectEqual(small_code_len + 5, small.code_len);
+    try std.testing.expect(!inBlock(small.block, small.code.ptr));
+    try std.testing.expectEqual(@as(u8, 0x21), small.code[0]);
+    small.destroy(memory);
+
+    // The block that was handed back starts the next function, and a
+    // function that had outgrown it leaves its heap buffers behind too
+    // (the leak check is the testing allocator's).
+    var big = Builder.createInBlock(memory, memory, &table, compacted.spare.?);
+    var created: [3 * side_table_min_capacity]LabelId = undefined;
+    for (&created, 0..) |*label, index| {
+        label.* = try big.newLabel();
+        try big.addSourceMarker(@intCast(index + 1), 1);
+        try big.emitJump(0x21, label.*);
+        try big.emitAtomOpOwned(0x22, core.atom.ids.length);
+    }
+    try std.testing.expect(!inBlock(big.block, big.code.ptr));
+    const big_code_len = big.code_len;
+    const big_compacted = try big.compact();
+    big = big_compacted.builder;
+    defer big.destroy(memory);
+    defer memory.free(big_compacted.spare.?);
+    try std.testing.expectEqual(big_code_len, big.code_len);
+    for ([_]*const anyopaque{ big.code.ptr, big.atom_operands.ptr, big.label_slots.ptr, big.relocs.ptr, big.source_slots.ptr }) |ptr| {
+        try std.testing.expect(inBlock(big.block, ptr));
+    }
+    for (created, 0..) |label, index| {
+        try std.testing.expectEqual(@as(u32, 1), big.label_slots[label.index()].ref_count);
+        try std.testing.expectEqual(@as(i32, @intCast(index + 1)), big.source_slots[index].line);
+        try std.testing.expectEqual(core.atom.ids.length, big.atom_operands[index]);
+    }
 }

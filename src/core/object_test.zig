@@ -281,10 +281,12 @@ test "slots2 spill OOM rollback restores inline representation" {
     const rt = try JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
     const object = try Object.createPlainObjectInline(rt, null, Object.inline_capacity_narrow);
-    const names = [_][]const u8{ "m_oom_0", "m_oom_1", "m_oom_2" };
+    // One name more than the inline tail holds: the last define spills.
+    const inline_count = Object.inline_capacity_narrow;
+    const names = [inline_count + 1][]const u8{ "m_oom_0", "m_oom_1", "m_oom_2", "m_oom_3", "m_oom_4" };
     var atoms: [names.len]atom.Atom = undefined;
     for (names, 0..) |name, index| atoms[index] = try rt.internAtom(name);
-    for (atoms[0..2], 0..) |name, index| {
+    for (atoms[0..inline_count], 0..) |name, index| {
         try object.defineOwnProperty(
             rt,
             name,
@@ -293,18 +295,19 @@ test "slots2 spill OOM rollback restores inline representation" {
     }
     try std.testing.expect(object.propertyStorageIsInline());
 
-    const spill_bytes = @sizeOf(property.Entry) * shape.propertyCapacityForNeeded(3);
+    const spill_bytes = @sizeOf(property.Entry) * shape.propertyCapacityForNeeded(inline_count + 1);
     rt.setNativeBytesLimitForTest(rt.allocation_diagnostics.allocated_bytes + spill_bytes);
     try std.testing.expectError(
         error.OutOfMemory,
-        object.defineOwnProperty(rt, atoms[2], descriptor.Descriptor.data(JSValue.int32(2), .all)),
+        object.defineOwnProperty(rt, atoms[inline_count], descriptor.Descriptor.data(JSValue.int32(@intCast(inline_count)), .all)),
     );
     rt.setNativeBytesLimitForTest(null);
 
     try std.testing.expect(object.propertyStorageIsInline());
-    try std.testing.expectEqual(@as(u32, 2), object.shape_ref.prop_count);
-    try std.testing.expectEqual(@as(?i32, 0), (try object.getProperty(atoms[0])).as(.int));
-    try std.testing.expectEqual(@as(?i32, 1), (try object.getProperty(atoms[1])).as(.int));
+    try std.testing.expectEqual(@as(u32, inline_count), object.shape_ref.prop_count);
+    for (atoms[0..inline_count], 0..) |name, index| {
+        try std.testing.expectEqual(@as(?i32, @intCast(index)), (try object.getProperty(name)).as(.int));
+    }
     try rt.gc.verifyObjectPropertyStorageLayouts(rt);
 }
 test "deleteProperty reports OOM instead of a non-configurable property" {

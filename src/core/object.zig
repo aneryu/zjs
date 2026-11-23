@@ -164,6 +164,7 @@ pub const ArrayBuiltinMarker = object_payloads.ArrayBuiltinMarker;
 pub const RegExpLegacyStatics = object_payloads.RegExpLegacyStatics;
 pub const FunctionRarePayload = object_payloads.FunctionRarePayload;
 pub const FunctionPayload = object_payloads.FunctionPayload;
+pub const FunctionCapture = object_payloads.FunctionCapture;
 pub const BytecodeFunctionAux = object_payloads.BytecodeFunctionAux;
 pub const BytecodeFunctionStorage = object_payloads.BytecodeFunctionStorage;
 
@@ -471,12 +472,12 @@ comptime {
 pub const Object = extern struct {
     pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.object);
     /// Property entries an object may keep in its own cell, after the head:
-    /// two (a 64-byte cell in release builds, the form `{}` literals with one
-    /// or two keys and small constructors take) or four (96 bytes, for three
-    /// or four). The head has no room for a count, so a cell is one or the
+    /// four (a 64-byte cell in release builds, the form `{}` literals with up
+    /// to four keys and small constructors take) or eight (96 bytes, for five
+    /// to eight). The head has no room for a count, so a cell is one or the
     /// other for life (`ObjectFlags.inline_slots` / `inline_slots_wide`).
-    pub const inline_capacity_narrow: usize = 2;
-    pub const inline_capacity_wide: usize = 4;
+    pub const inline_capacity_narrow: usize = 4;
+    pub const inline_capacity_wide: usize = 8;
     const inline_narrow_bytes: usize = inline_capacity_narrow * @sizeOf(property.Entry);
     /// Element slots a small Array literal keeps in its own cell, after the
     /// dense arm: one 96-byte allocation in place of the array and a separate
@@ -522,7 +523,8 @@ pub const Object = extern struct {
             std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.array, 0) <= 64);
             std.debug.assert(gc.metadata_prefix_size + objectBodyBytes(class.ids.array, inline_element_capacity) <= 96);
         } else {
-            std.debug.assert(inline_narrow_bytes == 48);
+            // Safety builds tag the slot union: two words an entry.
+            std.debug.assert(inline_narrow_bytes == 64);
         }
     }
     flags: ObjectFlags = .{},
@@ -2433,15 +2435,14 @@ pub const Object = extern struct {
     /// payload. Keeping it separate from `allocClassPayload` prevents the
     /// function arm from inflating that helper and preserves a compact native
     /// versus bytecode initialization branch.
-    noinline fn allocFunctionPayload(rt: *JSRuntime, with_rare: bool) !class.Payload {
-        if (with_rare) {
+    noinline fn allocFunctionPayload(rt: *JSRuntime, with_capture: bool) !class.Payload {
+        if (with_capture) {
             const combined = if (comptime builtin.is_test or native_alloc.force_gc_on_allocation_enabled)
-                try rt.createNative(object_payloads.FunctionPayloadWithRare)
+                try rt.createNative(object_payloads.FunctionPayloadWithCapture)
             else
-                try rt.createNativeNoTrigger(object_payloads.FunctionPayloadWithRare);
+                try rt.createNativeNoTrigger(object_payloads.FunctionPayloadWithCapture);
             combined.* = .{};
-            combined.base.rare = &combined.rare;
-            combined.base.rare_embedded = true;
+            combined.base.has_capture = true;
             return @ptrCast(&combined.base);
         }
         // QJS's native/bytecode function union is part of the one JSObject
@@ -2847,12 +2848,6 @@ pub const Object = extern struct {
         return rare;
     }
 
-    fn functionRarePayload(self: *Object) ?*FunctionRarePayload {
-        if (self.bytecodeFunctionAux()) |aux| return &aux.rare;
-        const payload = self.functionPayload() orelse return null;
-        return payload.rare;
-    }
-
     fn functionRarePayloadConst(self: *const Object) ?*const FunctionRarePayload {
         if (self.bytecodeFunctionAuxConst()) |aux| return &aux.rare;
         const payload = self.functionPayloadConst() orelse return null;
@@ -2864,9 +2859,36 @@ pub const Object = extern struct {
         return default;
     }
 
-    fn setRareOptionalValue(self: *Object, rt: *JSRuntime, comptime field: []const u8, next_value: ?JSValue) !void {
-        const payload = try self.ensureFunctionRarePayload(rt);
-        try self.setOptionalValueSlot(rt, &@field(payload, field), next_value);
+    /// The capture record of an internal callable with this tag, or null:
+    /// the tag fixes what the record's fields mean, so a reader names it.
+    inline fn functionCapture(self: *Object, tag: host_function.InternalCallableTag) ?*FunctionCapture {
+        const payload = self.functionPayload() orelse return null;
+        if (payload.internal_callable_tag != tag) return null;
+        return payload.capture();
+    }
+
+    inline fn functionCaptureConst(self: *const Object, tag: host_function.InternalCallableTag) ?*const FunctionCapture {
+        const payload = self.functionPayloadConst() orelse return null;
+        if (payload.internal_callable_tag != tag) return null;
+        return payload.captureConst();
+    }
+
+    /// As `functionCapture`, for a writer: only a C_FUNCTION_DATA function
+    /// with this tag has the record.
+    inline fn expectFunctionCapture(self: *Object, tag: host_function.InternalCallableTag) !*FunctionCapture {
+        return self.functionCapture(tag) orelse error.TypeError;
+    }
+
+    inline fn captureValue(self: *const Object, tag: host_function.InternalCallableTag, comptime field: FunctionCapture.Field) ?JSValue {
+        return (self.functionCaptureConst(tag) orelse return null).get(field);
+    }
+
+    fn setCaptureValue(self: *Object, rt: *JSRuntime, tag: host_function.InternalCallableTag, comptime field: FunctionCapture.Field, next_value: ?JSValue) !void {
+        const capture = try self.expectFunctionCapture(tag);
+        const stored = next_value orelse FunctionCapture.absent;
+        capture.slot(field).* = stored;
+        // The function is the owner the generational barrier re-traces.
+        rt.gc.generationalBarrierValue(self.gcHeader(), stored);
     }
 
     pub fn installExternalClassPayload(self: *Object, rt: *JSRuntime, payload: *anyopaque) void {
@@ -3925,47 +3947,41 @@ pub const Object = extern struct {
         slot.* = null;
     }
 
-    pub fn takeOptionalValueSlot(self: *Object, slot: *?JSValue) ?JSValue {
-        _ = self;
-        const old_value = slot.*;
-        slot.* = null;
-        return old_value;
-    }
-
     pub fn setPromiseResult(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
         try self.setOptionalValueSlot(rt, self.promiseResultSlot(), next_value);
     }
 
     pub fn setFunctionPromiseCapabilitySlot(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
-        try self.setRareOptionalValue(rt, "promise_capability_slot", next_value);
+        try self.setCaptureValue(rt, .promise_capability_executor, .first, next_value);
     }
 
-    /// One rare-payload fetch for a fresh promise resolving function: its
-    /// callable tag, target promise, shared state and reject flag.
+    /// A fresh promise resolving function: its callable tag, target promise,
+    /// shared state and reject flag.
     pub fn initPromiseResolvingFunction(self: *Object, rt: *JSRuntime, target: JSValue, state: JSValue, reject: bool) !void {
         const tag: host_function.InternalCallableTag = .promise_resolving;
-        std.debug.assert(self.class_id == if (tag.usesCallerRealm()) class.ids.c_function_data else class.ids.c_function);
-        const payload = try self.ensureFunctionRarePayload(rt);
-        payload.internal_callable_tag = tag;
-        try self.setOptionalValueSlot(rt, &payload.promise_resolving_target, target);
-        try self.setOptionalValueSlot(rt, &payload.promise_resolving_state, state);
-        payload.promise_resolving_reject = reject;
+        self.setInternalCallableTag(tag);
+        const capture = try self.expectFunctionCapture(tag);
+        capture.first = target;
+        capture.second = state;
+        capture.flag = reject;
+        rt.gc.generationalBarrierValue(self.gcHeader(), target);
+        rt.gc.generationalBarrierValue(self.gcHeader(), state);
     }
 
     pub fn setFunctionPromiseCombinatorState(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
-        try self.setRareOptionalValue(rt, "promise_combinator_state", next_value);
+        try self.setCaptureValue(rt, .promise_combinator_element, .first, next_value);
     }
 
     pub fn setFunctionPromiseFinallyPayload(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
-        try self.setRareOptionalValue(rt, "promise_finally_payload", next_value);
+        try self.setCaptureValue(rt, .promise_finally_callback, .first, next_value);
     }
 
     pub fn setFunctionPromiseFinallyCallback(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
-        try self.setRareOptionalValue(rt, "promise_finally_callback", next_value);
+        try self.setCaptureValue(rt, .promise_finally_callback, .second, next_value);
     }
 
     pub fn setFunctionPromiseFinallyConstructor(self: *Object, rt: *JSRuntime, next_value: ?JSValue) !void {
-        try self.setRareOptionalValue(rt, "promise_finally_constructor", next_value);
+        try self.setCaptureValue(rt, .promise_finally_callback, .third, next_value);
     }
 
     // ===== typed* / byte storage =====
@@ -5393,15 +5409,17 @@ pub const Object = extern struct {
     }
 
     pub fn internalCallableTag(self: *const Object) host_function.InternalCallableTag {
-        return self.rareGet("internal_callable_tag", .none);
+        return (self.functionPayloadConst() orelse return .none).internal_callable_tag;
     }
 
-    pub fn setInternalCallableTag(self: *Object, rt: *JSRuntime, tag: host_function.InternalCallableTag) !void {
+    /// Native functions only: a bytecode function is never an internal
+    /// callable.
+    pub fn setInternalCallableTag(self: *Object, tag: host_function.InternalCallableTag) void {
         if (tag != .none) {
             const expected_class = if (tag.usesCallerRealm()) class.ids.c_function_data else class.ids.c_function;
             std.debug.assert(self.class_id == expected_class);
         }
-        (try self.ensureFunctionRarePayload(rt)).internal_callable_tag = tag;
+        self.functionPayload().?.internal_callable_tag = tag;
     }
 
     pub fn isArrayIteratorNextFunction(self: *const Object) bool {
@@ -5448,7 +5466,7 @@ pub const Object = extern struct {
     pub fn addThrowTypeErrorIntrinsicFunction(self: *Object, rt: *JSRuntime) !void {
         const payload = try self.ensureFunctionRarePayload(rt);
         payload.throw_type_error_intrinsic = true;
-        payload.internal_callable_tag = .throw_type_error_intrinsic;
+        self.setInternalCallableTag(.throw_type_error_intrinsic);
     }
 
     pub fn addCollectionMethodOwnerClass(self: *Object, rt: *JSRuntime, owner_class: class.ClassId) !bool {
@@ -5528,104 +5546,119 @@ pub const Object = extern struct {
         return realm.global;
     }
 
-    pub fn functionProxyRevokeTargetSlot(self: *Object, rt: *JSRuntime) !*?JSValue {
-        return &(try self.ensureFunctionRarePayload(rt)).proxy_revoke_target;
+    /// The proxy a `Proxy.revocable` revoker closes over. The revoker has
+    /// no internal callable tag: dispatch decodes its native function id.
+    pub fn setFunctionProxyRevokeTarget(self: *Object, rt: *JSRuntime, proxy: JSValue) !void {
+        try self.setCaptureValue(rt, .none, .first, proxy);
+    }
+
+    /// The captured proxy, which the revoker gives up on its first call.
+    pub fn takeFunctionProxyRevokeTarget(self: *Object) ?JSValue {
+        const capture = self.functionCapture(.none) orelse return null;
+        const proxy = capture.get(.first);
+        capture.first = FunctionCapture.absent;
+        return proxy;
     }
 
     pub fn functionPromiseCapabilitySlot(self: *const Object) ?JSValue {
-        return self.rareGet("promise_capability_slot", null);
+        return self.captureValue(.promise_capability_executor, .first);
     }
 
     pub fn functionPromiseResolvingTarget(self: *const Object) ?JSValue {
-        return self.rareGet("promise_resolving_target", null);
+        return self.captureValue(.promise_resolving, .first);
     }
 
     pub fn functionPromiseResolvingState(self: *const Object) ?JSValue {
-        return self.rareGet("promise_resolving_state", null);
+        return self.captureValue(.promise_resolving, .second);
     }
 
     pub fn functionPromiseResolvingReject(self: *const Object) bool {
-        return self.rareGet("promise_resolving_reject", false);
+        return (self.functionCaptureConst(.promise_resolving) orelse return false).flag;
     }
 
     pub fn functionPromiseCombinatorState(self: *const Object) ?JSValue {
-        return self.rareGet("promise_combinator_state", null);
+        return self.captureValue(.promise_combinator_element, .first);
     }
 
-    pub fn functionPromiseCombinatorModeSlot(self: *Object, rt: *JSRuntime) !*u8 {
-        return &(try self.ensureFunctionRarePayload(rt)).promise_combinator_mode;
+    /// A fresh Promise combinator element function: what it settles, which
+    /// element it is and how, not yet called.
+    pub fn initPromiseCombinatorElement(self: *Object, rt: *JSRuntime, state: JSValue, index: u32, mode: u8) !void {
+        const capture = try self.expectFunctionCapture(.promise_combinator_element);
+        capture.first = state;
+        capture.index = index;
+        capture.mode = mode;
+        capture.flag = false;
+        rt.gc.generationalBarrierValue(self.gcHeader(), state);
     }
 
     pub fn functionPromiseCombinatorMode(self: *const Object) u8 {
-        return self.rareGet("promise_combinator_mode", 0);
-    }
-
-    pub fn functionPromiseCombinatorIndexSlot(self: *Object, rt: *JSRuntime) !*u32 {
-        return &(try self.ensureFunctionRarePayload(rt)).promise_combinator_index;
+        return (self.functionCaptureConst(.promise_combinator_element) orelse return 0).mode;
     }
 
     pub fn functionPromiseCombinatorIndex(self: *const Object) u32 {
-        return self.rareGet("promise_combinator_index", 0);
+        return (self.functionCaptureConst(.promise_combinator_element) orelse return 0).index;
     }
 
-    pub fn functionPromiseCombinatorCalledSlot(self: *Object, rt: *JSRuntime) !*bool {
-        return &(try self.ensureFunctionRarePayload(rt)).promise_combinator_called;
+    pub fn setFunctionPromiseCombinatorCalled(self: *Object) !void {
+        (try self.expectFunctionCapture(.promise_combinator_element)).flag = true;
     }
 
     pub fn functionPromiseCombinatorCalled(self: *const Object) bool {
-        return self.rareGet("promise_combinator_called", false);
+        return (self.functionCaptureConst(.promise_combinator_element) orelse return false).flag;
     }
 
     pub fn functionPromiseFinallyPayload(self: *const Object) ?JSValue {
-        return self.rareGet("promise_finally_payload", null);
+        return self.captureValue(.promise_finally_callback, .first);
     }
 
     pub fn functionPromiseFinallyCallback(self: *const Object) ?JSValue {
-        return self.rareGet("promise_finally_callback", null);
+        return self.captureValue(.promise_finally_callback, .second);
     }
 
     pub fn functionPromiseFinallyConstructor(self: *const Object) ?JSValue {
-        return self.rareGet("promise_finally_constructor", null);
+        return self.captureValue(.promise_finally_callback, .third);
     }
 
-    pub fn functionPromiseFinallyModeSlot(self: *Object, rt: *JSRuntime) !*u8 {
-        return &(try self.ensureFunctionRarePayload(rt)).promise_finally_mode;
+    pub fn setFunctionPromiseFinallyMode(self: *Object, mode: u8) !void {
+        (try self.expectFunctionCapture(.promise_finally_callback)).mode = mode;
     }
 
     pub fn functionPromiseFinallyMode(self: *const Object) u8 {
-        return self.rareGet("promise_finally_mode", 0);
+        return (self.functionCaptureConst(.promise_finally_callback) orelse return 0).mode;
     }
 
-    pub fn functionAsyncDisposeStackSlot(self: *Object, rt: *JSRuntime) !*?JSValue {
-        return &(try self.ensureFunctionRarePayload(rt)).async_dispose_stack;
+    /// A fresh AsyncDisposableStack continuation: the stack it resumes and
+    /// whether it is the rejection handler.
+    pub fn initAsyncDisposeContinuation(self: *Object, rt: *JSRuntime, stack: JSValue, rejected: bool) !void {
+        const capture = try self.expectFunctionCapture(.async_disposable_stack_continuation);
+        capture.first = stack;
+        capture.flag = rejected;
+        rt.gc.generationalBarrierValue(self.gcHeader(), stack);
     }
 
     pub fn functionAsyncDisposeStack(self: *const Object) ?JSValue {
-        return self.rareGet("async_dispose_stack", null);
-    }
-
-    pub fn functionAsyncDisposeRejectedSlot(self: *Object, rt: *JSRuntime) !*bool {
-        return &(try self.ensureFunctionRarePayload(rt)).async_dispose_rejected;
+        return self.captureValue(.async_disposable_stack_continuation, .first);
     }
 
     pub fn functionAsyncDisposeRejected(self: *const Object) bool {
-        return self.rareGet("async_dispose_rejected", false);
+        return (self.functionCaptureConst(.async_disposable_stack_continuation) orelse return false).flag;
     }
 
-    pub fn functionAsyncContinuationSlot(self: *Object, rt: *JSRuntime) !*?JSValue {
-        return &(try self.ensureFunctionRarePayload(rt)).async_function_continuation;
+    /// The sync iterator an async-from-sync close-wrap reaction closes.
+    pub fn setFunctionAsyncContinuation(self: *Object, rt: *JSRuntime, sync_iterator: JSValue) !void {
+        try self.setCaptureValue(rt, .async_from_sync_iterator_close_wrap, .first, sync_iterator);
     }
 
     pub fn functionAsyncContinuation(self: *const Object) ?JSValue {
-        return self.rareGet("async_function_continuation", null);
+        return self.captureValue(.async_from_sync_iterator_close_wrap, .first);
     }
 
-    pub fn functionAsyncFromSyncUnwrapDoneSlot(self: *Object, rt: *JSRuntime) !*u8 {
-        return &(try self.ensureFunctionRarePayload(rt)).async_from_sync_unwrap_done;
+    pub fn setFunctionAsyncFromSyncUnwrapDone(self: *Object, mode: u8) !void {
+        (try self.expectFunctionCapture(.async_from_sync_iterator_unwrap)).mode = mode;
     }
 
     pub fn functionAsyncFromSyncUnwrapDone(self: *const Object) u8 {
-        return self.rareGet("async_from_sync_unwrap_done", 0);
+        return (self.functionCaptureConst(.async_from_sync_iterator_unwrap) orelse return 0).mode;
     }
 
     pub fn functionCaptures(self: *const Object) []*var_ref_mod.VarRef {
@@ -6020,12 +6053,14 @@ pub const Object = extern struct {
         unreachable;
     }
 
-    pub fn promiseAlreadyResolvedSlot(self: *Object, rt: *JSRuntime) !*bool {
-        return &(try self.ensureFunctionRarePayload(rt)).promise_already_resolved;
+    /// [[AlreadyResolved]] of a resolving pair; `self` is the pair's shared
+    /// state, its resolve function.
+    pub fn setPromiseAlreadyResolved(self: *Object) !void {
+        (try self.expectFunctionCapture(.promise_resolving)).already_resolved = true;
     }
 
     pub fn promiseAlreadyResolved(self: *const Object) bool {
-        return self.rareGet("promise_already_resolved", false);
+        return (self.functionCaptureConst(.promise_resolving) orelse return false).already_resolved;
     }
 
     pub fn promiseCapabilityResolveSlot(self: *Object, rt: *JSRuntime) !*?JSValue {
@@ -6528,6 +6563,9 @@ pub const Object = extern struct {
         switch (slot_flags.kind) {
             .data => unreachable,
             .accessor => {
+                // The pair is a leaf storage cell: mark it, then visit what
+                // it holds. Several slots may share one pair.
+                try gc_visit.storageCell(visitor, .{ .slot = @ptrCast(&entry.slot.accessor) });
                 try gc_visit.object(visitor, &entry.slot.accessor.getter);
                 try gc_visit.object(visitor, &entry.slot.accessor.setter);
             },
@@ -6760,7 +6798,11 @@ pub const Object = extern struct {
         // Same single dispatch as above; bytecode functions returned already,
         // so `.function` is a native function's rare record.
         switch (self.flags.class_payload_kind) {
-            .function => if (self.functionRarePayload()) |rare| try rare.traceChildEdges(visitor),
+            .function => {
+                const payload = self.functionPayload().?;
+                if (payload.rare) |rare| try rare.traceChildEdges(visitor);
+                if (payload.capture()) |capture| try capture.traceChildEdges(visitor);
+            },
             .bound_function => if (self.payloadOf(.bound_function)) |payload| try payload.traceChildEdges(visitor),
             .collection => if (self.collectionPayload()) |payload| try payload.traceChildEdges(visitor),
             .finalization_registry => if (self.payloadOf(.finalization_registry)) |payload| try payload.traceChildEdges(visitor),
@@ -7273,7 +7315,7 @@ pub const Object = extern struct {
         return owner.resolve(owner, &realm.header, atom_id) catch |err| return @errorCast(err);
     }
 
-    fn autoInitSlotStillMatches(self: *const Object, index: usize, expected_atom: atom.Atom, expected: property.AutoInitSlot) bool {
+    fn autoInitSlotStillMatches(self: *const Object, index: usize, expected_atom: atom.Atom, expected: *const property.AutoInitSlot) bool {
         if (index >= self.shape_ref.prop_count) return false;
         if (self.propAtomAt(index) != expected_atom or !self.isAutoInitAt(index)) return false;
         const current = self.propertyEntry(index).*.slot.auto_init;
@@ -7348,14 +7390,13 @@ pub const Object = extern struct {
     ) !void {
         std.debug.assert(!self.hasExoticMethods());
         std.debug.assert(self.flags.extensible);
-        const slot = property.AutoInitSlot.initPrototype(&realm.header);
         try self.appendPreparedPropertyEntryImpl(
             true,
             true,
             rt,
             atom.ids.prototype,
             flags.withKind(.auto_init),
-            .{ .auto_init = slot },
+            .{ .auto_init = &realm.auto_init.prototype },
         );
     }
 
@@ -7666,7 +7707,7 @@ pub const Object = extern struct {
         rt: *JSRuntime,
         explicit_global: ?*Object,
         info: property.AutoInit,
-    ) !property.AutoInitSlot {
+    ) !*property.AutoInitSlot {
         // internAutoInit can collect before the AutoInitSlot retains the
         // realm. Name the holder and explicit global for that window (§4.6).
         var holder: ?*Object = self;
@@ -7682,10 +7723,10 @@ pub const Object = extern struct {
         rt: *JSRuntime,
         explicit_global: ?*Object,
         info: property.AutoInit,
-    ) !property.AutoInitSlot {
+    ) !*property.AutoInitSlot {
         const realm = try self.autoInitRealmForDefinition(rt, explicit_global);
         const stored = try property_state.internAutoInit(rt, info);
-        return property.AutoInitSlot.initProp(&realm.header, stored);
+        return realm.auto_init.records.add(rt, property.AutoInitSlot.initProp(&realm.header, stored));
     }
 
     /// Install consecutive predefined names from a fresh method table. All
@@ -7711,14 +7752,18 @@ pub const Object = extern struct {
         const needed = first + descriptors.len;
         try self.reserveOwnPropertyCapacityAssumingPlain(rt, needed);
         try self.ensureUniqueShapeForMutation(rt);
+        // One record a slot, taken as a run before the loop so the loop
+        // itself cannot fail between a shape append and its slot.
+        const records = try realm.auto_init.records.reserve(rt, descriptors.len);
 
         const entry_flags = flags.withKind(.auto_init);
         const entries = self.propertyStorageEntries(needed)[first..];
         var installed: usize = 0;
-        for (descriptors, entries) |*info, *entry| {
+        for (descriptors, entries, records) |*info, *entry, *record| {
             const key = atom.predefinedId(info.name, .string) orelse break;
             rt.shapes.appendReservedUniqueProperty(self.shape_ref, key, entry_flags.bits());
-            entry.* = .{ .slot = .{ .auto_init = property.AutoInitSlot.initProp(&realm.header, info) } };
+            record.* = property.AutoInitSlot.initProp(&realm.header, info);
+            entry.* = .{ .slot = .{ .auto_init = record } };
             installed += 1;
         }
         // No safepoint occurs in the append loop. Publish the trace projection
@@ -7759,7 +7804,7 @@ pub const Object = extern struct {
         self.assertPlainAppendTarget();
         std.debug.assert(resolved_realm.runtime == rt);
         try self.appendPreparedPropertyEntry(rt, atom_id, flags.withKind(.auto_init), .{
-            .auto_init = property.AutoInitSlot.initProp(&resolved_realm.header, info),
+            .auto_init = try resolved_realm.auto_init.records.add(rt, property.AutoInitSlot.initProp(&resolved_realm.header, info)),
         });
     }
 
@@ -7820,7 +7865,7 @@ pub const Object = extern struct {
         std.debug.assert(self.supportsPlainNamedPropertyStorage());
         std.debug.assert(self.flags.extensible);
         try self.appendPreparedPropertyEntry(rt, atom_id, flags.withKind(.auto_init), .{
-            .auto_init = property.AutoInitSlot.initModule(&realm.header, owner),
+            .auto_init = try realm.auto_init.records.add(rt, property.AutoInitSlot.initModule(&realm.header, owner)),
         });
     }
 
@@ -9134,6 +9179,11 @@ pub const Object = extern struct {
         switch (flags.kind) {
             .data => rt.gc.generationalBarrier(self.gcHeader(), slot.data.cycleMarkHeader()),
             .accessor => {
+                // The pair cell is an edge of its own, and a leaf: only this
+                // owner's trace marks it, so a long-lived owner that takes a
+                // freshly minted pair is remembered like one that takes a
+                // fresh property buffer.
+                rt.gc.rememberOwnerForBulkWrite(self.gcHeader());
                 if (slot.accessor.getter) |g| rt.gc.generationalBarrier(self.gcHeader(), g.gcHeader());
                 if (slot.accessor.setter) |st| rt.gc.generationalBarrier(self.gcHeader(), st.gcHeader());
             },
@@ -9150,8 +9200,34 @@ pub const Object = extern struct {
     }
 
     inline fn addProperty(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, desc: descriptor.Descriptor) !void {
-        const slot = slotFromDescriptor(desc);
-        try self.appendPreparedPropertyEntry(rt, atom_id, flagsFromDescriptor(desc), slot);
+        if (desc.kind == .accessor) return self.addAccessorProperty(rt, atom_id, desc);
+        try self.appendPreparedPropertyEntry(rt, atom_id, flagsFromDescriptor(desc), slotFromDescriptor(desc, null));
+    }
+
+    noinline fn addAccessorProperty(self: *Object, rt: *JSRuntime, atom_id: atom.Atom, desc: descriptor.Descriptor) !void {
+        const pair = try createAccessorPair(rt, desc.getter, desc.setter);
+        // The append can grow the buffer and the shape; until the slot is
+        // written the pair is named by this frame alone.
+        const headers = [_]runtime_mod.HeaderRootValue{.{ .header = accessorPairHeader(pair) }};
+        var pair_root = runtime_mod.ValueRootFrame{ .headers = &headers };
+        pair_root.activate(rt);
+        defer pair_root.deactivate(rt);
+        try self.appendPreparedPropertyEntry(rt, atom_id, flagsFromDescriptor(desc), .{ .accessor = pair });
+    }
+
+    /// Mint the getter/setter pair an accessor slot points at
+    /// (`property.Accessor`). A leaf storage cell: the owner's trace marks it
+    /// and visits the two objects. Like every storage cell it has no precise
+    /// root until a slot names it, so a caller that can collect before the
+    /// install roots its header (`accessorPairHeader`).
+    pub fn createAccessorPair(rt: *JSRuntime, getter: JSValue, setter: JSValue) !*property.Accessor {
+        const cell = try createLeafStorageCell(rt, property.Accessor, gc.representation.property_storage_kind_tag, 1);
+        cell[0] = property.Accessor.fromBorrowedValues(getter, setter);
+        return &cell[0];
+    }
+
+    pub inline fn accessorPairHeader(pair: *property.Accessor) *gc.Header {
+        return @ptrCast(@alignCast(pair));
     }
 
     /// Lean plain-object define for the object-literal fast path (OP_define_field
@@ -9757,7 +9833,15 @@ pub const Object = extern struct {
             self.updateShapePropertyFlags(rt, index, stored_flags);
             return;
         }
-        const next_slot = slotFromDescriptor(merged);
+        // An accessor gets a new pair even when it replaces one: pairs are
+        // immutable, because a slot copy shares them. The shape clone below
+        // can collect, so the pair is rooted until the slot names it.
+        const pair: ?*property.Accessor = if (merged.kind == .accessor) try createAccessorPair(rt, merged.getter, merged.setter) else null;
+        const pair_headers: [1]runtime_mod.HeaderRootValue = if (pair) |minted| .{.{ .header = accessorPairHeader(minted) }} else undefined;
+        var pair_root = runtime_mod.ValueRootFrame{ .headers = if (pair != null) &pair_headers else &.{} };
+        pair_root.activate(rt);
+        defer pair_root.deactivate(rt);
+        const next_slot = slotFromDescriptor(merged, pair);
         if (old_flags.bits() != next_flags.bits()) try self.ensureUniqueShapeForMutation(rt);
         const old_slot = self.propertyEntry(index).*.slot;
         // qjs convert-to-getset: VARREF → GETSET
@@ -9790,7 +9874,7 @@ pub const Object = extern struct {
 
     // --- Typed property-slot API (L2 chokepoint) --------------------------
     //
-    // The property value cell (`property.Slot`) is a 16B untagged union whose
+    // The property value cell (`property.Slot`) is a one-word untagged union whose
     // active arm is NOT discriminated in the cell; it is derived from the
     // owning shape's `Flags.kind` (read via `propFlagsAt`). To keep the arm and
     // the kind in lockstep, NO call site reads the union by tag — every kind
@@ -9828,7 +9912,7 @@ pub const Object = extern struct {
     pub inline fn asAccessorAt(self: *const Object, index: usize) ?property.Accessor {
         const flags = self.propFlagsAt(index);
         if (flags.deleted or flags.kind != .accessor) return null;
-        return self.propertyEntry(index).*.slot.accessor;
+        return self.propertyEntry(index).*.slot.accessor.*;
     }
 
     /// The var_ref cell at `index`, or null if not a var_ref property.
@@ -10427,7 +10511,8 @@ test "root adapter AUTOINIT Realm preserves visitor repairs on failure" {
     const replacement = try context_mod.RealmContext.create(rt, .{});
     defer replacement.destroy();
     for ([_]bool{ false, true }) |fail| {
-        var entry = property.Entry{ .slot = .{ .auto_init = property.AutoInitSlot.initPrototype(&original.header) } };
+        var record = property.AutoInitSlot.initPrototype(&original.header);
+        var entry = property.Entry{ .slot = .{ .auto_init = &record } };
         const Probe = struct {
             pub const gc_visit_policy: gc_visit.Policy = .partial;
             replacement: *context_mod.RealmContext,
@@ -10449,10 +10534,11 @@ test "accessor tracing exposes real slots and preserves repairs on failure" {
     const replacement = try Object.createPlainObject(rt, null);
     for ([_]bool{ false, true }) |setter| {
         for ([_]bool{ false, true }) |fail| {
-            var entry = property.Entry{ .slot = .{ .accessor = property.Accessor.fromBorrowedValues(
+            var pair = property.Accessor.fromBorrowedValues(
                 if (setter) JSValue.undefinedValue() else original.value(),
                 if (setter) original.value() else JSValue.undefinedValue(),
-            ) } };
+            );
+            var entry = property.Entry{ .slot = .{ .accessor = &pair } };
             const Probe = struct {
                 pub const gc_visit_policy: gc_visit.Policy = .partial;
                 expected_address: usize,

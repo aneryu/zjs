@@ -6,6 +6,7 @@
 //! (`JSFunctionBytecode` at `quickjs.c`).
 
 const std = @import("std");
+const SourceText = @import("source_text.zig").SourceText;
 const bytecode = @import("../bytecode.zig");
 const builtin = @import("builtin");
 const atom = @import("../core/atom.zig");
@@ -270,9 +271,15 @@ pub const FunctionDefImpl = struct {
     // pc2line header rather than a separate zero-coordinate sentinel.
     line_num: i32 = 1,
     col_num: i32 = 1,
-    /// Logical source bytes backed by a `len + 1` allocation with a NUL at
-    /// `source_text[len]`. Finalization transfers this exact owner to the FB.
-    source_text: ?[:0]const u8 = null,
+    /// This function's source: a view of text it shares with the functions
+    /// nested in it (`source_text.zig`). Finalization moves the reference to
+    /// the FB.
+    source_text: ?SourceText.View = null,
+    /// Where the function sits in the compile unit's source, recorded as it
+    /// is parsed. The parser turns the ranges into views once the whole unit
+    /// has been read (`ParseState.assignFunctionSources`): a nested function
+    /// is finished before the function whose text it will share.
+    source_range: ?SourceRange = null,
 
     // Child functions (nested functions)
     child_list: []*FunctionDefImpl = &.{},
@@ -297,17 +304,31 @@ pub const FunctionDefImpl = struct {
         return self.artifacts;
     }
 
+    pub const SourceRange = struct { start: u32, end: u32 };
+
+    /// Give this function a text of its own holding a copy of `source`.
     pub fn replaceSourceText(self: *FunctionDefImpl, source: []const u8) !void {
-        const allocation_len = std.math.add(usize, source.len, 1) catch return error.OutOfMemory;
-        // The finished FunctionBytecode adopts this buffer and frees it
-        // natively, so it comes from the artifact account, not `allocator`.
-        const allocation = try self.artifacts.alloc(u8, allocation_len);
-        @memcpy(allocation[0..source.len], source);
-        allocation[source.len] = 0;
-        const owned: [:0]const u8 = allocation[0..source.len :0];
+        // The finished FunctionBytecode adopts the reference and frees the
+        // text natively, so it comes from the artifact account, not
+        // `allocator`.
+        const text = (try SourceText.create(self.artifacts, source)) orelse return error.OutOfMemory;
+        self.setSourceView(.{ .text = text, .off = 0, .len = text.len });
+    }
+
+    /// Adopt `view` (and its reference), releasing any previous one.
+    pub fn setSourceView(self: *FunctionDefImpl, view: SourceText.View) void {
         const old = self.source_text;
-        self.source_text = owned;
-        if (old) |existing| self.artifacts.free(@constCast(existing.ptr[0 .. existing.len + 1]));
+        self.source_text = view;
+        if (old) |existing| self.releaseSourceView(existing);
+    }
+
+    fn releaseSourceView(self: *FunctionDefImpl, view: SourceText.View) void {
+        if (view.text.release()) |allocation| self.artifacts.free(allocation);
+    }
+
+    pub fn sourceTextBytes(self: *const FunctionDefImpl) ?[]const u8 {
+        const view = self.source_text orelse return null;
+        return view.bytes();
     }
 
     pub fn deinitInitFailure(self: *FunctionDefImpl) void {
@@ -1142,7 +1163,7 @@ pub const FunctionDefImpl = struct {
 
         freeGrowableSlice(ClosureVar, self.allocator, &self.closure_var, &self.closure_var_capacity);
 
-        if (self.source_text) |source| self.artifacts.free(@constCast(source.ptr[0 .. source.len + 1]));
+        if (self.source_text) |view| self.releaseSourceView(view);
 
         const old_child_list = self.child_list;
         const old_child_list_capacity = self.child_list_capacity;

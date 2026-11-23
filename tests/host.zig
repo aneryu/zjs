@@ -40,3 +40,7 @@ test "file loader resolves bare specifiers verbatim and owns resolved paths" {
 test "file loader resolves the file URLs it hands out as import.meta.url" {
     try host.testing.file_modules.case1();
 }
+
+test "file loader reads a file that reports its length into one allocation of that length" {
+    try host.testing.file_modules.case2();
+}

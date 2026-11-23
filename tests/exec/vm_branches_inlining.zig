@@ -1365,8 +1365,9 @@ test "small-function-inlining: copied property sites saturate at the no-cache in
     const body = fb.byteCode()[site.pc_lo..site.pc_hi];
     const no_cache = zjs.bytecode.PropSiteCache.no_cache_idx;
     try expectPropertySiteIndices(body, &.{ 254, no_cache, no_cache });
+    // Three observed writes take the narrow inline layout.
     const instance = try global.getProperty(try js.runtime.internAtom("instance"));
-    try std.testing.expectEqual(core.Object.inline_capacity_wide, core.value_semantics.objectFromValue(instance).?.inlineCapacity());
+    try std.testing.expectEqual(core.Object.inline_capacity_narrow, core.value_semantics.objectFromValue(instance).?.inlineCapacity());
 }
 
 test "small-function-inlining: proto replacement after specialize is observed" {

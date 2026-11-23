@@ -475,7 +475,6 @@ fn validateFinalArtifactShape(
     }
     if (fd.source_text) |source| {
         if (source.len > std.math.maxInt(i32)) return error.BytecodeOverflow;
-        _ = std.math.add(usize, source.len, 1) catch return error.BytecodeOverflow;
     }
     _ = std.math.add(usize, fd.args.len, fd.vars.len) catch return error.BytecodeOverflow;
 }
@@ -648,7 +647,8 @@ fn commitOwners(
     dbg.pc2line_len = @intCast(pc2line_buf.len);
 
     if (fd.source_text) |source| {
-        dbg.source_ptr = source.ptr;
+        dbg.source = source.text;
+        dbg.source_off = source.off;
         dbg.source_len = @intCast(source.len);
         fd.source_text = null;
     }

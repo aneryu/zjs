@@ -83,6 +83,10 @@ inline fn injectedCellFailure() bool {
 }
 
 pub const superblock_bytes: usize = 2 * 1024 * 1024;
+/// Committed bytes from which a new superblock asks for a transparent huge
+/// page. Below it the 2 MiB grain is a visible share of the process: a
+/// program living in 1 MB had its second superblock resident whole.
+pub const huge_page_min_committed_bytes: usize = 8 * 1024 * 1024;
 pub const block_bytes: usize = 64 * 1024;
 pub const blocks_per_superblock: usize = superblock_bytes / block_bytes;
 /// Page radix shared with the conservative address registry
@@ -136,10 +140,26 @@ pub const free_nil: u32 = 0xFFFF;
 pub const free_link_mask: u32 = gc_representation.free_cell_link_mask;
 pub const free_poison: u32 = gc_representation.free_cell_poison;
 /// Match JSC's default 0.9 `minMarkedBlockUtilization`: a completed block is
-/// worth reopening when at least one tenth of its cells can form intervals.
+/// worth reopening when at least one tenth of its cells are free.
+///
+/// This is the whole admission rule, and partial blocks are reopened before
+/// an empty block is taken. Until 2026-11-23 a reopened block also had to
+/// offer one run of 64 free cells, and a block without one was set aside
+/// until a later major. Survivors of a minor are scattered, so that rule
+/// retired blocks that were 90-98% free (and every partial block of a class
+/// with fewer than 64 cells): a loop of short-lived 64-byte objects held 97
+/// blocks for 1.2 MB of live cells, and across 56 JetStream cases peak RSS
+/// was 8.6% higher (threejs 612 -> 390 MB, jsdom-d3-startup 1831 -> 1141 MB,
+/// mobx-startup 60 -> 28 MB). Filling short holes costs data locality
+/// instead: threejs runs 11% longer, doxbee-promise 6%, jsdom-d3-startup 5%.
+///
+/// Tried and rejected: keeping the run test as a preference (blocks without
+/// a long run used only once no warm empty block is left). It gives back a
+/// third of the time and a quarter of the memory -- a young generation
+/// allocated into an empty block leaves its survivors scattered over a block
+/// that was whole, so preferring empties manufactures the fragmentation the
+/// preference was meant to route around.
 pub const hot_reuse_min_free_percent: u32 = 10;
-pub const hot_reuse_k64: u32 = 64;
-pub const hot_reuse_min_interval_cells: u32 = hot_reuse_k64;
 
 comptime {
     if (block_bytes / space.min_class_bytes > free_link_mask) @compileError("cell index does not fit the free link");
@@ -206,13 +226,6 @@ pub const Stats = struct {
     hot_publish_rejected_young: usize = 0,
     hot_publish_rejected_listed: usize = 0,
     hot_publish_rejected_decommitted: usize = 0,
-    /// Candidates refused from the cached verdict of an earlier reopen
-    /// (`Block.Flags.hot_rejected`), i.e. bitmap walks the cache saved.
-    hot_publish_rejected_cached_k: usize = 0,
-    /// Hot blocks `openBlock` rejected for having no interval long enough to
-    /// be worth the reopen (`hot_reuse_min_interval_cells`). They are dropped
-    /// from the pool, so the next chance to reuse them is the next major.
-    hot_blocks_k_rejected: usize = 0,
     /// Corpses reclaimed straight into the alloc bitmap -- no free link, no
     /// parked entry, no header read (`Block.reclaimDoomedIntoBitmap`).
     ///
@@ -519,19 +532,7 @@ pub const Block = extern struct {
     pub const Flags = packed struct(u8) {
         /// A young object was published into this block this cycle.
         young: bool = false, // bit 0
-        /// TGC S4-f (2): `openBlock` reopened this block, rebuilt its free
-        /// intervals and found none long enough to be worth allocating from
-        /// (`hot_reuse_min_interval_cells`). The answer cannot change until the
-        /// block gains free space, so it is cached here and cleared by the two
-        /// sites that grow a block's free space -- `freeSmall` and
-        /// `reclaimDoomedCells` -- plus `resetBlock`, which rewrites `flags`.
-        ///
-        /// Without the cache the minor-time publication slice re-offered the same
-        /// rejects on every sweep and `openBlock` paid a full bitmap walk to
-        /// re-derive the same no: earley-boyer took 592,540 rejected reopens
-        /// against 112,076 accepted ones (-6.5% on its score), splay 58,569.
-        hot_rejected: bool = false, // bit 1
-        _reserved: u2 = 0, // bits 2-3
+        _reserved: u3 = 0, // bits 1-3
         /// Stage-3 Pass-A settlement left holes that only the alloc bitmap
         /// records: `reclaimDoomedCells` clears a cell's alloc bit without
         /// writing a free link, so `free_list`/`bump` no longer enumerate every
@@ -1020,7 +1021,7 @@ pub const Heap = struct {
     /// entry was what used to widen the registry's global range gate to cover
     /// them. `Table.rebuildScanFilter` merges this instead. Without it the
     /// two-compare gate at the top of `forEachTraceCandidateAt` would dismiss
-    /// every word pointing at a >3760-byte string body before the page index
+    /// every word pointing at a string body past the small classes before the page index
     /// was ever consulted -- a dropped root, not a missed optimisation.
     ///
     /// Monotone, like the registry's own bounds: a window that stayed wide
@@ -1061,9 +1062,14 @@ pub const Heap = struct {
     /// extent (construction failed and freed it) and a base that a later
     /// extent reused. Both are handled by re-probing the tables.
     young_extents: std.ArrayListUnmanaged(usize) = .empty,
-    free_blocks: [space.class_count]?*Block = @splat(null),
-    /// Completed, populated blocks with enough address-ordered free intervals
-    /// to become the next exclusive allocation target for their size class.
+    /// Wholly empty blocks, most recently emptied first. One pool for every
+    /// size class: `openBlock` rewrites the whole header for the class that
+    /// takes a block, so an empty block has no class to keep. Per-class pools
+    /// made a workload whose object sizes drift keep one stock of empties per
+    /// class it had ever used (BigInt arithmetic: 95 blocks for 49 in use).
+    free_blocks: ?*Block = null,
+    /// Completed, populated blocks with enough free cells to become the next
+    /// exclusive allocation target for their size class.
     hot_blocks: [space.class_count]?*Block = @splat(null),
     active: [space.class_count]?*Block = @splat(null),
     /// Head of the young-block list (see `noteYoungCell`).
@@ -1078,6 +1084,10 @@ pub const Heap = struct {
     /// the decommit policy needs only second-scale resolution.
     clock_ns: u64 = 0,
     last_decommit_ns: u64 = 0,
+    /// A major has run since the last `malloc_trim`
+    /// (`trimProcessHeapIfDue`), and the earliest clock for the next one.
+    trim_due: bool = false,
+    trim_not_before_ns: u64 = 0,
     /// Round-robin cursor into `superblocks` for the minor-time hot-block
     /// publication slice (`publishCompletedHotBlocksSlice`, S4-f (2)).
     hot_publish_cursor: usize = 0,
@@ -1889,7 +1899,6 @@ pub const Heap = struct {
             }
         }
         const freed = block.reclaimDoomedIntoBitmap();
-        block.flags.hot_rejected = false;
         std.debug.assert(freed == doomed_total);
         self.stats.bitmap_reclaimed_cells +|= freed;
         return freed;
@@ -1938,12 +1947,11 @@ pub const Heap = struct {
                 cursor = if (block.next_free == 0) null else @as(*Block, @ptrFromInt(block.next_free));
             }
         }
-        for (self.free_blocks, 0..) |head, i| {
-            var cursor = head;
-            while (cursor) |block| {
-                out.rows[i].free_listed += 1;
-                cursor = if (block.next_free == 0) null else @as(*Block, @ptrFromInt(block.next_free));
-            }
+        var free_cursor = self.free_blocks;
+        while (free_cursor) |block| {
+            // An empty block keeps the class it last served until it is reset.
+            out.rows[block.size_class].free_listed += 1;
+            free_cursor = if (block.next_free == 0) null else @as(*Block, @ptrFromInt(block.next_free));
         }
         return out;
     }
@@ -2035,7 +2043,7 @@ pub const Heap = struct {
                 // link and publication may have invalidated an older interval
                 // table. Withdrawing it at the next major must leave a valid
                 // census-owned cold representation, not an unowned bitmap.
-                _ = rebuildFreeIntervals(block);
+                rebuildFreeIntervals(block);
                 cursor = if (link == 0) null else @ptrFromInt(link);
             }
         }
@@ -2075,7 +2083,7 @@ pub const Heap = struct {
     /// block is private while this runs: it is neither active nor on a pool,
     /// and its doomed transaction has completed. Only interval heads receive
     /// links; allocation bumps through the cells between them.
-    fn rebuildFreeIntervals(block: *Block) u32 {
+    fn rebuildFreeIntervals(block: *Block) void {
         std.debug.assert(block.allocated_count != 0);
         std.debug.assert(!block.hasPendingDoomed());
         std.debug.assert(hasHotReuseCapacity(block));
@@ -2095,7 +2103,6 @@ pub const Heap = struct {
         var linked_start: ?u32 = null;
         var linked_end: u32 = 0;
         var found_first = false;
-        var max_interval: u32 = 0;
         while (cursor < block.cell_count) {
             const start = findCellState(block, cursor, false);
             if (start == block.cell_count) break;
@@ -2113,12 +2120,10 @@ pub const Heap = struct {
                 linked_start = start;
                 linked_end = end;
             }
-            max_interval = @max(max_interval, end - start);
             cursor = end;
         }
         std.debug.assert(found_first);
         if (linked_start) |last| writeIntervalNode(block, last, linked_end, free_nil);
-        return max_interval;
     }
 
     fn publishHotBlock(self: *Heap, block: *Block) void {
@@ -2150,10 +2155,6 @@ pub const Heap = struct {
             self.stats.hot_publish_rejected_decommitted +|= 1;
             return;
         }
-        if (block.flags.hot_rejected) {
-            self.stats.hot_publish_rejected_cached_k +|= 1;
-            return;
-        }
         // Rebuild even when this was an interval block before condemnation:
         // parked Pass-B frees accumulated in its returned-cell chain while it
         // was private. The alloc bitmap is now the single canonical source.
@@ -2161,9 +2162,8 @@ pub const Heap = struct {
         // until this block is actually selected by openBlock.
         block.flags.interval_allocator = false;
         block.next_free = if (self.hot_blocks[block.size_class]) |head| @intFromPtr(head) else 0;
-        const class_idx = block.size_class;
         block.flags.hot_list = true;
-        self.hot_blocks[class_idx] = block;
+        self.hot_blocks[block.size_class] = block;
         self.stats.hot_blocks_published += 1;
     }
 
@@ -2332,10 +2332,10 @@ pub const Heap = struct {
     /// which is the property the policy actually needs.
     pub const decommit_min_idle_ns: u64 = 1_000_000_000;
     pub const decommit_period_ns: u64 = 100_000_000;
-    /// `malloc_trim` is process-wide, so require a contraction much larger
-    /// than any of the pdfjs/regexp/deltablue block heaps before touching the
-    /// libc arena. This is a shrink signal, not a steady-state density knob.
-    pub const process_trim_min_decommitted_bytes: usize = 128 * 1024 * 1024;
+    /// Least time between two `malloc_trim` calls, and how many times its own
+    /// duration a trim keeps the next one away (`trimProcessHeapIfDue`).
+    pub const process_trim_min_gap_ns: u64 = decommit_period_ns;
+    pub const process_trim_cost_multiple: u64 = 200;
 
     fn decommitCellPages(block: *Block) bool {
         if (comptime builtin.os.tag == .windows or decommit_bytes == 0) return false;
@@ -2360,25 +2360,23 @@ pub const Heap = struct {
         self.last_decommit_ns = now_ns;
         self.stats.decommit_checks += 1;
         var released: usize = 0;
-        for (self.free_blocks) |head| {
-            var cursor = head;
-            while (cursor) |block| {
-                cursor = if (block.next_free == 0) null else @ptrFromInt(block.next_free);
-                if (block.flags.decommitted) continue;
-                if (now_ns -| block.free_time_ns < decommit_min_idle_ns) continue;
-                if (decommit_bytes == 0) continue;
-                if (!decommitCellPages(block)) continue;
-                // The free-chain LINKS live in the discarded cell pages, not
-                // in the retained header page. They now read as zero and must
-                // no longer be described by the old head/bump pair. Reuse
-                // already calls resetBlock and rebuilds from bump zero; make
-                // the retained header tell that same truth immediately so an
-                // audit never follows page-discarded links.
-                block.bump = 0;
-                block.free_list = free_nil;
-                block.flags.decommitted = true;
-                released += decommit_bytes;
-            }
+        var cursor = self.free_blocks;
+        while (cursor) |block| {
+            cursor = if (block.next_free == 0) null else @ptrFromInt(block.next_free);
+            if (block.flags.decommitted) continue;
+            if (now_ns -| block.free_time_ns < decommit_min_idle_ns) continue;
+            if (decommit_bytes == 0) continue;
+            if (!decommitCellPages(block)) continue;
+            // The free-chain LINKS live in the discarded cell pages, not
+            // in the retained header page. They now read as zero and must
+            // no longer be described by the old head/bump pair. Reuse
+            // already calls resetBlock and rebuilds from bump zero; make
+            // the retained header tell that same truth immediately so an
+            // audit never follows page-discarded links.
+            block.bump = 0;
+            block.free_list = free_nil;
+            block.flags.decommitted = true;
+            released += decommit_bytes;
         }
         const spares_released = self.releaseLargeSpares(now_ns, decommit_min_idle_ns);
         self.stats.committed_bytes -= spares_released;
@@ -2390,24 +2388,44 @@ pub const Heap = struct {
         // own `committed_bytes`; it is added to `released` only so the caller
         // and the process-trim signal see the full contraction.
         const medium_released = self.releaseEmptyMediumSuperblocks(now_ns);
-        self.trimProcessHeapAfterLargeShrink(released + medium_released);
         return released + medium_released;
     }
 
-    /// Return free glibc arena pages only after the block heap independently
-    /// proves a large, durable contraction. `malloc_trim` leaves allocation
-    /// addresses and the block free lists intact; it only makes free libc
-    /// pages non-resident. Small heaps cannot cross the threshold, avoiding a
-    /// syscall/refault loop on pdfjs, regexp, and deltablue.
-    fn trimProcessHeapAfterLargeShrink(self: *Heap, released: usize) void {
+    /// Hand the free pages of the glibc arena back once a major has run.
+    ///
+    /// Function bytecode, shapes, long strings, parse and conversion buffers
+    /// and every native payload live in the libc heap, and a major is where
+    /// most of them are freed. glibc returns only the top of its heap by
+    /// itself; the holes stay resident (json-parse-inspector: 22 MB free in a
+    /// 23 MB arena; first-inspector-code-load: 50 of 95). Across 56 JetStream
+    /// cases they were 2% of peak RSS (mandreel 66 -> 53 MB,
+    /// json-parse-inspector -15%, the bigint cases, Box2D and pdfjs 8-11%).
+    /// `malloc_trim` leaves every allocation where it is and only makes free
+    /// pages non-resident.
+    ///
+    /// A major makes a trim due; it runs at the first collection boundary
+    /// (major or minor) the two bounds allow:
+    /// - `process_trim_min_gap_ns` since the last one. raytrace takes 3,700
+    ///   majors 0.4 ms apart, and a trim after each cost it 1.7%; an earlier
+    ///   form of this at every collection put pdfjs, regexp and deltablue
+    ///   into a madvise/re-fault loop.
+    /// - `process_trim_cost_multiple` times what the last one took. The
+    ///   pages a trim gives back are faulted in again if the program wants
+    ///   them, which costs about what the trim did; doxbee-promise recycles
+    ///   11 MB of its arena every cycle and lost 8% to a trim per 100 ms.
+    ///   The multiple holds walk and re-faults to about 1% of the time.
+    /// Keeping the trim due rather than dropping it matters when majors come
+    /// in pairs: the second one of mandreel's is the one that frees its
+    /// 32 MB heap image.
+    pub fn trimProcessHeapIfDue(self: *Heap, now_ns: u64, clock: *const fn () u64) void {
         if (comptime !builtin.target.isGnuLibC()) return;
-        const current = self.stats.currentDecommittedBytes();
-        // One trim per contraction episode: later batches while the heap stays
-        // beyond the threshold add no new evidence that libc should be poked
-        // again. A recommit below the threshold re-arms a future contraction.
-        if (!processHeapTrimNeeded(current, released)) return;
+        if (!self.trim_due or now_ns < self.trim_not_before_ns) return;
+        self.trim_due = false;
         self.stats.malloc_trim_attempts += 1;
         if (malloc_trim(0) != 0) self.stats.malloc_trim_successes += 1;
+        const done_ns = clock();
+        const took_ns = done_ns -| now_ns;
+        self.trim_not_before_ns = done_ns +| @max(process_trim_min_gap_ns, took_ns *| process_trim_cost_multiple);
     }
 
     pub const VerifyError = error{
@@ -2725,26 +2743,19 @@ pub const Heap = struct {
         }
         if (flagged != young_seen) return error.UnlistedYoungFlag;
         var free_seen_total: usize = 0;
-        for (self.free_blocks, 0..) |head, class_idx| {
-            var cursor = head;
-            var seen: usize = 0;
-            while (cursor) |block| {
-                if (!self.containsInitializedBlock(block) or block.magic != block_magic) {
-                    return error.ListLinkOutOfHeap;
-                }
-                if (block.allocated_count != 0) return error.FreeListNotEmpty;
-                if (block.size_class != class_idx) return error.FreeListNotEmpty;
-                if (block.flags.young or block.doomed_link != .unlinked) {
-                    return error.FreeListMembershipMismatch;
-                }
-                if (block.sweep_state != .swept) return error.SweepStateInvariant;
-                seen += 1;
-                free_seen_total += 1;
-                if (seen > initialized_blocks + 1) {
-                    return error.FreeListNotEmpty;
-                }
-                cursor = try self.blockFromFreeLink(block.next_free);
+        var free_cursor = self.free_blocks;
+        while (free_cursor) |block| {
+            if (!self.containsInitializedBlock(block) or block.magic != block_magic) {
+                return error.ListLinkOutOfHeap;
             }
+            if (block.allocated_count != 0) return error.FreeListNotEmpty;
+            if (block.flags.young or block.doomed_link != .unlinked) {
+                return error.FreeListMembershipMismatch;
+            }
+            if (block.sweep_state != .swept) return error.SweepStateInvariant;
+            free_seen_total += 1;
+            if (free_seen_total > initialized_blocks + 1) return error.FreeListNotEmpty;
+            free_cursor = try self.blockFromFreeLink(block.next_free);
         }
         if (free_seen_total != eligible_free_blocks) return error.FreeListMembershipMismatch;
 
@@ -3058,10 +3069,6 @@ pub const Heap = struct {
         block.clearFinalizerBit(index);
         pushCell(block, index, cell);
         block.allocated_count -= 1;
-        // This block just gained free space, so a cached "no long enough
-        // interval" verdict is out of date (S4-f (2)). The header line is
-        // already dirty from `allocated_count`.
-        block.flags.hot_rejected = false;
         if (comptime carrier_audit_enabled) {
             const lifecycle = self.lifecycleFor(block, index);
             lifecycle.state = .free;
@@ -3082,13 +3089,17 @@ pub const Heap = struct {
             block.free_list = free_nil;
             block.sweep_state = .swept;
             block.free_time_ns = self.clock_ns;
-            block.next_free = if (self.free_blocks[class_idx]) |head| @intFromPtr(head) else 0;
-            self.free_blocks[class_idx] = block;
+            block.next_free = if (self.free_blocks) |head| @intFromPtr(head) else 0;
+            self.free_blocks = block;
         }
     }
 
+    /// The next allocation target for a size class: a partial block, then an
+    /// empty one, then a fresh one. Partial blocks go first so that the young
+    /// generation fills existing holes instead of scattering its survivors
+    /// over a block that was whole.
     fn openBlock(self: *Heap, class_idx: usize, cell_size: u32) std.mem.Allocator.Error!*Block {
-        while (self.hot_blocks[class_idx]) |block| {
+        if (self.hot_blocks[class_idx]) |block| {
             const link = block.next_free;
             self.hot_blocks[class_idx] = if (link == 0) null else @ptrFromInt(link);
             std.debug.assert(block.flags.hot_list);
@@ -3097,40 +3108,67 @@ pub const Heap = struct {
             block.flags.hot_list = false;
             block.next_free = free_nil;
             block.sweep_state = .active;
-            const max_interval = rebuildFreeIntervals(block);
-            if (max_interval < hot_reuse_min_interval_cells) {
-                self.stats.hot_blocks_k_rejected +|= 1;
-                block.flags.hot_rejected = true;
-                // K-rejected non-empty partial: retain the valid interval
-                // representation just built, but give it no allocation/list
-                // owner. It remains census-owned and non-decommittable until
-                // a later major can reconsider it after more deaths.
-                continue;
-            }
+            rebuildFreeIntervals(block);
             self.stats.hot_blocks_reopened += 1;
             return block;
         }
-        if (self.free_blocks[class_idx]) |block| {
-            self.free_blocks[class_idx] = if (block.next_free == 0)
-                null
-            else
-                @ptrFromInt(block.next_free);
-            if (block.flags.decommitted) {
-                // The pages re-fault as zero on first touch; only the account
-                // moves here. `resetBlock` clears the flag with the rest.
-                self.stats.recommitted_bytes += decommit_bytes;
-                self.stats.committed_bytes += decommit_bytes;
-            }
-            const super_index = block.super_index;
-            try self.resetBlock(block, class_idx, cell_size, super_index, true);
-            block.sweep_state = .active;
-            return block;
-        }
+        if (try self.takeEmptyBlock(class_idx, cell_size)) |block| return block;
         const slot = try self.takeClassedBlock(cell_size);
         const block: *Block = @ptrCast(@alignCast(slot.ptr));
         try self.resetBlock(block, class_idx, cell_size, slot.super_index, false);
         block.sweep_state = .active;
         return block;
+    }
+
+    /// Take the most recently emptied block for `class_idx`, or null when the
+    /// pool is empty or (audit builds) the block cannot be re-typed.
+    fn takeEmptyBlock(self: *Heap, class_idx: usize, cell_size: u32) std.mem.Allocator.Error!?*Block {
+        const block = self.free_blocks orelse return null;
+        // The carrier audit keeps one generation slot per cell, sized for the
+        // class the block last served. A different geometry needs new tables;
+        // if they cannot be had, leave the block pooled.
+        self.retypeAuditTables(block, cell_size) catch return null;
+        self.free_blocks = if (block.next_free == 0) null else @ptrFromInt(block.next_free);
+        if (block.flags.decommitted) {
+            // The pages re-fault as zero on first touch; only the account
+            // moves here. `resetBlock` clears the flag with the rest.
+            self.stats.recommitted_bytes += decommit_bytes;
+            self.stats.committed_bytes += decommit_bytes;
+        }
+        try self.resetBlock(block, class_idx, cell_size, block.super_index, true);
+        block.sweep_state = .active;
+        return block;
+    }
+
+    /// Carrier-audit half of handing an empty block to another size class.
+    ///
+    /// A cell's audit identity is `(block incarnation, cell sequence)`, and
+    /// both tables are indexed by cell. A new geometry therefore gets zeroed
+    /// tables AND a new incarnation: without the latter a stale handle from
+    /// the old class could name a cell base the new class also uses and match
+    /// its restarted sequence. No-op outside audit builds and when the
+    /// geometry is unchanged.
+    fn retypeAuditTables(self: *Heap, block: *Block, cell_size: u32) std.mem.Allocator.Error!void {
+        if (comptime !carrier_audit_enabled) return;
+        const cell_count = blockGeometry(cell_size).cell_count;
+        const sb = &self.superblocks.items[block.super_index];
+        const block_index = (@intFromPtr(block) - @intFromPtr(sb.bytes.ptr)) / block_bytes;
+        if (sb.cell_generations[block_index].len == cell_count) return;
+        if (self.block_generation_exhausted or self.next_block_incarnation == std.math.maxInt(u32)) {
+            self.block_generation_exhausted = true;
+            return error.OutOfMemory;
+        }
+        const generations = try self.backing.alloc(u32, cell_count);
+        errdefer self.backing.free(generations);
+        const lifecycles = try self.backing.alloc(CellLifecycle, cell_count);
+        @memset(generations, 0);
+        @memset(lifecycles, .{});
+        self.backing.free(sb.cell_generations[block_index]);
+        self.backing.free(sb.cell_lifecycles[block_index]);
+        sb.cell_generations[block_index] = generations;
+        sb.cell_lifecycles[block_index] = lifecycles;
+        sb.block_incarnations[block_index] = self.next_block_incarnation;
+        self.next_block_incarnation += 1;
     }
 
     fn takeClassedBlock(self: *Heap, cell_size: u32) std.mem.Allocator.Error!struct { ptr: [*]u8, super_index: u32 } {
@@ -3232,14 +3270,17 @@ pub const Heap = struct {
         }
         const bytes = try self.backing.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(superblock_bytes), superblock_bytes);
         errdefer self.backing.free(bytes);
-        // A heap past its first superblock walks enough pages for address
-        // translation to show (about 1% across the benchmark set, more on
-        // the larger heaps), and a superblock is exactly one huge page: ask
-        // for it. The first superblock is left on base pages so a small
-        // program does not commit 2 MiB to run. Advice only; a refusal
-        // changes nothing.
+        // A large heap walks enough pages for address translation to show
+        // (about 1% across the benchmark set, more on the larger heaps), and
+        // a superblock is exactly one huge page: ask for it. A huge page is
+        // resident whole, though, so a small heap stays on base pages and
+        // pays only for the cells it has touched -- and so does a medium
+        // superblock at any size: it is carved into page runs for a few
+        // long strings and is mostly holes (regexp-octane kept three such
+        // huge pages resident for 5 MB of live heap). Advice only; a
+        // refusal changes nothing.
         if (comptime builtin.os.tag == .linux) {
-            if (self.stats.committed_bytes >= superblock_bytes)
+            if (kind == .classed and self.stats.committed_bytes >= huge_page_min_committed_bytes)
                 std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.HUGEPAGE) catch {};
         }
         const fresh: Superblock = .{
@@ -3608,8 +3649,8 @@ test "string extents: a shared page boundary resolves to both neighbours" {
 
     // `first` fills its last page exactly, so its inclusive one-past-end IS
     // `second`'s base -- the one address two extents both answer for.
-    const first = try heap.alloc(page_bytes * 2);
-    const second = try heap.alloc(page_bytes - 8);
+    const first = try heap.allocMedium(page_bytes * 2);
+    const second = try heap.allocMedium(page_bytes - 8);
     const first_base = @intFromPtr(first.ptr);
     const second_base = @intFromPtr(second.ptr);
     try std.testing.expectEqual(first_base + page_bytes * 2, second_base);
@@ -3677,7 +3718,7 @@ test "medium extents: free-run buckets track the page bitmap" {
     // FULL: 32 sixteen-page runs fill one 2 MiB superblock exactly. Its
     // longest free run is 0, so it leaves the index entirely.
     var filled: [runs_per_superblock]usize = undefined;
-    for (&filled) |*slot| slot.* = @intFromPtr((try heap.alloc(run_bytes)).ptr);
+    for (&filled) |*slot| slot.* = @intFromPtr((try heap.allocMedium(run_bytes)).ptr);
     try std.testing.expectEqual(@as(usize, 1), heap.stats.superblocks);
     try std.testing.expectEqual(@as(u8, 0), heap.superblocks.items[0].max_free_run);
     for (heap.medium_buckets) |head| try std.testing.expectEqual(bucket_nil, head);
@@ -3685,7 +3726,7 @@ test "medium extents: free-run buckets track the page bitmap" {
 
     // A full heap reserves instead of scanning, and the newcomer enters the
     // top bucket.
-    const fresh = try heap.alloc(page_bytes - 8);
+    const fresh = try heap.allocMedium(page_bytes - 8);
     try std.testing.expectEqual(@as(usize, 2), heap.stats.superblocks);
     try std.testing.expectEqual(@intFromPtr(heap.superblocks.items[1].bytes.ptr), @intFromPtr(fresh.ptr));
     try std.testing.expectEqual(@as(u8, max_medium_pages), heap.superblocks.items[1].max_free_run);
@@ -3702,16 +3743,16 @@ test "medium extents: free-run buckets track the page bitmap" {
 
     // The first hole serves the next full-size request; no superblock is
     // reserved for it.
-    const reused = try heap.alloc(run_bytes);
+    const reused = try heap.allocMedium(run_bytes);
     try std.testing.expectEqual(filled[0], @intFromPtr(reused.ptr));
     try std.testing.expectEqual(@as(usize, 2), heap.stats.superblocks);
 
     // FRAGMENTED: take five pages out of the next hole, leaving eleven.
-    const five = try heap.alloc(page_bytes * 5 - 8);
+    const five = try heap.allocMedium(page_bytes * 5 - 8);
     try std.testing.expectEqual(filled[2], @intFromPtr(five.ptr));
     // A twelve-page request cannot use that eleven-page remainder, so it
     // skips to the next whole hole instead of failing or reserving.
-    const twelve = try heap.alloc(page_bytes * 12 - 8);
+    const twelve = try heap.allocMedium(page_bytes * 12 - 8);
     try std.testing.expectEqual(filled[4], @intFromPtr(twelve.ptr));
     try std.testing.expectEqual(@as(usize, 2), heap.stats.superblocks);
     try heap.verifyMediumBuckets();
@@ -3730,7 +3771,7 @@ test "medium allocation does not scan the superblock list" {
     const count: usize = 10_000;
     medium_superblock_visits_for_test = 0;
     var i: usize = 0;
-    while (i < count) : (i += 1) _ = try heap.alloc(page_bytes - 8);
+    while (i < count) : (i += 1) _ = try heap.allocMedium(page_bytes - 8);
 
     // Enough superblocks that a first-fit walk would be quadratic ...
     try std.testing.expect(heap.stats.superblocks >= 15);
@@ -3744,7 +3785,7 @@ test "string extents: table-held marks, containment probe, epoch sweep" {
     defer heap.deinit();
     heap.beginMajor(); // epoch 2: extents born at 0 read unmarked
 
-    const medium = try heap.alloc(4096);
+    const medium = try heap.allocMedium(4096);
     const large = try heap.alloc(space.large_min_bytes + 1);
     const medium_base = @intFromPtr(medium.ptr);
     const large_base = @intFromPtr(large.ptr);
@@ -3787,7 +3828,7 @@ test "string extents: table-held marks, containment probe, epoch sweep" {
     heap.beginMajor();
     try std.testing.expect(!heap.extentIsMarked(medium_base, heap.mark_epoch));
     var extra: [3]usize = undefined;
-    for (&extra) |*slot| slot.* = @intFromPtr((try heap.alloc(page_bytes * 2)).ptr);
+    for (&extra) |*slot| slot.* = @intFromPtr((try heap.allocMedium(page_bytes * 2)).ptr);
     heap.extentSetMark(extra[1], heap.mark_epoch);
     try std.testing.expectEqual(@as(usize, 3), heap.sweepExtents(heap.mark_epoch, @ptrCast(&ctx), Ctx.destroy));
     try std.testing.expectEqual(@as(usize, 1), heap.medium.count());
@@ -3802,8 +3843,8 @@ test "string extents: page index resolves containment in O(1)" {
 
     // Two adjacent medium runs plus a large mapping, so every boundary the
     // conservative scanner can present is covered.
-    const first = try heap.alloc(page_bytes);
-    const second = try heap.alloc(page_bytes * 2 - 8);
+    const first = try heap.allocMedium(page_bytes);
+    const second = try heap.allocMedium(page_bytes * 2 - 8);
     const large = try heap.alloc(space.large_min_bytes + 1);
     const first_base = @intFromPtr(first.ptr);
     const second_base = @intFromPtr(second.ptr);
@@ -3838,7 +3879,7 @@ test "string extents: page index resolves containment in O(1)" {
     }
     // A page-aligned address one past a run that does NOT abut another
     // extent still resolves through the `addr - 1` probe.
-    const tail_gap = try heap.alloc(page_bytes * 3);
+    const tail_gap = try heap.allocMedium(page_bytes * 3);
     const tail_base = @intFromPtr(tail_gap.ptr);
     try std.testing.expectEqual(tail_base, heap.extentContaining(tail_base + page_bytes * 3).?);
     try std.testing.expectEqual(@as(?usize, null), heap.extentContaining(tail_base + page_bytes * 3 + 1));
@@ -3873,14 +3914,14 @@ test "string extents: a failed page fan-out falls back to the exact linear probe
     // Deliberately NOT page-filling: the linear fallback is single-winner and
     // an extent whose one-past-end is the next extent's base makes its answer
     // depend on hash order (see `extentContaining`'s adjacency note).
-    const indexed = try heap.alloc(page_bytes - 8);
+    const indexed = try heap.allocMedium(page_bytes - 8);
     const indexed_base = @intFromPtr(indexed.ptr);
 
     // One page enters, the second insert "fails": the partial fan-out is
     // rolled back (a page-shaped hole in the index would be a dropped root)
     // and the probe reverts to the exact linear walk.
     extent_page_index_fail_after_for_test = 1;
-    const unindexed = try heap.alloc(page_bytes * 2);
+    const unindexed = try heap.allocMedium(page_bytes * 2);
     extent_page_index_fail_after_for_test = null;
     const unindexed_base = @intFromPtr(unindexed.ptr);
     try std.testing.expectEqual(@as(usize, 1), heap.extent_pages_unindexed);
@@ -3945,12 +3986,6 @@ test "block-cell generation packs incarnation and non-wrapping reuse sequence" {
         gc_representation.metadata_size,
     ).?;
     try std.testing.expectEqual(first_handle.generation >> 32, next_handle.generation >> 32);
-}
-
-pub fn processHeapTrimNeeded(current_decommitted: usize, released: usize) bool {
-    return released != 0 and
-        current_decommitted >= Heap.process_trim_min_decommitted_bytes and
-        current_decommitted -| released < Heap.process_trim_min_decommitted_bytes;
 }
 
 fn popCell(block: *Block) ?u32 {
@@ -4154,4 +4189,50 @@ test "large mappings: a freed one is reused zeroed for a similar size and releas
     _ = heap.releaseFreeBlockPages(std.math.maxInt(u64) / 2);
     try std.testing.expectEqual(@as(usize, 0), heap.large_spare_bytes);
     try std.testing.expectEqual(@as(usize, 0), heap.stats.committed_bytes);
+}
+
+var trim_test_clock_ns: u64 = 0;
+fn trimTestClock() u64 {
+    return trim_test_clock_ns;
+}
+
+test "a major makes a process-heap trim due; the gap and the last trim's cost decide when" {
+    if (comptime !builtin.target.isGnuLibC()) return error.SkipZigTest;
+    var heap = Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    const gap = Heap.process_trim_min_gap_ns;
+    const ms: u64 = 1_000_000;
+
+    // Nothing is due before a major.
+    trim_test_clock_ns = 10 * gap;
+    heap.trimProcessHeapIfDue(10 * gap, trimTestClock);
+    try std.testing.expectEqual(@as(usize, 0), heap.stats.malloc_trim_attempts);
+
+    // The first major trims at once. This trim "took" no time, so only the
+    // minimum gap keeps the next one away.
+    heap.trim_due = true;
+    heap.trimProcessHeapIfDue(10 * gap, trimTestClock);
+    try std.testing.expectEqual(@as(usize, 1), heap.stats.malloc_trim_attempts);
+    try std.testing.expect(!heap.trim_due);
+
+    // A second major inside the gap stays due and is served by the next
+    // boundary after it, which may be a minor.
+    heap.trim_due = true;
+    heap.trimProcessHeapIfDue(10 * gap + gap / 2, trimTestClock);
+    try std.testing.expectEqual(@as(usize, 1), heap.stats.malloc_trim_attempts);
+    try std.testing.expect(heap.trim_due);
+    // This one takes 5 ms.
+    trim_test_clock_ns = 11 * gap + 5 * ms;
+    heap.trimProcessHeapIfDue(11 * gap, trimTestClock);
+    try std.testing.expectEqual(@as(usize, 2), heap.stats.malloc_trim_attempts);
+
+    // A 5 ms trim keeps the next one away for 200 times that, not for the
+    // minimum gap.
+    const cost_gap = 5 * ms * Heap.process_trim_cost_multiple;
+    try std.testing.expect(cost_gap > gap);
+    heap.trim_due = true;
+    heap.trimProcessHeapIfDue(trim_test_clock_ns + cost_gap - 1, trimTestClock);
+    try std.testing.expectEqual(@as(usize, 2), heap.stats.malloc_trim_attempts);
+    heap.trimProcessHeapIfDue(trim_test_clock_ns + cost_gap, trimTestClock);
+    try std.testing.expectEqual(@as(usize, 3), heap.stats.malloc_trim_attempts);
 }

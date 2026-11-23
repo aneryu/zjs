@@ -112,7 +112,14 @@ pub const Flags = packed struct(u6) {
 
 /// Getters and setters are callable objects or absent (`undefined`). Typed
 /// object slots let the collector repair the actual fields without boxing
-/// temporary values. The compact two-pointer representation stays 16 bytes.
+/// temporary values.
+///
+/// A property slot does not hold the pair: it points at one, in a leaf
+/// storage cell of its own (`Object.createAccessorPair`), so that a data
+/// property does not pay for the second word an accessor needs. A pair is
+/// immutable once minted -- redefining an accessor mints a new one -- which
+/// is what lets a slot copy (a storage move, a template instantiation) share
+/// it.
 pub const Accessor = struct {
     getter: ?*Object = null,
     setter: ?*Object = null,
@@ -213,6 +220,11 @@ pub const RealmAndAutoInitId = extern struct {
 /// QJS-shaped two-word AUTOINIT property payload.  `opaque` is either null
 /// (PROTOTYPE), a typed module owner (MODULE_NS), or a stable immutable PROP
 /// descriptor.  It never points at the owning object or a mutable cache.
+///
+/// A property slot does not hold these two words: it points at a record of
+/// them that the Realm they name owns (`RealmContext.prototype_auto_init`,
+/// `RealmContext.auto_init_records`). The slot's edge to the Realm keeps the
+/// record alive, and a data property does not pay for the second word.
 pub const AutoInitSlot = extern struct {
     realm_and_id: RealmAndAutoInitId,
     opaque_ptr: ?*const anyopaque,
@@ -299,7 +311,10 @@ pub const AutoInit = struct {
 pub const AutoInitMaterialization = module_auto_init.AutoInitMaterialization;
 pub const AutoInitModuleOwner = module_auto_init.AutoInitModuleOwner;
 
-/// qjs `JSProperty`: a 16B untagged union. The active arm
+/// The value cell of a property: one word, untagged. qjs `JSProperty` keeps
+/// its two-word arms (getter/setter, auto-init) in the cell and so spends 16
+/// bytes on every data property; here those arms are pointers to their
+/// records and a NaN-boxed value fills the cell exactly. The active arm
 /// is NOT discriminated by an in-cell tag; the owning shape's `Flags.kind`
 /// (read via `Object.propFlagsAt`) selects the arm. Always pair every slot
 /// write with the matching `Flags.kind` write (use the `Object` typed API /
@@ -308,12 +323,12 @@ pub const AutoInitModuleOwner = module_auto_init.AutoInitModuleOwner;
 ///
 /// Under Debug/ReleaseSafe Zig adds a hidden safety tag, so reading the wrong
 /// arm panics loudly — this is the primary correctness net for the migration.
-/// The 16B invariant is exact only in the optimized (shipping) builds; the
-/// comptime assert below checks it there.
+/// The one-word invariant is exact only in the optimized (shipping) builds;
+/// the comptime assert below checks it there.
 pub const Slot = union {
     data: JSValue,
-    accessor: Accessor,
-    auto_init: AutoInitSlot,
+    accessor: *Accessor,
+    auto_init: *AutoInitSlot,
     // QuickJS `JS_PROP_VARREF`: the property slot HOLDS the cell pointer
     // (qjs `pr->u.var_ref`). Reads/writes of such a property auto-deref
     // `cell.pvalue`. Used for top-level lexical (`let`/`const`) bindings on
@@ -322,18 +337,18 @@ pub const Slot = union {
 };
 
 comptime {
-    // qjs `JSProperty` is a 16B untagged union. Zig adds a hidden safety tag to
-    // bare unions under Debug/ReleaseSafe, so the 16B invariant is only exact in
-    // the optimized (shipping) builds; assert it there.
+    // Zig adds a hidden safety tag to bare unions under Debug/ReleaseSafe, so
+    // the size is only exact in the optimized (shipping) builds; assert it
+    // there.
     const mode = @import("builtin").mode;
     if (mode == .fast or mode == .small) {
-        std.debug.assert(@sizeOf(Slot) == 16);
+        std.debug.assert(@sizeOf(Slot) == @sizeOf(JSValue));
     }
 }
 
 pub fn autoInit(ref: anytype) *const AutoInit {
     return switch (@TypeOf(ref)) {
-        AutoInitSlot => ref.descriptor().?,
+        AutoInitSlot, *AutoInitSlot, *const AutoInitSlot => ref.descriptor().?,
         else => @compileError("expected AutoInitSlot"),
     };
 }

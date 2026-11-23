@@ -3657,7 +3657,7 @@ fn fromAsyncAwait(
 pub fn fromAsyncContinuation(rt: *core.JSRuntime, global: *core.Object, state: *core.Object, rejected: bool) !core.JSValue {
     const callback = try builtin_glue.createDataFunction(rt, global, "", 1);
     const callback_object = objectFromValue(callback) orelse return error.TypeError;
-    try callback_object.setInternalCallableTag(rt, .array_from_async_continuation);
+    callback_object.setInternalCallableTag(.array_from_async_continuation);
     try fromAsyncStateSet(rt, callback_object, core.atom.ids.state, state.value());
     try fromAsyncStateSet(rt, callback_object, core.atom.ids.rejected, core.JSValue.boolean(rejected));
     return callback;

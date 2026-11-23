@@ -8,6 +8,8 @@
 //! resident executor, `active_native_call` for the native environment.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const gc = @import("gc.zig");
 const BumpArena = @import("bump_arena.zig").BumpArena;
 const context_mod = @import("context.zig");
 const engine_services = @import("../engine_services.zig");
@@ -52,8 +54,18 @@ pub const State = struct {
     spare_generator_run: ?SpareFrameStorage = null,
     /// The parser's per-compilation arena, reset and kept for the next
     /// compilation: `new Function` and `eval` would otherwise rebuild its
-    /// first blocks from malloc every time.
+    /// first blocks from malloc every time, and a program that compiles a
+    /// megabyte of source per frame would fault its arena in again each time.
     spare_compile_arena: ?BumpArena = null,
+    /// No compilation has taken the spare arena since the last collection
+    /// (`releaseIdleCompileArena`).
+    spare_compile_arena_idle: bool = false,
+    /// When a compilation that needed more than `idle_compile_arena_bytes`
+    /// last finished, on the collector's scheduling clock, and how many such
+    /// compilations have followed one another within
+    /// `compile_run_gap_ns` (`compileArenaRetainLimit`).
+    large_compile_finished_ns: u64 = 0,
+    large_compile_run: u8 = 0,
     small_inline: SmallInline = .{},
     typed_array_length: TypedArrayLengthProof = .{},
     /// Suspended async functions currently keeping resident run shells of
@@ -185,6 +197,59 @@ pub fn retireHostInvocation(rt: *JSRuntime) void {
     }
     retireSpareGeneratorRun(rt);
     retireSpareCompileArena(rt);
+}
+
+/// What the arena of a program that keeps compiling may keep for the next
+/// compilation: its largest chunk, up to this.
+pub const spare_compile_arena_bytes: usize = 32 * 1024 * 1024;
+/// What any other finished compilation's arena keeps, and what an arena that
+/// has gone unused is cut back to.
+pub const idle_compile_arena_bytes: usize = 64 * 1024;
+/// How long after its last compilation the spare arena counts as unused.
+pub const idle_compile_arena_ns: u64 = 100 * std.time.ns_per_ms;
+/// Large compilations this close together are one run of them, and this
+/// many in a run are a program that keeps compiling.
+pub const compile_run_gap_ns: u64 = 250 * std.time.ns_per_ms;
+pub const compile_run_min: u8 = 4;
+
+/// How much of its arena the compilation that just finished may keep, given
+/// what the arena grew to.
+///
+/// Re-faulting an arena costs a compilation about a tenth of its time, so a
+/// program that compiles a megabyte of source per frame wants its arena kept
+/// (first-inspector-code-load lost 8% without). A program that compiles its
+/// scripts at start-up wants the opposite: whatever the arena keeps is
+/// resident while the heap takes its first shape, which is where a small
+/// program's peak is. The two are told apart by repetition: the fourth
+/// large compilation in a row keeps its largest chunk, the first three keep
+/// what every compilation keeps. Tests leave the clock out and see every
+/// large compilation as part of one run.
+pub fn compileArenaRetainLimit(rt: *JSRuntime, arena_bytes: usize) usize {
+    if (arena_bytes <= idle_compile_arena_bytes) return idle_compile_arena_bytes;
+    const execution = &rt.execution;
+    const now = if (comptime builtin.is_test) 0 else gc.schedulingNanos();
+    const in_run = now -| execution.large_compile_finished_ns < compile_run_gap_ns;
+    execution.large_compile_run = if (in_run) execution.large_compile_run +| 1 else 1;
+    execution.large_compile_finished_ns = now;
+    return if (execution.large_compile_run >= compile_run_min) spare_compile_arena_bytes else idle_compile_arena_bytes;
+}
+
+/// Called at the end of every collection, minor or major: cut the spare
+/// arena back once nothing has compiled for two collections and for
+/// `idle_compile_arena_ns`. The two-collection rule alone released between
+/// the frames of a compiling loop, and the clock alone would never fire in a
+/// run with no collections to hang it on.
+pub fn releaseIdleCompileArena(rt: *JSRuntime) void {
+    const spare = &(rt.execution.spare_compile_arena orelse return);
+    if (spare.capacityBytes() <= idle_compile_arena_bytes) return;
+    if (!rt.execution.spare_compile_arena_idle) {
+        rt.execution.spare_compile_arena_idle = true;
+        return;
+    }
+    if (comptime !builtin.is_test) {
+        if (gc.schedulingNanos() -| rt.execution.large_compile_finished_ns < idle_compile_arena_ns) return;
+    }
+    spare.reset(idle_compile_arena_bytes);
 }
 
 /// Release the pooled compile arena.

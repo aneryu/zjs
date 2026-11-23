@@ -346,10 +346,8 @@ pub const compile_entry = struct {
         if (restored_any) state.class.in_body = true;
     }
 
-    /// What a finished compilation's arena may keep for the next one.
-    const spare_compile_arena_bytes = 64 * 1024;
-
     fn takeCompileArena(rt: *JSRuntime) BumpArena {
+        rt.execution.spare_compile_arena_idle = false;
         const spare = rt.execution.spare_compile_arena orelse return BumpArena.init(rt.nativeAllocator());
         rt.execution.spare_compile_arena = null;
         return spare;
@@ -357,7 +355,8 @@ pub const compile_entry = struct {
 
     fn releaseCompileArena(rt: *JSRuntime, arena: *BumpArena) void {
         if (rt.execution.spare_compile_arena == null) {
-            arena.reset(spare_compile_arena_bytes);
+            const execution = @import("core/execution.zig");
+            arena.reset(execution.compileArenaRetainLimit(rt, arena.capacityBytes()));
             rt.execution.spare_compile_arena = arena.*;
             return;
         }
@@ -599,6 +598,7 @@ pub const compile_entry = struct {
             const needs_return = parser_core.isLiveCode(&state);
             if (needs_return) try state.emitReturnUndefined();
         }
+        try state.assignFunctionSources();
         if (compile_context.timing) |timing| {
             timing.frontend_ns += rt.diagnosticElapsedSince(frontend_start);
         }

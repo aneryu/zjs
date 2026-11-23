@@ -2433,7 +2433,7 @@ fn destroyDeadStringExtent(ctx: *anyopaque, base: usize, user_bytes: usize, need
         // `user_bytes` from the extent table is the only size record a bare
         // carrier has. (An a-class payload STRUCT always fits a block cell;
         // the extent route is reachable through the subordinate slices --
-        // a bound-argument array or reaction list past the 3760B ceiling.)
+        // a bound-argument array or reaction list past the small-class ceiling.)
         const body: *gc.Header = @ptrFromInt(base + gc.string_prefix_size);
         rt.gc.unpublishStringExtent(body, user_bytes - gc.string_prefix_size);
         rt.gc.destroyStringExtent(body, user_bytes);

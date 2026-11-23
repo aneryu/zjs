@@ -152,7 +152,8 @@ pub const Vm = struct {
     /// test and one indexed address on the hot leg. The cold leg refills an
     /// unpublished mirror inline (no call, so field handlers stay leaves); an
     /// index past a published count, or a function without sites, resolves to
-    /// the shared retired site.
+    /// the shared retired site, and a function whose sites are not allocated
+    /// yet resolves to a shared empty one (see `propSiteForCapture`).
     pub inline fn propSite(self: *Vm, idx: u8) *bytecode.PropSiteCache {
         if (idx < self.prop_site_count) return &self.prop_sites[idx];
         return self.propSiteCold(idx);
@@ -168,6 +169,30 @@ pub const Vm = struct {
                 if (idx < hot.prop_site_count) return &sites[idx];
                 return vm_property.noPropSite();
             }
+            if (hot.prop_site_count != 0) {
+                self.prop_sites = vm_property.unmaterializedPropSiteBase();
+                self.prop_site_count = 256;
+                return &self.prop_sites[idx];
+            }
+        }
+        self.prop_sites = vm_property.noPropSiteBase();
+        self.prop_site_count = 256;
+        return vm_property.noPropSite();
+    }
+
+    /// The site a capture may write for `idx`. A function is created without
+    /// its site array; the first miss lands here through the shared empty
+    /// site, and this is where the array is allocated and the mirror
+    /// republished. If that fails the activation continues uncached.
+    pub noinline fn propSiteForCapture(self: *Vm, idx: u8) *bytecode.PropSiteCache {
+        const site = self.propSite(idx);
+        if (!vm_property.isUnmaterializedPropSite(site)) return site;
+        const function: *bytecode.FunctionBytecode = @constCast(self.function);
+        if (function.materializePropSites(self.rt)) |sites| {
+            self.prop_sites = sites.ptr;
+            self.prop_site_count = @intCast(sites.len);
+            if (idx < sites.len) return &sites[idx];
+            return vm_property.noPropSite();
         }
         self.prop_sites = vm_property.noPropSiteBase();
         self.prop_site_count = 256;
@@ -4559,7 +4584,7 @@ fn op_prop_site_indirect_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSVal
     // No `.deferred` arm here, deliberately: this is the hot prototype hit
     // path. A deferral reached from here re-enters the instruction, misses
     // again and routes to `op_prop_site_capture_tail`, which has the arm.
-    _ = vm_property.captureFieldSite(vm.ctx.runtime, site, object, core.Atom.fromRaw(readInt(u32, pc + 1)), pc[0] == op.get_field);
+    _ = vm_property.captureFieldSite(vm.ctx.runtime, vm.propSiteForCapture(pc[5]), object, core.Atom.fromRaw(readInt(u32, pc + 1)), pc[0] == op.get_field);
     return @call(.always_tail, vm.active_dispatch_tbl[pc[0]], .{ pc, sp, var_buf, vm });
 }
 
@@ -4570,7 +4595,7 @@ fn op_prop_site_capture_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValu
     const is_put = pc[0] == op.put_field;
     const receiver = if (is_put) (sp - 2)[0] else (sp - 1)[0];
     if (object_ops.objectFromValueTrustedExpression(receiver)) |object| {
-        const site = vm.propSite(pc[5]);
+        const site = vm.propSiteForCapture(pc[5]);
         const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
         if (is_put) {
             switch (vm_property.capturePutSite(vm.ctx.runtime, site, object, atom_id)) {
@@ -5766,7 +5791,7 @@ pub fn op_object(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) 
 
 // Same frameless literal-create contract as OP_object, but the parser proved
 // that the final Shape has at most `capacity` unique static named properties
-// (`object_slots2`: one or two; `object_slots4`: three or four). Allocate the
+// (`object_slots4`: one to four; `object_slots8`: five to eight). Allocate the
 // matching trailing property region up front; computed/spread or larger
 // literals never reach these opcodes.
 pub fn opObjectInline(comptime capacity: usize) Handler {

@@ -136,7 +136,10 @@ const ChildFunction = struct {
         self.stage = .popped;
     }
 
-    fn adopt(self: *ChildFunction, parent_fd: *function_def_mod.FunctionDef) Error!void {
+    /// Hand the finished child to its parent. Nothing emits into the child
+    /// from here on, so its Builder gives up its growing room first.
+    fn adopt(self: *ChildFunction, s: *State, parent_fd: *function_def_mod.FunctionDef) Error!void {
+        try s.compactBuilderOf(self.fd);
         try parent_fd.addChild(self.fd);
         self.stage = .adopted;
     }
@@ -1087,7 +1090,7 @@ fn finishChildFunction(s: *State, c: *ChildFunction, parent_fd: *function_def_mo
             .local => plan.annex_b_var_idx = try declarations.ensureFunctionScopeVar(s, name),
         }
     }
-    try c.adopt(parent_fd);
+    try c.adopt(s, parent_fd);
     s.last_function_child_index = @intCast(parent_fd.child_list.len - 1);
     if (!entry.is_decl) {
         try s.emitFClosure(child_cpool_idx);

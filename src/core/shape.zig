@@ -453,7 +453,7 @@ pub const Registry = struct {
             if (property_capacity == 0) return self.createObjectRootImpl(rt, proto, null, publication);
             return self.findRootShape(proto, property_capacity) orelse self.createShapeImpl(rt, proto, property_capacity, publication);
         }
-        return self.findRootShape(proto, null) orelse self.createShapeImpl(rt, proto, initial_prop_size, publication);
+        return self.findRootShape(proto, initial_prop_size) orelse self.createShapeImpl(rt, proto, initial_prop_size, publication);
     }
 
     pub fn createObjectRoot(self: *Registry, rt: *JSRuntime, proto: ?*Object) !*Shape {
@@ -474,11 +474,16 @@ pub const Registry = struct {
         return self.createObjectRootImpl(rt, proto, property_capacity, .reserved);
     }
 
-    /// A shared empty root shape for `proto`, marked shared on a hit. With a
-    /// `property_capacity`, only a root of exactly that capacity: the owning
-    /// Object allocates a value buffer of that size, and a larger root would
-    /// make `prop_size` exceed it, corrupting later appends and teardown.
-    fn findRootShape(self: *Registry, proto: ?*Object, property_capacity: ?usize) ?*Shape {
+    /// A shared empty root shape for `proto` of exactly `property_capacity`,
+    /// marked shared on a hit. Exactly, in both directions: an Object created
+    /// with a value buffer needs `prop_size` to equal it, or later appends
+    /// and teardown are corrupted; and an Object created without one takes
+    /// its first buffer at the root's `prop_size`, so handing it whichever
+    /// root came first in the bucket sized every `{}` like the largest
+    /// capacity anyone had reserved under that prototype (threejs: 496k
+    /// one-property `{ value }` objects with 64-slot buffers once a 64-slot
+    /// root existed).
+    fn findRootShape(self: *Registry, proto: ?*Object, property_capacity: usize) ?*Shape {
         // qjs find_hashed_shape_proto rejects bucket co-residents on the
         // already-loaded `hash` field before touching proto/prop_count.
         const expected_hash = initialHash(proto);
@@ -486,7 +491,7 @@ pub const Registry = struct {
         while (current) |found| : (current = found.registry_hash_next) {
             if (found.hash != expected_hash) continue;
             if (found.proto != proto or found.prop_count != 0) continue;
-            if (property_capacity) |capacity| if (found.prop_size != capacity) continue;
+            if (found.prop_size != property_capacity) continue;
             found.markShared();
             return found;
         }

@@ -375,7 +375,7 @@ pub const Table = struct {
             const hi = lo + sb.bytes.len;
             if (lo < filter.bounds_lo or hi + 1 > filter.bounds_hi) return error.AddressBoundsMissing;
         }
-        // The extent window is the only thing keeping a >3760-byte
+        // The extent window is the only thing keeping a past-the-small-classes
         // string body inside the range gate (TGC S2-h1). A hole here
         // drops the live root the page index would have resolved.
         if (heap.extent_bounds_hi != 0) {
