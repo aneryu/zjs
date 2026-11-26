@@ -2136,9 +2136,13 @@ test "an Error that never captured a stack reports an empty one wherever it is r
     defer js.runtime.setMemoryLimit(null);
     // The preallocated out-of-memory error cannot capture a stack; reading
     // `stack` used to rebuild one from the reader's frames each time.
+    // One request above the limit raises it and leaves the heap free for
+    // the checks. Filling the heap object by object left that room to
+    // chance: when none remained, the script ended on a second, uncaught
+    // out-of-memory error.
     _ = try js.eval(
-        \\var held = [], oom;
-        \\try { for (;;) held.push({}); } catch (error) { held = null; oom = error; }
+        \\var oom;
+        \\try { "x".repeat(8 * 1024 * 1024); } catch (error) { oom = error; }
         \\if (!(oom instanceof InternalError)) throw new Error("expected out of memory");
         \\function elsewhere() { return oom.stack; }
         \\if (oom.stack !== "" || elsewhere() !== "") throw new Error("stack: " + oom.stack);
