@@ -1,4 +1,5 @@
 const std = @import("std");
+const growable = @import("growable.zig");
 const atom = @import("../core/atom.zig");
 
 pub const Request = struct {
@@ -43,11 +44,17 @@ pub const Record = struct {
     memory: std.mem.Allocator,
     atoms: *atom.AtomTable,
     requests: []Request = &.{},
+    requests_capacity: usize = 0,
     imports: []Import = &.{},
+    imports_capacity: usize = 0,
     exports: []Export = &.{},
+    exports_capacity: usize = 0,
     indirect_exports: []IndirectExport = &.{},
+    indirect_exports_capacity: usize = 0,
     star_exports: []StarExport = &.{},
+    star_exports_capacity: usize = 0,
     import_attributes: []ImportAttribute = &.{},
+    import_attributes_capacity: usize = 0,
     has_top_level_await: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, atoms: *atom.AtomTable) Record {
@@ -78,31 +85,18 @@ pub const Record = struct {
     }
 
     pub fn deinit(self: *Record) void {
-        const requests = self.requests;
-        const imports = self.imports;
-        const exports = self.exports;
-        const indirect_exports = self.indirect_exports;
-        const star_exports = self.star_exports;
-        const import_attributes = self.import_attributes;
-        self.requests = &.{};
-        self.imports = &.{};
-        self.exports = &.{};
-        self.indirect_exports = &.{};
-        self.star_exports = &.{};
-        self.import_attributes = &.{};
+        growable.freeGrowableSlice(Request, self.memory, &self.requests, &self.requests_capacity);
+        growable.freeGrowableSlice(Import, self.memory, &self.imports, &self.imports_capacity);
+        growable.freeGrowableSlice(Export, self.memory, &self.exports, &self.exports_capacity);
+        growable.freeGrowableSlice(IndirectExport, self.memory, &self.indirect_exports, &self.indirect_exports_capacity);
+        growable.freeGrowableSlice(StarExport, self.memory, &self.star_exports, &self.star_exports_capacity);
+        growable.freeGrowableSlice(ImportAttribute, self.memory, &self.import_attributes, &self.import_attributes_capacity);
         self.has_top_level_await = false;
-
-        if (requests.len != 0) self.memory.free(requests);
-        if (imports.len != 0) self.memory.free(imports);
-        if (exports.len != 0) self.memory.free(exports);
-        if (indirect_exports.len != 0) self.memory.free(indirect_exports);
-        if (star_exports.len != 0) self.memory.free(star_exports);
-        if (import_attributes.len != 0) self.memory.free(import_attributes);
     }
 
     pub fn addRequest(self: *Record, module_name: atom.Atom) !u32 {
         const index = self.requests.len;
-        try append(self.memory, Request, &self.requests, .{ .module_name = module_name });
+        (try growable.growSliceBy(Request, self.memory, &self.requests, &self.requests_capacity, 1))[0] = .{ .module_name = module_name };
         return @intCast(index);
     }
 
@@ -114,30 +108,26 @@ pub const Record = struct {
         var_idx: u16,
         is_namespace: bool,
     ) !void {
-        try append(self.memory, Import, &self.imports, .{
+        (try growable.growSliceBy(Import, self.memory, &self.imports, &self.imports_capacity, 1))[0] = .{
             .request_index = request_index,
             .import_name = import_name,
             .local_name = local_name,
             .var_idx = var_idx,
             .is_namespace = is_namespace,
-        });
+        };
     }
 
     pub fn addExport(self: *Record, export_name: atom.Atom, local_name: atom.Atom) !void {
-        try append(self.memory, Export, &self.exports, .{
+        (try growable.growSliceBy(Export, self.memory, &self.exports, &self.exports_capacity, 1))[0] = .{
             .export_name = export_name,
             .local_name = local_name,
-        });
+        };
     }
 
     /// Drops `exports[index]` (a TypeScript export naming only a type).
-    pub fn removeExport(self: *Record, index: usize) !void {
-        const old = self.exports;
-        const next = try self.memory.alloc(Export, old.len - 1);
-        @memcpy(next[0..index], old[0..index]);
-        @memcpy(next[index..], old[index + 1 ..]);
-        self.memory.free(old);
-        self.exports = next;
+    pub fn removeExport(self: *Record, index: usize) void {
+        std.mem.copyForwards(Export, self.exports[index .. self.exports.len - 1], self.exports[index + 1 ..]);
+        self.exports.len -= 1;
     }
 
     pub fn addIndirectExport(
@@ -147,37 +137,25 @@ pub const Record = struct {
         import_name: atom.Atom,
         is_namespace: bool,
     ) !void {
-        try append(self.memory, IndirectExport, &self.indirect_exports, .{
+        (try growable.growSliceBy(IndirectExport, self.memory, &self.indirect_exports, &self.indirect_exports_capacity, 1))[0] = .{
             .request_index = request_index,
             .export_name = export_name,
             .import_name = import_name,
             .is_namespace = is_namespace,
-        });
+        };
     }
 
     pub fn addStarExport(self: *Record, request_index: u32) !void {
-        try append(self.memory, StarExport, &self.star_exports, .{
+        (try growable.growSliceBy(StarExport, self.memory, &self.star_exports, &self.star_exports_capacity, 1))[0] = .{
             .request_index = request_index,
-        });
+        };
     }
 
     pub fn addImportAttribute(self: *Record, request_index: u32, key: atom.Atom, value: atom.Atom) !void {
-        try append(self.memory, ImportAttribute, &self.import_attributes, .{
+        (try growable.growSliceBy(ImportAttribute, self.memory, &self.import_attributes, &self.import_attributes_capacity, 1))[0] = .{
             .request_index = request_index,
             .key = key,
             .value = value,
-        });
+        };
     }
 };
-
-inline fn append(allocator: std.mem.Allocator, comptime T: type, slice: *[]T, item: T) !void {
-    const old = slice.*;
-    const new_count = std.math.add(usize, old.len, 1) catch return error.OutOfMemory;
-    const next = try allocator.alloc(T, new_count);
-    if (old.len != 0) {
-        @memcpy(next[0..old.len], old);
-        allocator.free(old);
-    }
-    next[old.len] = item;
-    slice.* = next;
-}

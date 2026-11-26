@@ -574,6 +574,9 @@ pub const State = struct {
     /// The module record an ECMAScript module root accumulates while parsing;
     /// `takeModuleRecord` hands it to the module artifact after finalize.
     module_record: ?bytecode.module.Record = null,
+    /// Large modules index both export lists. True marks a local export under
+    /// its own name, which a subsequent TypeScript declaration can merge.
+    module_export_names: std.AutoHashMapUnmanaged(Atom, bool) = .empty,
     runtime: ?*core.JSRuntime = null,
     /// The realm the code is compiled for. Parse-time constants that carry a
     /// realm intrinsic (tagged template objects) take it from here. Null only
@@ -890,6 +893,7 @@ pub const State = struct {
             self.last_declared_atom = null;
         }
         self.ts_type_names.deinit(self.scratch);
+        self.module_export_names.deinit(self.scratch);
         for (self.ts_member_sets.items) |*set| set.deinit(self.scratch);
         self.ts_member_sets.deinit(self.scratch);
         self.ts_member_frames.deinit(self.scratch);

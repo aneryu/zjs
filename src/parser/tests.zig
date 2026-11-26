@@ -12794,6 +12794,61 @@ test "module parser rejects duplicate exported names across export forms" {
     }
 }
 
+test "module parser applies the same export-name rules after indexing a large module" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const gpa = std.testing.allocator;
+
+    // 42 export names take the record past the linear scan, so the index
+    // starts from both export lists. Each case must end the same way with
+    // and without them.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(gpa);
+    try many.appendSlice(gpa, "export * as early from './dep.js';\nexport function merged() {}\n");
+    for (0..40) |i| try many.print(gpa, "export const n{d} = {d};\n", .{ i, i });
+    const many_local_exports = 41;
+
+    const Case = struct { tail: []const u8, exports: usize = 0, duplicate: ?[]const u8 = null, only_indexed: bool = false };
+    const cases = [_]Case{
+        .{ .tail = "const a = 1; export { a as b, a as c }; export * as star from './dep.js'; export { x as moved } from './dep.js';", .exports = 2 },
+        // An exported enum or namespace merges with the export of the same binding.
+        .{ .tail = "export enum E { A } export namespace E { export const b = 1; }", .exports = 1 },
+        .{ .tail = "export function f() {} export namespace f { export const b = 1; }", .exports = 1 },
+        // Exports naming only a type drop out of the record.
+        .{ .tail = "interface Shape {} type Id = number; const v = 1; export { Shape, v, Id };", .exports = 1 },
+        .{ .tail = "const a = 1; export { a as b, a as b };", .duplicate = "b" },
+        .{ .tail = "const a = 1; export { a as b }; export { x as b } from './dep.js';", .duplicate = "b" },
+        .{ .tail = "export * as s from './dep.js'; const s = 1; export { s };", .duplicate = "s" },
+        .{ .tail = "const a = 1; export { a as E }; export enum E { A }", .duplicate = "E" },
+        .{ .tail = "export * as E from './dep.js'; export enum E { A }", .duplicate = "E" },
+        // Only the indexed module has these names to collide with.
+        .{ .tail = "export { n1 as n39 };", .duplicate = "n39", .only_indexed = true },
+        .{ .tail = "export { x as n0 } from './dep.js';", .duplicate = "n0", .only_indexed = true },
+        .{ .tail = "export * as n7 from './dep.js';", .duplicate = "n7", .only_indexed = true },
+        .{ .tail = "const a = 1; export { a as early };", .duplicate = "early", .only_indexed = true },
+        .{ .tail = "export namespace merged { export const b = 1; }", .only_indexed = true },
+    };
+    for (cases) |case| {
+        for ([_][]const u8{ "", many.items }) |head| {
+            if (head.len == 0 and case.only_indexed) continue;
+            const source = try std.mem.concat(gpa, u8, &.{ head, case.tail });
+            defer gpa.free(source);
+            var parsed = try compileForTest(rt, source, .{ .mode = .module, .filename = "exports.ts" });
+            defer parsed.deinit();
+            if (case.duplicate) |name| {
+                const diagnostic = parsed.syntax_error orelse return error.TestExpectedSyntaxError;
+                const expected = try std.fmt.allocPrint(gpa, "duplicate export '{s}'", .{name});
+                defer gpa.free(expected);
+                try std.testing.expectEqualStrings(expected, diagnostic.message);
+            } else {
+                try std.testing.expect(parsed.syntax_error == null);
+                const record = parsed.moduleRecord() orelse return error.TestExpectedEqual;
+                try std.testing.expectEqual(case.exports + if (head.len == 0) @as(usize, 0) else many_local_exports, record.exports.len);
+            }
+        }
+    }
+}
+
 test "module parser validates local export bindings after full body parse" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();

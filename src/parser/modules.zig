@@ -182,15 +182,30 @@ fn moduleHasExportName(record: *const bytecode_module.Record, export_name: Atom)
     return false;
 }
 
-fn rejectDuplicateExport(s: *State, record: *const bytecode_module.Record, export_name: Atom) Error!void {
-    if (moduleHasExportName(record, export_name)) {
-        return s.failNamed("duplicate export '{s}'", "duplicate export", export_name);
+fn registerExportName(s: *State, record: *const bytecode_module.Record, name: Atom, local_same_name: bool) Error!void {
+    const names = &s.module_export_names;
+    const count = record.exports.len + record.indirect_exports.len;
+    if (names.count() == 0 and count < 32) {
+        if (!moduleHasExportName(record, name)) return;
+    } else {
+        if (names.count() == 0) {
+            try names.ensureTotalCapacity(s.scratch, @intCast(count));
+            for (record.exports) |entry| names.putAssumeCapacity(entry.export_name, entry.local_name == entry.export_name);
+            for (record.indirect_exports) |entry| names.putAssumeCapacity(entry.export_name, false);
+        }
+        const entry = try names.getOrPut(s.scratch, name);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = local_same_name;
+            return;
+        }
     }
+    return s.failNamed("duplicate export '{s}'", "duplicate export", name);
 }
 
 pub fn addModuleExportName(s: *State, export_name: Atom, local_name: Atom) Error!void {
     const record = s.ensureModule();
-    try rejectDuplicateExport(s, record, export_name);
+    try registerExportName(s, record, export_name, local_name == export_name);
+    errdefer _ = s.module_export_names.remove(export_name);
     try record.addExport(export_name, local_name);
 }
 
@@ -199,8 +214,12 @@ pub fn addModuleExportName(s: *State, export_name: Atom, local_name: Atom) Error
 /// export already names the one merged binding.
 fn addMergeableModuleExportName(s: *State, name: Atom) Error!void {
     const record = s.ensureModule();
-    for (record.exports) |entry| {
-        if (entry.export_name == name and entry.local_name == name) return;
+    if (s.module_export_names.count() != 0) {
+        if (s.module_export_names.get(name) orelse false) return;
+    } else {
+        for (record.exports) |entry| {
+            if (entry.export_name == name and entry.local_name == name) return;
+        }
     }
     try addModuleExportName(s, name, name);
 }
@@ -214,7 +233,8 @@ pub fn validateModuleLocalExports(s: *State) Error!void {
         if (identifiers.hasKnownBinding(s, local_name)) {
             index += 1;
         } else if (std.mem.indexOfScalar(Atom, s.ts_type_names.items, local_name) != null) {
-            try record.removeExport(index);
+            _ = s.module_export_names.remove(record.exports[index].export_name);
+            record.removeExport(index);
         } else {
             return s.failNamed("export '{s}' is not defined", "export is not defined", local_name);
         }
@@ -288,7 +308,8 @@ fn addModuleIndirectExport(
     kind: IndirectExportKind,
 ) Error!void {
     const record = s.ensureModule();
-    try rejectDuplicateExport(s, record, export_name);
+    try registerExportName(s, record, export_name, false);
+    errdefer _ = s.module_export_names.remove(export_name);
     try record.addIndirectExport(request_index, export_name, import_name, kind == .namespace);
 }
 

@@ -88,6 +88,14 @@ pub const ExportEntry = struct {
     local_name: atom.Atom,
     var_idx: u16,
     retained_cell: ?value_mod.JSValue = null,
+
+    pub fn init(atoms: *atom.AtomTable, export_name: atom.Atom, local_name: atom.Atom, var_idx: u16) ExportEntry {
+        return .{
+            .export_name = atoms.noteHolderStore(export_name),
+            .local_name = atoms.noteHolderStore(local_name),
+            .var_idx = var_idx,
+        };
+    }
 };
 
 pub const IndirectExportEntry = struct {
@@ -299,13 +307,7 @@ pub const PendingDefinition = struct {
         var_idx: u16,
     ) !void {
         if (self.exports.len > std.math.maxInt(u32)) return error.ModuleMetadataOverflow;
-        const owned_export_name = self.atoms.noteHolderStore(export_name);
-        const owned_local_name = self.atoms.noteHolderStore(local_name);
-        try append(self.runtime, ExportEntry, &self.exports, .{
-            .export_name = owned_export_name,
-            .local_name = owned_local_name,
-            .var_idx = var_idx,
-        });
+        try append(self.runtime, ExportEntry, &self.exports, ExportEntry.init(self.atoms, export_name, local_name, var_idx));
     }
 
     pub fn addIndirectExport(

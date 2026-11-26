@@ -138,14 +138,16 @@ fn pendingDefinitionFromArtifact(
             entry.is_namespace,
         ) catch |err| return pendingMetadataError(err);
     }
-    for (parsed.exports) |entry| {
-        if (entry.var_idx >= closure_vars.len) return error.InvalidBytecode;
-        if (closure_vars[entry.var_idx].var_name != entry.local_name) return error.InvalidBytecode;
-        pending.addExport(
-            entry.export_name,
-            entry.local_name,
-            entry.var_idx,
-        ) catch |err| return pendingMetadataError(err);
+    if (parsed.exports.len != 0) {
+        if (parsed.exports.len - 1 > std.math.maxInt(u32)) return error.InvalidBytecode;
+        const entries = try runtime.allocNative(core.module.ExportEntry, parsed.exports.len);
+        errdefer runtime.freeNative(core.module.ExportEntry, entries);
+        for (parsed.exports, entries) |entry, *out| {
+            if (entry.var_idx >= closure_vars.len) return error.InvalidBytecode;
+            if (closure_vars[entry.var_idx].var_name != entry.local_name) return error.InvalidBytecode;
+            out.* = core.module.ExportEntry.init(runtime.atoms, entry.export_name, entry.local_name, entry.var_idx);
+        }
+        pending.exports = entries;
     }
     for (parsed.indirect_exports) |entry| {
         pending.addIndirectExport(

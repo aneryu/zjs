@@ -339,14 +339,7 @@ fn prepareCurrentBeforeChildren(
             if (closure.closureType() != expected_type) return error.InvalidBytecode;
         }
         for (record.exports) |*entry| {
-            var var_idx: ?u16 = null;
-            for (fd.closure_var, 0..) |closure, index| {
-                if (closure.var_name != entry.local_name) continue;
-                if (index > std.math.maxInt(u16)) return error.BytecodeOverflow;
-                var_idx = @intCast(index);
-                break;
-            }
-            entry.var_idx = var_idx orelse return error.ClosureVarNotFound;
+            entry.var_idx = try fd.findClosureRow(entry.local_name) orelse return error.ClosureVarNotFound;
         }
     }
     fd.finalization_state = .prepared;
