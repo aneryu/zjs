@@ -324,6 +324,43 @@ or a faster microbenchmark alone do not prove a workload-level speedup.
 Count event frequency and inspect call/address context before assigning cost
 to a symbol. Historical results and inconclusive runs are not current passes.
 
+For small scripts, measure the first evaluation in a cold process separately
+from the anonymous RSS added by another live Context. A shared executable page
+can be charged once on first use, while a per-Realm allocation recurs with
+each Realm. In the cold run, record the cgroup peak, anonymous RSS and main
+executable file-cache pages at runtime creation, context creation and first
+result. The three measurements have different scopes and need not add up.
+
+Check which inputs actually incur a cost before scaling up an experiment.
+In the [November cold-memory comparison](STATUS.md#small-script-cold-memory-2026-11-26),
+`minisearch` and `jsbi` accounted for about 44% of the net peak gap across
+16 ESM entries on each CPU. `parse-ms` already used less than QuickJS on both.
+Those inputs make a useful diagnostic set. Reserve other packages for checking
+whether a change generalizes. If fewer allocations leave the dominant file
+pages unchanged, trace the first use that brings those pages into cache.
+
+For layout experiments, relink the same objects to isolate placement, then
+check the result in both the release CLI and a default-linked embedding host.
+The CLI build sets the final ELF linker script. Importing the engine module
+leaves the host in control of its final link.
+
+When threaded dispatch dominates an embedding profile, disassemble a short
+handler such as `op_push_i32` in that host. AArch64 frame-pointer builds
+can save and restore a native frame on every opcode. Compare the same host
+with only the engine's frame-pointer setting changed. Rerun both literal
+and variable operands before attributing the difference to an operator.
+
+When a traced embedding repeatedly faults outside the ordered text section,
+check which source files own those functions. Zig standard-library generics
+such as `HashMap` and `ArrayList` can execute during engine startup under
+their standard-library symbol names. Pass the profiling toolchain's
+`std_dir` to `text_order.py embed-order --std-dir` when regenerating the
+embedding layout. Keep the core startup traces as positional inputs.
+Use a repeatable `--supplemental-trace FILE` for additional libraries
+profiled with the same executable. Their previously unseen sections follow
+the primary order. Check both classic script and ESM hosts through the
+package's normal link, and reserve separate packages for validation.
+
 On AArch64 Linux, build a separate ReleaseFast CLI for profile-guided code
 layout with LLVM BOLT. Supply representative classic scripts that exit on
 completion. The trainer runs each script once and uses its basic-block and

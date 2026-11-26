@@ -8,6 +8,46 @@ import text_order
 
 
 class TextOrderTest(unittest.TestCase):
+    def test_supplemental_traces_preserve_startup_order_and_rank_remaining_sections(self):
+        symbols = {0x100: (8, "init"), 0x200: (8, "vm"), 0x300: (8, "replace"), 0x400: (8, "slice")}
+        with tempfile.TemporaryDirectory() as tmp:
+            def trace(name, addresses):
+                path = Path(tmp) / name
+                path.write_text("".join(f"Trace 0: tb [0/{pc:x}/0/0]\n" for pc in addresses))
+                return path
+
+            startup = [trace("startup", [0x100, 0x200])]
+            extra = [trace("string", [0x200, 0x400, 0x300]), trace("uri", [0x300, 0x200])]
+            self.assertEqual(text_order.embed_trace_order(startup, [], symbols, "host"), ["init", "vm"])
+            self.assertEqual(text_order.embed_trace_order(startup, extra, symbols, "host"),
+                             ["init", "vm", "replace", "slice"])
+            with self.assertRaisesRegex(ValueError, "contains no engine PCs"):
+                text_order.embed_trace_order(startup, [trace("empty", [0x900])], symbols, "host")
+
+    def test_embed_dependencies_use_outer_source_and_exclude_host_startup(self):
+        locations = """0x100
+/zig/lib/std/mem.zig:11
+/app/main.zig:22
+0x104
+/zig/lib/std/hash_map.zig:38
+0x108
+/app/build/../src/simple_token.zig:42
+0x10c
+/zig/lib/std/start.zig:50
+0x110
+??:0
+"""
+        self.assertEqual(text_order.embed_source_symbols(locations, Path("/app/src"), Path("/zig/lib/std")),
+                         {0x104, 0x108})
+
+    def test_embed_trace_orders_shared_sections_once_and_skips_gaps(self):
+        symbols = {0x100: (16, "parser"), 0x200: (12, "handlers"), 0x300: (8, "handlers")}
+        pcs = [0x80, 0x180, 0x301, 0x10f, 0x308, 0x208, 0x110, 0x9000]
+        trace = [f"Trace 0: 0xabc [0/{pc:x}/0/0]\n" for pc in pcs]
+        self.assertEqual(text_order.first_embed_sections(trace, sorted(symbols), symbols),
+                         {"handlers": 0, "parser": 1})
+        self.assertEqual(text_order.first_embed_sections(trace[:2], sorted(symbols), symbols), {})
+
     def test_section_patterns_cover_cold_sections_and_renumbering(self):
         self.assertEqual(text_order.section_patterns("core.gc.sweep"), [".text.core.gc.sweep", ".text.unlikely.core.gc.sweep"])
         # LLD globs quoted patterns too.

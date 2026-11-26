@@ -75,6 +75,52 @@ gave the same 1,003 passes and two non-strict tail-call stack overflows on
 both zjs builds. All 381 bytecode fingerprints and 37 syntax diagnostics
 matched the preceding build.
 
+### Downstream embedding layout, 2026-11-26
+
+A Linux AArch64 ReleaseFast host built through the Zig package API compared
+the ordinary module import with `linkExecutable`. On two cores, the full
+cold cgroup peak for the script `6*7` fell from 3,064 to 2,104 KiB on both.
+Across 27 bundled ESM packages, every package improved on both cores. Mean
+peak fell by 386.8 / 391.1 KiB and main executable file cache at exit fell
+by 403.7 KiB. Of those packages, 24 were outside layout training. Mean peak
+on that subset fell by 368.3 / 370.2 KiB. The final 27-package means were
+3,338.2 / 3,336.4 KiB for the initial embedding layout and
+1,576.7 / 1,580.1 KiB for QuickJS.
+
+Memory measurements used 21 cold launches per input, engine and core. A
+separate timing run without the stage pauses measured process launch through
+exit. The geometric mean of per-input median cold times fell 16.8% / 15.7%.
+These results apply to the embedding hosts. The ReleaseFast CLI retained its
+existing layout. See the [embedding build instructions](docs/embedding-cookbook.md#link-a-host-executable).
+
+Including traced Zig standard-library and engine functions identified from
+debug source locations added 38 linker selectors using the same training
+inputs. In a paired rerun on Cortex-X925 / Cortex-A725, mean cold peak fell
+from 3,331.1 / 3,339.1 KiB to 2,967.7 / 2,966.2 KiB. The 24 packages
+outside training saved 312.0 / 321.7 KiB on average. Peak fell for 25
+packages on X925 and all 27 on A725. On X925, `bignumber.js` rose 8 KiB
+and `fast-uri` rose 16 KiB. Mean main executable file cache fell 328.7 KiB on both
+cores. The geometric mean of per-package median launch-to-exit time fell
+12.9% / 10.8% cold and 0.8% / 0.5% warm, with 21 launches per condition.
+The classic-script host also fell from 2,104 to 1,656 KiB for `6*7` on
+both cores. In the ESM host, a QEMU instruction trace attributed 9.5 KiB
+of first-executed ordinary text pages per package to the interval between
+compiler entry and VM entry, down from 41.6 KiB. Another 54.1 KiB was first
+executed between VM entry and the host reporting the result.
+
+Keeping the 986 startup selectors in order and appending 344 first-use
+selectors from 11 supplemental workloads reduced the latter interval to
+4.1 KiB of newly executed ordinary text pages per ESM package. With 21
+cold launches per package, engine and core, the new 27-package mean peak
+was 2,768.7 / 2,764.4 KiB on X925 / A725, down 213.8 / 205.8 KiB.
+QuickJS measured 1,581.5 / 1,576.3 KiB in the same run. Cold launch-to-exit
+time fell 9.6% / 8.2%. Peak fell for 19 / 20 packages respectively, with
+the largest increases at 120 KiB (`nth-check`) / 108 KiB (`define-lazy-prop`).
+The 22 packages outside both training sets saved 202.9 / 194.5 KiB on
+average. Six further npm packages outside training saved 260.0 / 264.7 KiB.
+The 27 classic-script bundles saved 94.4 / 96.3 KiB on average, and
+`6*7` retained its 1,656 KiB peak on both cores.
+
 Historical bench-v8 measurements and reference fingerprints are available
 in Git history. The recorded suite is Octane 2.0 / V8 suite v9;
 its GCC-16 QuickJS yardstick was selected on 2026-08-26. Ratios cannot be

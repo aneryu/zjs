@@ -4,6 +4,19 @@ const artifacts = @import("build/artifacts.zig");
 const tests_graph = @import("build/tests.zig");
 const gates = @import("build/gates.zig");
 
+/// Import zjs into a host executable and apply its cold-start layout where
+/// supported. Hosts providing their own linker script retain control of it.
+pub fn linkExecutable(exe: *std.Build.Step.Compile, dep: *std.Build.Dependency) void {
+    exe.root_module.addImport("zjs", dep.module("zjs"));
+    const target = exe.rootModuleTarget();
+    if (exe.kind != .exe or exe.root_module.optimize != .fast or
+        target.os.tag != .linux or target.cpu.arch != .aarch64 or target.ofmt != .elf or
+        exe.linker_script != null or exe.use_lld == false) return;
+
+    exe.link_function_sections = true;
+    exe.setLinkerScript(dep.path("src/exec/embed_hot_layout_aarch64.ld"));
+}
+
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const target = b.standardTargetOptions(.{ .default_target = nativeReleaseTarget(b.graph.host.result, optimize) });

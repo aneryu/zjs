@@ -36,7 +36,9 @@ development snapshots; verify downloads against the attached `SHA256SUMS`.
 
 ## Embed in Zig
 
-The public module is imported as `zjs`:
+Use `@import("zjs").linkExecutable(exe, dep)` in the host's `build.zig` to
+import the engine and enable its AArch64 Linux ReleaseFast layout.
+The host then imports the public module as `zjs`.
 
 ```zig
 const std = @import("std");

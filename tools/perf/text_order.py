@@ -22,6 +22,15 @@ the number of such ranges a short script touches.
         shell on its own workloads): the list is by function name and each
         link takes the names it has.
 
+    text_order.py embed-order HOST HOST_zcu.o TRACE... --std-dir ZIG_LIB/std --layout OUTPUT.ld
+        Use a non-PIE AArch64 host built with function sections and debug info.
+        Pass the profiling toolchain's std_dir to include traced dependencies.
+        Record each workload with qemu-aarch64 -d exec -D TRACE and verify
+        its result. Rebuild the embedding layout from the matching binary,
+        input object and traces. Pass additional workloads via
+        --supplemental-trace to group their remaining functions after the
+        startup paths. Measure the rebuilt host on native hardware.
+
 With --window-bytes, the writer places functions reached by the same
 workloads together up to the specified size. The AArch64 layout was first
 grouped in 64 KiB windows. Its 69 classic-script/utility inputs had twice
@@ -49,6 +58,7 @@ import json
 import os
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import tempfile
 
@@ -189,6 +199,106 @@ def section_patterns(function):
     escaped = "".join("?" if char == '"' else "\\" + char if char in "\\[]*?{}" else char for char in function)
     escaped = NUMBERED.sub(lambda match: f"__{match.group(1)}_*", escaped)
     return [".text." + escaped, ".text.unlikely." + escaped]
+
+
+def first_embed_sections(trace, starts, symbols):
+    seen = {}
+    pc_pattern = re.compile(r"^Trace \d+: \S+ \[\w+/(\w+)/")
+    for line in trace:
+        match = pc_pattern.match(line)
+        if not match:
+            continue
+        pc = int(match[1], 16)
+        index = bisect.bisect_right(starts, pc) - 1
+        if index >= 0:
+            start = starts[index]
+            size, patterns = symbols[start]
+            if pc < start + size:
+                seen.setdefault(patterns, len(seen))
+    return seen
+
+
+def embed_source_symbols(locations, src_dir, std_dir):
+    """Use the outermost DWARF frame so inlined std calls do not admit host code."""
+    owned = set()
+    records = re.split(r"^0x([0-9a-fA-F]+)$", locations, flags=re.M)
+    for address, frames in zip(records[1::2], records[2::2], strict=True):
+        location = frames.strip().splitlines()[-1].rsplit(":", 1)[0]
+        if location == "??":
+            continue
+        path = Path(location).resolve()
+        if path.is_relative_to(src_dir) or (path.is_relative_to(std_dir) and path != std_dir / "start.zig"):
+            owned.add(int(address, 16))
+    return owned
+
+
+def embed_trace_order(primary, supplemental, symbols, binary):
+    starts = sorted(symbols)
+    order = {}
+    for traces in (primary, supplemental):
+        ranks = collections.defaultdict(list)
+        for trace_file in traces:
+            with trace_file.open() as trace:
+                seen = first_embed_sections(trace, starts, symbols)
+            if not seen:
+                raise ValueError(f"{trace_file} contains no engine PCs from {binary}")
+            for patterns, index in seen.items():
+                ranks[patterns].append(index / len(seen))
+        ranked = sorted(ranks, key=lambda key: (-len(ranks[key]), statistics.mean(ranks[key]), key))
+        order.update(dict.fromkeys(ranked))
+    return list(order)
+
+
+def embed_order(args):
+    """Pack engine sections by reach across hosts' workloads, then first use.
+
+    Trace an unstripped non-PIE host with QEMU -d exec -D TRACE. Its Zig
+    object supplies the input sections, including shared handler sections.
+    """
+    with args.binary.open("rb") as binary:
+        header = binary.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or header[16:20] != b"\x02\x00\xb7\x00":
+        raise ValueError("collect embedding traces with a non-PIE AArch64 ELF executable")
+
+    sections = {}
+    engine = ("core.", "exec.", "libs.", "lexer.", "bytecode.", "compiler.",
+              "parser.", "js_context.", "runtime.", "runtime_alloc.", "token.")
+    listing = subprocess.check_output(["objdump", "-t", args.object], text=True)
+    for line in listing.splitlines():
+        match = re.search(r" F (\.text.*?)\s+[0-9a-f]+ (.*)", line)
+        if match:
+            section, name = match.groups()
+            if section.startswith(".text.zjs."):
+                sections[name] = (section,)
+            elif section in (".text." + name, ".text.unlikely." + name):
+                sections[name] = tuple(section_patterns(name))
+
+    listing = subprocess.check_output(["nm", "-Sn", "--defined-only", args.binary], text=True)
+    functions = []
+    for line in listing.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) == 4 and fields[2] in ("t", "T") and fields[3] in sections:
+            functions.append((int(fields[0], 16), int(fields[1], 16), fields[3]))
+    owned = set()
+    if args.std_dir is not None:
+        addresses = "".join(f"{address:x}\n" for address, _, _ in functions)
+        locations = subprocess.check_output(["addr2line", "-a", "-i", "-e", args.binary],
+                                           input=addresses, text=True)
+        owned = embed_source_symbols(locations, ROOT / "src", args.std_dir.resolve())
+        if not owned:
+            raise ValueError("no engine or std source locations found in the profiling host's debug info")
+    symbols = {}
+    for address, size, name in functions:
+        if len(sections[name]) == 1 or name.startswith(engine) or address in owned:
+            symbols[address] = size, sections[name]
+    order = embed_trace_order(args.trace, args.supplemental_trace, symbols, args.binary)
+    lines = ["/* Generated by tools/perf/text_order.py embed-order. */",
+             "SECTIONS", "{", "  .text.zjs.embed :", "  {", "    HIDDEN(__zjs_embed_text_begin = .);"]
+    for patterns in order:
+        quoted = " ".join(f'"{pattern}"' for pattern in patterns)
+        lines.append(f"    *({quoted})")
+    lines += ["    HIDDEN(__zjs_embed_text_end = .);", "  }", "}", "INSERT BEFORE .text;", ""]
+    args.layout.write_text("\n".join(lines))
 
 
 def window_order(profiles, sizes, selectors, capacity):
@@ -340,11 +450,21 @@ def main():
     emit.add_argument("--window-bytes", type=int, help="pack co-executed functions into windows of this many bytes")
     emit.add_argument("--keep-unobserved", action="store_true",
                       help="append existing selectors absent from the new profiles in their previous order")
+    embed = commands.add_parser("embed-order", help="order first-evaluation code in one host text section")
+    embed.add_argument("binary", type=Path, help="unstripped non-PIE embedding executable")
+    embed.add_argument("object", type=Path, help="its Zig object built with function sections")
+    embed.add_argument("trace", type=Path, nargs="+", help="one QEMU execution log per workload")
+    embed.add_argument("--layout", type=Path, required=True)
+    embed.add_argument("--supplemental-trace", type=Path, action="append", default=[],
+                       help="trace from the same binary to order sections outside the primary workloads (repeatable)")
+    embed.add_argument("--std-dir", type=Path, help="std_dir of the Zig toolchain used for the profiling host")
     args = parser.parse_args()
     if args.command == "profile-script":
         profile_script(args.out)
     elif args.command == "profile":
         profile(args)
+    elif args.command == "embed-order":
+        embed_order(args)
     else:
         if args.window_bytes is not None and args.window_bytes <= 0:
             emit.error("--window-bytes must be positive")

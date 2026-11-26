@@ -4,7 +4,42 @@ This cookbook shows the public Zig-native embedding shape. It is not a
 `libquickjs` C API compatibility guide, and it does not use repository-internal
 modules.
 
-The examples below are covered by `tests/embedding_examples.zig`.
+The runtime API examples below are covered by `tests/embedding_examples.zig`.
+
+## Link a host executable
+
+Given a Zig package dependency named `zjs`, add the engine to the host's
+executable in `build.zig`.
+
+```zig
+const dep = b.dependency("zjs", .{ .target = target, .optimize = optimize });
+@import("zjs").linkExecutable(exe, dep);
+```
+
+On AArch64 Linux ELF, ReleaseFast builds with LLD place engine functions
+commonly reached during startup and first evaluation together in one text
+section. The host keeps its normal ELF mappings, unwind tables and
+frame-pointer settings. Set a custom linker script before calling the helper
+to use your own layout. Other targets and optimization modes get the
+ordinary module import. Hosts that already use
+`exe.root_module.addImport("zjs", dep.module("zjs"))` can replace that line
+with the helper.
+
+For a ReleaseFast host that runs CPU-intensive scripts on AArch64, the engine
+module can use the same frame-pointer setting as the release CLI. Set it in
+the host's `build.zig` before linking the executable.
+
+```zig
+if (optimize == .fast and target.result.cpu.arch == .aarch64) {
+    dep.module("zjs").omit_frame_pointer = true;
+}
+```
+
+This removes native frame setup from the interpreter's tail-called opcode
+handlers. Native profilers that walk frame-pointer chains can lose engine
+frames with this setting. Leave the module setting inherited when those
+frames are needed. The setting applies to all consumers of that module in
+the build graph.
 
 ## Basic Script Eval
 
