@@ -109,10 +109,11 @@ pub fn balancedAfterOpen(
     if (opening != '(' and opening != '[' and opening != '{') return null;
 
     var p = start;
-    var delimiters: [256]u8 = undefined;
-    delimiters[0] = 0;
-    delimiters[1] = opening;
+    const Group = struct { opening: u8, division_after: bool };
+    var delimiters: [256]Group = undefined;
+    delimiters[1] = .{ .opening = opening, .division_after = false };
     var level: usize = 2;
+    var substitutions: usize = 0;
     var regexp_context: RegexpContext = .allowed;
     var previous_word_start: usize = 0;
     var previous_word_end: usize = 0;
@@ -123,12 +124,35 @@ pub fn balancedAfterOpen(
             ' ', '\t', 0x0b, 0x0c, '\r', '\n' => p += 1,
             '(', '[', '{' => {
                 if (level >= delimiters.len) return null;
-                delimiters[level] = source[p];
+                delimiters[level] = .{
+                    .opening = source[p],
+                    .division_after = source[p] == '[' or (source[p] == '(' and
+                        !(regexp_context == .identifier and mayIntroduceStatementHead(source[previous_word_start..previous_word_end]))),
+                };
                 level += 1;
                 p += 1;
                 regexp_context = .allowed;
             },
-            ')', ']', '}' => |closing| {
+            ')', ']', '}', '`' => |closing| {
+                // A template is one token for lookahead topology. Walk
+                // substitutions on the same bounded stack as the outer group.
+                if (closing == '`' or (closing == '}' and delimiters[level - 1].opening == '$')) {
+                    if (closing == '}') {
+                        level -= 1;
+                        substitutions -= 1;
+                    }
+                    switch (scanTemplateChunk(source, &p) orelse return null) {
+                        .tail => regexp_context = .disallowed,
+                        .substitution => {
+                            if (level >= delimiters.len) return null;
+                            delimiters[level] = .{ .opening = '$', .division_after = false };
+                            level += 1;
+                            substitutions += 1;
+                            regexp_context = .allowed;
+                        },
+                    }
+                    continue;
+                }
                 if (level <= 1) return result;
                 const expected: u8 = switch (closing) {
                     ')' => '(',
@@ -137,14 +161,14 @@ pub fn balancedAfterOpen(
                     else => unreachable,
                 };
                 level -= 1;
-                if (delimiters[level] != expected) return result;
+                if (delimiters[level].opening != expected) return if (substitutions != 0) null else result;
                 p += 1;
                 if (level == 1) {
                     result.closed = true;
                     result.following = scanFollowing(source, p, no_line_terminator) orelse return null;
                     return result;
                 }
-                regexp_context = if (closing == ']') .disallowed else .after_paren_or_brace;
+                regexp_context = if (delimiters[level].division_after) .disallowed else .after_paren_or_brace;
             },
             '\'', '"' => {
                 if (!skipQuoted(source, &p, source[p])) return null;
@@ -152,6 +176,9 @@ pub fn balancedAfterOpen(
             },
             '/' => {
                 if (p + 1 >= source.len) return null;
+                // The template lexer owns the lexical goal within a
+                // substitution (e.g. sloppy `yield / n`).
+                if (substitutions != 0) return null;
                 switch (source[p + 1]) {
                     '/' => if (!skipLineComment(source, &p)) return null,
                     '*' => if (!skipBlockComment(source, &p)) return null,
@@ -200,9 +227,8 @@ pub fn balancedAfterOpen(
                 skipNumberLike(source, &p);
                 regexp_context = .disallowed;
             },
-            // Template substitutions need the full template lexer.
-            // Identifier escapes can also change keyword boundaries.
-            '`', '\\' => return null,
+            // Identifier escapes can change keyword boundaries.
+            '\\' => return null,
             '<' => {
                 if (startsWithAt(source, p, "<!--")) return null;
                 p += 1;
@@ -226,7 +252,7 @@ pub fn balancedAfterOpen(
             },
             '=' => {
                 if (p + 1 >= source.len or (source[p + 1] != '=' and source[p + 1] != '>')) {
-                    result.has_assignment = true;
+                    if (substitutions == 0) result.has_assignment = true;
                 }
                 p += 1;
                 while (p < source.len and isPunctuatorContinuation(source[p])) p += 1;
@@ -249,7 +275,7 @@ pub fn balancedAfterOpen(
             else => return null,
         }
     }
-    return result;
+    return if (substitutions != 0) null else result;
 }
 
 /// Compatibility helper for the identifier/parenthesized-arrow callers.
@@ -433,6 +459,37 @@ fn skipQuoted(source: []const u8, pos: *usize, quote: u8) bool {
         p += 1;
     }
     return false;
+}
+
+/// Start at a backtick or the closing brace of a substitution. Defer escape
+/// and Unicode handling to the template lexer.
+fn scanTemplateChunk(source: []const u8, pos: *usize) ?enum { tail, substitution } {
+    var p = pos.* + 1;
+    while (p < source.len) {
+        switch (source[p]) {
+            '`' => {
+                pos.* = p + 1;
+                return .tail;
+            },
+            '\\', 0x80...0xff => return null,
+            '$' => {
+                p += 1;
+                if (p < source.len and source[p] == '{') {
+                    pos.* = p + 1;
+                    return .substitution;
+                }
+            },
+            else => p += 1,
+        }
+    }
+    return null;
+}
+
+fn mayIntroduceStatementHead(word: []const u8) bool {
+    // Keep regexp lookahead conservative after control heads, including
+    // `for await (...)`. An ordinary call or grouping ends an expression.
+    return matches(word, "if") or matches(word, "while") or matches(word, "for") or
+        matches(word, "with") or matches(word, "switch") or matches(word, "catch") or matches(word, "await");
 }
 
 const TriviaStop = enum { skipped, line_terminator, unsupported };
@@ -708,12 +765,36 @@ test "borrowed balanced scanner matches delimiters and falls back conservatively
 
     try std.testing.expectEqual(
         @as(?BalancedScan, null),
-        balancedAfterOpen("[`template`] = rhs", 1, '[', false),
+        balancedAfterOpen("[`x\\n`] = rhs", 1, '[', false),
     );
     try std.testing.expectEqual(
         @as(?BalancedScan, null),
         balancedAfterOpen("[a\\u0062] = rhs", 1, '[', false),
     );
+}
+
+test "borrowed balanced scanner handles expression division and template substitutions" {
+    const literal = balancedAfterOpen("{ m() { return ((x + 3) / 2); } }, end", 1, '{', false).?;
+    try std.testing.expect(literal.closed);
+    try std.testing.expectEqual(BalancedFollowing.comma, literal.following);
+    const head = balancedAfterOpen("(x = `)};=...${a.b}${c}]`) => x", 1, '(', true).?;
+    try std.testing.expectEqual(BalancedFollowing.arrow, head.following);
+    try std.testing.expect(!head.has_top_level_semicolon and !head.has_top_level_ellipsis);
+    try std.testing.expect(!balancedAfterOpen("[`=...${a.b}`] = rhs", 1, '[', false).?.has_assignment);
+    const nested = balancedAfterOpen("[`${a = `nested${obj.call('}')}`}:${b}`] = rhs", 1, '[', false).?;
+    try std.testing.expect(nested.closed and nested.following == .assignment and !nested.has_assignment);
+    for ([_][]const u8{
+        "{ if /* comment */ (x) /[}]/.test(x); }",
+        "{ while (x) /[}]/.test(x); }",
+        "{ `unterminated${a}",
+        "{ for await (x of xs) /[}]/.test(x); }",
+        "{ `${a + `nested`",
+        "{ `${yield / 2}` }",
+        "{ `${/}/.test(x)}` }",
+        "{ `${(x]}` }",
+    }) |source| {
+        try std.testing.expectEqual(@as(?BalancedScan, null), balancedAfterOpen(source, 1, '{', false));
+    }
 }
 
 test "regexp context keyword dispatch matches QuickJS skip-parens classes" {

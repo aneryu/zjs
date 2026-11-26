@@ -5174,12 +5174,15 @@ test "F6: parenthesized arrow lookahead skips only context-free source" {
         "const f = (a, b = ')') => a + b;",
         "const f = (a /* ) */, b) => a + b;",
         "const x = (a + (b * c));",
-        // Each ambiguous case must remain valid through the full-lexer fallback.
+        // Both the borrowed scan and the full-lexer fallback feed this parser.
         "const f = (a = /\\)/) => a;",
         "const f = (a = '\xCF\x80)') => a;",
         "const f = (a = `)`) => a;",
         "const f = (a = `x${1}`) => a;",
         "const f = async (a = `x${1}`) => a;",
+        "const f = (a = `${`x${1}`}`): string => a;",
+        "let target; ({ [`k${1}`]: target } = {});",
+        "const o = { m(x) { if (x) /[})]/.test(x); return (x + 2) / 3; } };",
         "const f = (\xCF\x80) => \xCF\x80;",
         // The borrowed pattern-topology scan must distinguish plain `=` from
         // equality tokens after an object/array literal.
@@ -5191,6 +5194,19 @@ test "F6: parenthesized arrow lookahead skips only context-free source" {
         var parsed = try compileForTest(env.rt, source, .{ .mode = .script, .filename = "paren-arrow-lookahead.js" });
         defer parsed.deinit();
         try std.testing.expect(parsed.syntax_error == null);
+    }
+
+    const invalid_heads = .{
+        .{ "({m(){}} = {});", 4, "expected ',', got '('" },
+        .{ "({\"m\"(){}} = {});", 6, "expected binding shorthand, got '('" },
+        .{ "(function(){}) => 0;", 2, "expected binding name or binding pattern, got function" },
+    };
+    inline for (invalid_heads) |case| {
+        var parsed = try compileForTest(env.rt, case[0], .{ .mode = .script, .filename = "invalid-head.js" });
+        defer parsed.deinit();
+        const diagnostic = parsed.syntax_error orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(u32, case[1]), diagnostic.position.column);
+        try std.testing.expectEqualStrings(case[2], diagnostic.message);
     }
 }
 
