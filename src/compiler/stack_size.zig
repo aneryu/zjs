@@ -26,19 +26,7 @@ pub const JS_STACK_SIZE_MAX: u16 = 0xFFFE;
 /// Sentinel: pc has not yet been visited.
 const STACK_LEVEL_UNVISITED: u16 = 0xFFFF;
 
-const ScratchRow = struct {
-    stack_level: u16,
-    catch_pos: i32,
-    pending_pc: u32,
-};
-const scratch_bytes_per_position =
-    @sizeOf(@FieldType(ScratchRow, "stack_level")) +
-    @sizeOf(@FieldType(ScratchRow, "catch_pos")) +
-    @sizeOf(@FieldType(ScratchRow, "pending_pc"));
 const stack_scratch_position_capacity = 256;
-const stack_scratch_bytes =
-    stack_scratch_position_capacity * scratch_bytes_per_position +
-    @alignOf(i32) - 1;
 
 pub const Error = error{
     StackUnderflow,
@@ -68,6 +56,14 @@ pub const Options = struct {
     /// stack budget. The default preserves the standalone verifier API;
     /// production finalization supplies the runtime-accounted allocator.
     scratch_allocator: std.mem.Allocator = std.heap.page_allocator,
+
+    /// Final emission found no labels or iterator catch positions. The
+    /// verifier checks this fact as it consumes the final instructions.
+    linear_control_flow: bool = false,
+
+    /// A standalone graph can contain catch entries. Final emission can
+    /// prove these absent; the walk checks that claim on entry opcodes.
+    has_catch_positions: bool = true,
 
     /// Runtime whose interrupt handler the walk polls (contract C8).
     interrupt_runtime: ?*runtime.JSRuntime = null,
@@ -228,24 +224,37 @@ pub fn compute(bytecode: []const u8, options: Options) Error!u16 {
     if (options.returns_balanced_out) |out| out.* = true;
     if (bytecode.len == 0) return error.ReachableFalloff;
 
-    // MultiArrayList stores these fields as one tightly packed SoA owner:
-    // 2 + 4 + 4 bytes per bytecode position. Check the exact allocation
-    // arithmetic before initCapacity performs its unchecked multiply.
-    _ = std.math.mul(usize, scratch_bytes_per_position, bytecode.len) catch
-        return error.OutOfMemory;
+    if (options.linear_control_flow) return walk(bytecode, options, null);
+    return computeGraph(bytecode, options);
+}
 
-    var stack_fallback_buffer: [stack_scratch_bytes]u8 = undefined;
-    var stack_fallback: std.heap.BufferFirstAllocator = .init(&stack_fallback_buffer, options.scratch_allocator);
-    const scratch_allocator = stack_fallback.allocator();
-    var scratch = try std.MultiArrayList(ScratchRow).initCapacity(scratch_allocator, bytecode.len);
-    defer scratch.deinit(scratch_allocator);
-    scratch.len = bytecode.len;
-    const scratch_slices = scratch.slice();
+fn isTerminator(form: opcode.logical.LogicalOpcode) bool {
+    return switch (form) {
+        .@"return", .return_undef, .return_async, .throw, .throw_error, .tail_call, .tail_call_method, .ret => true,
+        else => false,
+    };
+}
+
+noinline fn computeGraph(bytecode: []const u8, options: Options) Error!u16 {
+    // Each pop adds at most two unseen successors. With k positions pending,
+    // at least k - 1 others have been popped. The sets are disjoint, so the
+    // worklist needs at most ceil(bytecode.len / 2) slots, even when
+    // different edges target the same position or form a cycle.
+    const pair_count = bytecode.len / 2 + bytecode.len % 2;
+    // Two levels and one pending PC occupy two words per pair. Each
+    // position needs one further word only if catch state can change.
+    const word_count = std.math.mul(usize, pair_count, if (options.has_catch_positions) 4 else 2) catch
+        return error.OutOfMemory;
+    var local: [2 * stack_scratch_position_capacity]u32 = undefined;
+    const storage = if (word_count <= local.len) local[0..word_count] else try options.scratch_allocator.alloc(u32, word_count);
+    defer if (word_count > local.len) options.scratch_allocator.free(storage);
+    const levels: []u16 = @ptrCast(storage[0..pair_count]);
+    const catch_storage: []i32 = @ptrCast(storage[2 * pair_count ..]);
 
     var work = Worklist{
-        .stack_level_tab = scratch_slices.items(.stack_level),
-        .catch_pos_tab = scratch_slices.items(.catch_pos),
-        .pending_pc = scratch_slices.items(.pending_pc),
+        .stack_level_tab = levels[0..bytecode.len],
+        .catch_pos_tab = if (options.has_catch_positions) catch_storage[0..bytecode.len] else &.{},
+        .pending_pc = storage[pair_count..][0..pair_count],
         .pending_len = 0,
     };
     bulk_memory.fillByte(std.mem.sliceAsBytes(work.stack_level_tab), 0xff);
@@ -253,25 +262,43 @@ pub fn compute(bytecode: []const u8, options: Options) Error!u16 {
     // sentinel fill. `seed` publishes catch_pos before it publishes the pc
     // to pending_pc, and every later read is guarded by a visited
     // stack_level_tab entry.
-    var final_validator: FinalArtifactValidator = .{ .config = options.final_artifact };
-
     // Seed: entry pc=0 with stack level 0.
     try work.seed(0, 0, -1);
 
+    return walk(bytecode, options, &work);
+}
+
+noinline fn walk(bytecode: []const u8, options: Options, graph: ?*Worklist) Error!u16 {
+    var final_validator: FinalArtifactValidator = .{ .config = options.final_artifact };
+    var linear_pc: u32 = 0;
+    var linear_level: u16 = 0;
     var stack_len_max: u16 = 0;
 
-    while (work.pending_len != 0) {
+    while (true) {
+        var pos = linear_pc;
+        var stack_len = linear_level;
+        var catch_pos: i32 = -1;
+        if (graph) |work| {
+            if (work.pending_len == 0) break;
+            work.pending_len -= 1;
+            pos = work.pending_pc[work.pending_len];
+            stack_len = work.stack_level_tab[pos];
+            if (work.catch_pos_tab.len != 0) catch_pos = work.catch_pos_tab[pos];
+        }
         if (options.interrupt_runtime) |rt| try rt.interrupt.pollNativeWork();
-        work.pending_len -= 1;
-        const pos = work.pending_pc[work.pending_len];
-        var stack_len = work.stack_level_tab[pos];
-        var catch_pos = work.catch_pos_tab[pos];
         // F0b: one structured decode per instruction. Nothing below reads
         // a payload byte by hand, and the control-flow switch keys on the
         // logical form rather than the physical id -- which is the point:
         // a reclaimed or re-encoded id must not silently change what this
         // pass believes an instruction is.
         const h = try opcode.decode.headerAt(.final, bytecode, pos);
+        if (graph == null) {
+            if (h.flags & opcode.decode.FormRow.label_bit != 0) return error.InvalidFinalArtifact;
+            switch (h.form) {
+                .for_of_start, .for_await_of_start, .nip_catch => return error.InvalidFinalArtifact,
+                else => {},
+            }
+        }
         try final_validator.before(bytecode, pos);
         if (h.form == .invalid) return error.InvalidOpcode;
         // Both proofs now share the one decoded header instead of a
@@ -313,21 +340,21 @@ pub fn compute(bytecode: []const u8, options: Options) Error!u16 {
         // QuickJS dispatches directly on the numeric opcode. Apart from
         // avoiding string comparisons, this keeps all control-flow
         // classification auditable against compute_stack_size's switch.
+        if (isTerminator(h.form)) {
+            if ((h.form == .@"return" or h.form == .return_undef) and stack_len != 0) {
+                if (options.returns_balanced_out) |out| out.* = false;
+            }
+            if (graph == null) break;
+            continue;
+        }
+        const work = graph orelse {
+            if (h.form == .nip and stack_len == 0) return error.StackUnderflow;
+            if (pos_next == bytecode.len) return error.ReachableFalloff;
+            linear_pc = pos_next;
+            linear_level = stack_len;
+            continue;
+        };
         switch (h.form) {
-            .@"return", .return_undef => {
-                // `stack_len` already includes the return-value pop.
-                if (stack_len != 0) {
-                    if (options.returns_balanced_out) |out| out.* = false;
-                }
-                continue;
-            },
-            .return_async,
-            .throw,
-            .throw_error,
-            .tail_call,
-            .tail_call_method,
-            .ret,
-            => continue,
             .goto, .goto16, .goto8 => {
                 const target = try opcode.decode.targetOfLabel(h, bytecode, 0);
                 try work.seed(target, stack_len, catch_pos);
@@ -350,11 +377,15 @@ pub fn compute(bytecode: []const u8, options: Options) Error!u16 {
                 try work.seed(target, @intCast(branch_level), catch_pos);
             },
             .@"catch" => {
+                if (work.catch_pos_tab.len == 0) return error.InvalidFinalArtifact;
                 const target = try opcode.decode.targetOfLabel(h, bytecode, 0);
                 try work.seed(target, stack_len, catch_pos);
                 catch_pos = @intCast(pos);
             },
-            .for_of_start, .for_await_of_start => catch_pos = @intCast(pos),
+            .for_of_start, .for_await_of_start => {
+                if (work.catch_pos_tab.len == 0) return error.InvalidFinalArtifact;
+                catch_pos = @intCast(pos);
+            },
             .drop, .nip, .iterator_close => {
                 const catch_level = switch (h.form) {
                     .iterator_close => stack_len + 2,
@@ -392,16 +423,17 @@ const Worklist = struct {
     fn seed(self: *Worklist, pos: u32, stack_len: u16, catch_pos: i32) Error!void {
         if (pos == self.stack_level_tab.len) return error.ReachableFalloff;
         if (pos > self.stack_level_tab.len) return error.BytecodeOverflow;
+        if (stack_len > JS_STACK_SIZE_MAX) return error.StackOverflow;
         const existing = self.stack_level_tab[pos];
         if (existing == STACK_LEVEL_UNVISITED) {
             self.stack_level_tab[pos] = stack_len;
-            self.catch_pos_tab[pos] = catch_pos;
+            if (self.catch_pos_tab.len != 0) self.catch_pos_tab[pos] = catch_pos;
             std.debug.assert(self.pending_len < self.pending_pc.len);
             self.pending_pc[self.pending_len] = pos;
             self.pending_len += 1;
         } else if (existing != stack_len) {
             return error.StackMismatch;
-        } else if (self.catch_pos_tab[pos] != catch_pos) {
+        } else if (self.catch_pos_tab.len != 0 and self.catch_pos_tab[pos] != catch_pos) {
             return error.StackMismatch;
         }
     }
@@ -424,6 +456,81 @@ const Worklist = struct {
 
 test "stack_size: empty bytecode is reachable falloff" {
     try std.testing.expectError(error.ReachableFalloff, compute(&.{}, .{}));
+}
+
+test "stack_size: straight-line verification needs no scratch allocation" {
+    const allocator = std.testing.failing_allocator;
+    var code: [2 * stack_scratch_position_capacity + 1]u8 = undefined;
+    for (0..stack_scratch_position_capacity) |i| {
+        code[2 * i] = opcode.op.push_0;
+        code[2 * i + 1] = opcode.op.drop;
+    }
+    code[code.len - 1] = opcode.op.return_undef;
+    try std.testing.expectEqual(@as(u16, 1), try compute(&code, .{ .scratch_allocator = allocator, .linear_control_flow = true }));
+}
+
+test "stack_size: a wide branch frontier fits paired verifier scratch" {
+    // Each conditional leaves a distinct return pending while traversal
+    // continues down its fall-through edge.
+    const branches = 300;
+    const returns = 6 * branches;
+    var code: [returns + branches + 1]u8 = @splat(opcode.op.return_undef);
+    for (0..branches) |i| {
+        const pc = 6 * i;
+        code[pc] = opcode.op.push_0;
+        code[pc + 1] = opcode.op.if_true;
+        std.mem.writeInt(i32, code[pc + 2 ..][0..4], @intCast(returns + 1 + i - (pc + 2)), .little);
+    }
+    var storage: [8 * (code.len + 1)]u8 align(4) = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+    try std.testing.expectEqual(@as(u16, 1), try compute(&code, .{ .scratch_allocator = fixed.allocator() }));
+    var compact: std.heap.FixedBufferAllocator = .init(storage[0 .. 4 * (code.len + 1)]);
+    const no_catches: Options = .{ .scratch_allocator = compact.allocator(), .has_catch_positions = false };
+    try std.testing.expectEqual(@as(u16, 1), try compute(&code, no_catches));
+    code[code.len - 1] = opcode.op.drop;
+    try std.testing.expectError(error.StackUnderflow, compute(&code, .{ .scratch_allocator = fixed.allocator() }));
+    try std.testing.expectError(error.StackUnderflow, compute(&code, no_catches));
+}
+
+test "stack_size: catch entry requires catch-position storage" {
+    const code = [_]u8{ opcode.op.@"catch", 5, 0, 0, 0, opcode.op.return_undef, opcode.op.return_undef };
+    try std.testing.expectEqual(@as(u16, 1), try compute(&code, .{}));
+    try std.testing.expectError(error.InvalidFinalArtifact, compute(&code, .{ .has_catch_positions = false }));
+}
+
+test "stack_size: the reserved unvisited level cannot enter the worklist" {
+    var levels = [_]u16{STACK_LEVEL_UNVISITED};
+    var catches: [1]i32 = undefined;
+    var pending: [1]u32 = undefined;
+    var work = Worklist{
+        .stack_level_tab = &levels,
+        .catch_pos_tab = &catches,
+        .pending_pc = &pending,
+        .pending_len = 0,
+    };
+    try std.testing.expectError(error.StackOverflow, work.seed(0, STACK_LEVEL_UNVISITED, -1));
+    try work.seed(0, JS_STACK_SIZE_MAX, -1);
+    try work.seed(0, JS_STACK_SIZE_MAX, -1);
+    try std.testing.expectEqual(@as(usize, 1), work.pending_len);
+}
+
+test "stack_size: linear walk checks control flow, falloff and artifact diagnostics" {
+    const jump = [_]u8{ opcode.op.goto8, 1, opcode.op.return_undef };
+    try std.testing.expectError(error.InvalidFinalArtifact, compute(&jump, .{ .linear_control_flow = true }));
+    try std.testing.expectError(error.InvalidFinalArtifact, compute(&.{opcode.op.nip_catch}, .{ .linear_control_flow = true }));
+    try std.testing.expectError(error.ReachableFalloff, compute(&.{opcode.op.nop}, .{ .linear_control_flow = true }));
+    for ([_]bool{ false, true }) |linear| {
+        var balanced = true;
+        const options: Options = .{
+            .linear_control_flow = linear,
+            .returns_balanced_out = &balanced,
+            .final_artifact = .{ .atom_owners = &.{}, .closure_var_count = 0 },
+        };
+        try std.testing.expectEqual(@as(u16, 1), try compute(&.{ opcode.op.push_0, opcode.op.return_undef }, options));
+        try std.testing.expect(!balanced);
+        try std.testing.expectError(error.StackUnderflow, compute(&.{ opcode.op.drop, opcode.op.return_undef }, options));
+        try std.testing.expectError(error.InvalidFinalArtifact, compute(&.{ opcode.op.return_undef, opcode.op.get_var_ref0 }, options));
+    }
 }
 
 test "stack_size: fused final artifact proof accepts owners and var refs" {

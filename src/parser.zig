@@ -290,6 +290,7 @@ pub const compile_entry = struct {
 
     pub const OptionsImpl = struct {
         mode: ModeImpl = .script,
+        parameter_list_boundary: ?*parse_state.ParameterListBoundary = null,
         filename: []const u8 = "<input>",
         /// Borrowed stable ScriptOrModule identity. Direct eval supplies its
         /// caller's owned atom while retaining "<eval>" as `filename`.
@@ -350,13 +351,15 @@ pub const compile_entry = struct {
         rt.execution.spare_compile_arena_idle = false;
         const spare = rt.execution.spare_compile_arena orelse return BumpArena.init(rt.nativeAllocator());
         rt.execution.spare_compile_arena = null;
+        rt.execution.compile_arena_reused = true;
         return spare;
     }
 
     fn releaseCompileArena(rt: *JSRuntime, arena: *BumpArena) void {
         if (rt.execution.spare_compile_arena == null) {
             const execution = @import("core/execution.zig");
-            arena.reset(execution.compileArenaRetainLimit(rt, arena.capacityBytes()));
+            const limit = execution.compileArenaRetainLimit(rt, arena.capacityBytes());
+            arena.reset(if (rt.execution.compile_arena_reused) limit else 0);
             rt.execution.spare_compile_arena = arena.*;
             return;
         }
@@ -364,6 +367,7 @@ pub const compile_entry = struct {
     }
 
     pub fn compile(compile_context: bytecode.CompileContext, source: []const u8, options: OptionsImpl) !ResultImpl {
+        if (options.parameter_list_boundary) |boundary| boundary.matched = false;
         const rt = compile_context.realm.runtime;
         var arena = takeCompileArena(rt);
         var arena_owned = true;
@@ -485,11 +489,17 @@ pub const compile_entry = struct {
         defer lex.deinit();
         lex.is_strict_mode = options.mode == .module or effective_strict;
         lex.is_module = options.mode == .module;
-        // FunctionDefs live and die inside this compile: draw them from the
-        // compile arena instead of one malloc/free per buffer.
-        var state = try parser_core.ParseState.initWithRuntimeAndCompileArena(rt, &lex, filename_atom, scratch);
+        // The first compile returns all its arena chunks. Let finished
+        // FunctionDefs release their buffers individually on that run. Once
+        // the runtime reuses an arena, amortize allocation across compiles.
+        const facade = rt.nativeAllocator();
+        const function_defs = if (rt.execution.compile_arena_reused) scratch else facade;
+        var state: parser_core.ParseState = undefined;
+        try state.initWithFunctionDefAllocatorInto(&lex, rt, facade, function_defs, facade, facade, facade, rt.atoms, filename_atom);
+        state.runtime = rt;
         state.realm = compile_context.realm;
         state.typescript = isTypeScriptFilename(options.filename);
+        state.parameter_list_boundary = options.parameter_list_boundary;
         state.scratch = scratch;
         defer state.deinit(rt);
         if (options.script_or_module) |script_or_module| state.function_def.script_or_module = script_or_module;
@@ -768,6 +778,7 @@ pub const CompilePath = compile_entry.CompilePathImpl;
 pub const Result = compile_entry.ResultImpl;
 pub const ModuleArtifact = compile_entry.ModuleArtifactImpl;
 pub const Options = compile_entry.OptionsImpl;
+pub const ParameterListBoundary = parse_state.ParameterListBoundary;
 pub const EvalClosureSeed = compile_entry.EvalClosureSeedImpl;
 pub const CompileContext = @import("bytecode.zig").CompileContext;
 pub const CompilePolicy = @import("bytecode.zig").CompilePolicy;

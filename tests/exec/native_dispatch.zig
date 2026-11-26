@@ -1519,6 +1519,40 @@ test "call subsystem installs and invokes host globals" {
     try std.testing.expectEqualStrings("value", get_text.items);
 }
 
+test "magic native entries share a trampoline across call conventions" {
+    const Probe = struct {
+        fn body(_: *core.JSContext, _: core.JSValue, _: []const core.JSValue, magic: i32) core.errors.HostError!core.JSValue {
+            return core.JSValue.int32(magic);
+        }
+
+        fn number(x: f64) f64 {
+            return x;
+        }
+    };
+    const dispatch = engine.exec.native_legacy;
+    const host = core.host_function;
+    const leaf = comptime dispatch.entryFromInternal(.{
+        .name = "number",
+        .length = 1,
+        .id = 0,
+        .cproto = .f_f,
+        .native_function = .{ .f_f = &Probe.number },
+        .fallback_function = &Probe.body,
+    });
+    inline for (.{ .generic_magic, .constructor_magic, .constructor_or_func_magic }, 0..) |tag, index| {
+        const entry = comptime dispatch.entryFromInternal(.{
+            .name = @tagName(tag),
+            .length = 1,
+            .id = 0,
+            .cproto = tag,
+            .magic = index + 1,
+            .native_function = @unionInit(host.NativeFunctionPtr, @tagName(tag), &Probe.body),
+        });
+        try std.testing.expectEqual(@intFromPtr(leaf.fallback.?), @intFromPtr(entry.target));
+        try std.testing.expectEqual(index + 1, entry.magic);
+    }
+}
+
 test "native builtin record dispatch is independent from dispatch-name strings" {
     var host = try BareRuntime.init(.{});
     defer host.deinit();

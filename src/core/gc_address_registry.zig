@@ -27,16 +27,63 @@ pub const VerifyError = error{
     AddressBoundsMissing,
 };
 
-/// A standalone-prefix GC allocation (over the slab's class ceiling or
-/// over-aligned) that the arena / block geometry cannot resolve.
+/// A GC allocation with a standalone prefix, outside arena and block storage.
 pub const Occupant = struct {
     lo: usize,
     hi: usize,
     ptr: usize,
 };
 
-const PageBucket = struct {
-    occupants: std.ArrayListUnmanaged(Occupant) = .empty,
+const PageRange = struct {
+    lo: usize,
+    hi: usize,
+    inline fn header(self: PageRange) usize {
+        return self.lo + gc.metadata_prefix_size;
+    }
+};
+
+const PageBucket = union(enum) {
+    single: PageRange,
+    list: std.ArrayListUnmanaged(PageRange),
+
+    fn items(self: *const PageBucket) []const PageRange {
+        return switch (self.*) {
+            .single => |*range| @as(*const [1]PageRange, range),
+            .list => |list| list.items,
+        };
+    }
+
+    fn append(self: *PageBucket, allocator: std.mem.Allocator, range: PageRange) !void {
+        switch (self.*) {
+            .single => |previous| {
+                var list: std.ArrayListUnmanaged(PageRange) = .empty;
+                try list.ensureTotalCapacityPrecise(allocator, 2);
+                list.appendAssumeCapacity(previous);
+                list.appendAssumeCapacity(range);
+                self.* = .{ .list = list };
+            },
+            .list => |*list| try list.append(allocator, range),
+        }
+    }
+
+    /// The caller removes the map entry when its last range disappears.
+    fn removeAt(self: *PageBucket, allocator: std.mem.Allocator, index: usize) bool {
+        switch (self.*) {
+            .single => return true,
+            .list => |*list| {
+                _ = list.swapRemove(index);
+                if (list.items.len != 1) return false;
+                const remaining = list.items[0];
+                list.deinit(allocator);
+                self.* = .{ .single = remaining };
+                return false;
+            },
+        }
+    }
+
+    fn deinit(self: *PageBucket, allocator: std.mem.Allocator) void {
+        if (self.* == .list) self.list.deinit(allocator);
+    }
 };
 
 /// Per-span register copy of the conservative prefilters. JSC copies its
@@ -69,7 +116,8 @@ pub const Table = struct {
     const removes_count_mask: usize = ~state_bits;
 
     pages: std.AutoHashMapUnmanaged(usize, PageBucket) = .empty,
-    by_header: std.AutoHashMapUnmanaged(usize, Occupant) = .empty,
+    /// The header fixes the low address. Only the exclusive high address varies.
+    by_header: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     /// Union of every registered range, so a conservative candidate outside
     /// the heap is rejected by two compares instead of a hash probe. The
     /// bounds never shrink; a stale-wide window only costs a probe that
@@ -303,10 +351,11 @@ pub const Table = struct {
     pub fn verifyIndex(self: *const Table) VerifyError!void {
         var by_it = self.by_header.iterator();
         while (by_it.next()) |entry| {
-            const occupant = entry.value_ptr.*;
-            if (entry.key_ptr.* != occupant.ptr or occupant.lo >= occupant.hi) {
+            const header = entry.key_ptr.*;
+            if (header < gc.metadata_prefix_size or header >= entry.value_ptr.*) {
                 return error.AddressIndexRangeMismatch;
             }
+            const occupant = PageRange{ .lo = header - gc.metadata_prefix_size, .hi = entry.value_ptr.* };
             if (occupant.lo < self.bounds_lo or occupant.hi > self.bounds_hi) {
                 return error.AddressBoundsMissing;
             }
@@ -316,7 +365,7 @@ pub const Table = struct {
             while (page <= last_page) : (page += 1) {
                 const bucket = self.pages.getPtr(page) orelse return error.AddressIndexMissingPage;
                 var matches: usize = 0;
-                for (bucket.occupants.items) |candidate| {
+                for (bucket.items()) |candidate| {
                     if (occupantsEqual(candidate, occupant)) matches += 1;
                 }
                 if (matches == 0) return error.AddressIndexMissingPage;
@@ -327,14 +376,15 @@ pub const Table = struct {
         while (page_it.next()) |entry| {
             const page = entry.key_ptr.*;
             const bucket = entry.value_ptr;
-            if (bucket.occupants.items.len == 0) return error.AddressIndexOrphanPage;
-            for (bucket.occupants.items, 0..) |occupant, index| {
+            if (bucket.items().len == 0) return error.AddressIndexOrphanPage;
+            for (bucket.items(), 0..) |occupant, index| {
+                if (occupant.hi -| occupant.lo <= gc.metadata_prefix_size) return error.AddressIndexRangeMismatch;
                 const first_page = occupant.lo >> page_shift;
                 const last_page = (occupant.hi - 1) >> page_shift;
                 if (page < first_page or page > last_page) return error.AddressIndexOrphanPage;
-                const canonical = self.by_header.get(occupant.ptr) orelse return error.AddressIndexOrphanPage;
-                if (!occupantsEqual(canonical, occupant)) return error.AddressIndexRangeMismatch;
-                for (bucket.occupants.items[0..index]) |previous| {
+                const hi = self.by_header.get(occupant.header()) orelse return error.AddressIndexOrphanPage;
+                if (hi != occupant.hi) return error.AddressIndexRangeMismatch;
+                for (bucket.items()[0..index]) |previous| {
                     if (occupantsEqual(previous, occupant)) return error.AddressIndexDuplicatePageEntry;
                 }
             }
@@ -474,7 +524,7 @@ pub const Table = struct {
         self.arenas.deinit(allocator);
         var iterator = self.pages.iterator();
         while (iterator.next()) |entry| {
-            entry.value_ptr.occupants.deinit(allocator);
+            entry.value_ptr.deinit(allocator);
         }
         self.pages.deinit(allocator);
         self.by_header.deinit(allocator);
@@ -499,7 +549,7 @@ pub const Table = struct {
         // allocation path.
         const entry = try self.by_header.getOrPut(allocator, key);
         if (entry.found_existing) return;
-        entry.value_ptr.* = occupant;
+        entry.value_ptr.* = occupant.hi;
         errdefer _ = self.by_header.remove(key);
 
         if (occupant.lo < self.bounds_lo) self.bounds_lo = occupant.lo;
@@ -512,10 +562,10 @@ pub const Table = struct {
         errdefer self.rollbackPages(allocator, occupant, first_page, registered);
         while (page <= last_page) : (page += 1) {
             const gop = try self.pages.getOrPut(allocator, page);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = .{};
-            }
-            try gop.value_ptr.occupants.append(allocator, occupant);
+            const range = PageRange{ .lo = occupant.lo, .hi = occupant.hi };
+            if (gop.found_existing) {
+                try gop.value_ptr.append(allocator, range);
+            } else gop.value_ptr.* = .{ .single = range };
             registered += 1;
         }
     }
@@ -526,21 +576,15 @@ pub const Table = struct {
 
     fn removePtr(self: *Table, allocator: std.mem.Allocator, identity: usize) void {
         const occupant = self.by_header.fetchRemove(identity) orelse return;
-        const range = occupant.value;
-        const first_page = range.lo >> page_shift;
-        const last_page = (range.hi - 1) >> page_shift;
+        const first_page = (identity - gc.metadata_prefix_size) >> page_shift;
+        const last_page = (occupant.value - 1) >> page_shift;
         var page = first_page;
         while (page <= last_page) : (page += 1) {
             const bucket = self.pages.getPtr(page) orelse continue;
-            var index: usize = 0;
-            while (index < bucket.occupants.items.len) : (index += 1) {
-                if (bucket.occupants.items[index].ptr != identity) continue;
-                _ = bucket.occupants.swapRemove(index);
+            for (bucket.items(), 0..) |candidate, index| {
+                if (candidate.header() != identity) continue;
+                if (bucket.removeAt(allocator, index)) _ = self.pages.remove(page);
                 break;
-            }
-            if (bucket.occupants.items.len == 0) {
-                bucket.occupants.deinit(allocator);
-                _ = self.pages.remove(page);
             }
         }
         self.compactIfTombstoned();
@@ -632,15 +676,14 @@ pub const Table = struct {
             filterRulesOutBits(scan_filter.address_bits, prev_base)) return 0;
         var hits: usize = self.forEachGcObjectInArena(addr, context, visit);
         // The occupant table now holds only what the arena geometry cannot
-        // reach: standalone-prefix allocations (over the slab's 512-byte class
-        // ceiling or over-aligned).
+        // reach: standalone-prefix allocations, including sparse size classes.
         const bucket = self.pages.getPtr(addr >> page_shift) orelse {
             return hits;
         };
-        for (bucket.occupants.items) |occupant| {
+        for (bucket.items()) |occupant| {
             if (addr < occupant.lo or addr >= occupant.hi) continue;
             hits += 1;
-            visit(context, @ptrFromInt(occupant.ptr));
+            visit(context, @ptrFromInt(occupant.header()));
         }
         return hits;
     }
@@ -695,15 +738,9 @@ pub const Table = struct {
             remaining -= 1;
         }) {
             const bucket = self.pages.getPtr(page) orelse continue;
-            if (bucket.occupants.items.len != 0 and
-                bucket.occupants.items[bucket.occupants.items.len - 1].ptr == occupant.ptr)
-            {
-                _ = bucket.occupants.pop();
-            }
-            if (bucket.occupants.items.len == 0) {
-                bucket.occupants.deinit(allocator);
-                _ = self.pages.remove(page);
-            }
+            const last = bucket.items().len - 1;
+            if (bucket.items()[last].header() == occupant.ptr and
+                bucket.removeAt(allocator, last)) _ = self.pages.remove(page);
         }
     }
 
@@ -712,8 +749,68 @@ pub const Table = struct {
     }
 };
 
-fn occupantsEqual(a: Occupant, b: Occupant) bool {
-    return a.lo == b.lo and a.hi == b.hi and a.ptr == b.ptr;
+fn occupantsEqual(a: PageRange, b: PageRange) bool {
+    return a.lo == b.lo and a.hi == b.hi;
+}
+
+test "address registry insertion preserves existing ranges at every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn insertRanges(allocator: std.mem.Allocator) !void {
+            var table: Table = .{};
+            defer table.deinit(allocator);
+            const page_size = @as(usize, 1) << page_shift;
+            var storage: [4 * page_size]u8 align(page_size) = undefined;
+            const headers = [_]*gc.Header{
+                @ptrCast(@alignCast(&storage[page_size + 128])),
+                @ptrCast(@alignCast(&storage[64])),
+                @ptrCast(@alignCast(&storage[page_size + 256])),
+            };
+            const sizes = [_]usize{ 32, page_size, 2 * page_size };
+            for (headers, sizes, 0..) |header, size, index| {
+                table.insert(allocator, header, size) catch |err| {
+                    try table.verifyIndex();
+                    try std.testing.expectEqual(index, table.by_header.count());
+                    for (headers[0..index]) |previous| try std.testing.expect(table.containsHeader(previous));
+                    return err;
+                };
+            }
+            for (headers) |header| {
+                table.remove(allocator, header);
+                try table.verifyIndex();
+            }
+            try std.testing.expectEqual(0, table.pages.count());
+        }
+    }.insertRanges, .{});
+}
+
+test "address registry finds both neighbours at a shared page boundary" {
+    const page_size = @as(usize, 1) << page_shift;
+    var storage: [2 * page_size]u8 align(page_size) = undefined;
+    const first: *gc.Header = @ptrCast(@alignCast(&storage[64]));
+    const second: *gc.Header = @ptrCast(@alignCast(&storage[page_size + gc.metadata_prefix_size]));
+    var table: Table = .{};
+    defer table.deinit(std.testing.allocator);
+    try table.insert(std.testing.allocator, first, page_size - 64);
+    try table.insert(std.testing.allocator, second, 48);
+
+    const Seen = struct {
+        headers: [2]?*gc.Header = @splat(null),
+        count: usize = 0,
+        fn visit(ctx: *anyopaque, header: *gc.Header) void {
+            const seen: *@This() = @ptrCast(@alignCast(ctx));
+            seen.headers[seen.count] = header;
+            seen.count += 1;
+        }
+    };
+    const boundary = @intFromPtr(&storage[page_size]);
+    var seen: Seen = .{};
+    try std.testing.expectEqual(2, table.forEachTraceCandidateAt(boundary, table.rebuildScanFilter(), &seen, Seen.visit));
+    try std.testing.expect(std.mem.indexOfScalar(?*gc.Header, &seen.headers, first) != null);
+    try std.testing.expect(std.mem.indexOfScalar(?*gc.Header, &seen.headers, second) != null);
+    table.remove(std.testing.allocator, first);
+    seen = .{};
+    try std.testing.expectEqual(1, table.forEachTraceCandidateAt(boundary, table.rebuildScanFilter(), &seen, Seen.visit));
+    try std.testing.expectEqual(second, seen.headers[0].?);
 }
 
 test "superblocks mapped after the scan-filter rebuild keep the index audit clean" {

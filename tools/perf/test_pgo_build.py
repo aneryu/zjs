@@ -61,12 +61,16 @@ class PgoBuildTest(unittest.TestCase):
     def test_hfsort_splits_only_handler_definitions(self):
         original = ('define void @head() section ".text.zjs.op_handlers" align 64 {\n'
                     'define void @tail() section ".text.zjs.op_handlers.tail" align 16 {\n'
+                    'define void @getter() section ".text.zjs.op_handlers.infrequent" align 16 {\n'
+                    'define void @proxy() section ".text.zjs.infrequent" align 16 {\n'
                     'define void @other() section ".text.zjs.op_handlers.extra" {\n'
                     '; section ".text.zjs.op_handlers"\n')
         output = io.StringIO()
         separate_handlers(io.StringIO(original), output)
         self.assertEqual(output.getvalue(), original.replace('handlers" align', 'handlers.u0001" align')
-                         .replace('handlers.tail" align', 'handlers.tail.u0002" align'))
+                         .replace('handlers.tail" align', 'handlers.tail.u0002" align')
+                         .replace('handlers.infrequent" align', 'handlers.infrequent.u0003" align')
+                         .replace('zjs.infrequent" align', 'zjs.infrequent.u0004" align'))
         with self.assertRaisesRegex(RuntimeError, "no opcode handler sections"):
             separate_handlers(io.StringIO("define void @other() {\n"), io.StringIO())
 

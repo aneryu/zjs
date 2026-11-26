@@ -662,7 +662,7 @@ test "synchronous native reentry crosses Entry chunk boundaries exactly" {
     const global = try engine.exec.zjs_vm.contextGlobal(js.context);
     const function_key = try js.runtime.internAtom("__nativeFenceDepth");
     const function = try global.getProperty(function_key);
-    const depths = [_]usize{ 15, 16, 17, 31, 32, 33 };
+    const depths = [_]usize{ 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33 };
 
     for (depths) |depth| {
         const baseline_call_depth = js.runtime.stack.call_depth;
@@ -685,7 +685,7 @@ test "synchronous native reentry crosses Entry chunk boundaries exactly" {
         try std.testing.expectEqual(depth, metrics.same_machine_sync_calls);
         try std.testing.expectEqual(depth, metrics.max_depth);
         try std.testing.expectEqual(
-            std.math.divCeil(usize, depth, 16) catch unreachable,
+            std.math.divCeil(usize, depth, 4) catch unreachable,
             metrics.entry_chunk_allocations,
         );
         try std.testing.expect(js.runtime.execution.active_invocation == null);

@@ -1334,7 +1334,20 @@ pub const decode = struct {
         /// Byte offset from `payload_pc`, or null for a burned-in value.
         offset: ?u8,
         width: ?logical.Width,
-        fixed: i33,
+        fixed: EmbeddedValue,
+    };
+
+    // Only constants encoded in the opcode itself live in this field.
+    // Payload operands keep their declared width. Widen automatically if
+    // a future run embeds values outside the signed byte range.
+    const EmbeddedValue = blk: {
+        var low: i64 = std.math.minInt(i8);
+        var high: i64 = std.math.maxInt(i8);
+        for (logical.legacy_embedded) |run| {
+            low = @min(low, run.base_value);
+            high = @max(high, @as(i64, run.base_value) + run.count - 1);
+        }
+        break :blk std.math.IntFittingRange(low, high);
     };
 
     pub const max_operands = blk: {
@@ -1453,7 +1466,7 @@ pub const decode = struct {
                             .flow = operand.flow,
                             .offset = null,
                             .width = null,
-                            .fixed = value,
+                            .fixed = @intCast(value),
                         };
                     },
                 }
@@ -1901,6 +1914,22 @@ pub const decode = struct {
         break :blk t;
     };
 
+    // The selected form is emitted as a single physical opcode byte.
+    // Precompute the byte-width fallback for indices 0..3 as well, so
+    // each selection reads just one byte from the declared family's row.
+    const short_opcode_rows = blk: {
+        @setEvalBranchQuota(10000);
+        var rows: [layout_table_len][5]u8 = undefined;
+        for (short_selection_table, &rows) |selection, *row| {
+            for (row, 0..) |*out, idx| {
+                const form: ?logical.LogicalOpcode = if (idx < selection.burned.len) selection.burned[idx] orelse selection.byte else selection.byte;
+                out.* = if (form) |selected| @intCast(@backingInt(selected)) else op.invalid;
+                if (form != null and out.* == op.invalid) @compileError("invalid short opcode");
+            }
+        }
+        break :blk rows;
+    };
+
     /// Stage-A selection as one call: the burned variant if the value
     /// fits, else the byte variant, else null (stay wide). `size` of
     /// the selected form comes from `form_row`, which is what makes the
@@ -1911,14 +1940,9 @@ pub const decode = struct {
         wide: logical.LogicalOpcode,
         idx: u16,
     ) ?logical.LogicalOpcode {
-        const sel = short_selection_table[@backingInt(wide)];
-        if (idx < 4) {
-            if (sel.burned[@intCast(idx)]) |short_form| return short_form;
-        }
-        if (idx < 256) {
-            if (sel.byte) |byte_form| return byte_form;
-        }
-        return null;
+        if (idx > std.math.maxInt(u8)) return null;
+        const id = short_opcode_rows[@backingInt(wide)][@min(idx, 4)];
+        return if (id == op.invalid) null else @fromBackingInt(id);
     }
 
     /// The instruction's total size for a statically-known form.
@@ -2135,7 +2159,12 @@ pub const decode = struct {
     };
 
     pub fn dynamicShape(form: logical.LogicalOpcode) ?logical.DynamicStack.Shape {
-        return dynamic_by_form[@backingInt(form)];
+        // The declarations contain only a handful of distinct effects.
+        // Returning those constants avoids a wide optional union per opcode.
+        inline for (logical.dynamic_stack) |entry| {
+            if (form == entry.form) return entry.shape;
+        }
+        return null;
     }
 
     /// No domain parameter: the form already carries it, because the

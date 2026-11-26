@@ -24,6 +24,41 @@ pub const RecentAtom = struct {
     string: *string.String,
 };
 
+// Most scripts use only a few decimal or Latin-1 strings and never escape a
+// URI byte. Allocate the group containing a key on its first cache miss.
+const ByteCache = struct {
+    const Group = [32]?*string.String;
+    groups: [256 / 32]?*Group = @splat(null),
+
+    inline fn get(self: *const ByteCache, key: u8) ?*string.String {
+        const group = self.groups[key / 32] orelse return null;
+        return group[key % 32];
+    }
+
+    fn slot(self: *ByteCache, rt: *JSRuntime, key: u8) !*?*string.String {
+        const index = key / 32;
+        const group = self.groups[index] orelse blk: {
+            const new = try rt.createNative(Group);
+            new.* = @splat(null);
+            self.groups[index] = new;
+            break :blk new;
+        };
+        return &group[key % 32];
+    }
+
+    fn trace(self: *ByteCache, visitor: *RootVisitor) RootTraceError!void {
+        for (self.groups) |maybe_group| {
+            if (maybe_group) |group| for (group) |*entry| try visitor.stringSlot(entry);
+        }
+    }
+
+    fn deinit(self: *ByteCache, rt: *JSRuntime) void {
+        for (self.groups) |maybe_group| {
+            if (maybe_group) |group| rt.destroyNative(Group, group);
+        }
+    }
+};
+
 /// `JSRuntime.strings`. Every slot is filled lazily and then kept until
 /// runtime teardown.
 pub const Cache = struct {
@@ -32,11 +67,11 @@ pub const Cache = struct {
     /// the string iterator, `s[i]`, a length-1 `slice`); code units `>= 0x100`
     /// still allocate. Sharing is unobservable because strings are immutable
     /// and compared by value.
-    single_byte: [256]?*string.String = @splat(null),
+    single_byte: ByteCache = .{},
     /// Uppercase percent-escaped bytes (`%00`..`%FF`) for the URI helpers.
-    percent_hex: [256]?*string.String = @splat(null),
+    percent_hex: ByteCache = .{},
     /// Decimal strings "0".."255".
-    small_int: [256]?*string.String = @splat(null),
+    small_int: ByteCache = .{},
     empty: ?*string.String = null,
     /// Most recent two-code-unit string, e.g. a surrogate pair built by both
     /// `decodeURI` and `String.fromCharCode` in the same sweep.
@@ -49,9 +84,9 @@ pub const Cache = struct {
 
 pub fn trace(rt: *JSRuntime, visitor: *RootVisitor) RootTraceError!void {
     const cache = &rt.strings;
-    for (&cache.single_byte) |*slot| try visitor.stringSlot(slot);
-    for (&cache.percent_hex) |*slot| try visitor.stringSlot(slot);
-    for (&cache.small_int) |*slot| try visitor.stringSlot(slot);
+    try cache.single_byte.trace(visitor);
+    try cache.percent_hex.trace(visitor);
+    try cache.small_int.trace(visitor);
     try visitor.stringSlot(&cache.empty);
     if (cache.recent_two_unit) |*cached| try visitor.stringField(&cached.string);
     for (&cache.recent_atoms) |*cached| {
@@ -59,19 +94,27 @@ pub fn trace(rt: *JSRuntime, visitor: *RootVisitor) RootTraceError!void {
     }
 }
 
+pub fn deinit(rt: *JSRuntime) void {
+    rt.strings.single_byte.deinit(rt);
+    rt.strings.percent_hex.deinit(rt);
+    rt.strings.small_int.deinit(rt);
+    rt.strings = .{};
+}
+
 pub inline fn singleByte(rt: *JSRuntime, byte: u8) !*string.String {
-    if (rt.strings.single_byte[byte]) |cached| return cached;
+    if (rt.strings.single_byte.get(byte)) |cached| return cached;
     return createSingleByte(rt, byte);
 }
 
 noinline fn createSingleByte(rt: *JSRuntime, byte: u8) !*string.String {
+    const entry = try rt.strings.single_byte.slot(rt, byte);
     const created = try string.String.createLatin1(rt, &.{byte});
-    rt.strings.single_byte[byte] = created;
+    entry.* = created;
     return created;
 }
 
 pub inline fn cachedSingleByte(rt: *JSRuntime, byte: u8) ?*string.String {
-    return rt.strings.single_byte[byte];
+    return rt.strings.single_byte.get(byte);
 }
 
 pub fn empty(rt: *JSRuntime) !*string.String {
@@ -113,23 +156,53 @@ pub fn recentAtom(rt: *JSRuntime, atom_id: atom.Atom, bytes: []const u8) !*strin
     return created;
 }
 
-pub fn smallInt(rt: *JSRuntime, value: u8) !*string.String {
-    if (rt.strings.small_int[value]) |cached| return cached;
+pub inline fn smallInt(rt: *JSRuntime, value: u8) !*string.String {
+    if (rt.strings.small_int.get(value)) |cached| return cached;
+    return createSmallInt(rt, value);
+}
+
+noinline fn createSmallInt(rt: *JSRuntime, value: u8) !*string.String {
+    const entry = try rt.strings.small_int.slot(rt, value);
     var buf: [4]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
     const cached = try string.String.createLatin1(rt, text);
-    rt.strings.small_int[value] = cached;
+    entry.* = cached;
     return cached;
 }
 
-pub fn percentHex(rt: *JSRuntime, value: u8) !*string.String {
-    if (rt.strings.percent_hex[value]) |cached| return cached;
+pub inline fn percentHex(rt: *JSRuntime, value: u8) !*string.String {
+    if (rt.strings.percent_hex.get(value)) |cached| return cached;
+    return createPercentHex(rt, value);
+}
+
+noinline fn createPercentHex(rt: *JSRuntime, value: u8) !*string.String {
+    const entry = try rt.strings.percent_hex.slot(rt, value);
     const bytes: [3]u8 = .{
         '%',
         unicode.asciiUpperHexDigitChar(value >> 4),
         unicode.asciiUpperHexDigitChar(value & 0x0f),
     };
     const created = try string.String.createAscii(rt, &bytes);
-    rt.strings.percent_hex[value] = created;
+    entry.* = created;
     return created;
+}
+
+test "byte string caches allocate only used groups and trace their entries" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    for ([_]u8{ 0, 31, 32, 255 }) |key| {
+        _ = try singleByte(rt, key);
+        _ = try smallInt(rt, key);
+        _ = try percentHex(rt, key);
+    }
+    _ = try rt.collectFull();
+    for (rt.strings.single_byte.groups, rt.strings.small_int.groups, rt.strings.percent_hex.groups, 0..) |single, number, percent, index| {
+        const used = index == 0 or index == 1 or index == 7;
+        try std.testing.expectEqual(used, single != null);
+        try std.testing.expectEqual(used, number != null);
+        try std.testing.expectEqual(used, percent != null);
+    }
+    try std.testing.expectEqual(@as(u16, 255), cachedSingleByte(rt, 255).?.codeUnitAt(0));
+    try std.testing.expectEqualStrings("32", rt.strings.small_int.get(32).?.latin1());
+    try std.testing.expectEqualStrings("%1F", rt.strings.percent_hex.get(31).?.latin1());
 }

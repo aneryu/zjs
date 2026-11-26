@@ -182,7 +182,7 @@ pub const StackBudget = struct {
             return;
         }
         var limit = self.native_top -| self.native_size;
-        if (thread_stack.bounds()) |stack| limit = @max(limit, stack.low +| thread_stack_reserve);
+        if (thread_stack.lowAddress()) |low| limit = @max(limit, low +| thread_stack_reserve);
         self.native_limit = limit;
     }
 };
@@ -194,7 +194,7 @@ pub const StackBudget = struct {
 /// watermark restore. Frames manage the live values and all escaping references; their teardown
 /// must finish before the watermark is restored. The arena manages storage only.
 pub const VmStackArena = struct {
-    pub const first_chunk_bytes: usize = 4 * 1024;
+    pub const first_chunk_bytes: usize = 512;
     pub const first_chunk_slots: usize = first_chunk_bytes / @sizeOf(JSValue);
     pub const chunk_slots: usize = 32 * 1024;
     pub const max_chunks: usize = 64;
@@ -214,27 +214,24 @@ pub const VmStackArena = struct {
         window: []JSValue,
     };
 
-    // `active` selects the corresponding entries in `used` and `chunks`;
-    // `chunk_count` bounds the active chunk index.
+    // A suspended frame saves its own Mark. Only the current watermark is
+    // needed here, even when there are several live chunks.
     chunk_count: usize = 0,
     active: usize = 0,
-    used: [max_chunks]usize = @splat(0),
-    chunks: [max_chunks][]JSValue = @splat(&.{}),
+    used: usize = 0,
+    active_chunk: []JSValue = &.{},
+    chunks: [inline_chunk_count][]JSValue = @splat(&.{}),
+    overflow: ?*Overflow = null,
 
-    /// `VmStackArena{}` is zeros plus 64 empty slices whose pointer is
-    /// `@alignOf(JSValue)` (Zig `&.{}`), not null. Copying that typed default
-    /// materializes a 1552-byte `.rodata` template. Zero the struct, then store
-    /// the empty slices so every field still equals `VmStackArena{}`.
-    fn initDefault(self: *VmStackArena) void {
-        self.* = std.mem.zeroes(VmStackArena);
-        const empty: []JSValue = &.{};
-        for (&self.chunks) |*chunk| {
-            chunk.* = empty;
-        }
+    const inline_chunk_count = 4;
+    const Overflow = [max_chunks - inline_chunk_count][]JSValue;
+
+    inline fn chunkAt(self: *const VmStackArena, index: usize) []JSValue {
+        return if (index < self.chunks.len) self.chunks[index] else self.overflow.?[index - self.chunks.len];
     }
 
     pub fn mark(self: *const VmStackArena) Mark {
-        return .{ .chunk = self.active, .used = if (self.chunk_count == 0) 0 else self.used[self.active] };
+        return .{ .chunk = self.active, .used = self.used };
     }
 
     /// Carve `n` slots from the arena. Returns null when the request cannot
@@ -243,15 +240,10 @@ pub const VmStackArena = struct {
     pub noinline fn carve(self: *VmStackArena, rt: *JSRuntime, n: usize) ?[]JSValue {
         if (n == 0) return self.chunks[0][0..0];
         if (n > chunk_slots) return null;
-        if (self.chunk_count != 0) {
-            const active = self.active;
-            const used = self.used[active];
-            const capacity = self.chunks[active].len;
-            std.debug.assert(used <= capacity);
-            if (capacity - used >= n) {
-                self.used[active] = used + n;
-                return self.chunks[active][used .. used + n];
-            }
+        const used = self.used;
+        if (self.active_chunk.len - used >= n) {
+            self.used = used + n;
+            return self.active_chunk[used..self.used];
         }
         return self.carveSlow(rt, n);
     }
@@ -264,18 +256,17 @@ pub const VmStackArena = struct {
     pub inline fn carveActiveMarked(self: *VmStackArena, n: usize) ?ActiveCarve {
         if (n == 0 or self.chunk_count == 0) return null;
         const active = self.active;
-        const used = self.used[active];
-        const capacity = self.chunks[active].len;
+        const used = self.used;
+        const capacity = self.active_chunk.len;
         std.debug.assert(used <= capacity);
-        // The active chunk's actual length is authoritative: the compact
-        // first chunk is 4 KiB, while every later chunk has chunk_slots.
+        // Each chunk's actual length is authoritative.
         // Keeping one capacity predicate also rejects oversized warm carves
         // without duplicating the arena-wide maximum check.
         if (capacity - used < n) return null;
-        self.used[active] = used + n;
+        self.used = used + n;
         return .{
             .mark = .{ .chunk = active, .used = used },
-            .window = self.chunks[active][used .. used + n],
+            .window = self.active_chunk[used .. used + n],
         };
     }
 
@@ -286,23 +277,36 @@ pub const VmStackArena = struct {
     noinline fn carveSlow(self: *VmStackArena, rt: *JSRuntime, n: usize) ?[]JSValue {
         const next_index = if (self.chunk_count == 0) 0 else self.active + 1;
         if (next_index >= max_chunks) return null;
-        if (next_index >= self.chunk_count) {
-            // Ordinary first-entry frames need only one 4 KiB page. A large
-            // first request and every later chunk retain the 32K-slot ceiling
-            // so deep or unusually wide calls do not turn into incremental
-            // chunk churn. Publish no arena state until allocation succeeds.
-            const allocation_slots = if (next_index == 0 and n <= first_chunk_slots)
+        const previous: []JSValue = if (next_index < self.chunk_count) self.chunkAt(next_index) else &.{};
+        var next = previous;
+        if (previous.len < n) {
+            // A suspended frame may still point into the active chunk. Only
+            // replace a chunk beyond it, after its windows have been retired.
+            const growth = if (next_index == 0)
                 first_chunk_slots
             else
-                chunk_slots;
-            const chunk = rt.allocNative(JSValue, allocation_slots) catch return null;
-            self.chunks[next_index] = chunk;
-            self.chunk_count = next_index + 1;
+                @min(chunk_slots, 2 * self.active_chunk.len);
+            next = rt.allocNative(JSValue, @max(n, growth)) catch return null;
+            if (next_index < self.chunks.len) {
+                self.chunks[next_index] = next;
+            } else {
+                const directory = self.overflow orelse blk: {
+                    const new = rt.nativeAllocator().create(Overflow) catch {
+                        rt.freeNative(JSValue, next);
+                        return null;
+                    };
+                    self.overflow = new;
+                    break :blk new;
+                };
+                directory[next_index - self.chunks.len] = next;
+            }
+            if (previous.len != 0) rt.freeNative(JSValue, previous);
+            self.chunk_count = @max(self.chunk_count, next_index + 1);
         }
-        std.debug.assert(n <= self.chunks[next_index].len);
         self.active = next_index;
-        self.used[next_index] = n;
-        return self.chunks[next_index][0..n];
+        self.active_chunk = next;
+        self.used = n;
+        return next[0..n];
     }
 
     pub fn carveTyped(self: *VmStackArena, rt: *JSRuntime, comptime T: type, n: usize) ?[]T {
@@ -319,25 +323,23 @@ pub const VmStackArena = struct {
     /// retired the views and preserved any escaping values. Keeps chunks for reuse.
     pub fn restore(self: *VmStackArena, m: Mark) void {
         if (self.chunk_count == 0) return;
-        var index = m.chunk + 1;
-        while (index <= self.active) : (index += 1) self.used[index] = 0;
-        self.active = m.chunk;
-        self.used[m.chunk] = m.used;
+        if (m.chunk != self.active) {
+            self.active_chunk = self.chunkAt(m.chunk);
+            self.active = m.chunk;
+        }
+        self.used = m.used;
     }
 
     pub fn deinit(self: *VmStackArena, allocator: std.mem.Allocator) void {
-        for (self.chunks[0..self.chunk_count]) |chunk| {
-            if (chunk.len != 0) allocator.free(chunk);
-        }
-        self.initDefault();
+        for (0..self.chunk_count) |i| allocator.free(self.chunkAt(i));
+        if (self.overflow) |directory| allocator.destroy(directory);
+        self.* = .{};
     }
 };
 
-test "VM stack arena default fill matches VmStackArena{}" {
-    var arena: VmStackArena = undefined;
-    arena.initDefault();
-    try std.testing.expectEqualDeep(VmStackArena{}, arena);
-    try std.testing.expectEqual(@as(usize, 1552), @sizeOf(VmStackArena));
+test "VM stack arena keeps a shallow directory inline" {
+    var arena: VmStackArena = .{};
+    try std.testing.expect(@sizeOf(VmStackArena) <= 128);
     const empty: []JSValue = &.{};
     try std.testing.expectEqual(empty.ptr, arena.chunks[0].ptr);
     try std.testing.expectEqual(@as(usize, 0), arena.chunks[0].len);
@@ -399,17 +401,16 @@ test "VM stack arena active miss is pure before authoritative second chunk carve
     try std.testing.expectEqual(@as(usize, 1), second.len);
     try std.testing.expectEqual(@as(usize, 2), arena.chunk_count);
     try std.testing.expectEqual(@as(usize, 1), arena.active);
-    try std.testing.expectEqual(VmStackArena.chunk_slots, arena.chunks[1].len);
-    try std.testing.expectEqual(@as(usize, 1), arena.used[1]);
+    try std.testing.expectEqual(2 * VmStackArena.first_chunk_slots, arena.chunks[1].len);
+    try std.testing.expectEqual(@as(usize, 1), arena.used);
     try std.testing.expectEqual(
-        VmStackArena.first_chunk_bytes +
-            VmStackArena.chunk_slots * @sizeOf(JSValue),
+        3 * VmStackArena.first_chunk_bytes,
         account.allocation_diagnostics.allocated_bytes,
     );
     try std.testing.expectEqual(allocations_before_miss + 1, account.allocation_diagnostics.allocation_count);
 }
 
-test "VM stack arena large first carve retains the maximum chunk size" {
+test "VM stack arena large first carve fits the requested window" {
     const account = try runtime_mod.createAllocationTestRuntime(std.testing.allocator);
     defer account.destroy();
     var arena: VmStackArena = .{};
@@ -419,9 +420,9 @@ test "VM stack arena large first carve retains the maximum chunk size" {
     const window = arena.carve(account, requested) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(requested, window.len);
     try std.testing.expectEqual(@as(usize, 1), arena.chunk_count);
-    try std.testing.expectEqual(VmStackArena.chunk_slots, arena.chunks[0].len);
+    try std.testing.expectEqual(requested, arena.chunks[0].len);
     try std.testing.expectEqual(
-        VmStackArena.chunk_slots * @sizeOf(JSValue),
+        requested * @sizeOf(JSValue),
         account.allocation_diagnostics.allocated_bytes,
     );
     try std.testing.expectEqual(@as(usize, 1), account.allocation_diagnostics.allocation_count);
@@ -439,6 +440,35 @@ test "VM stack arena oversized carve is rejected without state or accounting cha
     try std.testing.expectEqual(@as(usize, 0), arena.chunk_count);
     try std.testing.expectEqual(@as(usize, 0), account.allocation_diagnostics.allocated_bytes);
     try std.testing.expectEqual(@as(usize, 0), account.allocation_diagnostics.allocation_count);
+}
+
+test "VM stack arena releases the candidate window when the deep directory cannot grow" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const rt = try runtime_mod.createAllocationTestRuntime(failing.allocator());
+    defer rt.destroy();
+    var arena: VmStackArena = .{};
+    defer arena.deinit(rt.nativeAllocator());
+    const initial = arena.mark();
+    for (0..arena.chunks.len) |_| {
+        const window = arena.carve(rt, VmStackArena.chunk_slots) orelse return error.TestUnexpectedResult;
+        window[0] = JSValue.int32(12);
+    }
+    const mark = arena.mark();
+    const bytes = rt.allocation_diagnostics.allocated_bytes;
+    failing.fail_index = failing.alloc_index + 1;
+    try std.testing.expect(arena.carve(rt, 1) == null);
+    try std.testing.expect(arena.overflow == null);
+    try std.testing.expectEqual(mark, arena.mark());
+    try std.testing.expectEqual(bytes, rt.allocation_diagnostics.allocated_bytes);
+    failing.fail_index = std.math.maxInt(usize);
+    const deep = arena.carve(rt, 1) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(arena.overflow != null);
+    arena.restore(mark);
+    try std.testing.expectEqual(@as(?i32, 12), arena.active_chunk[0].as(.int));
+    const reused = arena.carve(rt, 1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(deep.ptr, reused.ptr);
+    arena.restore(initial);
+    try std.testing.expectEqual(arena.chunks[0].ptr, arena.active_chunk.ptr);
 }
 
 test "VM stack arena allocation failure is retryable and keeps accounting balanced" {
@@ -472,7 +502,7 @@ test "VM stack arena allocation failure is retryable and keeps accounting balanc
     try std.testing.expectEqual(@as(usize, 1), arena.chunk_count);
     try std.testing.expectEqual(@as(usize, 0), arena.active);
     try std.testing.expectEqual(@as(usize, 0), arena.chunks[1].len);
-    try std.testing.expectEqual(@as(usize, 0), arena.used[1]);
+    try std.testing.expectEqual(full_first_mark.used, arena.used);
     try std.testing.expectEqual(VmStackArena.first_chunk_bytes, account.allocation_diagnostics.allocated_bytes);
     try std.testing.expectEqual(@as(usize, 1), account.allocation_diagnostics.allocation_count);
 
@@ -481,14 +511,29 @@ test "VM stack arena allocation failure is retryable and keeps accounting balanc
     try std.testing.expectEqual(@as(usize, 1), second_retry.len);
     try std.testing.expectEqual(@as(usize, 2), arena.chunk_count);
     try std.testing.expectEqual(@as(usize, 1), arena.active);
-    try std.testing.expectEqual(VmStackArena.chunk_slots, arena.chunks[1].len);
-    try std.testing.expectEqual(@as(usize, 1), arena.used[1]);
+    try std.testing.expectEqual(2 * VmStackArena.first_chunk_slots, arena.chunks[1].len);
+    try std.testing.expectEqual(@as(usize, 1), arena.used);
     try std.testing.expectEqual(
-        VmStackArena.first_chunk_bytes +
-            VmStackArena.chunk_slots * @sizeOf(JSValue),
+        3 * VmStackArena.first_chunk_bytes,
         account.allocation_diagnostics.allocated_bytes,
     );
     try std.testing.expectEqual(@as(usize, 2), account.allocation_diagnostics.allocation_count);
+
+    arena.restore(full_first_mark);
+    const old_chunk = arena.chunks[1];
+    const larger = old_chunk.len + 1;
+    retry[0] = JSValue.int32(42);
+    failing_allocator.fail_index = failing_allocator.alloc_index;
+    try std.testing.expect(arena.carve(account, larger) == null);
+    try std.testing.expectEqual(full_first_mark, arena.mark());
+    try std.testing.expectEqual(old_chunk.ptr, arena.chunks[1].ptr);
+    try std.testing.expectEqual(full_first_mark.used, arena.used);
+    failing_allocator.fail_index = std.math.maxInt(usize);
+    const replacement = arena.carve(account, larger) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(larger, replacement.len);
+    try std.testing.expectEqual(@as(?i32, 42), retry[0].as(.int));
+    try std.testing.expectEqual(@as(usize, 2), account.allocation_diagnostics.allocation_count);
+    try std.testing.expectEqual(VmStackArena.first_chunk_bytes + larger * @sizeOf(JSValue), account.allocation_diagnostics.allocated_bytes);
 
     arena.deinit(account.nativeAllocator());
     try std.testing.expectEqual(@as(usize, 0), account.allocation_diagnostics.allocated_bytes);

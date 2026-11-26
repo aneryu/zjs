@@ -4936,6 +4936,26 @@ test "Array record methods behave the same through their environment-free body" 
     );
 }
 
+test "Object.defineProperty direct entry preserves descriptor and proxy effects" {
+    try helpers.expectPrints(
+        \\const define = Object.defineProperty;
+        \\const key = Symbol("key");
+        \\const events = [];
+        \\const target = {};
+        \\const proxy = new Proxy(target, {
+        \\  defineProperty(t, k, d) {
+        \\    events.push(k === key, d.enumerable, d.value);
+        \\    return Reflect.defineProperty(t, k, d);
+        \\  }
+        \\});
+        \\const descriptor = Object.create({get enumerable() { events.push("enum"); return true; }});
+        \\descriptor.value = 17;
+        \\print(Reflect.apply(define, null, [proxy, key, descriptor]) === proxy, target[key], events.join(","));
+        \\try { define(new Proxy({}, {defineProperty() { return false; }}), key, {}); }
+        \\catch (e) { print(e instanceof TypeError); }
+    , "true 17 enum,true,true,17\ntrue\n");
+}
+
 test "Object record methods behave the same through their environment-free body" {
     // Statics and prototype methods, primitive receivers and arguments,
     // TypeErrors, Reflect.apply and use as callbacks, proxy trap order.
@@ -6845,6 +6865,23 @@ test "Array.prototype.join of flat Latin-1 strings matches the general join" {
     );
 }
 
+test "singleton string join preserves code units and observes separator conversion" {
+    try helpers.expectPrints(
+        \\const a = ["before"];
+        \\const sep = { toString() { a[0] = "after"; return ","; } };
+        \\print(a.join(sep));
+        \\try { a.join(Symbol()); } catch (e) { print(e.name); }
+        \\const lone = String.fromCharCode(0xd800);
+        \\const rope = "wide".repeat(48) + lone;
+        \\print([rope].join("→") === rope, [lone].join(undefined).charCodeAt(0));
+    ,
+        \\after
+        \\TypeError
+        \\true 55296
+        \\
+    );
+}
+
 test "computed string keys that were never interned read like interned ones" {
     // An uninterned ASCII key is looked up without interning and used only
     // for a data answer; getters, Proxies, index-like and non-ASCII spellings
@@ -6940,6 +6977,21 @@ test "rest parameters built by the resident rest handler match the cold path" {
         \\[] | [1,2,3] | [1,null,[]] | [1,2,[3,4]] | [3,2,[2,3,"p"]] | 2 | 4+5 | [1,[7]] | true | true | true | [] | [1,2,3] | [1,null,[]] | [1,2,[3,4]] | [3,2,[2,3,"p"]] | 2 | 4+5 | [1,[7]] | true | true | true
         \\
     );
+}
+
+test "an uncached property read leaves dormant property sites unallocated" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    const source = "function probe(o, takeFirst) { if (takeFirst) {" ++
+        repeat("o.first;", 255) ++ "} return o.last; }";
+    _ = try js.eval(source);
+    const function = try common.globalFunctionBytecode(&js, "probe");
+    try std.testing.expectEqual(@as(u16, 255), function.propSiteCount());
+    _ = try js.eval("var receiver = { first: 1, last: 42 };");
+    _ = try js.eval("if (probe(receiver, false) !== 42) throw Error();");
+    try std.testing.expect(function.propSiteCache(0) == null);
+    _ = try js.eval("if (probe(receiver, true) !== 42) throw Error();");
+    try std.testing.expect(function.propSiteCache(0) != null);
 }
 
 test "two-link prototype data sites follow shadowing, replacement and prototype swaps" {
@@ -8093,9 +8145,11 @@ test "f.call on a managed native f calls it in place and keeps the call frame" {
         \\try { hop.call(null, "x"); } catch (e) { out.push(e.constructor.name + ":" + e.message + "|" + e.stack.split("\n").slice(0, 2).map(s => s.trim().split(" (")[0]).join("/")); }
         \\try { String.prototype.at.call(Symbol()); } catch (e) { out.push(e.constructor.name); }
         \\out.push(Function.prototype.call.call(Math.min, null, 4, 2));
+        \\function strictReceiver() { "use strict"; return this; }
+        \\out.push(Math.max.call(), strictReceiver.call() === undefined, strictReceiver.call(o) === o);
         \\print(out.join(","));
     ,
-        \\true,false,3,el,1-2,true,false,3,el,1-2,true,false,3,el,1-2,TypeError:cannot convert undefined or null to object|at hasOwnProperty/at call,TypeError,2
+        \\true,false,3,el,1-2,true,false,3,el,1-2,true,false,3,el,1-2,TypeError:cannot convert undefined or null to object|at hasOwnProperty/at call,TypeError,2,-Infinity,true,true
         \\
     );
 }
@@ -9327,7 +9381,9 @@ test "nested functions share their outermost function's source text" {
     _ = try js.eval(
         \\var survivor = (function wrapper() { var pad = "0123456789"; return function kept() { return pad; }; })();
     );
-    _ = try js.runtime.collectFull();
+    // The exact refcount below depends on collecting the unreachable owner.
+    // Only the survivor is rooted by JS after the invocation returns.
+    _ = try js.runtime.collectForTest();
     output = std.Io.Writer.fixed(&output_buffer);
     _ = try js.evalWithOutput(
         \\print(String(survivor), survivor());
@@ -9539,12 +9595,42 @@ test "compiling case-insensitive regexp literals leaves no working sets in the c
     try std.testing.expect(counting.peak - before < 2 * 1024 * 1024);
 }
 
+test "one-shot compilation releases function compilation buffers individually" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    try source.appendSlice(std.testing.allocator, "function outer() {\n");
+    for (0..36) |i| try source.print(std.testing.allocator, "function f{d}(x) {{ return x + {d}; }}\n", .{ i, i });
+    try source.appendSlice(std.testing.allocator, "} 42;");
+
+    var peaks: [2]usize = undefined;
+    for (&peaks, 0..) |*peak, i| {
+        var counting: PeakAllocator = .{ .child = std.testing.allocator };
+        var js = try helpers.TestEngine.init(counting.allocator());
+        defer js.deinit();
+        try js.ensureTest262GlobalsInstalled();
+        if (i == 1) _ = try js.eval("0");
+        const before = counting.live;
+        counting.peak = before;
+        const result = try js.evalWithOptions(source.items, .{ .filename = "<repl>" });
+        try std.testing.expectEqual(@as(i32, 42), result.as(.int));
+        peak.* = counting.peak - before;
+    }
+    try std.testing.expect(peaks[0] < peaks[1]);
+}
+
 test "a program that keeps compiling keeps its compile arena until it stops" {
     var engine_instance = try helpers.TestEngine.init(std.testing.allocator);
     defer engine_instance.deinit();
     const js = &engine_instance;
     const rt = js.runtime;
     const idle_bytes = core.execution.idle_compile_arena_bytes;
+    // One-shot scripts release their compilation storage. Subsequent
+    // compilations retain a small chunk for reuse.
+    _ = try js.eval("1 + 2");
+    try std.testing.expectEqual(@as(usize, 0), rt.execution.spare_compile_arena.?.capacityBytes());
+    _ = try js.eval("3 + 4");
+    try std.testing.expect(rt.execution.spare_compile_arena.?.capacityBytes() > 0);
+    try std.testing.expect(rt.execution.spare_compile_arena.?.capacityBytes() <= 8 * 1024);
 
     // Enough functions that the arena outgrows what every compilation keeps,
     // inside one that is never called: evaluating the script allocates one
@@ -9562,9 +9648,8 @@ test "a program that keeps compiling keeps its compile arena until it stops" {
         _ = try js.eval(source.items);
         try std.testing.expect(rt.execution.spare_compile_arena.?.capacityBytes() <= idle_bytes);
     }
-    // One more in the same run is: its largest chunk stays for the next,
-    // which starts in it, outgrows it once, and leaves a chunk the whole
-    // compilation fits (chunks double, so the largest is half the arena).
+    // A sustained run keeps a large chunk and settles at a stable retained
+    // capacity for successive compilations of the same source.
     _ = try js.eval(source.items);
     try std.testing.expect(rt.execution.spare_compile_arena.?.capacityBytes() > idle_bytes);
     _ = try js.eval(source.items);

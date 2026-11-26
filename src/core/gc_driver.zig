@@ -171,6 +171,12 @@ pub fn pollGC(self: *JSRuntime, mode: PollMode) gc.CollectionError!gc.Collection
 pub fn crossingMinorLeftTooLittleRoom(self: *JSRuntime) bool {
     const bytes = self.gc.heap_budget.bytes;
     const threshold = self.gc.heap_budget.gc_threshold;
+    // A compact realm can start below the steady-state headroom and keep
+    // reclaiming almost its entire initial threshold in young objects. If
+    // that happens repeatedly, a major must measure the live set once so
+    // the initial threshold does not become its permanent cadence.
+    if (threshold < gc.small_heap_major_headroom_bytes and
+        self.gc.stats.cycle_gc_count == 0 and self.gc.generation.stats.minor_collections > 1) return true;
     if (bytes > threshold) return true;
     return threshold - bytes < gc.small_heap_major_headroom_bytes / 4;
 }

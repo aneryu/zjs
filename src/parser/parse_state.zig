@@ -254,26 +254,26 @@ pub const PrivateBoundNames = struct {
     }
 };
 
+const ControlTargetFrame = struct {
+    fixup_start: usize,
+    label: compiler.LabelId,
+    catch_marker_depth: u32,
+    cleanup_drops: u8 = 0,
+};
+
 pub const ControlFrames = struct {
     top_break: ?*BlockEnv,
     break_fixups: std.ArrayList(usize),
-    break_frame_lens: std.ArrayList(usize),
-    break_frame_labels: std.ArrayList(compiler.LabelId),
-    break_frame_catch_marker_depths: std.ArrayList(u32),
-    break_frame_cleanup_drops: std.ArrayList(u8),
-    break_frame_cross_cleanup_drops: std.ArrayList(u8),
+    break_frames: std.ArrayList(ControlTargetFrame),
     continue_fixups: std.ArrayList(usize),
-    continue_frame_lens: std.ArrayList(usize),
-    continue_frame_labels: std.ArrayList(compiler.LabelId),
-    continue_frame_break_frame_indices: std.ArrayList(usize),
-    continue_frame_catch_marker_depths: std.ArrayList(u32),
-    continue_frame_cleanup_drops: std.ArrayList(u8),
+    continue_frames: std.ArrayList(ControlTargetFrame),
     label_frames: std.ArrayList(LabelFrame),
     pending_label_atom: ?Atom,
     pending_label_chain: std.ArrayList(Atom),
     label_aliases: std.ArrayList(LabelAlias),
     active_catch_marker_depth: u32,
     using_block_frames: std.ArrayList(UsingBlockFrame),
+    using_block_state: UsingBlockState,
     /// Set by `leaveControlBoundary`; a second leave is a no-op.
     left: bool = false,
 };
@@ -288,9 +288,12 @@ pub const ReturnFinallyFrame = struct {
     block_boundary: ?*BlockEnv,
 };
 
+/// Only armed resource scopes have an entry in using_block_frames.
+pub const UsingBlockState = enum { none, unarmed, armed };
+
 pub const UsingBlockFrame = struct {
-    stack_loc: ?u16 = null,
-    catch_label: ?compiler.LabelId = null,
+    stack_loc: u16,
+    catch_label: compiler.LabelId,
     catch_marker_depth: u32 = 0,
     seen_async_hint: bool = false,
 };
@@ -533,11 +536,20 @@ pub const ClassContext = struct {
     fields_init: Atom = atom_class_fields_init,
 };
 
+/// Delimiters supplied by CreateDynamicFunction, in the combined source.
+/// A successful parse can attest that it consumed them as one parameter list.
+pub const ParameterListBoundary = struct {
+    open: usize,
+    close: usize,
+    matched: bool = false,
+};
+
 pub const State = struct {
     pub const ScopeVarOptions = declarations.ScopeVarOptions;
     pub const DefineVarType = declarations.DefineVarType;
     pub const DefinedVar = declarations.DefinedVar;
     lex: *lexer_mod.Lexer,
+    parameter_list_boundary: ?*ParameterListBoundary = null,
     /// Native allocator for function defs and parser-owned slices. Its
     /// context is the account, recovered only when a reserved BigInt cell
     /// must be created before a runtime exists.
@@ -719,19 +731,9 @@ pub const State = struct {
     active_catch_marker_depth: u32 = 0,
     emit_lexical_tdz_at_decl: bool = false,
     break_fixups: std.ArrayList(usize) = .empty,
-    break_frame_lens: std.ArrayList(usize) = .empty,
-    /// One LabelId per break/continue frame (qjs push_break_entry
-    /// label_break/label_cont).
-    break_frame_labels: std.ArrayList(compiler.LabelId) = .empty,
+    break_frames: std.ArrayList(ControlTargetFrame) = .empty,
     continue_fixups: std.ArrayList(usize) = .empty,
-    continue_frame_lens: std.ArrayList(usize) = .empty,
-    continue_frame_labels: std.ArrayList(compiler.LabelId) = .empty,
-    continue_frame_break_frame_indices: std.ArrayList(usize) = .empty,
-    break_frame_catch_marker_depths: std.ArrayList(u32) = .empty,
-    break_frame_cleanup_drops: std.ArrayList(u8) = .empty,
-    break_frame_cross_cleanup_drops: std.ArrayList(u8) = .empty,
-    continue_frame_catch_marker_depths: std.ArrayList(u32) = .empty,
-    continue_frame_cleanup_drops: std.ArrayList(u8) = .empty,
+    continue_frames: std.ArrayList(ControlTargetFrame) = .empty,
     label_frames: std.ArrayList(LabelFrame) = .empty,
     /// Labels of a chain still waiting for its innermost label.
     pending_label_chain: std.ArrayList(Atom) = .empty,
@@ -740,6 +742,7 @@ pub const State = struct {
     return_finally_frames: std.ArrayList(ReturnFinallyFrame) = .empty,
     finally_body_control_frames: std.ArrayList(FinallyBodyControlFrame) = .empty,
     using_block_frames: std.ArrayList(UsingBlockFrame) = .empty,
+    using_block_state: UsingBlockState = .none,
     class_private_elements: std.ArrayList(ClassPrivateElement) = .empty,
     class_private_bound_names: PrivateBoundNames = .{},
 
@@ -775,7 +778,26 @@ pub const State = struct {
         atoms: *atom_module.AtomTable,
         name: Atom,
     ) Error!State {
-        var state = State{
+        var state: State = undefined;
+        try state.initWithFunctionDefAllocatorInto(lex, allocation_runtime, native, function_defs, artifacts, persistent, scratch, atoms, name);
+        return state;
+    }
+
+    /// Construct the root in caller storage so compilation needs only one State
+    /// on its stack. On success the caller owns it and must call deinit.
+    pub noinline fn initWithFunctionDefAllocatorInto(
+        state: *State,
+        lex: *lexer_mod.Lexer,
+        allocation_runtime: *core.JSRuntime,
+        native: std.mem.Allocator,
+        function_defs: std.mem.Allocator,
+        artifacts: std.mem.Allocator,
+        persistent: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+        atoms: *atom_module.AtomTable,
+        name: Atom,
+    ) Error!void {
+        state.* = .{
             .lex = lex,
             .allocation_runtime = allocation_runtime,
             .allocator = native,
@@ -814,7 +836,6 @@ pub const State = struct {
         // `beginProgramEmission` emits it as the stream's first event.
         try state.beginFunctionBodyIdentityOnly();
         // Note: cur_func_stack starts empty; curFunc() returns &function_def when empty
-        return state;
     }
 
     /// Initialize a parser state that may emit runtime-owned constants.
@@ -895,17 +916,9 @@ pub const State = struct {
             discarded_func = next;
         }
         self.break_fixups.deinit(self.scratch);
-        self.break_frame_lens.deinit(self.scratch);
-        self.break_frame_labels.deinit(self.scratch);
+        self.break_frames.deinit(self.scratch);
         self.continue_fixups.deinit(self.scratch);
-        self.continue_frame_lens.deinit(self.scratch);
-        self.continue_frame_labels.deinit(self.scratch);
-        self.continue_frame_break_frame_indices.deinit(self.scratch);
-        self.break_frame_catch_marker_depths.deinit(self.scratch);
-        self.break_frame_cleanup_drops.deinit(self.scratch);
-        self.break_frame_cross_cleanup_drops.deinit(self.scratch);
-        self.continue_frame_catch_marker_depths.deinit(self.scratch);
-        self.continue_frame_cleanup_drops.deinit(self.scratch);
+        self.continue_frames.deinit(self.scratch);
         for (self.label_frames.items) |*frame| {
             frame.deinit(self.scratch);
         }
@@ -1625,8 +1638,8 @@ pub const State = struct {
             .atom = atom_id,
             .allow_continue = allow_continue,
             .catch_marker_depth = s.active_catch_marker_depth,
-            .control_frame_depth = s.continue_frame_lens.items.len,
-            .break_frame_depth = s.break_frame_lens.items.len,
+            .control_frame_depth = s.continue_frames.items.len,
+            .break_frame_depth = s.break_frames.items.len,
             .break_label = break_label,
             .continue_label = continue_label,
         });
@@ -1701,17 +1714,9 @@ pub const State = struct {
     fn deinitCurrentControlFrames(s: *State) void {
         const allocator = s.scratch;
         s.break_fixups.deinit(allocator);
-        s.break_frame_lens.deinit(allocator);
-        s.break_frame_labels.deinit(allocator);
-        s.break_frame_catch_marker_depths.deinit(allocator);
-        s.break_frame_cleanup_drops.deinit(allocator);
-        s.break_frame_cross_cleanup_drops.deinit(allocator);
+        s.break_frames.deinit(allocator);
         s.continue_fixups.deinit(allocator);
-        s.continue_frame_lens.deinit(allocator);
-        s.continue_frame_labels.deinit(allocator);
-        s.continue_frame_break_frame_indices.deinit(allocator);
-        s.continue_frame_catch_marker_depths.deinit(allocator);
-        s.continue_frame_cleanup_drops.deinit(allocator);
+        s.continue_frames.deinit(allocator);
         for (s.label_frames.items) |*frame| {
             frame.deinit(allocator);
         }
@@ -1725,43 +1730,29 @@ pub const State = struct {
         const saved = ControlFrames{
             .top_break = s.top_break,
             .break_fixups = s.break_fixups,
-            .break_frame_lens = s.break_frame_lens,
-            .break_frame_labels = s.break_frame_labels,
-            .break_frame_catch_marker_depths = s.break_frame_catch_marker_depths,
-            .break_frame_cleanup_drops = s.break_frame_cleanup_drops,
-            .break_frame_cross_cleanup_drops = s.break_frame_cross_cleanup_drops,
+            .break_frames = s.break_frames,
             .continue_fixups = s.continue_fixups,
-            .continue_frame_lens = s.continue_frame_lens,
-            .continue_frame_labels = s.continue_frame_labels,
-            .continue_frame_break_frame_indices = s.continue_frame_break_frame_indices,
-            .continue_frame_catch_marker_depths = s.continue_frame_catch_marker_depths,
-            .continue_frame_cleanup_drops = s.continue_frame_cleanup_drops,
+            .continue_frames = s.continue_frames,
             .label_frames = s.label_frames,
             .pending_label_atom = s.pending_label_atom,
             .pending_label_chain = s.pending_label_chain,
             .label_aliases = s.label_aliases,
             .active_catch_marker_depth = s.active_catch_marker_depth,
             .using_block_frames = s.using_block_frames,
+            .using_block_state = s.using_block_state,
         };
         s.top_break = null;
         s.break_fixups = .empty;
-        s.break_frame_lens = .empty;
-        s.break_frame_labels = .empty;
-        s.break_frame_catch_marker_depths = .empty;
-        s.break_frame_cleanup_drops = .empty;
-        s.break_frame_cross_cleanup_drops = .empty;
+        s.break_frames = .empty;
         s.continue_fixups = .empty;
-        s.continue_frame_lens = .empty;
-        s.continue_frame_labels = .empty;
-        s.continue_frame_break_frame_indices = .empty;
-        s.continue_frame_catch_marker_depths = .empty;
-        s.continue_frame_cleanup_drops = .empty;
+        s.continue_frames = .empty;
         s.label_frames = .empty;
         s.pending_label_atom = null;
         s.pending_label_chain = .empty;
         s.label_aliases = .empty;
         s.active_catch_marker_depth = 0;
         s.using_block_frames = .empty;
+        s.using_block_state = .none;
         return saved;
     }
 
@@ -1775,23 +1766,16 @@ pub const State = struct {
         s.deinitCurrentControlFrames();
         s.top_break = saved.top_break;
         s.break_fixups = saved.break_fixups;
-        s.break_frame_lens = saved.break_frame_lens;
-        s.break_frame_labels = saved.break_frame_labels;
-        s.break_frame_catch_marker_depths = saved.break_frame_catch_marker_depths;
-        s.break_frame_cleanup_drops = saved.break_frame_cleanup_drops;
-        s.break_frame_cross_cleanup_drops = saved.break_frame_cross_cleanup_drops;
+        s.break_frames = saved.break_frames;
         s.continue_fixups = saved.continue_fixups;
-        s.continue_frame_lens = saved.continue_frame_lens;
-        s.continue_frame_labels = saved.continue_frame_labels;
-        s.continue_frame_break_frame_indices = saved.continue_frame_break_frame_indices;
-        s.continue_frame_catch_marker_depths = saved.continue_frame_catch_marker_depths;
-        s.continue_frame_cleanup_drops = saved.continue_frame_cleanup_drops;
+        s.continue_frames = saved.continue_frames;
         s.label_frames = saved.label_frames;
         s.pending_label_atom = saved.pending_label_atom;
         s.pending_label_chain = saved.pending_label_chain;
         s.label_aliases = saved.label_aliases;
         s.active_catch_marker_depth = saved.active_catch_marker_depth;
         s.using_block_frames = saved.using_block_frames;
+        s.using_block_state = saved.using_block_state;
     }
 
     pub fn truncateClassPrivateElements(self: *State, len: usize) void {

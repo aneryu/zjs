@@ -5,7 +5,7 @@
 //! compilation's arena belongs to one thread and allocates many small
 //! records, so that synchronization is pure overhead. This arena bumps a
 //! pointer, frees or resizes only its most recent allocation in place, and
-//! keeps its first chunk across `reset` so a reused arena allocates nothing
+//! can keep one chunk across `reset` so a reused arena allocates nothing
 //! from its child until it outgrows it.
 
 const std = @import("std");
@@ -26,7 +26,9 @@ pub const BumpArena = struct {
     };
 
     const header_size = std.mem.alignForward(usize, @sizeOf(Chunk), 16);
-    pub const min_chunk_size = 16 * 1024;
+    // Small compilations retain this storage between evals. Grow from 1 KiB;
+    // a request larger than the geometric step gets its full size at once.
+    pub const min_chunk_size = 1024;
 
     pub fn init(child: Allocator) BumpArena {
         return .{ .child = child };
@@ -53,9 +55,7 @@ pub const BumpArena = struct {
     }
 
     /// Drop every allocation. The largest chunk of at most `retain_limit`
-    /// bytes is kept for reuse; every other chunk is freed. Chunks double,
-    /// so the largest is at least half of what the arena held and an arena
-    /// reused for the same work needs at most one chunk more.
+    /// bytes is kept for reuse; every other chunk is freed.
     pub fn reset(self: *BumpArena, retain_limit: usize) void {
         var chunk = self.chunk;
         var kept: ?*Chunk = null;
@@ -94,9 +94,14 @@ pub const BumpArena = struct {
     }
 
     fn newChunk(self: *BumpArena, request: usize, alignment: Alignment) bool {
-        const previous_size = if (self.chunk) |chunk| chunk.size else 0;
         const needed = header_size + request + alignment.toByteUnits();
-        const size = @max(needed, @max(min_chunk_size, previous_size * 2));
+        var size = @max(min_chunk_size, needed);
+        if (self.chunk) |previous| {
+            // A large first chunk can come from reset or one large request.
+            // Grow the overflow chunks from the current workload's demand.
+            if (previous.previous != null or previous.size == min_chunk_size)
+                size = @max(size, previous.size * 2);
+        }
         const bytes = self.child.alignedAlloc(u8, .@"16", size) catch return false;
         const chunk: *Chunk = @ptrCast(bytes.ptr);
         chunk.* = .{ .previous = self.chunk, .size = size };
@@ -144,6 +149,26 @@ pub const BumpArena = struct {
         if (self.isLast(memory)) self.cursor = @intFromPtr(memory.ptr);
     }
 };
+
+test "bump arena grows overflow chunks independently of a large retained chunk" {
+    var arena = BumpArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const large_size = 16 * BumpArena.min_chunk_size;
+    _ = try a.alloc(u8, large_size);
+    const retained = arena.capacityBytes();
+    arena.reset(retained);
+    const large = try a.alloc(u8, large_size);
+    large[large.len - 1] = 42;
+
+    const small = try a.alloc(u8, 32);
+    small[0] = 17;
+    try std.testing.expectEqual(retained + BumpArena.min_chunk_size, arena.capacityBytes());
+    _ = try a.alloc(u8, BumpArena.min_chunk_size);
+    try std.testing.expectEqual(retained + 3 * BumpArena.min_chunk_size, arena.capacityBytes());
+    try std.testing.expectEqual(@as(u8, 42), large[large.len - 1]);
+    try std.testing.expectEqual(@as(u8, 17), small[0]);
+}
 
 test "bump arena allocates, grows the last allocation in place and keeps its first chunk" {
     var arena = BumpArena.init(std.testing.allocator);

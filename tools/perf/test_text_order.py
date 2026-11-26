@@ -48,8 +48,10 @@ class TextOrderTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as temp:
             layout = Path(temp) / "layout.ld"
+            tail = ("  .text : { *(.text .text.*) }\n}\nINSERT AFTER .bss;\n"
+                    "SECTIONS { .rodata.zjs.tables : { *(.rodata.zjs.unicode) } }\nINSERT AFTER .text;\n")
             layout.write_text("SECTIONS\n{\n  .island : { KEEP(*(.island)) }\n\n"
-                              + text_order.BEGIN + "  stale\n" + text_order.END + "}\n\nINSERT BEFORE .text;\n")
+                              + text_order.BEGIN + "  stale\n" + text_order.END + tail)
             source = Path(temp) / "profile.json"
             source.write_text(json.dumps(profile))
             text_order.write(argparse.Namespace(profile=[source], layout=layout))
@@ -61,8 +63,97 @@ class TextOrderTest(unittest.TestCase):
                 + '    *(".text.vm.run" ".text.unlikely.vm.run")\n'
                 + '    *(".text.vm.Map(\\[\\]u8).get" ".text.unlikely.vm.Map(\\[\\]u8).get")\n'
                 + "  }\n"
-                + text_order.END + "}\n\nINSERT BEFORE .text;\n",
+                + text_order.END + tail,
             )
+
+    def test_window_groups_coexecuted_functions_and_accounts_for_wildcards(self):
+        workloads = {"one": ["a", "b", "worker__func_1"], "two": ["a", "b"],
+                     "three": ["c", "d"], "four": ["c", "d"]}
+        sizes = {"a": 5, "c": 4, "worker__func_1": 1, "worker__func_2": 9, "b": 5, "d": 6}
+        selectors = {name: tuple(text_order.section_patterns(name)) for name in sizes}
+        profile = {"workloads": list(workloads), "touched": workloads}
+        order = text_order.window_order([profile], sizes, selectors, 10)
+        self.assertEqual(order, [selectors[name] for name in ["a", "b", "c", "d", "worker__func_1"]])
+        # The unseen instantiation fills the window with its observed sibling.
+        # Without it the worker fits beside 'a', before the larger singleton.
+        profile["touched"] = {"one": ["a", "worker__func_1"], "two": ["a"],
+                              "three": ["c"], "four": ["c"]}
+        self.assertEqual(text_order.window_order([profile], sizes, selectors, 10),
+                         [selectors[name] for name in ["a", "c", "worker__func_1"]])
+        del sizes["worker__func_2"]
+        self.assertEqual(text_order.window_order([profile], sizes, selectors, 10),
+                         [selectors[name] for name in ["a", "worker__func_1", "c"]])
+
+    def test_keep_unobserved_preserves_tail_order_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            layout = Path(temp) / "layout.ld"
+            source = Path(temp) / "profile.json"
+            names = ["first", "second", "third"]
+            profile = {"symbols": [[name, 4] for name in names], "workloads": ["main"],
+                       "touched": {"main": names}}
+            layout.write_text(text_order.BEGIN + text_order.END)
+            args = argparse.Namespace(profile=[source], layout=layout)
+            source.write_text(json.dumps(profile))
+            text_order.write(args)
+            second = '    *(".text.second" ".text.unlikely.second")\n'
+            part = ("  }\n  .text.zjs.ordered.part1 (ALIGN(., 16384) + CONSTANT(MAXPAGESIZE)) : "
+                    "AT(LOADADDR(.text.zjs.ordered) + (ADDR(.text.zjs.ordered.part1) - ADDR(.text.zjs.ordered)) "
+                    "- 1 * CONSTANT(MAXPAGESIZE))\n  {\n")
+            first = '    *(".text.first" ".text.unlikely.first")\n'
+            aligned_first = "    . = ALIGN(4096);\n" + first
+            layout.write_text(layout.read_text().replace(second, part + second).replace(first, aligned_first))
+            profile["touched"]["main"] = ["third"]
+            source.write_text(json.dumps(profile))
+            text_order.write(args, keep_unobserved=True)
+            result = layout.read_text()
+            self.assertIn(part + second, result)
+            self.assertIn(aligned_first, result)
+            selectors = [line for line in result.splitlines() if line.startswith("    *(")]
+            self.assertEqual(selectors, [f'    *(".text.{name}" ".text.unlikely.{name}")'
+                                         for name in ["third", "first", "second"]])
+            text_order.write(args, keep_unobserved=True)
+            self.assertEqual(layout.read_text(), result)
+
+    def test_profiled_function_in_fixed_suffix_stays_there(self):
+        with tempfile.TemporaryDirectory() as temp:
+            layout = Path(temp) / "layout.ld"
+            source = Path(temp) / "profile.json"
+            suffix = '    *(".text.asyncJob" ".text.unlikely.asyncJob")\n'
+            source.write_text(json.dumps({"symbols": [["asyncJob", 64], ["helper", 4]],
+                                          "workloads": ["module"], "touched": {"module": ["asyncJob", "helper"]},
+                                          "aliases": {"helper": ["asyncJob"]}}))
+            args = argparse.Namespace(profile=[source], layout=layout)
+            for window in [None, 32]:
+                layout.write_text(text_order.BEGIN + text_order.END + suffix)
+                text_order.write(args, window_bytes=window)
+                generated, fixed = layout.read_text().split(text_order.END)
+                self.assertIn('".text.helper"', generated)
+                self.assertNotIn("asyncJob", generated)
+                self.assertEqual(fixed, suffix)
+
+    def test_profiled_dispatch_instantiations_select_their_shared_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            layout = Path(temp) / "layout.ld"
+            source = Path(temp) / "profile.json"
+            selector = '    *(".text.zjs.dispatch.opBinary" ".text.unlikely.zjs.dispatch.opBinary")\n'
+            layout.write_text(text_order.BEGIN + selector + text_order.END)
+            names = ["exec.tailcall_dispatch.opBinary__struct_1.handler",
+                     "exec.tailcall_dispatch.opBinary__struct_2.handler",
+                     "exec.tailcall_dispatch.op_drop"]
+            source.write_text(json.dumps({"symbols": [[name, 8] for name in names],
+                                          "workloads": ["script"], "touched": {"script": names}}))
+            text_order.write(argparse.Namespace(profile=[source], layout=layout))
+            result = layout.read_text()
+            self.assertEqual(result.count(selector), 1)
+            self.assertNotIn("__struct_", result)
+            self.assertIn('".text.exec.tailcall_dispatch.op_drop"', result)
+            layout.write_text(text_order.BEGIN + text_order.END)
+            text_order.write(argparse.Namespace(profile=[source], layout=layout))
+            fresh = layout.read_text()
+            self.assertIn('".text.exec.tailcall_dispatch.opBinary__struct_*.handler"', fresh)
+            self.assertEqual(fresh.count('".text.zjs.dispatch.opBinary"'), 1)
+            text_order.write(argparse.Namespace(profile=[source], layout=layout), keep_unobserved=True)
+            self.assertEqual(layout.read_text(), fresh)
 
 
 if __name__ == "__main__":

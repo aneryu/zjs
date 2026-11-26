@@ -150,8 +150,8 @@ fn inParameterScope(fd: *const function_def_mod.FunctionDef, level: i32) bool {
     return scope == 1;
 }
 
-fn addEvalVariables(fd: *function_def_mod.FunctionDef) FinalizeError!void {
-    if (!fd.has_eval_call) return;
+noinline fn addEvalVariables(fd: *function_def_mod.FunctionDef) FinalizeError!void {
+    std.debug.assert(fd.has_eval_call);
 
     if (!fd.is_eval and !fd.is_strict_mode) {
         if (fd.var_object_idx == null) {
@@ -322,7 +322,7 @@ fn prepareCurrentBeforeChildren(
         arg.open_binding_idx = function_bytecode.no_open_binding;
     }
     fd.rebuildFinalScopeLinks() catch return error.InvalidBytecode;
-    try addEvalVariables(fd);
+    if (fd.has_eval_call) try addEvalVariables(fd);
     try addGlobalVariables(fd);
     if (root_module_record) |record| {
         if (!fd.is_module) return error.InvalidBytecode;
@@ -356,30 +356,27 @@ fn prepareCurrentBeforeChildren(
 /// is still available. No vars/args grouping is part of the contract:
 /// every assigned index must be unique and the complete set must be dense.
 fn validateOpenBindingIndices(fd: *const function_def_mod.FunctionDef, count: u16) FinalizeError!void {
-    const seen = fd.allocator.alloc(bool, count) catch return error.OutOfMemory;
-    defer fd.allocator.free(seen);
-    @memset(seen, false);
+    var local: [1]u64 = .{0};
+    const words = std.mem.alignForward(usize, count, 64) / 64;
+    const seen = if (words <= local.len) &local else try fd.allocator.alloc(u64, words);
+    defer if (words > local.len) fd.allocator.free(seen);
+    if (words > local.len) @memset(seen, 0);
 
     var captured_count: u32 = 0;
-    for (fd.vars) |vd| {
-        if (!vd.is_captured) {
-            if (vd.open_binding_idx != function_bytecode.no_open_binding) return error.InvalidBytecode;
-            continue;
+    for ([2][]const function_def_mod.VarDef{ fd.vars, fd.args }) |rows| {
+        for (rows) |row| {
+            const index = row.open_binding_idx;
+            if (!row.is_captured) {
+                if (index != function_bytecode.no_open_binding) return error.InvalidBytecode;
+                continue;
+            }
+            if (index >= count) return error.InvalidBytecode;
+            const word = &seen[index / 64];
+            const mask = @as(u64, 1) << @as(u6, @truncate(index));
+            if (word.* & mask != 0) return error.InvalidBytecode;
+            word.* |= mask;
+            captured_count += 1;
         }
-        if (vd.open_binding_idx >= count) return error.InvalidBytecode;
-        if (seen[vd.open_binding_idx]) return error.InvalidBytecode;
-        seen[vd.open_binding_idx] = true;
-        captured_count += 1;
-    }
-    for (fd.args) |arg| {
-        if (!arg.is_captured) {
-            if (arg.open_binding_idx != function_bytecode.no_open_binding) return error.InvalidBytecode;
-            continue;
-        }
-        if (arg.open_binding_idx >= count) return error.InvalidBytecode;
-        if (seen[arg.open_binding_idx]) return error.InvalidBytecode;
-        seen[arg.open_binding_idx] = true;
-        captured_count += 1;
     }
     if (captured_count != count or fd.var_ref_count != count) return error.InvalidBytecode;
 }
@@ -539,36 +536,8 @@ fn createFunctionBytecodeAfterChildren(
 
     // Every fallible artifact allocation happens before owner commit.
     const fb = try fb_mod.FunctionBytecode.createProductionShell(rt, layout);
-    const slice = fb[0..1];
-    var shell_owned = true;
-    errdefer if (shell_owned) fb_mod.FunctionBytecode.destroyProductionShell(rt, fb, layout.famBytes());
-
-    // Populate owner-free FAM storage. Code bytes contain numeric atom IDs,
-    // while every row/value slot is initialized with its non-owning null
-    // sentinel. An allocation failure above can therefore free the single
-    // raw FB allocation without touching FunctionDef's owners.
-    const cpool = layout.cpoolSliceMut(fb);
-    const vardefs = layout.vardefsSliceMut(fb);
-    for (fd.args, vardefs[0..fd.args.len]) |arg, *out| {
-        out.* = fb_mod.BytecodeVarDef.fromCompile(arg, arg.scope_next);
-        out.var_name = atom.null_atom;
-    }
-    for (fd.vars, vardefs[fd.args.len..]) |local, *out| {
-        out.* = fb_mod.BytecodeVarDef.fromCompile(local, local.scope_next);
-        out.var_name = atom.null_atom;
-    }
-
-    const closure_var = layout.closureVarSliceMut(fb);
-    for (fd.closure_var, closure_var) |compile_cv, *runtime_cv| {
-        runtime_cv.* = compile_cv;
-        runtime_cv.var_name = atom.null_atom;
-    }
-
-    const byte_code = layout.byteCodeSliceMut(fb);
-    @memcpy(byte_code, lowered.code);
-
-    commitOwners(fd, compile_context, &lowered, rt, fb, layout, vardefs, closure_var, cpool, &shell_owned, disasm_enabled);
-    return slice;
+    commitOwners(fd, compile_context, &lowered, rt, fb, layout, disasm_enabled);
+    return fb[0..1];
 }
 
 /// Owner commit. `void` makes a `try` in this body a compile error.
@@ -579,12 +548,10 @@ fn commitOwners(
     rt: *runtime.JSRuntime,
     fb: *fb_mod.FunctionBytecode,
     layout: fb_mod.FunctionLayout,
-    vardefs: []fb_mod.BytecodeVarDef,
-    closure_var: []fb_mod.BytecodeClosureVar,
-    cpool: []JSValue,
-    shell_owned: *bool,
     disasm_enabled: bool,
 ) void {
+    // CompileAtomScope roots the encoded IDs through publication.
+    @memcpy(layout.byteCodeSliceMut(fb), lowered.code);
     const dbg = fb.debugInfoMut().?;
     const hot_extension = layout.hotExtensionPtrMut(fb).?;
     fb.applyFlags(.{
@@ -616,29 +583,26 @@ fn commitOwners(
     hot_extension.script_or_module = fd.script_or_module;
     fd.script_or_module = atom.null_atom;
 
+    const vardefs = layout.vardefsSliceMut(fb);
     for (fd.args, vardefs[0..fd.args.len]) |*arg, *out| {
-        out.var_name = arg.var_name;
+        out.* = fb_mod.BytecodeVarDef.fromCompile(arg.*, arg.scope_next);
         arg.var_name = atom.null_atom;
     }
-    for (fd.vars, vardefs[fd.args.len..][0..fd.vars.len]) |*local, *out| {
-        out.var_name = local.var_name;
+    for (fd.vars, vardefs[fd.args.len..]) |*local, *out| {
+        out.* = fb_mod.BytecodeVarDef.fromCompile(local.*, local.scope_next);
         local.var_name = atom.null_atom;
     }
-    for (fd.closure_var, closure_var) |*compile_cv, *runtime_cv| {
-        runtime_cv.var_name = compile_cv.var_name;
+    for (fd.closure_var, layout.closureVarSliceMut(fb)) |*compile_cv, *runtime_cv| {
+        runtime_cv.* = compile_cv.*;
         compile_cv.var_name = atom.null_atom;
     }
 
+    const cpool = layout.cpoolSliceMut(fb);
     for (fd.cpool, cpool) |*source, *out| {
         out.* = source.*;
         source.* = JSValue.undefinedValue();
     }
     fd.cpool_count = 0;
-
-    // The copied code is now authoritative for these atom owners. Clear
-    // every scratch-ledger slot without changing its backing pointer or
-    // capacity; lowered.deinit then frees only the raw backing allocation.
-    for (lowered.atom_operands) |*owner| owner.* = atom.null_atom;
 
     const pc2line_buf = lowered.pc2line_buf;
     lowered.pc2line_buf = &.{};
@@ -667,7 +631,6 @@ fn commitOwners(
     // on the next line owns the edge that keeps them alive. Nothing
     // allocates between the two registrations.
     for (cpool) |*slot| bigint_mod.BigInt.registerReservedValue(rt, slot.*);
-    shell_owned.* = false;
     rt.gc.addInitializedWithSizeNoFail(&fb.header, fb.heapByteSizeWithLayout(layout));
 
     if (disasm_enabled) printDisassembly(fb, rt.atoms);
@@ -735,6 +698,7 @@ fn publishLoweredMetadata(
             .closure_var_count = def.closure_var.len,
         },
     );
+    function.installAtomOperandsWithCapacity(&.{}, 0);
 }
 
 // Keep the final bytecode verification walk as its own compiler stage.
@@ -750,6 +714,8 @@ noinline fn computeStackSizeForCurrentBytecode(
     // allocator; published artifacts retain their explicit Runtime owner.
     return stack_size.compute(function.code, .{
         .scratch_allocator = function.scratch,
+        .linear_control_flow = function.linear_control_flow,
+        .has_catch_positions = function.has_catch_positions,
         .interrupt_runtime = function.interrupt_runtime,
         .returns_balanced_out = leaf_returns_balanced,
         .final_artifact = final_artifact,
@@ -770,6 +736,28 @@ fn encodePc2Line(function: *bytecode_function.Bytecode) !void {
     // at commit, so no temporary/copy/shrink path remains.
     function.installPc2Line(encoded.bytes);
     encoded.bytes = &.{};
+    function.releaseSourceLocations();
+}
+
+test "encoding pc2line consumes the source ledger only on success" {
+    const rt = try runtime.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var function = bytecode_function.Bytecode.init(std.testing.allocator, std.testing.allocator, rt.atoms, atom.null_atom);
+    defer function.deinit();
+    const backing = try std.testing.allocator.alloc(pc2line.SourceLocSlot, 8);
+    const point = pc2line.SourceLocSlot{ .pc = 3, .line_num = 7, .col_num = 9 };
+    backing[0] = point;
+    function.source_loc_slots = backing[0..1];
+    function.source_loc_capacity = backing.len;
+
+    function.pc2line_allocator = std.testing.failing_allocator;
+    try std.testing.expectError(error.OutOfMemory, encodePc2Line(&function));
+    try std.testing.expectEqualSlices(pc2line.SourceLocSlot, &.{point}, function.source_loc_slots);
+    function.pc2line_allocator = std.testing.allocator;
+    try encodePc2Line(&function);
+    try std.testing.expectEqual(@as(usize, 0), function.source_loc_capacity);
+    try std.testing.expectEqual(@as(usize, 0), function.source_loc_slots.len);
+    try std.testing.expectEqualDeep(point, try pc2line.findSourceLocation(function.pc2line_buf, point.pc));
 }
 
 fn installChildFunctionBytecodes(
@@ -780,44 +768,60 @@ fn installChildFunctionBytecodes(
 ) FinalizeError!void {
     const rt = compile_context.realm.runtime;
     try validateRuntimeIdentity(fd, rt);
+    try prepareCurrentBeforeChildren(fd, root_module_record);
+    if (fd.child_list.len == 0) {
+        fd.scope_link_cache = .disabled;
+        return;
+    }
+    try finalizeDescendants(fd, compile_context, disasm_enabled);
+}
+
+fn finalizeDescendants(
+    fd: *function_def_mod.FunctionDef,
+    compile_context: CompileContext,
+    disasm_enabled: bool,
+) FinalizeError!void {
+    const rt = compile_context.realm.runtime;
     const Frame = struct {
         function_def: *function_def_mod.FunctionDef,
         next_child: usize = 0,
     };
 
-    var frames: std.ArrayList(Frame) = .empty;
+    // The current parent stays local. Only a child that has children of
+    // its own can suspend it and require an entry in the ancestor stack.
+    var current = Frame{ .function_def = fd };
+    var ancestors: std.ArrayList(Frame) = .empty;
     defer {
-        // Also revoke every outstanding proof on preparation, allocation
-        // or lowering failure. No proof may escape this traversal.
-        for (frames.items) |frame| frame.function_def.scope_link_cache = .disabled;
-        frames.deinit(fd.artifacts);
+        current.function_def.scope_link_cache = .disabled;
+        for (ancestors.items) |frame| frame.function_def.scope_link_cache = .disabled;
+        ancestors.deinit(fd.artifacts);
     }
-    try prepareCurrentBeforeChildren(fd, root_module_record);
-    try array_list_erased.append(&frames, fd.artifacts, .{ .function_def = fd });
     fd.scope_link_cache = .unproven;
 
-    while (frames.items.len != 0) {
-        const frame_index = frames.items.len - 1;
-        const current = frames.items[frame_index].function_def;
-        if (frames.items[frame_index].next_child < current.child_list.len) {
-            const child = current.child_list[frames.items[frame_index].next_child];
-            frames.items[frame_index].next_child += 1;
+    while (true) {
+        var child: *function_def_mod.FunctionDef = undefined;
+        if (current.next_child < current.function_def.child_list.len) {
+            child = current.function_def.child_list[current.next_child];
+            current.next_child += 1;
             try validateRuntimeIdentity(child, rt);
             const cpool_idx = child.parent_cpool_idx orelse return error.InvalidBytecode;
-            if (cpool_idx >= current.cpool.len) return error.InvalidBytecode;
+            if (cpool_idx >= current.function_def.cpool.len) return error.InvalidBytecode;
             try prepareCurrentBeforeChildren(child, null);
-            try array_list_erased.append(&frames, fd.artifacts, .{ .function_def = child });
-            child.scope_link_cache = .unproven;
-            continue;
+            if (child.child_list.len != 0) {
+                try array_list_erased.append(&ancestors, fd.artifacts, current);
+                current = .{ .function_def = child };
+                child.scope_link_cache = .unproven;
+                continue;
+            }
+        } else {
+            child = current.function_def;
+            current = ancestors.pop() orelse break;
         }
 
-        _ = frames.pop();
-        current.scope_link_cache = .disabled;
-        if (frames.items.len == 0) break;
-
-        const parent = frames.items[frames.items.len - 1].function_def;
-        const idx: usize = current.parent_cpool_idx orelse return error.InvalidBytecode;
-        const fb_slice = try createFunctionBytecodeAfterChildren(current, compile_context, disasm_enabled);
+        child.scope_link_cache = .disabled;
+        const parent = current.function_def;
+        const idx: usize = child.parent_cpool_idx orelse return error.InvalidBytecode;
+        const fb_slice = try createFunctionBytecodeAfterChildren(child, compile_context, disasm_enabled);
         const fb = &fb_slice[0];
         const value = JSValue.functionBytecode(&fb.header);
         const old_value = parent.cpool[idx];
@@ -826,14 +830,66 @@ fn installChildFunctionBytecodes(
     }
 }
 
+test "open binding proof spans arguments and locals without allocating for one word" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const rt = try runtime.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var fd = function_def_mod.FunctionDef.init(failing.allocator(), rt.nativeAllocator(), rt.atoms, atom.ids.name);
+    var rows: [65]function_def_mod.VarDef = undefined;
+    for (&rows, 0..) |*row, i| row.* = .{
+        .var_name = atom.ids.name,
+        .scope_level = 0,
+        .is_captured = true,
+        .open_binding_idx = @intCast(i),
+    };
+    fd.args = rows[0..32];
+    fd.vars = rows[32..64];
+    fd.var_ref_count = 64;
+    try validateOpenBindingIndices(&fd, 64);
+    try std.testing.expect(!failing.has_induced_failure);
+    rows[63].open_binding_idx = 0;
+    try std.testing.expectError(error.InvalidBytecode, validateOpenBindingIndices(&fd, 64));
+    rows[63].open_binding_idx = 63;
+    fd.vars = rows[32..];
+    fd.var_ref_count = 65;
+    try std.testing.expectError(error.OutOfMemory, validateOpenBindingIndices(&fd, 65));
+    fd.allocator = std.testing.allocator;
+    try validateOpenBindingIndices(&fd, 65);
+    rows[64].is_captured = false;
+    try std.testing.expectError(error.InvalidBytecode, validateOpenBindingIndices(&fd, 65));
+    rows[64].open_binding_idx = function_bytecode.no_open_binding;
+    try std.testing.expectError(error.InvalidBytecode, validateOpenBindingIndices(&fd, 65));
+}
+
+test "preparing a function without children needs no traversal allocation" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const rt = try runtime.JSRuntime.create(failing.allocator(), .{});
+    defer rt.destroy();
+    const realm = try context.RealmContext.create(rt, .{});
+    defer realm.destroy();
+    var fd = function_def_mod.FunctionDef.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, atom.ids.name);
+    defer fd.deinit(rt);
+    const input = try rt.nativeAllocator().create(compiler.Builder);
+    input.* = compiler.Builder.init(rt.nativeAllocator(), rt.atoms);
+    fd.builder = input;
+    _ = try fd.appendScope(-1);
+    try input.emitOp(opcode.op.return_undef);
+
+    failing.fail_index = failing.alloc_index;
+    defer failing.fail_index = std.math.maxInt(usize);
+    try installChildFunctionBytecodes(&fd, null, .{ .realm = realm }, false);
+    try std.testing.expectEqual(function_def_mod.FinalizationState.prepared, fd.finalization_state);
+    try std.testing.expectEqual(function_def_mod.ScopeLinkCache.disabled, fd.scope_link_cache);
+}
+
 test "scope proof cache is revoked on successful and failed finalization" {
     const rt = try runtime.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
     const realm = try context.RealmContext.create(rt, .{});
     defer realm.destroy();
     const name = try rt.internAtom("scope-cache-cleanup");
-    const Exit = enum { success, prepare_error, lowering_error };
-    for ([_]Exit{ .success, .prepare_error, .lowering_error }) |exit_kind| {
+    const Exit = enum { success, prepare_error, lowering_error, nested_success, nested_lowering_error };
+    for (std.enums.values(Exit)) |exit_kind| {
         var parent = function_def_mod.FunctionDef.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, name);
         defer parent.deinit(rt);
         _ = try parent.appendScope(-1);
@@ -843,16 +899,23 @@ test "scope proof cache is revoked on successful and failed finalization" {
         parent.builder = input;
         try input.emitOp(opcode.op.return_undef);
 
-        const child_count: usize = if (exit_kind == .lowering_error) 2 else 1;
+        const child_count: usize = switch (exit_kind) {
+            .nested_success, .nested_lowering_error => 3,
+            .lowering_error => 2,
+            else => 1,
+        };
         for (0..child_count) |child_index| {
+            // In the nested cases the last function is a grandchild.
+            // The first sibling has already established a proof on the root.
+            const owner = if (child_index == 2) parent.child_list[1] else &parent;
             const child = blk: {
                 const def = try rt.nativeAllocator().create(function_def_mod.FunctionDef);
                 errdefer rt.nativeAllocator().destroy(def);
                 def.* = function_def_mod.FunctionDef.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, name);
-                try parent.addChild(def);
+                try owner.addChild(def);
                 break :blk def;
             };
-            child.parent_cpool_idx = @intCast(try parent.appendCpoolOwned(JSValue.undefinedValue()));
+            child.parent_cpool_idx = @intCast(try owner.appendCpoolOwned(JSValue.undefinedValue()));
             _ = try child.appendScope(-1);
             if (exit_kind != .prepare_error) {
                 const body = try rt.nativeAllocator().create(compiler.Builder);
@@ -862,13 +925,12 @@ test "scope proof cache is revoked on successful and failed finalization" {
                 try body.emitOp(opcode.op.drop);
                 try body.emitOp(opcode.op.return_undef);
             }
-            // The first child establishes a parent proof. A later child
-            // then fails the artifact preflight after its frame is popped.
-            if (child_index == 1) child.arg_count = -1;
+            if ((exit_kind == .lowering_error or exit_kind == .nested_lowering_error) and child_index + 1 == child_count)
+                child.arg_count = -1;
         }
 
         const before = function_def_mod.ScopeProofTestCounters.validations;
-        if (exit_kind == .success) {
+        if (exit_kind == .success or exit_kind == .nested_success) {
             try installChildFunctionBytecodes(&parent, null, .{ .realm = realm }, false);
         } else {
             try std.testing.expectError(error.InvalidBytecode, installChildFunctionBytecodes(&parent, null, .{ .realm = realm }, false));
@@ -880,6 +942,11 @@ test "scope proof cache is revoked on successful and failed finalization" {
         try std.testing.expectEqual(function_def_mod.ScopeLinkCache.disabled, parent.scope_link_cache);
         for (parent.child_list) |child| {
             try std.testing.expectEqual(function_def_mod.ScopeLinkCache.disabled, child.scope_link_cache);
+            for (child.child_list) |grandchild| {
+                try std.testing.expectEqual(function_def_mod.ScopeLinkCache.disabled, grandchild.scope_link_cache);
+                if (exit_kind == .nested_success)
+                    try std.testing.expectEqual(function_def_mod.FinalizationState.resolved, grandchild.finalization_state);
+            }
         }
     }
 }

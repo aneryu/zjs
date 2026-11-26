@@ -49,9 +49,6 @@ pub const RealmValueSlot = enum(u8) {
     async_generator_function_constructor,
     async_generator_function_prototype,
     iterator_helper_prototype,
-    /// Internal Array of the intrinsic %Int8Array% .. %BigUint64Array%,
-    /// indexed by `typed_array_names.Kind` (one slot keeps the layout pins).
-    typed_array_constructors,
     wrap_for_valid_iterator_prototype,
     /// %Iterator%, for `Iterator.prototype.constructor` (§27.1.4.1).
     iterator_constructor,
@@ -303,7 +300,7 @@ pub const AutoInitState = struct {
     /// the same two words for every function of the realm, so one record
     /// serves them all and creating a function allocates none.
     prototype: property.AutoInitSlot,
-    /// Records behind the PROP and MODULE_NS slots.
+    /// Records behind method tables, single properties and module exports.
     records: AutoInitRecords = .{},
 };
 
@@ -311,8 +308,8 @@ pub const AutoInitState = struct {
 ///
 /// A slot holds a pointer to its record, and the record names the realm, so
 /// the records live as long as the realm does and are freed with it. They are
-/// handed out from blocks: a method table installs its whole run at once
-/// (`reserve`), single definitions take the tail of the last block (`add`).
+/// handed out from blocks. A static method table shares one record across
+/// its predefined keys. Dynamic descriptor lists reserve consecutive records.
 /// Nothing here collects -- the bootstrap loops that install the slots have no
 /// safepoint.
 pub const AutoInitRecords = struct {
@@ -372,6 +369,51 @@ pub const AutoInitRecords = struct {
     }
 };
 
+/// All elements are traced, including intrinsic TypedArray constructors whose
+/// global properties can be overwritten. Unused slots hold JS null. Presence
+/// bits distinguish an absent named value from a stored JS null or undefined.
+const RealmValueCache = struct {
+    const count = @backingInt(RealmValueSlot.count);
+    const typed_arrays = @import("typed_array_names.zig");
+    // Element kind zero is reserved. Concrete kinds index the suffix directly.
+    values: [count + 1 + typed_arrays.concrete.len]JSValue = @splat(JSValue.nullValue()),
+    present: std.StaticBitSet(count) = .empty,
+
+    pub fn typedArrayConstructor(self: *const RealmValueCache, kind: typed_arrays.Kind) ?JSValue {
+        if (!kind.isNumeric() and !kind.isBigInt()) return null;
+        const constructor = self.values[count + @as(usize, @backingInt(kind))];
+        return if (constructor.is(.object)) constructor else null;
+    }
+
+    pub fn typedArraySlots(self: *RealmValueCache) *[typed_arrays.concrete.len]JSValue {
+        return self.values[count + 1 ..];
+    }
+
+    pub inline fn get(self: *const RealmValueCache, slot: RealmValueSlot) ?JSValue {
+        const id = @backingInt(slot);
+        return if (self.present.isSet(id)) self.values[id] else null;
+    }
+
+    pub fn set(self: *RealmValueCache, slot: RealmValueSlot, value: ?JSValue) void {
+        const id = @backingInt(slot);
+        self.values[id] = value orelse JSValue.nullValue();
+        self.present.setValue(id, value != null);
+    }
+};
+
+test "realm intrinsic cache distinguishes absent values from JavaScript null and undefined" {
+    var cache: RealmValueCache = .{};
+    const slot = RealmValueSlot.object_prototype;
+    try std.testing.expect(cache.get(slot) == null);
+    cache.set(slot, JSValue.nullValue());
+    try std.testing.expect(cache.get(slot).?.is(.null_value));
+    cache.set(slot, JSValue.undefinedValue());
+    try std.testing.expect(cache.get(slot).?.is(.undefined_value));
+    cache.set(slot, null);
+    try std.testing.expect(cache.get(slot) == null);
+    try std.testing.expect(cache.values[@backingInt(slot)].is(.null_value));
+}
+
 pub const RealmContext = struct {
     pub const gc_kind_tag: u8 = @backingInt(gc.GcKind.realm_context);
     pub const Options = ContextOptions;
@@ -380,13 +422,13 @@ pub const RealmContext = struct {
 
     comptime {
         std.debug.assert(@offsetOf(@This(), "header") == 0);
-        std.debug.assert(@sizeOf(@This()) == 1440);
+        std.debug.assert(@sizeOf(@This()) == 1312);
+        std.debug.assert(@offsetOf(@This(), "runtime") == 1176);
+        std.debug.assert(@offsetOf(@This(), "modules") == 512);
+        std.debug.assert(@offsetOf(@This(), "publication_state") == 1292);
+        std.debug.assert(@offsetOf(@This(), "global") == 584);
+        std.debug.assert(trace_list_previous_offset == 1304);
         std.debug.assert(@alignOf(@This()) == 16);
-        std.debug.assert(@offsetOf(@This(), "runtime") == 1304);
-        std.debug.assert(@offsetOf(@This(), "modules") == 640);
-        std.debug.assert(@offsetOf(@This(), "publication_state") == 1420);
-        std.debug.assert(@offsetOf(@This(), "global") == 712);
-        std.debug.assert(trace_list_previous_offset == 1432);
         std.debug.assert(trace_list_previous_offset + @sizeOf(?*gc.Header) == @sizeOf(@This()));
         // The tail hole must not overlap a declared field.
         for (@typeInfo(@This()).@"struct".field_names, @typeInfo(@This()).@"struct".field_types) |field_name, field_type| {
@@ -448,7 +490,7 @@ pub const RealmContext = struct {
     native_error_prototypes: [native_error_kind_count]JSValue = @splat(JSValue.nullValue()),
     cached_function_proto: ?*Object = null,
     cached_promise_proto: ?*Object = null,
-    cached_values: [@backingInt(RealmValueSlot.count)]?JSValue = @splat(null),
+    cached_values: RealmValueCache = .{},
     /// QuickJS's five context-owned initial shapes. Values live in each fresh
     /// object's property cells; the realm owns only these immutable layouts.
     array_shape: ?*shape.Shape = null,
@@ -489,7 +531,7 @@ pub const RealmContext = struct {
     host_scheduler: ?HostScheduler = null,
     module_source_loader: ?*const ModuleSourceLoader = null,
 
-    pub const trace_list_previous_offset: usize = 1432;
+    pub const trace_list_previous_offset: usize = @sizeOf(@This()) - @sizeOf(?*gc.Header);
 
     /// O(1) list predecessor stored in the compact layout's tail hole.
     pub inline fn traceListPreviousPtr(self: *RealmContext) *?*gc.Header {
@@ -849,9 +891,7 @@ pub const RealmContext = struct {
         self.eval_function = JSValue.nullValue();
         self.cached_function_proto = null;
         self.cached_promise_proto = null;
-        for (&self.cached_values) |*slot| {
-            slot.* = null;
-        }
+        self.cached_values = .{};
         for (&self.native_error_prototypes) |*slot| {
             slot.* = JSValue.nullValue();
         }
@@ -982,7 +1022,7 @@ pub const RealmContext = struct {
         if (self.regexp_result_shape) |owned| try visitor.shapeRoot(owned);
         if (self.iterator_result_shape) |owned| try visitor.shapeRoot(owned);
         for (self.function_shapes) |cached| if (cached) |owned| try visitor.shapeRoot(owned);
-        for (&self.cached_values) |*slot| if (slot.*) |*value| try visitor.value(value);
+        try visitor.values(&self.cached_values.values);
         if (self.regexp_legacy_statics) |legacy| {
             if (legacy.input) |*value| try visitor.value(value);
             if (legacy.last_match) |*value| try visitor.value(value);
@@ -1027,7 +1067,7 @@ pub const RealmContext = struct {
         if (self.regexp_result_shape) |owned| visitor.visitShape(owned);
         if (self.iterator_result_shape) |owned| visitor.visitShape(owned);
         for (self.function_shapes) |cached| if (cached) |owned| visitor.visitShape(owned);
-        for (&self.cached_values) |*slot| if (slot.*) |*value| visitor.visitValue(value);
+        for (&self.cached_values.values) |*slot| visitor.visitValue(slot);
         if (self.regexp_legacy_statics) |legacy| {
             if (legacy.input) |*value| visitor.visitValue(value);
             if (legacy.last_match) |*value| visitor.visitValue(value);

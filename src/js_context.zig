@@ -882,15 +882,16 @@ pub const JSContext = struct {
     }
 
     pub fn eval(self: *JSContext, source_text: []const u8, options: core.EvalOptions) Error!JSValue {
-        return self.evalImpl(source_text, options) catch |err| self.apiError(err);
+        return self.evalImpl(source_text, options, null) catch |err| self.apiError(err);
     }
 
-    fn evalImpl(self: *JSContext, source_text: []const u8, options: core.EvalOptions) !JSValue {
+    fn evalImpl(self: *JSContext, source_text: []const u8, options: core.EvalOptions, owner: ?*const std.mem.Allocator) !JSValue {
         self.discardStaleException();
         if (options.mode == .module and self.core.module_source_loader != null) {
+            defer if (owner) |allocator| allocator.free(source_text);
             return self.evalModuleWithLoader(source_text, options);
         }
-        return exec.eval_entry.eval(self.core, source_text, options);
+        return exec.eval_entry.evalWithSourceOwner(self.core, source_text, options, owner);
     }
 
     pub fn runJobs(self: *JSContext, output: ?*std.Io.Writer) Error!void {
@@ -1132,4 +1133,40 @@ fn arrayObjectFromValue(value: JSValue) !?*Object {
         object = objectFromValue(target) orelse return null;
     }
     return if (object.isArray()) object else null;
+}
+
+/// Evaluate a source buffer with an explicit owner through the Context exception boundary.
+pub fn evalInput(ctx: *JSContext, source: exec.module_graph.EntrySource, allocator: std.mem.Allocator, options: core.EvalOptions) JSContext.Error!JSValue {
+    const owner: ?*const std.mem.Allocator = if (source == .owned) &allocator else null;
+    return ctx.evalImpl(source.bytes(), options, owner) catch |err| ctx.apiError(err);
+}
+
+test "script input is released before a host callback and on syntax error" {
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = backing.allocator();
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const ctx = try JSContext.create(rt, .{});
+    defer ctx.destroy();
+
+    const Probe = struct {
+        fn released(call: *Call) JSValue {
+            const counter = call.state(std.testing.FailingAllocator);
+            return JSValue.boolean(counter.freed_bytes == counter.allocated_bytes);
+        }
+    };
+    _ = try ctx.defineFunction("released", Probe.released, .{ .state = @ptrCast(&backing) });
+    const source = try allocator.dupe(u8, "function saved() { return 17; } released()");
+    const result = try evalInput(ctx, .{ .owned = source }, allocator, .{});
+    try std.testing.expectEqual(@as(?bool, true), result.as(.boolean));
+    const later = try ctx.eval("saved.toString() === 'function saved() { return 17; }' && saved() === 17", .{});
+    try std.testing.expectEqual(@as(?bool, true), later.as(.boolean));
+
+    const invalid = try allocator.dupe(u8, "const = ;");
+    try std.testing.expectError(error.JSException, evalInput(ctx, .{ .owned = invalid }, allocator, .{}));
+    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+    try std.testing.expect(ctx.hasException());
+    const borrowed = try evalInput(ctx, .{ .borrowed = "21 * 2" }, .failing, .{});
+    try std.testing.expectEqual(@as(?i32, 42), borrowed.as(.int));
+    try std.testing.expect(!ctx.hasException());
 }

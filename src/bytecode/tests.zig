@@ -293,9 +293,17 @@ test "createFunctionBytecode rejects a cross-runtime compile context before movi
     try std.testing.expectEqual(foreign_bytes, foreign_rt.allocation_diagnostics.allocated_bytes);
 }
 
+// These layout fixtures specifically exercise a pooled cell, including its
+// class/index byte and LIFO slot reuse. Start with trained size classes.
+fn usePooledFixtureCells(rt: *core.JSRuntime) void {
+    const slab = &rt.gc.cell_storage.slab;
+    slab.standalone_bytes = @splat(@TypeOf(slab.*).pooling_threshold);
+}
+
 test "FunctionBytecode uses the exact QJS base and optional inline tails" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
+    usePooledFixtureCells(rt);
 
     const extension_bytes = @sizeOf(bytecode.function_bytecode.FunctionBytecodeHotExtension);
     const Case = struct { debug: bool, extension: bool, fam_bytes: usize };
@@ -838,6 +846,7 @@ test "non-empty W1c5 fixture does not force the optional extension" {
 test "FunctionBytecode FAM builder zeroes a reused slab payload without touching metadata" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
+    usePooledFixtureCells(rt);
 
     const code = [_]u8{
         bytecode.opcode.op.undefined,
@@ -2618,6 +2627,7 @@ test "createFunctionBytecode accounts large finalized payload in large space" {
     defer rt.destroy();
 
     const name = try rt.internAtom("large_payload_function");
+    usePooledFixtureCells(rt);
 
     var fd = function_def.FunctionDef.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, name);
     defer fd.deinit(rt);

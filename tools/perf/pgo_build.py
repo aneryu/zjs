@@ -75,7 +75,7 @@ def target_options(ir):
 
 
 def separate_handlers(source, output):
-    section = re.compile(r' section "(\.text\.zjs\.op_handlers(?:\.tail)?)"')
+    section = re.compile(r' section "(\.text\.zjs\.(?:op_handlers(?:\.(?:tail|infrequent))?|infrequent))"')
     count = 0
     for line in source:
         if line.startswith("define ") and (match := section.search(line)):

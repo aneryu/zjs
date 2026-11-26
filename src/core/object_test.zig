@@ -361,6 +361,26 @@ test "collection classes store entries in class payload" {
     try std.testing.expectEqual(@as(i32, 1), map.collectionEntries()[0].key.as(.int).?);
     try std.testing.expectEqual(@as(i32, 2), map.collectionEntries()[0].value.as(.int).?);
 }
+test "strong and weak collections reserve one entry on first use" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+
+    const map = try Object.create(rt, class.ids.map, null);
+    try map.ensureCollectionEntryCapacity(rt, 1);
+    try std.testing.expectEqual(@as(usize, 1), map.collectionEntriesCapacity());
+    try std.testing.expectError(error.OutOfMemory, map.ensureCollectionEntryCapacity(rt, std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 1), map.collectionEntriesCapacity());
+    try map.ensureCollectionEntryCapacity(rt, 2);
+    try std.testing.expectEqual(@as(usize, 4), map.collectionEntriesCapacity());
+
+    const weak_set = try Object.create(rt, class.ids.weakset, null);
+    try weak_set.ensureWeakCollectionEntryCapacity(rt, 1);
+    try std.testing.expectEqual(@as(usize, 1), weak_set.weakCollectionEntriesSlot().capacity);
+    try std.testing.expectError(error.OutOfMemory, weak_set.ensureWeakCollectionEntryCapacity(rt, std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 1), weak_set.weakCollectionEntriesSlot().capacity);
+    try weak_set.ensureWeakCollectionEntryCapacity(rt, 5);
+    try std.testing.expectEqual(@as(usize, 8), weak_set.weakCollectionEntriesSlot().capacity);
+}
 test "buffer and typed array state use payload storage" {
     const rt = try JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();

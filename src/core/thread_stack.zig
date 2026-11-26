@@ -76,6 +76,74 @@ const windows_limits = if (windows_stack) struct {
 threadlocal var cached: Bounds = .{ .low = 0, .high = 0 };
 threadlocal var cached_valid: bool = false;
 
+// The low end of the initial thread's stack is constrained by RLIMIT_STACK
+// and the preceding mapping. Linux 6.11 added a direct lookup on /proc/self/maps.
+// Only use it when we can prove the resource limit is the binding constraint.
+const direct_stack_low = linux_pthread and builtin.abi.isGnu() and @sizeOf(usize) == 8 and
+    (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64);
+
+const ProcMapQuery = extern struct {
+    size: u64 = @sizeOf(ProcMapQuery),
+    query_flags: u64 = 0,
+    query_addr: u64,
+    vma_start: u64 = 0,
+    vma_end: u64 = 0,
+    vma_flags: u64 = 0,
+    vma_page_size: u64 = 0,
+    vma_offset: u64 = 0,
+    inode: u64 = 0,
+    dev_major: u32 = 0,
+    dev_minor: u32 = 0,
+    vma_name_size: u32 = 0,
+    build_id_size: u32 = 0,
+    vma_name_addr: u64 = 0,
+    build_id_addr: u64 = 0,
+
+    fn read(self: *ProcMapQuery, fd: i32) bool {
+        const linux = std.os.linux;
+        return linux.ioctl(fd, linux.IOCTL.IOWR('f', 17, ProcMapQuery), @intFromPtr(self)) == 0;
+    }
+};
+
+fn initialStackLow() ?usize {
+    const linux = std.os.linux;
+    if (linux.gettid() != linux.getpid()) return null;
+    const raw = linux.openat(linux.AT.FDCWD, "/proc/self/maps", .{ .CLOEXEC = true }, 0);
+    if (linux.errno(raw) != .SUCCESS) return null;
+    const fd: i32 = @intCast(raw);
+    defer _ = linux.close(fd);
+    const sp = @frameAddress();
+    var name: ["[stack]".len + 1]u8 = undefined;
+    var stack: ProcMapQuery = .{ .query_addr = sp, .vma_name_addr = @intFromPtr(&name), .vma_name_size = name.len };
+    if (!stack.read(fd) or stack.vma_name_size != name.len or
+        !std.mem.eql(u8, &name, "[stack]\x00")) return null;
+
+    var limit: linux.rlimit = undefined;
+    if (linux.getrlimit(.STACK, &limit) != 0 or limit.cur >= stack.vma_end) return null;
+    const low = stack.vma_end - std.mem.alignBackward(usize, limit.cur, std.heap.pageSize());
+    if (low >= sp) return null;
+    // COVERING_OR_NEXT_VMA must return the same stack when starting at low.
+    // If another mapping limits stack growth, let pthread determine the bounds.
+    var next: ProcMapQuery = .{ .query_addr = low, .query_flags = 0x10 };
+    if (!next.read(fd) or next.vma_start != stack.vma_start or next.vma_end != stack.vma_end) return null;
+    return low;
+}
+
+/// Lowest usable address for the native recursion guard. The GC queries the
+/// full pthread bounds independently the first time it needs the scan ceiling.
+pub fn lowAddress() ?usize {
+    if (comptime direct_stack_low) {
+        if (!cached_valid) {
+            if (cached.low != 0) return cached.low;
+            if (initialStackLow()) |low| {
+                cached.low = low;
+                return low;
+            }
+        }
+    }
+    return if (bounds()) |b| b.low else null;
+}
+
 /// The current thread's stack bounds, or null where the platform cannot say.
 pub fn bounds() ?Bounds {
     if (!cached_valid) {
@@ -97,4 +165,32 @@ test "the current thread's stack contains this frame" {
     const b = bounds() orelse return;
     const sp = @frameAddress();
     try std.testing.expect(b.low < sp and sp < b.high);
+}
+
+test "native guard low address agrees with pthread bounds" {
+    if (comptime !linux_pthread) return error.SkipZigTest;
+    const actual = linux_stack.query() orelse return error.SkipZigTest;
+    try std.testing.expectEqual(actual.low, lowAddress());
+    if (comptime direct_stack_low) {
+        if (initialStackLow()) |low| try std.testing.expectEqual(actual.low, low);
+    }
+    try std.testing.expectEqual(actual.high, bounds().?.high);
+    try std.testing.expectEqual(actual.low, lowAddress());
+}
+
+test "native guard uses the pthread bounds of a worker stack" {
+    if (comptime !linux_pthread or builtin.single_threaded) return error.SkipZigTest;
+    const Worker = struct {
+        fn run(matches: *bool) void {
+            const actual = linux_stack.query() orelse return;
+            if (comptime direct_stack_low) {
+                if (initialStackLow() != null) return;
+            }
+            matches.* = lowAddress() == actual.low and bounds().?.high == actual.high;
+        }
+    };
+    var matches = false;
+    const worker = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Worker.run, .{&matches});
+    worker.join();
+    try std.testing.expect(matches);
 }

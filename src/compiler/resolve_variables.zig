@@ -1503,7 +1503,9 @@ const Resolver = struct {
         if (label_done) |label_index| try self.bindProductLabel(label_index);
     }
 
-    fn lowerScopeRef(
+    // Keep reference and private-field lowering out of the instruction loop.
+    // Ordinary reads and writes only need lowerScopeVar.
+    noinline fn lowerScopeRef(
         self: *Resolver,
         position: u32,
         op_id: u8,
@@ -1547,7 +1549,7 @@ const Resolver = struct {
     }
 
     /// qjs:34277-34288, 32995-33034, 33250-33261, 33310-33337.
-    fn lowerScopeMakeRef(
+    noinline fn lowerScopeMakeRef(
         self: *Resolver,
         position: u32,
         position_next: u32,
@@ -1605,7 +1607,7 @@ const Resolver = struct {
         return position_next;
     }
 
-    fn lowerPrivateField(
+    noinline fn lowerPrivateField(
         self: *Resolver,
         position: u32,
         op_id: u8,
@@ -1633,7 +1635,7 @@ const Resolver = struct {
         );
     }
 
-    fn run(self: *Resolver) Error!void {
+    noinline fn run(self: *Resolver) Error!void {
         // qjs:34200-34234. Runtime redeclaration checks are emitted before the
         // walk can create any demand-driven ordinary-global closure rows.
         const fd = self.ctx.function_def orelse return error.NoFunctionDef;

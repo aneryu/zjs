@@ -7,7 +7,6 @@ const atom_module = @import("../core/atom.zig");
 const core = @import("../core/root.zig");
 const unicode = @import("../libs/unicode.zig");
 const lexer_mod = @import("../lexer.zig");
-const array_list_erased = @import("../core/array_list_erased.zig");
 const compiler = @import("../compiler/root.zig");
 const opcode = bytecode.opcode;
 const tok = root.token;
@@ -240,39 +239,38 @@ fn emitUsingDisposeStackForThrow(s: *State, stack_loc: u16, may_be_async: bool) 
 }
 
 fn armCurrentUsingBlockFrame(s: *State) Error!u16 {
-    if (s.using_block_frames.items.len == 0) return error.ParserInvariant;
-    const frame_index = s.using_block_frames.items.len - 1;
-    if (s.using_block_frames.items[frame_index].stack_loc) |stack_loc| return stack_loc;
-
+    switch (s.using_block_state) {
+        .none => return Error.ParserInvariant,
+        .armed => return s.using_block_frames.getLast().stack_loc,
+        .unarmed => {},
+    }
+    try s.using_block_frames.ensureUnusedCapacity(s.scratch, 1);
     const stack_loc = try emitCreateUsingDisposableStack(s);
-    var catch_label: ?compiler.LabelId = null;
     // zjs-only explicit-resource-management lowering: keep the
     // synthetic catch edge identity-native until final layout.
-    catch_label = try Emitter.newLabel(s);
-    try Emitter.jump(s, opcode.op.@"catch", catch_label.?);
+    const catch_label = try Emitter.newLabel(s);
+    try Emitter.jump(s, opcode.op.@"catch", catch_label);
     s.active_catch_marker_depth += 1;
-    s.using_block_frames.items[frame_index] = .{
+    s.using_block_frames.appendAssumeCapacity(.{
         .stack_loc = stack_loc,
         .catch_label = catch_label,
         .catch_marker_depth = s.active_catch_marker_depth,
-    };
+    });
+    s.using_block_state = .armed;
     return stack_loc;
 }
 
 fn noteUsingResourceHint(s: *State, hint: DisposalHint) Error!void {
-    if (s.using_block_frames.items.len == 0) return Error.ParserInvariant;
+    if (s.using_block_state != .armed) return Error.ParserInvariant;
     if (hint == .async) {
         s.using_block_frames.items[s.using_block_frames.items.len - 1].seen_async_hint = true;
     }
 }
 
 fn finalizeCurrentUsingBlockFrame(s: *State) Error!void {
-    if (s.using_block_frames.items.len == 0) return Error.ParserInvariant;
+    if (s.using_block_state != .armed) return Error.ParserInvariant;
     const frame = s.using_block_frames.items[s.using_block_frames.items.len - 1];
-    const stack_loc = frame.stack_loc orelse {
-        _ = s.using_block_frames.pop();
-        return;
-    };
+    const stack_loc = frame.stack_loc;
     if (frame.catch_marker_depth != s.active_catch_marker_depth or s.active_catch_marker_depth == 0) {
         return Error.ParserInvariant;
     }
@@ -280,7 +278,7 @@ fn finalizeCurrentUsingBlockFrame(s: *State) Error!void {
     s.active_catch_marker_depth -= 1;
     // zjs-only explicit-resource-management lowering: normal and
     // throw completions converge through real catch/end LabelIds.
-    const catch_label = frame.catch_label orelse return Error.ParserInvariant;
+    const catch_label = frame.catch_label;
     try Emitter.op(s, opcode.op.drop);
     try emitUsingDisposeStack(s, stack_loc, frame.seen_async_hint);
     try s.emitCloseLoc(stack_loc);
@@ -299,17 +297,21 @@ fn restoreUsingBlockFramesAfterError(s: *State, frame_len: usize, catch_marker_d
     s.active_catch_marker_depth = catch_marker_depth;
 }
 
-/// An explicit-resource-management frame opened with `openUsingBlock` for
-/// a program body, a block, or a loop head. `finalize` emits the disposal
-/// epilogue and pops it; `unwind` drops it and anything nested inside
-/// after an error, and is a no-op once finalized.
+/// Remember the enclosing resource scope while parsing a body or loop head.
+/// The first resource declaration adds the disposal frame for this scope.
 const OpenUsingBlock = struct {
+    previous: parse_state.UsingBlockState,
     frame_len: usize,
     catch_marker_depth: u32,
     open: bool = true,
 
     fn finalize(self: *OpenUsingBlock, s: *State) Error!void {
-        try finalizeCurrentUsingBlockFrame(s);
+        switch (s.using_block_state) {
+            .armed => try finalizeCurrentUsingBlockFrame(s),
+            .unarmed => {},
+            .none => return Error.ParserInvariant,
+        }
+        s.using_block_state = self.previous;
         self.open = false;
     }
 
@@ -317,18 +319,22 @@ const OpenUsingBlock = struct {
         if (!self.open) return;
         self.open = false;
         restoreUsingBlockFramesAfterError(s, self.frame_len, self.catch_marker_depth);
+        s.using_block_state = self.previous;
     }
 };
 
-fn openUsingBlock(s: *State) Error!OpenUsingBlock {
-    const frame_len = s.using_block_frames.items.len;
-    const catch_marker_depth = s.active_catch_marker_depth;
-    try array_list_erased.append(&s.using_block_frames, s.scratch, .{});
-    return .{ .frame_len = frame_len, .catch_marker_depth = catch_marker_depth };
+fn openUsingBlock(s: *State) OpenUsingBlock {
+    const previous = s.using_block_state;
+    s.using_block_state = .unarmed;
+    return .{
+        .previous = previous,
+        .frame_len = s.using_block_frames.items.len,
+        .catch_marker_depth = s.active_catch_marker_depth,
+    };
 }
 
 pub fn parseProgramStatements(s: *State, decl_mask: DeclMask) Error!void {
-    var using_block = try openUsingBlock(s);
+    var using_block = openUsingBlock(s);
     errdefer using_block.unwind(s);
     while (s.peekKind() != .eof) {
         parseStatementOrDecl(s, decl_mask) catch |err| return s.propagateFailureHere(err);
@@ -353,7 +359,7 @@ fn parseBlockContentsAfterOpen(s: *State, closing_lex_strict: ?bool) Error!void 
             }
         }
     }
-    var using_block = try openUsingBlock(s);
+    var using_block = openUsingBlock(s);
     errdefer using_block.unwind(s);
     while (s.peekKind() != .rbrace and s.peekKind() != .eof) {
         try parseStatementOrDecl(s, DeclMask{ .func = true, .func_with_label = true, .other = true });
@@ -741,7 +747,7 @@ fn parseAwaitStatement(s: *State, decl_mask: DeclMask) Error!void {
     try parseExpressionStatementTail(s);
 }
 
-fn parseImportStatement(s: *State, decl_mask: DeclMask) Error!void {
+noinline fn parseImportStatement(s: *State, decl_mask: DeclMask) Error!void {
     const import_next = try s.peekNextKind();
     if (import_next == .lparen or import_next == .dot) {
         try parseExpressionStatementTail(s);
@@ -960,7 +966,7 @@ fn parseForStatement(s: *State) Error!void {
         if (try directUsingDeclarationKind(s)) |using_kind| {
             for_head_is_lexical = true;
             for_has_initializer = true;
-            for_using_block = try openUsingBlock(s);
+            for_using_block = openUsingBlock(s);
             try parseUsingDeclaration(s, using_kind);
             try s.expectToken(.semicolon);
         } else if (VarDeclKind.isDeclarationToken(s.peekKind()) and
@@ -1082,10 +1088,10 @@ fn parseBreakOrContinueStatement(s: *State) Error!void {
         return;
     }
     if (is_break) {
-        if (s.break_frame_lens.items.len == 0) return s.failWithMessage(null, "'break' outside of a loop or switch");
+        if (s.break_frames.items.len == 0) return s.failWithMessage(null, "'break' outside of a loop or switch");
         try emitter.emitUnlabelledBreak(s);
     } else {
-        if (s.continue_frame_lens.items.len == 0) return s.failWithMessage(null, "'continue' outside of a loop");
+        if (s.continue_frames.items.len == 0) return s.failWithMessage(null, "'continue' outside of a loop");
         try emitter.emitUnlabelledContinue(s);
     }
 }
@@ -1239,7 +1245,7 @@ const SwitchLowering = struct {
     }
 };
 
-fn parseSwitchStatement(s: *State) Error!void {
+noinline fn parseSwitchStatement(s: *State) Error!void {
     // Switch lowering: each case tests the discriminant, and its body falls
     // through to the next clause when `caseTailCanFallthrough` says the tail
     // is live (C-style fallthrough); otherwise the clause exits to the end.
@@ -1257,7 +1263,6 @@ fn parseSwitchStatement(s: *State) Error!void {
     s.in_switch_case_block_scope = true;
     defer s.in_switch_case_block_scope = saved_switch_case_block_scope;
     try emitter.pushBreakOnlyFrame(s);
-    emitter.setCurrentBreakCrossCleanupDrops(s, 1);
     emitter.enterSwitchContinueCleanup(s);
     defer emitter.leaveSwitchContinueCleanup(s);
     var targets = LoopTargets{ .label = switch_label, .allow_continue = false };
@@ -1328,7 +1333,7 @@ fn parseCatchParameter(s: *State) Error!void {
     try s.expectToken(.rparen);
 }
 
-fn parseTryStatement(s: *State) Error!void {
+noinline fn parseTryStatement(s: *State) Error!void {
     try s.advance();
     try s.setEvalReturnUndefined();
 
@@ -1458,7 +1463,7 @@ fn parseUsingDeclaration(s: *State, kind: DisposalHint) Error!void {
     if (!module_top_level and s.atProgramBodyScope()) {
         return s.failWithMessage(null, "using declaration is not allowed at the top level of a script");
     }
-    if (s.using_block_frames.items.len == 0) return Error.ParserInvariant;
+    if (s.using_block_state == .none) return Error.ParserInvariant;
     if (kind == .async) try s.advance(); // consume `await`
     try s.advance(); // consume `using`
 
@@ -1970,7 +1975,7 @@ const IterKind = enum { in, of, await_of };
 fn emitForInOfUsingSetup(s: *State, target: *const ForInOfTarget, out: *?OpenUsingBlock) Error!void {
     // Publish the block before the later tries: the caller's errdefer
     // unwinds it if arming the frame or emitting the resource fails.
-    out.* = try openUsingBlock(s);
+    out.* = openUsingBlock(s);
     const stack_loc = try armCurrentUsingBlockFrame(s);
 
     const atom_id = target.atom orelse return Error.ParserInvariant;

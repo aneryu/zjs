@@ -432,7 +432,7 @@ fn eachIntrinsic(eng: *TestEngine, visit: IntrinsicVisit) void {
         visit(object, native_error_labels[kind_index]);
     }
     for (cached_prototypes) |entry| {
-        const stored = ctx.cached_values[@backingInt(entry.slot)] orelse continue;
+        const stored = ctx.cached_values.get(entry.slot) orelse continue;
         const object = core.value_semantics.objectFromValue(stored) orelse continue;
         if (object == global) continue;
         visit(object, entry.label);

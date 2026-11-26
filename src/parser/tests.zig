@@ -23,6 +23,55 @@ fn reclaimNow(rt: *core.JSRuntime) void {
     _ = rt.collectForTest() catch |err| std.debug.panic("collectForTest: {s}", .{@errorName(err)});
 }
 
+test "parser control targets allocate only their two stacks and an empty body needs neither" {
+    var env = try LexerTestEnv.init();
+    defer env.deinit();
+    const rt = env.rt;
+    const native = rt.nativeAllocator();
+    var scratch = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var lex = env.lexer("");
+    defer lex.deinit();
+    var state: ParseState = undefined;
+    try state.initWithFunctionDefAllocatorInto(&lex, rt, native, native, native, native, scratch.allocator(), rt.atoms, atom.null_atom);
+    state.runtime = rt;
+    defer state.deinit(rt);
+
+    scratch.fail_index = scratch.alloc_index;
+    try parser_core.parseProgramStatements(&state, .{ .func = true, .func_with_label = true, .other = true });
+    try state.ensureBuilderForFd(state.curFunc());
+    scratch.fail_index = scratch.alloc_index + 2;
+    const control = @import("emitter.zig");
+    try control.pushBreakFrame(&state);
+    try control.patchContinueFrame(&state);
+    try control.popBreakFrameAndPatch(&state);
+}
+
+test "dynamic function parameter delimiters must belong to the same parsed list" {
+    const rt = try core.runtime.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const realm = try core.context.RealmContext.create(rt, .{});
+    defer realm.destroy();
+
+    const prefix = "(function anonymous(";
+    const params = "a = function nested(x) { return x; }, /* ) */ ...rest";
+    const source = prefix ++ params ++ "\n) { return a; })";
+    var boundary: parser.ParameterListBoundary = .{
+        .open = prefix.len - 1,
+        .close = prefix.len + params.len + 1,
+    };
+    const options: parser.Options = .{ .mode = .eval_direct, .parameter_list_boundary = &boundary };
+    var parsed = try parser.compile(.{ .realm = realm }, source, options);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.syntax_error == null);
+    try std.testing.expect(boundary.matched);
+
+    boundary.close = prefix.len + "a = function nested(x".len;
+    var again = try parser.compile(.{ .realm = realm }, source, options);
+    defer again.deinit();
+    try std.testing.expect(again.syntax_error == null);
+    try std.testing.expect(!boundary.matched);
+}
+
 test "scope proof cache bounds ancestor scans across sibling functions" {
     const ScopeProofTestCounters = function_def.ScopeProofTestCounters;
     const rt = try core.runtime.JSRuntime.create(std.testing.allocator, .{});
@@ -70,6 +119,28 @@ const LexerTestEnv = struct {
         return QjsLexer.init(std.testing.allocator, self.rt.atoms, src);
     }
 };
+
+test "in-place parser root releases partial initialization and can retry" {
+    var env = try LexerTestEnv.init();
+    defer env.deinit();
+    const rt = env.rt;
+    const name = try rt.internAtom("in-place-root.js");
+    const native = rt.nativeAllocator();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var lex = env.lexer("42");
+    defer lex.deinit();
+    var state: ParseState = undefined;
+    try std.testing.expectError(error.OutOfMemory, state.initWithFunctionDefAllocatorInto(&lex, rt, native, failing.allocator(), native, native, native, rt.atoms, name));
+    var invalid = env.lexer("'unterminated");
+    defer invalid.deinit();
+    try std.testing.expectError(error.UnterminatedString, state.initWithFunctionDefAllocatorInto(&invalid, rt, native, std.testing.allocator, native, native, native, rt.atoms, name));
+    try state.initWithFunctionDefAllocatorInto(&lex, rt, native, std.testing.allocator, native, native, native, rt.atoms, name);
+    state.runtime = rt;
+    defer state.deinit(rt);
+    try state.activateCompileRoots();
+    try std.testing.expect(state.curFunc() == &state.function_def);
+    try std.testing.expect(state.compile_value_roots_registered);
+}
 
 /// Free a token's owned payload. A thin wrapper so `defer` sites read
 /// `freeToken(&lx, &tok)` in argument order rather than as a method call.
@@ -354,6 +425,35 @@ test "F1.2: string escapes (basic, hex, unicode short and braced, surrogate pair
     try std.testing.expectEqual(@as(u8, '"'), tok.payload.str.sep);
 }
 
+test "escaped string lexer hands off its decode buffer when the allocator can shrink it" {
+    var env = try LexerTestEnv.init();
+    defer env.deinit();
+
+    const prefix = &@as([320]u8, @splat('a'));
+    var storage: [std.ArrayList(u8).growCapacity(prefix.len)]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var lx = QjsLexer.init(fixed.allocator(), env.rt.atoms, "'" ++ prefix ++ "\\n'");
+    var tok = try lx.next();
+    defer freeToken(&lx, &tok);
+    try std.testing.expectEqual(t.Kind.string, tok.kind);
+    try std.testing.expectEqualStrings(prefix ++ "\n", tok.payload.str.bytes);
+}
+
+test "escaped string lexer fits a long verbatim suffix in the decoded length" {
+    var env = try LexerTestEnv.init();
+    defer env.deinit();
+
+    const suffix = &@as([4096]u8, @splat('a'));
+    const expected = "\n" ++ suffix;
+    var storage: [expected.len]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var lx = QjsLexer.init(fixed.allocator(), env.rt.atoms, "'\\n" ++ suffix ++ "'");
+    var tok = try lx.next();
+    defer freeToken(&lx, &tok);
+    try std.testing.expect(tok.payload.str.contains_escape);
+    try std.testing.expectEqualStrings(expected, tok.payload.str.bytes);
+}
+
 test "M3.1 F4: string lexer preserves lone surrogate escapes as code units" {
     var env = try LexerTestEnv.init();
     defer env.deinit();
@@ -472,6 +572,39 @@ test "G1/P0: template token normalizes raw CR line terminators" {
     try std.testing.expectEqual(t.TemplatePart.no_substitution, tok.payload.str.template.?);
     try std.testing.expectEqualStrings("\n\n", tok.payload.str.bytes);
     try std.testing.expectEqualStrings("\n\n", tok.payload.str.raw_bytes);
+}
+
+test "template snapshots borrow unchanged source and own transformed bytes" {
+    var env = try LexerTestEnv.init();
+    defer env.deinit();
+    const Case = struct {
+        source: []const u8,
+        cooked: []const u8,
+        raw: []const u8,
+        borrow_cooked: bool,
+        borrow_raw: bool,
+    };
+    const cases = [_]Case{
+        .{ .source = "`hé\n世界`", .cooked = "hé\n世界", .raw = "hé\n世界", .borrow_cooked = true, .borrow_raw = true },
+        .{ .source = "`a\\nb`", .cooked = "a\nb", .raw = "a\\nb", .borrow_cooked = false, .borrow_raw = true },
+        .{ .source = "`a\\\r\nb\rc`", .cooked = "ab\nc", .raw = "a\\\nb\nc", .borrow_cooked = false, .borrow_raw = false },
+    };
+    for (cases) |case| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+            fn run(allocator: std.mem.Allocator, environment: *LexerTestEnv, fixture: Case) !void {
+                var lx = QjsLexer.init(allocator, environment.rt.atoms, fixture.source);
+                var token = try lx.next();
+                defer lx.freeToken(&token);
+                var snapshot = try lx.dupToken(token);
+                defer lx.freeToken(&snapshot);
+                try std.testing.expectEqual(fixture.borrow_cooked, token.payload.str.bytes.ptr == fixture.source[1..].ptr);
+                try std.testing.expectEqual(fixture.borrow_raw, token.payload.str.raw_bytes.ptr == fixture.source[1..].ptr);
+                lx.freeToken(&token);
+                try std.testing.expectEqualStrings(fixture.cooked, snapshot.payload.str.bytes);
+                try std.testing.expectEqualStrings(fixture.raw, snapshot.payload.str.raw_bytes);
+            }
+        }.run, .{ &env, case });
+    }
 }
 
 test "F1.2: regex literal exposes pattern and flags" {
@@ -6779,6 +6912,21 @@ fn parseRawStatement(env: *TestEnv, src: []const u8) !Raw {
     return Raw.parse(env, "scope-events", src, .statement);
 }
 
+test "finished class initializers and default constructor release builder growth capacity" {
+    var env = try TestEnv.init();
+    defer env.deinit();
+    var raw = try parseRawStatement(&env, "class C { value = 1; static count = 2; static { this.count++; } }");
+    defer raw.deinit(env.rt);
+    const children = raw.state.function_def.child_list;
+    try std.testing.expectEqual(@as(usize, 3), children.len);
+    for (children) |child| {
+        const b = child.builder.?;
+        try std.testing.expectEqual(@as(usize, b.code_len), b.code.len);
+        try std.testing.expectEqual(@as(usize, b.label_len), b.label_slots.len);
+        try std.testing.expectEqual(@as(usize, b.source_len), b.source_slots.len);
+    }
+}
+
 fn parseRawExprWithRuntime(env: *TestEnv, src: []const u8) !Raw {
     return Raw.parse(env, "runtime-expression", src, .expression_with_runtime);
 }
@@ -10524,9 +10672,12 @@ test "canonical root and child survive parser arena release allocation churn and
 
     // Warm persistent atom/container capacity so the final equality measures
     // ownership of the compile result, not one-time runtime table growth.
-    var warm = try compileForTest(rt, source, .{ .mode = .script, .filename = "canonical-owner.js" });
-    try std.testing.expect(warm.syntax_error == null);
-    warm.deinit();
+    for (0..2) |_| {
+        var warm = try compileForTest(rt, source, .{ .mode = .script, .filename = "canonical-owner.js" });
+        try std.testing.expect(warm.syntax_error == null);
+        warm.deinit();
+    }
+    core.execution.retireSpareCompileArena(rt);
     _ = try rt.forceGC(null);
     const live_bytes_before = rt.allocation_diagnostics.allocated_bytes;
 
@@ -10548,6 +10699,7 @@ test "canonical root and child survive parser arena release allocation churn and
     // native-stack ownership is invisible to the tracer: root the two FB
     // headers explicitly for the survival window. Deactivated before the
     // final release so the freeing assertion still observes the sweep.
+    core.execution.retireSpareCompileArena(rt);
     var fb_roots = [_]core.runtime.HeaderRootValue{
         .{ .header = @constCast(&root.header) },
         .{ .header = @constCast(&child.header) },

@@ -209,8 +209,15 @@ fn nativeFunctionWithClass(
     if (realm) |r| function_object.setNativeFunctionRealm(r);
     values[0] = function_object.value();
 
+    const dispatch_atom = try rt.internAtom(name);
+    Object.fromHeader(values[0].refHeader().?).nativeDispatchNameSlot().* = dispatch_atom;
+    // Dynamic names reuse the atom's weak string cache. When constructing
+    // additional realms, reuse the Runtime's canonical predefined strings
+    // as well. A single realm avoids allocating their cache groups.
     const name_string = if (name.len == 0)
         try rt.emptyString()
+    else if (!dispatch_atom.isTaggedInt() and (!dispatch_atom.isConst() or rt.contexts.constructingAdditionalRealm()))
+        try string.String.createAtomBacked(rt, dispatch_atom)
     else if (isAsciiBuiltinName(name))
         try string.String.createAscii(rt, name)
     else
@@ -220,9 +227,6 @@ fn nativeFunctionWithClass(
     owner.propertyEntry(1).slot.data = name_string.value();
     rt.gc.generationalBarrierValue(owner.gcHeader(), name_string.value());
 
-    const dispatch_atom = try rt.internAtom(name);
-    // TGC S3 §2.3: this stores an atom id into a published function payload.
-    Object.fromHeader(values[0].refHeader().?).nativeDispatchNameSlot().* = dispatch_atom;
     return values[0];
 }
 
@@ -237,6 +241,28 @@ pub fn nativeDataFunctionWithPrototype(
     length: i32,
 ) !JSValue {
     return nativeFunctionWithClass(rt, class.ids.c_function_data, null, prototype, name, length, 2);
+}
+
+test "native function names share a dynamic atom body across realms" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const realm = try RealmContext.create(rt, .{});
+    defer realm.destroy();
+    const other = try RealmContext.create(rt, .{});
+    defer other.destroy();
+    const name = "get 埋め込み";
+    var a = try nativeFunctionWithPrototypeAndCapacity(realm, null, name, 0, 2);
+    var b = JSValue.undefinedValue();
+    var roots = runtime.rootValues(.{ &a, &b });
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    b = try nativeFunctionWithPrototypeAndCapacity(other, null, name, 1, 2);
+    const first = Object.fromHeader(a.refHeader().?);
+    const second = Object.fromHeader(b.refHeader().?);
+    try std.testing.expectEqual(first.getOwnDataPropertyValue(atom.ids.name).?, second.getOwnDataPropertyValue(atom.ids.name).?);
+    try std.testing.expect(try first.deleteProperty(rt, atom.ids.name));
+    try std.testing.expect(second.hasOwnProperty(atom.ids.name));
+    try std.testing.expectEqual(other, second.nativeFunctionRealm().?);
 }
 
 test "native metadata shapes keep property order, capacity and independent values" {

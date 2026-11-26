@@ -403,35 +403,31 @@ pub fn constructDynamicFunctionFromSource(
     args: []const core.JSValue,
     kind: DynamicFunctionKind,
 ) !core.JSValue {
-    var params = ByteList.empty;
-    defer params.deinit(ctx.runtime.nativeAllocator());
-    var body = ByteList.empty;
-    defer body.deinit(ctx.runtime.nativeAllocator());
-
-    if (args.len > 0) {
-        for (args[0 .. args.len - 1], 0..) |arg, idx| {
-            if (idx != 0) try params.append(ctx.runtime.nativeAllocator(), ',');
-            const string_value = try string_ops.toStringForAnnexB(ctx, global, arg);
-            try string_ops.appendSourceStringUtf8(ctx.runtime, &params, string_value);
-        }
-        const body_value = try string_ops.toStringForAnnexB(ctx, global, args[args.len - 1]);
-        try string_ops.appendSourceStringUtf8(ctx.runtime, &body, body_value);
-    }
-    const compile_realm = try call_runtime.functionRealmContext(ctx, constructor);
-    const function_global = compile_realm.global orelse return error.InvalidBuiltinRegistry;
+    const memory = ctx.runtime.nativeAllocator();
     var source = ByteList.empty;
-    defer source.deinit(ctx.runtime.nativeAllocator());
+    defer source.deinit(memory);
     const prefix = switch (kind) {
         .normal => "(function anonymous(",
         .async_function => "(async function anonymous(",
         .generator => "(function* anonymous(",
         .async_generator => "(async function* anonymous(",
     };
-    try source.appendSlice(ctx.runtime.nativeAllocator(), prefix);
-    try source.appendSlice(ctx.runtime.nativeAllocator(), params.items);
-    try source.appendSlice(ctx.runtime.nativeAllocator(), "\n) {\n");
-    try source.appendSlice(ctx.runtime.nativeAllocator(), body.items);
-    try source.appendSlice(ctx.runtime.nativeAllocator(), "\n})");
+    try source.appendSlice(memory, prefix);
+    for (args[0..args.len -| 1], 0..) |arg, idx| {
+        if (idx != 0) try source.append(memory, ',');
+        const value = try string_ops.toStringForAnnexB(ctx, global, arg);
+        try string_ops.appendSourceStringUtf8(ctx.runtime, &source, value);
+    }
+    var parameters: parser.ParameterListBoundary = .{ .open = prefix.len - 1, .close = source.items.len + 1 };
+    try source.appendSlice(memory, "\n) {\n");
+    const body_start = source.items.len;
+    if (args.len != 0) {
+        const value = try string_ops.toStringForAnnexB(ctx, global, args[args.len - 1]);
+        try string_ops.appendSourceStringUtf8(ctx.runtime, &source, value);
+    }
+    try source.appendSlice(memory, "\n})");
+    const compile_realm = try call_runtime.functionRealmContext(ctx, constructor);
+    const function_global = compile_realm.global orelse return error.InvalidBuiltinRegistry;
 
     const filename = switch (kind) {
         .normal => "Function",
@@ -442,7 +438,7 @@ pub fn constructDynamicFunctionFromSource(
     // CreateDynamicFunction: [[ScriptOrModule]] is the active one, so a
     // dynamic import() in the body resolves against the calling module.
     const script_or_module = if (builtin_dispatch.vmCallerView(ctx).caller_function) |outer_function| outer_function.scriptOrModule() else null;
-    var compiled = try parser.compile(.{ .realm = compile_realm }, source.items, .{ .mode = .eval_direct, .filename = filename, .script_or_module = script_or_module, .strict = false });
+    var compiled = try parser.compile(.{ .realm = compile_realm }, source.items, .{ .mode = .eval_direct, .filename = filename, .script_or_module = script_or_module, .parameter_list_boundary = &parameters });
     defer compiled.deinit();
     if (compiled.syntax_error) |*parse_error| {
         // Compile-error surface: own fileName/lineNumber/columnNumber +
@@ -457,12 +453,13 @@ pub fn constructDynamicFunctionFromSource(
     // two, or a body that closes the function early and runs code at
     // construction: require the parameters to parse alone and the whole text
     // to be exactly one function expression.
-    {
+    if (!parameters.matched) {
+        // The parser could not establish the boundary from the two supplied
+        // delimiters. Parse the isolated parameters for their own diagnostic.
         var params_source = ByteList.empty;
-        defer params_source.deinit(ctx.runtime.nativeAllocator());
-        try params_source.appendSlice(ctx.runtime.nativeAllocator(), prefix);
-        try params_source.appendSlice(ctx.runtime.nativeAllocator(), params.items);
-        try params_source.appendSlice(ctx.runtime.nativeAllocator(), "\n) {\n})");
+        defer params_source.deinit(memory);
+        try params_source.appendSlice(memory, source.items[0..body_start]);
+        try params_source.appendSlice(memory, "})");
         var params_compiled = try parser.compile(.{ .realm = compile_realm }, params_source.items, .{ .mode = .eval_direct, .filename = filename, .strict = false });
         defer params_compiled.deinit();
         if (params_compiled.syntax_error) |*parse_error| {

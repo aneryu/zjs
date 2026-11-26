@@ -588,7 +588,7 @@ fn objectDataStringPropertyMatches(object: *core.Object, atom_id: core.Atom, exp
             .data => lookup.entry.slot.data,
             .var_ref => lookup.entry.slot.var_ref.varRefValue(),
             .auto_init => {
-                const info = core.property.autoInit(lookup.entry.slot.auto_init);
+                const info = lookup.entry.slot.auto_init.descriptorForKey(atom_id) orelse return false;
                 return info.kind == .string_constant and std.mem.eql(u8, info.name, expected);
             },
             .accessor => return false,

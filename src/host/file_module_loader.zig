@@ -79,29 +79,24 @@ pub fn readFile(io: std.Io, path: []const u8, allocator: std.mem.Allocator, limi
     const reported: usize = if (file.length(io)) |length| std.math.cast(usize, length) orelse return error.StreamTooLong else |_| 0;
     if (reported > limit) return error.StreamTooLong;
     var reader = file.readerStreaming(io, &.{});
-    if (reported == 0) return readRemaining(&reader, allocator, limit);
-
-    const bytes = try allocator.alloc(u8, reported);
-    errdefer allocator.free(bytes);
-    const filled = reader.interface.readSliceShort(bytes) catch return reader.err.?;
-    if (filled < reported) return allocator.realloc(bytes, filled);
+    var contents = std.ArrayList(u8).fromOwnedSlice(try allocator.alloc(u8, reported));
+    defer contents.deinit(allocator);
+    const filled = reader.interface.readSliceShort(contents.items) catch return reader.err.?;
+    if (filled < reported) {
+        contents.items.len = filled;
+        return contents.toOwnedSlice(allocator);
+    }
     var probe: [1]u8 = undefined;
-    if ((reader.interface.readSliceShort(&probe) catch return reader.err.?) == 0) return bytes;
-    // Longer than it reported: keep what is read and take the rest as a stream.
+    if ((reader.interface.readSliceShort(&probe) catch return reader.err.?) == 0) return contents.toOwnedSliceAssert();
     if (reported == limit) return error.StreamTooLong;
-    const rest = try readRemaining(&reader, allocator, limit - reported - 1);
-    defer allocator.free(rest);
-    const whole = try allocator.realloc(bytes, reported + 1 + rest.len);
-    whole[reported] = probe[0];
-    @memcpy(whole[reported + 1 ..], rest);
-    return whole;
-}
-
-fn readRemaining(reader: *std.Io.File.Reader, allocator: std.mem.Allocator, limit: usize) ![]u8 {
-    return reader.interface.allocRemaining(allocator, .limited(limit +| 1)) catch |err| switch (err) {
+    try contents.append(allocator, probe[0]);
+    // appendRemaining rejects reaching its limit. The probe already used
+    // one byte of the remaining allowance.
+    reader.interface.appendRemaining(allocator, &contents, .limited(limit - reported)) catch |err| switch (err) {
         error.ReadFailed => return reader.err.?,
         error.OutOfMemory, error.StreamTooLong => |e| return e,
     };
+    return contents.toOwnedSlice(allocator);
 }
 
 fn syntheticKind(_: ?*anyopaque, path: []const u8, attribute: ?[]const u8) ?zjs.core.module.SyntheticKind {
@@ -235,11 +230,23 @@ pub const tests = if (@import("builtin").is_test) struct {
         std.testing.allocator.free(at_limit);
         try std.testing.expectError(error.StreamTooLong, readFile(io, path, std.testing.allocator, content.len - 1));
 
+        try tmp.dir.writeFile(io, .{ .sub_path = "big.js", .data = "" });
+        const empty = try readFile(io, path, std.testing.failing_allocator, 0);
+        defer std.testing.failing_allocator.free(empty);
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+
         // A file that reports no length is read to its end.
         if (builtin.os.tag == .linux) {
             const status = try readFile(io, "/proc/self/status", std.testing.allocator, 1 << 16);
             defer std.testing.allocator.free(status);
             try std.testing.expect(std.mem.indexOf(u8, status, "VmRSS") != null);
+            const cmdline = try readFile(io, "/proc/self/cmdline", std.testing.allocator, 1 << 20);
+            defer std.testing.allocator.free(cmdline);
+            try std.testing.expect(cmdline.len > 0);
+            const exact = try readFile(io, "/proc/self/cmdline", std.testing.allocator, cmdline.len);
+            defer std.testing.allocator.free(exact);
+            try std.testing.expectEqualSlices(u8, cmdline, exact);
+            try std.testing.expectError(error.StreamTooLong, readFile(io, "/proc/self/cmdline", std.testing.allocator, cmdline.len - 1));
         }
     }
 } else struct {};

@@ -181,12 +181,13 @@ pub fn createArrayBufferWithPrototype(rt: *JSRuntime, byte_length: usize, max_by
     errdefer Object.destroyFromHeader(rt, obj.gcHeader());
     try validateArrayBufferLength(byte_length);
     if (max_byte_length) |max| try validateArrayBufferLength(max);
-    if (!try obj.installInlineByteStorage(rt, byte_length)) {
-        const bytes = try rt.allocNative(u8, byte_length);
+    if (try obj.installInlineByteStorage(rt, byte_length)) {
+        @memset(obj.byteStorage(), 0);
+    } else {
+        const bytes = try rt.allocNativeZeroedBytes(byte_length);
         errdefer rt.freeNative(u8, bytes);
         try obj.installByteStorage(rt, bytes);
     }
-    @memset(obj.byteStorage(), 0);
     obj.arrayBufferMaxByteLengthSlot().* = max_byte_length;
     return obj.value();
 }
@@ -255,11 +256,13 @@ pub fn arrayBufferResizeLength(rt: *JSRuntime, buffer_value: JSValue, new_length
     // Growing a buffer step by step copied the whole buffer every time.
     if (try buffer.remapOwnedByteStorage(rt, new_length)) return JSValue.undefinedValue();
     const old = buffer.byteStorage();
-    const next = try rt.allocNative(u8, new_length);
+    const next = if (new_length > old.len)
+        try rt.allocNativeZeroedBytes(new_length)
+    else
+        try rt.allocNative(u8, new_length);
     errdefer rt.freeNative(u8, next);
     const copy_len = @min(old.len, new_length);
     if (copy_len != 0) @memcpy(next[0..copy_len], old[0..copy_len]);
-    if (new_length > copy_len) @memset(next[copy_len..], 0);
     try buffer.installByteStorage(rt, next);
     return JSValue.undefinedValue();
 }

@@ -3,6 +3,7 @@
 //! Tables come from `unicode_tables.bin`. Scalar lookups borrow them; allocating
 //! APIs return caller-owned buffers or explicitly deinitialized ranges.
 const std = @import("std");
+const lookup_table = @import("lookup_table.zig");
 const ByteList = @import("../core/byte_list.zig").ByteList;
 const array_list_erased = @import("../core/array_list_erased.zig");
 
@@ -29,7 +30,10 @@ fn tableBytes(comptime name: []const u8, comptime elem_size: u32) []const u8 {
             const found = std.mem.sliceTo(blob[name_off..], 0);
             if (!std.mem.eql(u8, found, name)) continue;
             if (found_size != elem_size) @compileError(name ++ " element size mismatch");
-            return blob[data_off .. data_off + n_elem * elem_size];
+            // Give this table its own static backing. A slice into the input
+            // blob would also retain its directory and the encoded copies of
+            // integer tables that tableInts has already decoded.
+            return lookup_table.store(".rodata.zjs.unicode", blob[data_off..][0 .. n_elem * elem_size].*);
         }
         @compileError("missing unicode table: " ++ name);
     }
@@ -42,8 +46,7 @@ fn tableInts(comptime T: type, comptime name: []const u8) []const T {
     for (0..n_elem) |j| {
         tmp[j] = std.mem.readInt(T, bytes[j * @sizeOf(T) ..][0..@sizeOf(T)], .little);
     }
-    const frozen = tmp;
-    return &frozen;
+    return lookup_table.store(".rodata.zjs.unicode", tmp);
 }
 
 pub const case_conv_table1 = tableInts(u32, "case_conv_table1");
@@ -2712,6 +2715,23 @@ test "unicode sequence properties emit flag, modifier, and keycap runs" {
     try std.testing.expect(sink.keycap);
     try std.testing.expect(sink.heart);
     try std.testing.expect(!try addSequenceProperty(std.testing.allocator, Sink, &sink, "Not_A_Sequence", Sink.onSeq));
+}
+
+test "unicode table exports preserve the encoded values and lengths" {
+    @setEvalBranchQuota(500000);
+    inline for (0..comptime blobU32(8)) |index| {
+        const entry = 12 + 16 * index;
+        const name = comptime std.mem.sliceTo(blob[blobU32(entry)..], 0);
+        const values = @field(@This(), name);
+        const T = std.meta.Elem(@TypeOf(values));
+        const start = comptime blobU32(entry + 4);
+        try std.testing.expectEqual(@as(usize, blobU32(entry + 8)), values.len);
+        try std.testing.expectEqual(@as(u32, @sizeOf(T)), blobU32(entry + 12));
+        for (values, 0..) |value, i| {
+            const encoded = blob[start + i * @sizeOf(T) ..][0..@sizeOf(T)];
+            try std.testing.expectEqual(std.mem.readInt(T, encoded, .little), value);
+        }
+    }
 }
 
 test "unicode functionality" {

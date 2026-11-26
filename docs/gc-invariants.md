@@ -46,6 +46,12 @@ counter), while a shared shape is left to the sweep. `relocateShape` frees and
 re-creates the struct on inline FAM growth, so shapes are shaded
 synchronously, never queued.
 
+Additional Realms can share the property records and buckets of completed
+intrinsic shapes with predefined keys. Each Shape keeps its own traced
+prototype and layout identity. Its physical tail holds a pointer to a native
+immutable layout. The layout contains no GC pointers, and the last Shape
+releases it. Mutation clones the records into an ordinary inline Shape.
+
 Realm (S1-b, 2026-09-03) keeps no count either. `RealmRef` is a plain traced
 pointer; `JSContext.destroy` only drops the host create-ref root provider and
 the realm dies in the next major that finds it unreachable (or in
@@ -139,9 +145,10 @@ Atoms are edges too. Since S3 the dynamic atom table holds no count, so every
 holder of a bare atom id must report it through `visitAtom` from the
 authority that owns the holder (shape property atoms, FunctionBytecode names
 and var-ref names, module records, and the compile-time `CompileAtomScope`).
-An entry is live iff `mark_epoch == epoch`, or its body is marked, or
-`host_pins != 0`, or it was black-allocated this cycle (`born_epoch ==
-epoch`); anything else is unbound and swept.
+Interning an entry and tracing an atom edge both stamp the entry with
+the current major epoch. An entry survives the sweep if its stamp matches,
+its body is marked, or a host pin is live. A value-symbol edge shades its
+body even when interning or an earlier visit already stamped the entry.
 
 ## Write barriers
 
@@ -360,6 +367,11 @@ edge would promote it to a strong one. Clearing is a separate phase
 (`processWeak`) that runs at the end of every collection.
 
 ## Major pacing
+
+When the initial threshold is below the small-heap headroom, a first minor
+can answer a crossing. At a later crossing, if another minor finishes before
+any major has completed, a major measures the live set and sets the normal
+growth threshold. This bounds repeated young collections on compact realms.
 
 After a major, `resetGrowthThreshold` (`gc_registry_diagnostics.zig`) sets
 the next threshold to `max(factor * live, live + small_heap_major_headroom_bytes)`.

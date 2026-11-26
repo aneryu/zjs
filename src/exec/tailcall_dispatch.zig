@@ -163,20 +163,18 @@ pub const Vm = struct {
         @branchHint(.cold);
         if (self.prop_site_count != 0) return vm_property.noPropSite();
         if (self.function.hotExtensionCanonical()) |hot| {
-            if (hot.prop_sites) |sites| {
-                self.prop_sites = sites;
-                self.prop_site_count = hot.prop_site_count;
-                if (idx < hot.prop_site_count) return &sites[idx];
-                return vm_property.noPropSite();
-            }
             if (hot.prop_site_count != 0) {
-                self.prop_sites = vm_property.unmaterializedPropSiteBase();
-                self.prop_site_count = 256;
-                return &self.prop_sites[idx];
+                self.prop_sites = hot.prop_sites orelse {
+                    if (idx < hot.prop_site_count) return vm_property.unmaterializedPropSite();
+                    return vm_property.noPropSite();
+                };
+                self.prop_site_count = hot.prop_site_count;
+                if (idx < self.prop_site_count) return &self.prop_sites[idx];
+                return vm_property.noPropSite();
             }
         }
         self.prop_sites = vm_property.noPropSiteBase();
-        self.prop_site_count = 256;
+        self.prop_site_count = vm_property.noPropSiteBase().len;
         return vm_property.noPropSite();
     }
 
@@ -186,7 +184,7 @@ pub const Vm = struct {
     /// republished. If that fails the activation continues uncached.
     pub noinline fn propSiteForCapture(self: *Vm, idx: u8) *bytecode.PropSiteCache {
         const site = self.propSite(idx);
-        if (!vm_property.isUnmaterializedPropSite(site)) return site;
+        if (site != vm_property.unmaterializedPropSite()) return site;
         const function: *bytecode.FunctionBytecode = @constCast(self.function);
         if (function.materializePropSites(self.rt)) |sites| {
             self.prop_sites = sites.ptr;
@@ -195,7 +193,7 @@ pub const Vm = struct {
             return vm_property.noPropSite();
         }
         self.prop_sites = vm_property.noPropSiteBase();
-        self.prop_site_count = 256;
+        self.prop_site_count = vm_property.noPropSiteBase().len;
         return vm_property.noPropSite();
     }
 
@@ -358,6 +356,37 @@ pub const Vm = struct {
     }
 };
 
+test "property cache mirrors share placeholders until capture" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const function = try bytecode.FunctionBytecode.createFixture(rt, .{
+        .byte_code = &.{op.return_undef},
+        .prop_site_count = 255,
+    });
+    defer function.destroyUnpublishedFixture(rt);
+    var vm: Vm = undefined;
+    vm.rt = rt;
+    vm.function = function;
+    vm.publishPropSites(function);
+
+    try std.testing.expectEqual(@as(u16, 255), function.hotExtensionCanonical().?.prop_site_count);
+    const empty = vm.propSite(0);
+    try std.testing.expect(empty == vm.propSite(254));
+    const retired = vm.propSiteForCapture(255);
+    try std.testing.expect(retired != empty);
+    try std.testing.expect(function.propSiteCache(0) == null);
+    const last = vm.propSiteForCapture(254);
+    try std.testing.expect(last == function.propSiteCache(254).?);
+    try std.testing.expect(last != empty and vm.propSite(0) != last);
+
+    const uncached = try bytecode.FunctionBytecode.createFixture(rt, .{ .has_extension = false });
+    defer uncached.destroyUnpublishedFixture(rt);
+    vm.function = uncached;
+    vm.publishPropSites(uncached);
+    try std.testing.expect(vm.propSite(0) == retired);
+    try std.testing.expect(vm.propSiteForCapture(255) == retired);
+}
+
 // ===========================================================================
 // Dispatch primitive
 // ===========================================================================
@@ -370,8 +399,7 @@ const handler_cc: std.lang.CallingConvention = if (use_preserve_none) .{ .aarch6
 
 pub const Handler = *const fn (pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) callconv(handler_cc) Outcome;
 
-/// Every dispatch Handler lives in this one section, in source order, so the
-/// hot bodies pack into a compact island (`tail_hot_layout_aarch64.ld`).
+/// Keep the common dispatch handlers together in the AArch64 ELF layout.
 /// Default align(16); the hottest handlers use align(32)/align(64) as I-cache pins.
 // Zig rejects an empty `linksection`; only ELF gets the custom section.
 const op_handler_section = if (builtin.target.ofmt == .elf)
@@ -388,6 +416,21 @@ else if (builtin.target.ofmt == .macho)
     "__TEXT,__text"
 else
     ".text";
+
+// Give larger optional handlers their own input sections so the ELF linker can
+// place them alongside the compiler and runtime code that uses them.
+fn separateHandlerSection(comptime family: []const u8, comptime fallback: []const u8) []const u8 {
+    return if (builtin.cpu.arch == .aarch64 and builtin.target.ofmt == .elf)
+        ".text.zjs.dispatch." ++ family
+    else
+        fallback;
+}
+
+/// Accessor, proxy and suspension continuations that few short scripts enter
+/// share a separate mapping on AArch64 ELF.
+fn infrequentHandlerSection(comptime other: []const u8) []const u8 {
+    return if (builtin.cpu.arch == .aarch64 and builtin.target.ofmt == .elf) ".text.zjs.infrequent" else other;
+}
 
 /// A handler reached only through a slot LLVM cannot see through: it is
 /// neither inlined into the fast handler nor folded back into it, and the tail
@@ -620,7 +663,7 @@ pub fn coldStd(comptime body: fn (vm: *Vm, pc: [*]const u8) HostError!void) Hand
 /// whole chain (yield/await suspends the frame).
 pub fn coldGen(comptime body: fn (vm: *Vm, pc: [*]const u8) HostError!?JSValue) Handler {
     return struct {
-        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("coldGen", op_handler_section)) callconv(handler_cc) Outcome {
             vm.publish(pc, sp);
             if (body(vm, pc) catch |e| return vm.fail(e)) |value| {
                 // Below L0 the only frame that suspends is a generator being
@@ -1180,22 +1223,27 @@ noinline fn pushForwardedReflectGetEntry(vm: *Vm, region_start: [*]JSValue, argc
 /// managed arm could call directly: rewrite the window to
 /// `[thisArg, f, ...args]` and make that one call, returning its raw result
 /// for `managedInlineFinish`. Null (window untouched) for any other target.
-noinline fn forwardCallToManagedNative(vm: *Vm, region_start: [*]JSValue, argc: u16) ?JSValue {
+inline fn tryForwardCallToManagedNative(vm: *Vm, region_start: [*]JSValue, argc: u16) ?JSValue {
+    // With no thisArg there is no spare slot for the native forwarder.
+    if (argc == 0) return null;
     const target_value = region_start[0];
     const target_obj = object_ops.objectFromValueTrustedExpression(target_value) orelse return null;
     if (target_obj.class_id != core.class.ids.c_function) return null;
+    return forwardCallToManagedNative(vm, region_start, argc, target_obj);
+}
+
+noinline fn forwardCallToManagedNative(vm: *Vm, region_start: [*]JSValue, argc: u16, target_obj: *core.Object) ?JSValue {
+    const target_value = region_start[0];
     const target = target_obj.nativeCallTargetAssumeCFunction() orelse return null;
     // Leaf natives (`Math.abs.call(null, x)`, `String.prototype.
     // charCodeAt.call(s, i)`) run on the call's own arguments in place, as
     // the method-form leaf arms do.
-    if (argc != 0 and (target.entry.kind == .leaf or target.entry.kind == .method_leaf)) {
+    if (target.entry.kind == .leaf or target.entry.kind == .method_leaf) {
         const args = region_start[3..][0 .. argc - 1];
         if (target.entry.kind == .leaf) return builtin_dispatch.invokeLeafFastEntry(target.entry, args);
         return builtin_dispatch.invokeMethodLeafFastEntry(vm.ctx, target.entry, region_start[2], args);
     }
     if (!vm_opcodes.managedInlineEligible(vm.rt, target.entry)) return null;
-    // `f.call()` has no slot to give back for parking `call` below.
-    if (argc == 0) return null;
     const this_arg = region_start[2];
     const target_argc: usize = argc - 1;
     const forwarder = region_start[1];
@@ -1854,7 +1902,7 @@ inline fn returnDiscardCallFree(vm: *Vm, dying: *inline_calls.Entry) Outcome {
 /// Shared general body of `op_return`: everything that is not a lean
 /// native-boundary return. Reached only through a slot LLVM cannot see
 /// through, so the two hot return opcodes carry only the lean decision.
-fn op_return_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_return_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(separateHandlerSection("op_return_general", op_handler_section_tail)) callconv(handler_cc) Outcome {
     if (returnsToProxyTrapTail(vm)) return @call(.always_tail, Opaque(op_return_trap).get(), .{ pc, sp, var_buf, vm });
     const result_sp = sp - 1;
     const value = loadValueAsSplitPair(&result_sp[0]);
@@ -1862,7 +1910,7 @@ fn op_return_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *
     return popAndResume(pc, result_sp, var_buf, vm, value);
 }
 
-fn op_return_undef_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_return_undef_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(separateHandlerSection("op_return_undef_general", op_handler_section_tail)) callconv(handler_cc) Outcome {
     if (returnsToProxyTrapTail(vm)) return @call(.always_tail, Opaque(op_return_undef_trap).get(), .{ pc, sp, var_buf, vm });
     vm.syncSp(sp);
     return popAndResume(pc, sp, var_buf, vm, JSValue.undefinedValue());
@@ -1886,13 +1934,13 @@ inline fn returnsToProxyTrapTail(vm: *Vm) bool {
 /// generic pop and the continuation handler behind it. A `get` whose target
 /// property constrains nothing (the usual case) is settled without leaving
 /// this handler.
-fn op_return_trap(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_return_trap(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(infrequentHandlerSection(op_handler_section_tail)) callconv(handler_cc) Outcome {
     _ = pc;
     _ = var_buf;
     return returnTrapTail(vm, sp - 1, (sp - 1)[0]);
 }
 
-fn op_return_undef_trap(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_return_undef_trap(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(infrequentHandlerSection(op_handler_section_tail)) callconv(handler_cc) Outcome {
     _ = pc;
     _ = var_buf;
     return returnTrapTail(vm, sp, JSValue.undefinedValue());
@@ -2388,7 +2436,7 @@ fn op_async_call_method(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
     return callMethodFallback(vm, var_buf, sp);
 }
 
-fn op_apply(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_apply(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_apply", op_handler_section)) callconv(handler_cc) Outcome {
     vm.publish(pc, sp);
     switch (vm_opcodes.apply(
         vm.ctx,
@@ -2534,7 +2582,7 @@ fn op_call_method_native(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, v
             // forwarding entry is always `.managed`, so it is
             // tested before the managed predicates that reject it.
             if (rec.target == function_ops.call_entry_target) {
-                if (forwardCallToManagedNative(vm, region_start, argc)) |value| return managedInlineFinish(vm, value, region_start, pc + 3, var_buf);
+                if (tryForwardCallToManagedNative(vm, region_start, argc)) |value| return managedInlineFinish(vm, value, region_start, pc + 3, var_buf);
             }
             const forwarded = if (rec.target == function_ops.call_entry_target)
                 pushForwardedCallEntry(vm, region_start, argc)
@@ -2590,7 +2638,7 @@ fn op_call_method_native(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, v
 /// `recv.get()` / `callbacks[i]()` on a zero-argument leaf, entered from
 /// `op_call_method` once it has resolved one: the warm leaf frames, in the
 /// general body's order, with no call. A miss tails into the general body.
-fn op_call_method_zero_leaf(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_call_method_zero_leaf(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(separateHandlerSection("op_call_method_zero_leaf", op_handler_section_tail)) callconv(handler_cc) Outcome {
     front: {
         const region_start = sp - 2;
         const method_obj = object_ops.objectFromValueTrustedExpression(region_start[1]).?;
@@ -2616,7 +2664,7 @@ fn op_call_method_zero_leaf(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue
     return @call(.always_tail, Opaque(op_call_method_general).get(), .{ pc, sp, var_buf, vm });
 }
 
-fn op_call_method_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_call_method_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(separateHandlerSection("op_call_method_general", op_handler_section_tail)) callconv(handler_cc) Outcome {
     vm.syncPc(pc, 1); // frame.pc now at the argc:u16 operand
     const argc = readInt(u16, pc + 1);
     // Region is [receiver, callable, args...]; the receiver becomes the
@@ -2934,7 +2982,7 @@ inline fn enterSameMachineConstruction(
     return enterEntry(vm, entry, target.fb.byteCodeAssumeMaterialized().ptr);
 }
 
-fn op_call_constructor(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_call_constructor(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_call_constructor", op_handler_section)) callconv(handler_cc) Outcome {
     vm.publish(pc, sp); // frame.pc points at the u16 argc operand
     const argc = readInt(u16, pc + 1);
     const total = @as(usize, argc) + 2;
@@ -3063,7 +3111,7 @@ fn op_call_constructor(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm:
 /// function object, its payload and rare record are three cache lines a
 /// generator loop would otherwise touch every step), any realm's by flag.
 inline fn isIntrinsicGeneratorNext(vm: *Vm, method: JSValue) bool {
-    if (vm.ctx.cached_values[@backingInt(core.object.RealmValueSlot.generator_prototype_next)]) |intrinsic| {
+    if (vm.ctx.cached_values.get(.generator_prototype_next)) |intrinsic| {
         if (method.same(intrinsic)) return true;
     }
     const next_function = object_ops.objectFromValueTrustedExpression(method) orelse return false;
@@ -3074,7 +3122,7 @@ inline fn isIntrinsicGeneratorNext(vm: *Vm, method: JSValue) bool {
 /// Set iterator past its first step, and a generator this loop is already
 /// stepping. They are the handler, which therefore has no frame of its own;
 /// `op_for_of_next_general` takes every other step.
-fn op_for_of_next(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_for_of_next(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_for_of_next", op_handler_section)) callconv(handler_cc) Outcome {
     // Operand-existence guard for hand-built bytecode ending in this opcode.
     const has_operand = if (vm.function.byte_code) |code| @intFromPtr(pc + 1) < @intFromPtr(code + @as(usize, @intCast(vm.function.byte_code_len))) else false;
     // A virtual array record (`pristineArrayForOfStart`) steps with a plain
@@ -3128,7 +3176,7 @@ fn op_for_of_next(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm)
     return @call(.always_tail, Opaque(op_for_of_next_general).get(), .{ pc, sp, var_buf, vm });
 }
 
-fn op_for_of_next_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_for_of_next_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(separateHandlerSection("op_for_of_next_general", op_handler_section_tail)) callconv(handler_cc) Outcome {
     // Operand-existence guard for hand-built bytecode ending in this opcode.
     const has_operand = @intFromPtr(pc + 1) < @intFromPtr(vm.function.byteCode().ptr + vm.function.byteCode().len);
     vm.publish(pc, sp);
@@ -3257,7 +3305,7 @@ fn op_for_of_next_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, 
 // moves to where the result was going to land, and the ordinary call handler
 // enters the callee from the frame below: one frame out, one frame in, so the
 // chain still occupies a single frame and a single logical stack unit.
-fn op_tail_call(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_tail_call(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_tail_call", op_handler_section_tail)) callconv(handler_cc) Outcome {
     const argc = readInt(u16, pc + 1);
     fast: {
         const machine = vm.machine;
@@ -3403,7 +3451,7 @@ const h_initial_yield = coldGen(struct {
 /// and hands its value to an inline frame or an unblocked L0. Parking,
 /// unlinking and delivery then need no call, so this handler has no frame of
 /// its own; `op_yield_general` takes every other step.
-fn op_yield(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_yield(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(infrequentHandlerSection(op_handler_section_tail)) callconv(handler_cc) Outcome {
     if (generatorStepEntry(vm)) |entry| steady: {
         const consumer_frame: *const frame_mod.Frame = if (entry.prev) |consumer| &consumer.frame else vm.machine.l0.level.frame;
         if (consumer_frame.function.byte_code == null) break :steady;
@@ -3438,7 +3486,7 @@ fn resumeGeneratorNext(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm:
     return @call(.always_tail, next, .{ pc, sp, var_buf, vm });
 }
 
-fn op_yield_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_yield_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(infrequentHandlerSection(op_handler_section_tail)) callconv(handler_cc) Outcome {
     if (generatorStepEntry(vm)) |entry| {
         const value = (sp - 1)[0];
         vm.stack.setTopPtr(sp - 1);
@@ -3499,7 +3547,7 @@ const BinOp = enum { add, sub, mul, div, mod, shl, sar, shr, band, bor, bxor };
 pub fn opBinary(comptime kind: BinOp) Handler {
     return struct {
         // I-cache pin (see op_return).
-        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section) callconv(handler_cc) Outcome {
+        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("opBinary", op_handler_section)) callconv(handler_cc) Outcome {
             // qjs JS_VALUE_IS_BOTH_INT — one fused (tag1|tag2)==0 test.
             const ints = JSValue.asInt32Pair((sp - 2)[0], (sp - 1)[0]) orelse
                 return @call(.always_tail, opBinaryFloat(kind), .{ pc, sp, var_buf, vm });
@@ -3610,7 +3658,7 @@ fn opBinaryFloat(comptime kind: BinOp) Handler {
 
 /// Resident body for qjs OP_add's string-string arm: both operands are proven
 /// strings, so no coercion is skipped; `addStringsOwned` consumes both.
-fn op_add_strings(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_add_strings(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_add_strings", op_handler_section)) callconv(handler_cc) Outcome {
     // `addStringsOwned` allocates and can collect; `Stack.liveValues` stops at
     // the published `top_ptr`, so publish first to root the operands.
     vm.publish(pc, sp);
@@ -3760,7 +3808,7 @@ pub fn opGetVarRef(comptime idx_src: VarRefIdx) Handler {
     return struct {
         // I-cache pin (see op_return): a 4-hop dependent load chain whose
         // cycle cost is entry-alignment sensitive.
-        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section) callconv(handler_cc) Outcome {
+        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("opGetVarRef", op_handler_section)) callconv(handler_cc) Outcome {
             const idx: u16 = switch (idx_src) {
                 .c0 => 0,
                 .c1 => 1,
@@ -3835,7 +3883,7 @@ inline fn barrierSlowDue(vm: *Vm, owner: *core.gc.Header, value: JSValue) bool {
 /// opSetVarRef, op_put_var): the value is already in the cell and still at `sp - 1`.
 /// Decodes the store again, records the edge, and continues as the store
 /// would have.
-fn op_var_ref_store_barrier_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_var_ref_store_barrier_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_var_ref_store_barrier_tail", op_handler_section)) callconv(handler_cc) Outcome {
     comptime {
         std.debug.assert(op.put_var_ref3 - op.put_var_ref0 == 3 and op.put_var_ref1 - op.put_var_ref0 == 1 and op.put_var_ref2 - op.put_var_ref0 == 2);
         std.debug.assert(op.set_var_ref3 - op.set_var_ref0 == 3 and op.set_var_ref1 - op.set_var_ref0 == 1 and op.set_var_ref2 - op.set_var_ref0 == 2);
@@ -4020,7 +4068,7 @@ fn op_push_atom_value_materialize_tail(pc: [*]const u8, sp: [*]JSValue, var_buf:
 /// qjs OP_special_object: THIS_FUNC, NEW_TARGET and HOME_OBJECT are resident
 /// reads of the frame; the arguments subtypes take a resident continuation
 /// that publishes once; other subtypes stay on the cold helper.
-pub fn op_special_object(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_special_object(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_special_object", op_handler_section)) callconv(handler_cc) Outcome {
     const subtype = pc[1];
     if (subtype == bytecode.opcode.special_object_subtype.current_function) {
         sp[0] = vm.frame.current_function;
@@ -4063,7 +4111,7 @@ pub fn op_get_super(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *V
 /// atom whose lookup from `base` is a data slot (or an ordinary miss) is
 /// answered here; accessors, Proxies, exotic links, an uninitialized derived
 /// `this` and non-string keys keep the cold path and its error order.
-pub fn op_get_super_value(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_get_super_value(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_super_value", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = (sp - 3)[0];
     const base = (sp - 2)[0];
     const key = (sp - 1)[0];
@@ -4252,7 +4300,7 @@ pub fn opArgStore(comptime kind: ArgStoreKind) Handler {
 /// re-check `class_id` because a Shape does not pin the class.
 // Primitive receivers and own misses tail-dispatch to separate walkers so
 // their qualification code does not inflate the own-hit path. 6-byte op.
-fn op_get_field_primitive(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_field_primitive(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_field_primitive", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = (sp - 1)[0];
     const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
     if (vm_property.primitivePrototypeDataPropertyValueForFastPath(vm.ctx.runtime, vm.global, receiver, atom_id)) |value| {
@@ -4343,7 +4391,7 @@ inline fn field2Then(
 
 /// get_field2, then musttail into `op_call_method` so the fused form shares
 /// its leaf / exact-args / native-method chain.
-pub fn op_get_field2_call_method(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_get_field2_call_method(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("op_get_field2_call_method", op_handler_section)) callconv(handler_cc) Outcome {
     return getField2Body(pc, sp, var_buf, vm, 0x140, .call_method);
 }
 
@@ -4396,7 +4444,7 @@ fn op_get_field_property_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSVal
 /// Prototype/exotic continuation after `op_get_field` has already completed
 /// the shape probe of `property_holder` (the receiver, or its direct
 /// prototype). The receiver stays in `(sp - 1)` and roots the chain.
-fn op_get_field_after_own_miss_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_field_after_own_miss_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_field_after_own_miss_tail", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = (sp - 1)[0];
     const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
     // A Proxy receiver: its own probe is meaningless, go straight to the
@@ -4490,7 +4538,7 @@ inline fn managedAccessorGetter(vm: *Vm, accessor: JSValue) ?builtin_dispatch.Na
 /// flag — so it is re-read from the guarded slot. A typed native getter is one
 /// direct call, an untyped one takes the ordinary native terminal, and any
 /// other getter the accessor-call tail (a bytecode getter enters this Machine).
-fn op_get_field_proto_accessor_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_field_proto_accessor_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_field_proto_accessor_tail", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = (sp - 1)[0];
     const object = object_ops.objectFromValueTrustedExpression(receiver) orelse
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -4549,7 +4597,7 @@ fn op_get_field_proto_accessor_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*
 /// continuation. A guard-detail miss re-captures and re-enters; that terminates
 /// because `captureFieldSite` either sets `guard_key` to this receiver or
 /// retires the site.
-fn op_prop_site_indirect_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_prop_site_indirect_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_prop_site_indirect_tail", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = (sp - 1)[0];
     const object = object_ops.objectFromValueTrustedExpression(receiver) orelse
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -4618,7 +4666,7 @@ fn op_prop_site_capture_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValu
     return @call(.always_tail, vm.active_dispatch_tbl[pc[0]], .{ pc, sp, var_buf, vm });
 }
 
-fn op_get_field_typed_property_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_field_typed_property_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_field_typed_property_tail", op_handler_section)) callconv(handler_cc) Outcome {
     const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
     if (vm_property.typedArrayPropertyValueForFastPath(vm.ctx.runtime, vm.property_holder, atom_id)) |result| {
         const stack_value = switch (result) {
@@ -4706,7 +4754,7 @@ pub fn op_get_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *V
 // Primitive get_field2 keeps the raw receiver and pushes the realm-prototype
 // data property above it. String auto-init methods use their materializing
 // resolver; accessors/exotics/misses tail to the cold handler.
-fn op_get_field2_primitive(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_field2_primitive(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_field2_primitive", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = (sp - 1)[0];
     const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
     if (vm_property.primitivePrototypeDataPropertyValueForFastPath(vm.ctx.runtime, vm.global, receiver, atom_id)) |value| {
@@ -4743,7 +4791,7 @@ pub fn op_get_field2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *
 /// Island-tail typed-array `a[i] = v` arm, musttailed from `op_put_array_el`
 /// so the dense ARRAY path does not inherit this frame. Int32 RHS stores inline;
 /// observable conversions and non-int primitives musttail the rest handler.
-pub fn op_put_array_el_ta(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+pub fn op_put_array_el_ta(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("op_put_array_el_ta", op_handler_section_tail)) callconv(handler_cc) Outcome {
     const value = (sp - 1)[0];
     const key = (sp - 2)[0];
     const obj = (sp - 3)[0];
@@ -4788,7 +4836,7 @@ pub fn op_put_array_el_ta(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, 
 /// with an int32 index stores or appends, then drops the triple. Everything
 /// that needs an operand ADDRESS lives in `op_put_array_el_cold`: LLVM hoists
 /// that frame materialization above every branch and would tax the hot arm.
-pub fn op_put_array_el(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(32) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_put_array_el(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(32) linksection(separateHandlerSection("op_put_array_el", op_handler_section)) callconv(handler_cc) Outcome {
     const obj = (sp - 3)[0];
     // qjs CASE: class==ARRAY → dense, else typed-array dispatch. The dense
     // path stays inside the ARRAY arm so the object is not re-derived after
@@ -4875,7 +4923,7 @@ fn op_put_array_el_plain_int_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]J
 /// op_put_array_el's append leg for an array whose prototype is not a
 /// standard Array prototype (an Array subclass instance): the hot handler
 /// proved everything but `canExtendFastArray`'s chain walk.
-fn op_put_array_el_append_chain_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_put_array_el_append_chain_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_put_array_el_append_chain_tail", op_handler_section)) callconv(handler_cc) Outcome {
     const object = object_ops.objectFromValueTrustedExpression((sp - 3)[0]).?;
     if (!object.canExtendFastArray()) return @call(.always_tail, propertyTailHandler(vm, .put_array_el_rest), .{ pc, sp, var_buf, vm });
     const index: u32 = @bitCast((sp - 2)[0].as(.int).?);
@@ -4901,7 +4949,7 @@ fn op_put_array_el_barrier_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSV
 /// Every leg that needs an operand address, kept out of the hot handler. Not
 /// marked `noinline` because that would break the `musttail` transfers below;
 /// its size keeps LLVM from inlining it anyway.
-fn op_put_array_el_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_put_array_el_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_put_array_el_cold", op_handler_section)) callconv(handler_cc) Outcome {
     const value = loadValueAsIntPair(&(sp - 1)[0]);
     const key = loadValueAsIntPair(&(sp - 2)[0]);
     const obj = loadValueAsIntPair(&(sp - 3)[0]);
@@ -4963,7 +5011,7 @@ fn op_put_array_el_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
 // slot keyed by the private name, so the brand check and the read are one
 // shape probe. Methods, accessors, a missing brand and non-object receivers
 // go to the cold op, which also builds the TypeError.
-pub fn op_get_private_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_get_private_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_private_field", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = (sp - 2)[0];
     if (object_ops.objectFromValueTrustedExpression(receiver)) |owner| {
         if ((sp - 1)[0].asSymbolAtom()) |atom_id| {
@@ -4980,7 +5028,7 @@ pub fn op_get_private_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue
 // Private field definition in a constructor: obj key value -> obj. A new
 // name on a plain extensible instance is one append; a duplicate, an exotic
 // or non-extensible target, and allocation failure all go to the cold op.
-pub fn op_define_private_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_define_private_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_define_private_field", op_handler_section)) callconv(handler_cc) Outcome {
     if (object_ops.objectFromValueTrustedExpression((sp - 3)[0])) |target| {
         if ((sp - 2)[0].asSymbolAtom()) |atom_id| {
             if (target.class_id == core.class.ids.object and target.flags.extensible and
@@ -4998,7 +5046,7 @@ pub fn op_define_private_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSVa
 
 // Private field write (`obj.#x = v`): obj value key -> . Same probe as the
 // read, restricted to a writable data slot.
-pub fn op_put_private_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_put_private_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_put_private_field", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = (sp - 3)[0];
     if (object_ops.objectFromValueTrustedExpression(receiver)) |owner| {
         if ((sp - 1)[0].asSymbolAtom()) |atom_id| {
@@ -5161,7 +5209,7 @@ fn op_put_field_add_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, v
 /// one slot store and a Shape swap. A chain that changed re-captures; an
 /// append the shape registry does not remember (or that must grow the
 /// storage) takes the general add tail, which also teaches the registry.
-fn op_put_field_own_add_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_put_field_own_add_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_put_field_own_add_tail", op_handler_section)) callconv(handler_cc) Outcome {
     const receiver = object_ops.objectFromValueTrustedExpression((sp - 2)[0]).?;
     const site = vm.propSite(pc[5]);
     if (!vm_property.siteOwnAddHolds(receiver, site))
@@ -5179,7 +5227,7 @@ fn op_put_field_own_add_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValu
 /// `site.slot`. A
 /// bytecode setter runs as a frame of this Machine, exactly as the add tail's
 /// accessor leg does; anything else takes the cold twin.
-fn op_put_field_accessor_setter_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_put_field_accessor_setter_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(infrequentHandlerSection(op_handler_section)) callconv(handler_cc) Outcome {
     const receiver_value = (sp - 2)[0];
     const receiver = object_ops.objectFromValueTrustedExpression(receiver_value) orelse
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -5244,7 +5292,7 @@ fn op_put_field_accessor_setter_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [
     return pushMovedAndEnter(var_buf, vm, &target, &moved, .discard, 0, false);
 }
 
-fn op_get_array_el_atom_key(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_array_el_atom_key(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_array_el_atom_key", op_handler_section)) callconv(handler_cc) Outcome {
     const key = (sp - 1)[0];
     const obj = (sp - 2)[0];
     if (vm_property.existingPropertyKeyValueForFastPath(vm.ctx.runtime, vm.global, obj, key)) |result| {
@@ -5358,7 +5406,7 @@ inline fn op_get_property_cached_getter(comptime pc_advance: usize, pc: [*]const
     return coldNext(var_buf, vm);
 }
 
-fn op_get_array_el_atom_key_getter(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_array_el_atom_key_getter(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(infrequentHandlerSection(op_handler_section)) callconv(handler_cc) Outcome {
     return op_get_property_cached_getter(1, pc, sp, var_buf, vm);
 }
 
@@ -5367,7 +5415,7 @@ fn op_get_array_el_atom_key_getter(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]
 /// that call's region already, and the frame goes up without a call, so the
 /// handler has no frame of its own. Native getters and every other shape
 /// take the general body.
-fn op_get_field_cached_getter(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_field_cached_getter(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_field_cached_getter", op_handler_section)) callconv(handler_cc) Outcome {
     front: {
         const region_start = sp - 2;
         const getter_obj = object_ops.objectFromValueTrustedExpression(region_start[1]) orelse break :front;
@@ -5399,11 +5447,11 @@ fn op_get_field_cached_getter(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSVal
     return @call(.always_tail, Opaque(op_get_field_cached_getter_general).get(), .{ pc, sp, var_buf, vm });
 }
 
-fn op_get_field_cached_getter_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_get_field_cached_getter_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(infrequentHandlerSection(op_handler_section_tail)) callconv(handler_cc) Outcome {
     return op_get_property_cached_getter(6, pc, sp, var_buf, vm);
 }
 
-fn op_get_static_cached_proxy(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_static_cached_proxy(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(infrequentHandlerSection(op_handler_section)) callconv(handler_cc) Outcome {
     // The field family is a 6-byte op; `get_length` is 1.
     const pc_advance: usize = if (pc[0] == op.get_length) 1 else 6;
     vm.syncPc(pc, pc_advance);
@@ -5504,7 +5552,7 @@ inline fn tryInlineProxySetTrap(var_buf: [*]JSValue, vm: *Vm, pc: [*]const u8, s
 
 /// Cold `get_array_el`: a Proxy receiver with an index key takes the inline
 /// trap arm the atom-key path uses; everything else the generic helper.
-fn op_get_array_el_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_array_el_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_array_el_cold", op_handler_section)) callconv(handler_cc) Outcome {
     const key = (sp - 1)[0];
     if (key.as(.int)) |index| {
         if (index >= 0) {
@@ -5529,7 +5577,7 @@ fn op_get_array_el_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
     return @call(.always_tail, colds.h_get_array_element, .{ pc, sp, var_buf, vm });
 }
 
-fn op_get_array_el_atom_key_proxy(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_array_el_atom_key_proxy(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(infrequentHandlerSection(op_handler_section)) callconv(handler_cc) Outcome {
     vm.publish(pc, sp);
     const operand_len = vm.stack.len();
     const key = vm.stack.values[operand_len - 1];
@@ -5565,7 +5613,7 @@ fn op_get_array_el_atom_key_proxy(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]J
 /// dense ARRAY path does not inherit this frame. Called through a slot LLVM
 /// cannot see through, so it cannot merge this body back (`noinline` on the
 /// callee breaks Zig's always_tail type match).
-pub fn op_get_array_el_ta(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+pub fn op_get_array_el_ta(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("op_get_array_el_ta", op_handler_section_tail)) callconv(handler_cc) Outcome {
     const key = (sp - 1)[0];
     const obj = (sp - 2)[0];
     const object = object_ops.objectFromValueTrustedExpression(obj) orelse
@@ -5613,7 +5661,7 @@ fn op_get_array_el_string_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSVa
     return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
 }
 
-pub fn op_get_array_el(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(32) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_get_array_el(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(32) linksection(separateHandlerSection("op_get_array_el", op_handler_section)) callconv(handler_cc) Outcome {
     const key = (sp - 1)[0];
     const obj = (sp - 2)[0];
     // Same shape as `op_put_array_el`: class==ARRAY first, then the typed-array
@@ -5675,7 +5723,7 @@ pub fn op_get_array_el(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm:
 /// predicate as `op_get_array_el`; `[obj, key] → [obj, value]` so `obj[i](...)`
 /// can `call_method`. Other arms stay cold: their non-leaf helpers would tax
 /// the dense hit with a prologue.
-pub fn op_get_array_el2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_get_array_el2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("op_get_array_el2", op_handler_section)) callconv(handler_cc) Outcome {
     const key = (sp - 1)[0];
     const obj = (sp - 2)[0];
     if (vm_property.fastIndexedElementValue(obj, key)) |value| {
@@ -5688,7 +5736,7 @@ pub fn op_get_array_el2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
 
 /// Hot `OP_get_array_el3` (`a[i] op= x`, `a[i]++`): `[obj, key] →
 /// [obj, key, value]` for a dense or typed-array element; misses stay cold.
-pub fn op_get_array_el3(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_get_array_el3(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_array_el3", op_handler_section)) callconv(handler_cc) Outcome {
     if (vm_property.fastIndexedElementValue((sp - 2)[0], (sp - 1)[0])) |value| {
         sp[0] = value;
         return cont(pc + 1, sp + 1, var_buf, vm);
@@ -5700,7 +5748,7 @@ pub fn op_get_array_el3(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
 // its logical length without flattening; a fast array reads its length inline;
 // Arguments and other ordinary objects with a plain data `length` stay resident.
 // Accessors, Proxies and typed arrays tail to the resident action handlers.
-pub fn op_get_length(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_get_length(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_length", op_handler_section)) callconv(handler_cc) Outcome {
     const value = (sp - 1)[0];
     if (value.isString()) {
         // Read the rope's logical length without flattening; materializing it
@@ -5746,7 +5794,7 @@ pub fn op_get_length(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *
     return @call(.always_tail, propertyTailHandler(vm, .get_length_property), .{ pc, sp, var_buf, vm });
 }
 
-fn op_get_length_property_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_get_length_property_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_length_property_tail", op_handler_section)) callconv(handler_cc) Outcome {
     const value = (sp - 1)[0];
     // A data miss can still be an accessor or meet a Proxy in the prototype
     // walk; reuse static get_field's resident classifier and continuations.
@@ -5796,7 +5844,7 @@ pub fn op_object(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) 
 // literals never reach these opcodes.
 pub fn opObjectInline(comptime capacity: usize) Handler {
     return struct {
-        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("opObjectInline", op_handler_section)) callconv(handler_cc) Outcome {
             vm.syncSp(sp);
             const value = vm_opcodes.newPlainObjectInlineValue(vm.ctx, vm.global, capacity) catch
                 return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -5811,7 +5859,7 @@ pub fn opObjectInline(comptime capacity: usize) Handler {
 // literal's receiver). On `false` nothing was consumed, so the cold shell
 // re-executes with stack ownership intact. Arrays, private atoms, proxies,
 // non-extensible objects and setters all take the cold shell. 5-byte op (u32 atom).
-pub fn op_define_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_define_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_define_field", op_handler_section)) callconv(handler_cc) Outcome {
     vm.syncSp(sp);
     const value = (sp - 1)[0];
     const obj = (sp - 2)[0];
@@ -5906,7 +5954,7 @@ pub fn opCompare(comptime opc: u8) Handler {
 /// releasing, so a collection triggered by the release cannot see the dead slot.
 fn opCompareEq(comptime opc: u8) Handler {
     return struct {
-        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("opCompareEq", op_handler_section_tail)) callconv(handler_cc) Outcome {
             const strict = comptime (opc == op.strict_eq or opc == op.strict_neq);
             const inv = comptime (opc == op.neq or opc == op.strict_neq);
             const lhs = (sp - 2)[0];
@@ -6110,7 +6158,7 @@ export fn zjs_cmp_strict_neq_framed(pc: [*]const u8, sp: [*]JSValue, var_buf: [*
 /// Cold-table entry for add/sub/mul/pow after the int and float legs miss:
 /// two BigInts are answered in place (`shortBigIntPairResult`, then
 /// `bigIntPairResult`); anything else takes the generic `binaryVm` shell.
-pub fn op_arith_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_arith_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_arith_cold", op_handler_section)) callconv(handler_cc) Outcome {
     // `**` has no integer fast handler: two Numbers exponentiate here
     // (qjs js_binary_arith_slow's both-number leg), not in the shell.
     if (pc[0] == op.pow) {
@@ -6134,7 +6182,7 @@ pub fn op_arith_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *
     return @call(.always_tail, coldOp(vm_opcodes.binaryVm), .{ pc, sp, var_buf, vm });
 }
 
-pub fn op_mod_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_mod_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_mod_cold", op_handler_section)) callconv(handler_cc) Outcome {
     if (value_ops.numberValue((sp - 2)[0])) |lhs| {
         if (value_ops.numberValue((sp - 1)[0])) |rhs| {
             (sp - 2)[0] = JSValue.float64(core.number.remainder(lhs, rhs));
@@ -6171,7 +6219,7 @@ inline fn bigIntPairResult(pc: [*]const u8, sp: [*]JSValue, vm: *Vm) ?JSValue {
 /// stores a BARE float64 quotient (no int canonicalization; the both-int leg
 /// already ran in opBinary), so a plain float divide stays register-resident.
 /// numberValue rejects BigInt/string/object, which keep the generic path.
-pub fn op_div_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_div_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_div_cold", op_handler_section)) callconv(handler_cc) Outcome {
     if (value_ops.numberValue((sp - 2)[0])) |lhs| {
         if (value_ops.numberValue((sp - 1)[0])) |rhs| {
             (sp - 2)[0] = JSValue.float64(lhs / rhs);
@@ -6210,7 +6258,7 @@ inline fn logicOperandInt32(v: JSValue) ?i32 {
 /// bitwise leg so fast and shell results are bit-identical, and all accepted tags
 /// are non-refcounted. BigInt/string/object/symbol fall to the publishing shell. One shared handler reads
 /// `pc[0]`; the miss path already forwards it to `binaryVm`.
-pub fn opLogicCold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn opLogicCold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("opLogicCold", op_handler_section)) callconv(handler_cc) Outcome {
     if (logicOperandInt32((sp - 2)[0])) |v1| {
         if (logicOperandInt32((sp - 1)[0])) |v2| {
             switch (pc[0]) {
@@ -6294,7 +6342,7 @@ inline fn compareSlow(
 
 pub fn opCompareCold(comptime opc: u8) Handler {
     return struct {
-        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+        fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("opCompareCold", op_handler_section)) callconv(handler_cc) Outcome {
             return compareSlow(pc, sp, var_buf, vm, opc, null);
         }
     }.handler;
@@ -6434,7 +6482,7 @@ fn internalMethodRemainderHandler(
 ) Handler {
     comptime std.debug.assert(return_action != .next);
     return struct {
-        fn handler(resume_pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+        fn handler(resume_pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(infrequentHandlerSection(op_handler_section)) callconv(handler_cc) Outcome {
             const stack = vm.stack;
             const region_count = @as(usize, argc) + 2;
             const region_start = sp - region_count;
@@ -6565,7 +6613,7 @@ fn op_instanceof_published(
     sp: [*]JSValue,
     var_buf: [*]JSValue,
     vm: *Vm,
-) align(16) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+) align(16) linksection(separateHandlerSection("op_instanceof_published", op_handler_section_tail)) callconv(handler_cc) Outcome {
     vm.publish(pc, sp);
     const rhs = loadValueAsIntPair(&(sp - 1)[0]);
     const rhs_object = object_ops.objectFromValue(rhs) orelse {
@@ -6625,7 +6673,7 @@ fn op_instanceof_published(
     return @call(.always_tail, Opaque(internalMethodRemainderHandler(.to_boolean, 1)).get(), .{ pc + 1, region_start + 3, var_buf, vm });
 }
 
-pub fn op_instanceof(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_instanceof(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("op_instanceof", op_handler_section)) callconv(handler_cc) Outcome {
     // qjs OP_instanceof: JS_IsInstanceOf then in-place free/replace of the two
     // operand slots. The default Function.prototype[@@hasInstance] walk cannot
     // throw for ordinary objects with an own-data object `.prototype`, so it needs
@@ -6646,7 +6694,7 @@ pub fn op_instanceof(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *
 /// qjs OP_neg's local numeric arms: int, bool and null share the integer arm
 /// (zero and INT32_MIN promote to float64); float64 negates in place. Values
 /// needing ToNumeric (string/object/BigInt/Symbol/undefined) take the generic shell.
-pub fn op_neg(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_neg(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_neg", op_handler_section)) callconv(handler_cc) Outcome {
     const value = (sp - 1)[0];
     if (value.as(.int)) |iv| {
         if (iv == 0) {
@@ -6866,7 +6914,7 @@ pub fn op_goto8(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) a
 /// a fast Array, or an own property of an ordinary object under an already
 /// interned key. Misses (which walk the prototype chain), exotic objects and
 /// keys needing ToPropertyKey take the cold shell.
-pub fn op_in(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_in(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_in", op_handler_section)) callconv(handler_cc) Outcome {
     const key = (sp - 2)[0];
     const object = object_ops.objectFromValueTrustedExpression((sp - 1)[0]) orelse
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -7034,7 +7082,7 @@ inline fn residentTruthiness(value: JSValue) ?bool {
     return null;
 }
 
-fn op_if_false8_complex(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_if_false8_complex(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_if_false8_complex", op_handler_section)) callconv(handler_cc) Outcome {
     const value = (sp - 1)[0];
     const truthy = residentTruthiness(value) orelse
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -7156,7 +7204,7 @@ pub fn op_eq_if_false8(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm:
     return @call(.always_tail, op_if_false8, .{ pc + 1, sp - 1, var_buf, vm });
 }
 
-pub fn op_eq_if_false8_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_eq_if_false8_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_eq_if_false8_cold", op_handler_section)) callconv(handler_cc) Outcome {
     return compareSlow(pc, sp, var_buf, vm, op.eq, op_if_false8);
 }
 
@@ -7252,7 +7300,7 @@ pub fn op_iterator_close(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, v
 /// `for_in_next`: `[enum] -> [enum, key, false]` for an own snapshot key the
 /// enumeration can hand out in place (`iterator_ops.forInStepOwnFast`);
 /// every other step takes the cold shell.
-pub fn op_for_in_next(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_for_in_next(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_for_in_next", op_handler_section)) callconv(handler_cc) Outcome {
     const iterator = object_ops.objectFromValueTrustedExpression((sp - 1)[0]) orelse
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
     if (vm.stack.capacity - stackIndex(vm, sp) < 2) return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -7266,7 +7314,7 @@ pub fn op_for_in_next(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: 
 /// op_for_in_next over an Array's dense elements: the index string is
 /// allocated here (the iterator is rooted on the published stack and is
 /// re-read after the allocation, which can move it); everything else is cold.
-fn op_for_in_next_array_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_for_in_next_array_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_for_in_next_array_tail", op_handler_section)) callconv(handler_cc) Outcome {
     const iterator = object_ops.objectFromValueTrustedExpression((sp - 1)[0]).?;
     const index = iterator_ops.forInDenseArrayIndex(iterator) orelse
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -7419,7 +7467,7 @@ pub fn op_push_this_put_loc0_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]J
 /// object counter). Reached through the indirect `cold_table[pc[0]]` dispatch so
 /// the int32 leaf is not perturbed. `updateLocalAt` runs register-resident and
 /// inc/dec is stack-neutral.
-pub fn op_update_loc_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_update_loc_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_update_loc_cold", op_handler_section)) callconv(handler_cc) Outcome {
     const idx: u16 = pc[1];
     vm.syncPc(pc, 2); // qjs sf->cur_pc — backtrace fidelity through valueOf (see op_add_loc_cold)
     // ToNumeric on the local can run user valueOf/toString, which allocates; sync
@@ -7431,7 +7479,7 @@ pub fn op_update_loc_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, 
     };
     return cont(pc + 2, sp, var_buf, vm);
 }
-pub fn op_add_loc(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(32) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_add_loc(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(32) linksection(separateHandlerSection("op_add_loc", op_handler_section)) callconv(handler_cc) Outcome {
     const idx: u16 = pc[1];
     const old_v = var_buf[idx];
     // Frame locals are always plain ValueSlots; these checks select only qjs's
@@ -7479,7 +7527,7 @@ pub fn op_add_loc(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm)
 /// js_add_slow). The `addLocal` slow body inlines here so the path is one cold
 /// hop instead of crossing an extra noinline call boundary every iteration.
 /// NOT a numeric fast path: int+float runs the same full `addLocal` as object/BigInt.
-pub fn op_add_loc_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+pub fn op_add_loc_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_add_loc_cold", op_handler_section)) callconv(handler_cc) Outcome {
     const idx: u16 = pc[1];
     const rhs = (sp - 1)[0];
     // qjs js_add_loc_slow(ctx, pv, sp): hand the local slot pointer and the rhs
@@ -7657,7 +7705,7 @@ const cold_table: [256]Handler = cold_built.table;
 /// this call's arguments and new.target. An admitted parent runs in this
 /// loop through the spread-construct entry, whose operand region this builds;
 /// anything else takes the recursive helper.
-fn op_init_ctor(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
+fn op_init_ctor(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_init_ctor", op_handler_section)) callconv(handler_cc) Outcome {
     vm.publish(pc, sp); // frame.pc is past the operand-less opcode
     const new_target = vm.frame.newTargetValue();
     const parent: ?JSValue = parent: {
@@ -7953,7 +8001,7 @@ noinline fn driveTailRequest(vm: *Vm) HostError!void {
 
 /// Fast `op.ext0`: type-test subs tail into the leaves below; the other subs
 /// stay on the cold `using` shell.
-pub fn op_using(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+pub fn op_using(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("op_using", op_handler_section_tail)) callconv(handler_cc) Outcome {
     const sub = pc[1];
     if (sub == bytecode.opcode.ext0_sub.is_undefined)
         return @call(.always_tail, op_using_is_undefined, .{ pc, sp, var_buf, vm });
@@ -8024,7 +8072,7 @@ pub fn op_using_typeof_is_function(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]
 
 /// `get_field` then musttail `op_get_field2`. The second opcode stays in the
 /// stream so it still sees its own byte for throw, pc, and cold dispatch.
-pub fn op_get_field_field2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+pub fn op_get_field_field2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("op_get_field_field2", op_handler_section_tail)) callconv(handler_cc) Outcome {
     const receiver = (sp - 1)[0];
     const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
     if (!receiver.is(.object))
@@ -8062,7 +8110,7 @@ pub fn op_get_field_field2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue,
 
 /// op_get_field_field2 after its data-slot legs missed: a native accessor
 /// on the chain, a typed-array payload property, or the general property tail.
-fn op_get_field_field2_slow_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+fn op_get_field_field2_slow_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_field_field2_slow_tail", op_handler_section_tail)) callconv(handler_cc) Outcome {
     const receiver = (sp - 1)[0];
     const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
     // The walk stopped on a non-data slot (this fused handler never sets
@@ -8111,7 +8159,7 @@ pub fn op_get_var_field(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
 /// Uninitialized-cell leg: run the same inline global-object own-data probe as
 /// op_get_var, then enter op_get_field directly; other outcomes take the `getVar`
 /// waterfall plus coldNext. Kept cold so the fused hot body stays two loads.
-pub fn op_get_var_field_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+pub fn op_get_var_field_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(separateHandlerSection("op_get_var_field_cold", op_handler_section_tail)) callconv(handler_cc) Outcome {
     const idx = readInt(u16, pc + 1);
     if (getVarGlobalOwnDataInline(vm, idx)) |value| {
         sp[0] = value;
@@ -8176,7 +8224,7 @@ inline fn tailPush2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *V
     return @call(.always_tail, op_push_small, .{ pc + 2, sp, var_buf, vm });
 }
 
-pub fn op_get_loc8_push_2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+pub fn op_get_loc8_push_2(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(separateHandlerSection("op_get_loc8_push_2", op_handler_section_tail)) callconv(handler_cc) Outcome {
     sp[0] = var_buf[pc[1]];
     return tailPush2(pc, sp + 1, var_buf, vm);
 }

@@ -409,6 +409,7 @@ fn parseFunctionParameters(
 
         // TypeScript `function f<T>(...)`.
         if (typescript.tsAtLess(s)) try typescript.tsParseTypeParameters(s);
+        const open = s.currentTokenStartOffset();
         const parameter_scan = try scanParameterList(s);
         try s.expectToken(.lparen);
         s.curFunc().has_parameter_expressions = parameter_scan.has_parameter_expressions;
@@ -449,7 +450,11 @@ fn parseFunctionParameters(
             }
         }
 
+        const close = s.currentTokenStartOffset();
         try s.expectToken(.rparen);
+        if (s.parameter_list_boundary) |boundary| {
+            if (open == boundary.open and close == boundary.close) boundary.matched = true;
+        }
         if (list.parameter_scope) |scope| try leaveParameterExpressionScope(s, scope);
         // TypeScript return type / type predicate.
         try typescript.tsParseReturnTypeOpt(s);

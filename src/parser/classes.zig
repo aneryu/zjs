@@ -707,6 +707,7 @@ fn finishClassInitFunction(s: *State, child_index: usize) Error!void {
     if (needs_return) {
         try v2b.emitOp(opcode.op.return_undef);
     }
+    try s.compactBuilderOf(init_fd);
 }
 
 fn registerClassPrivateBoundName(s: *State, atom_id: Atom) Error!void {
@@ -1568,6 +1569,7 @@ fn appendDefaultClassConstructor(s: *State, name_atom: Atom, class_position: Sou
     }
     const cpool_idx = try functions.reserveChildCpoolSlot(parent_fd);
     child_fd.parent_cpool_idx = cpool_idx;
+    try s.compactBuilderOf(child_fd);
     try parent_fd.addChild(child_fd);
     return cpool_idx;
 }

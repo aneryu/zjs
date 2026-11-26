@@ -5,8 +5,8 @@ const tests_graph = @import("build/tests.zig");
 const gates = @import("build/gates.zig");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const target = b.standardTargetOptions(.{ .default_target = nativeReleaseTarget(b.graph.host.result, optimize) });
     const zjs_enable_opcode_profile = b.option(bool, "zjs_enable_opcode_profile", "Enable per-opcode profiling scopes") orelse false;
     // Final bytecode layout. `short` is the release configuration; `plain`
     // stays reachable as an A/B diagnostic.
@@ -88,6 +88,39 @@ fn writeUnitTestManifest(b: *std.Build) void {
     } else |_| {}
     root_dir.createDirPath(io, "zig-out") catch fail("create zig-out\n", .{});
     root_dir.writeFile(io, .{ .sub_path = manifest, .data = out.items }) catch fail("write manifest\n", .{});
+}
+
+fn nativeReleaseTarget(host: std.Target, optimize: std.builtin.Optimize) std.Target.Query {
+    if (optimize != .fast or host.os.tag != .linux or host.cpu.arch != .aarch64) return .{};
+    const model = host.cpu.model.name;
+    if (!std.mem.eql(u8, model, "cortex_a725") and !std.mem.eql(u8, model, "cortex_x925")) return .{};
+
+    // Generic scheduling reduces the cold script footprint. Drop the three
+    // scheduling preferences that differ between these cores so either can
+    // configure the build. Keep the host's instruction-set extensions.
+    const generic = &std.Target.aarch64.cpu.generic;
+    var features = host.cpu.features;
+    features.removeFeatureSet(std.Target.aarch64.featureSet(&.{ .cmp_bcc_fusion, .avoid_ldapur, .use_fixed_over_scalable_if_equal_cost }));
+    var missing = generic.features;
+    missing.removeFeatureSet(features);
+    return .{ .cpu_model = .{ .explicit = generic }, .cpu_features_add = features, .cpu_features_sub = missing };
+}
+
+test "native release scheduling is shared across Cortex-A725 and Cortex-X925" {
+    const arm = std.Target.aarch64.cpu;
+    var host = @import("builtin").target;
+    host.os.tag = .linux;
+    host.cpu = arm.cortex_a725.toCpu(.aarch64);
+    const a725 = nativeReleaseTarget(host, .fast);
+    host.cpu = arm.cortex_x925.toCpu(.aarch64);
+    const x925 = nativeReleaseTarget(host, .fast);
+    try std.testing.expect(a725.cpu_model == .explicit and a725.cpu_model.explicit == &arm.generic);
+    try std.testing.expect(a725.eql(x925));
+    host.cpu.features.addFeature(@backingInt(std.Target.aarch64.Feature.sve2_aes));
+    try std.testing.expect(nativeReleaseTarget(host, .fast).cpu_features_add.isEnabled(@backingInt(std.Target.aarch64.Feature.sve2_aes)));
+    try std.testing.expect(nativeReleaseTarget(host, .debug).isNative());
+    host.cpu = arm.cortex_a55.toCpu(.aarch64);
+    try std.testing.expect(nativeReleaseTarget(host, .fast).isNative());
 }
 
 fn hasColumnZeroNamedTest(source: []const u8) bool {

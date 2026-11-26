@@ -35,22 +35,19 @@ pub const scalar_arguments_length = @import("build_options").zjs_scalar_argument
 
 /// Stage 3/4 still own independent growable outputs. The geometric grow
 /// walk is the already-linked `builder.reserve` / `reserveSlow` body.
-const FinalReloc = struct {
-    next: u32,
-    addr: u32,
-    size: u8,
-};
-
 const JumpSlot = struct {
     op: u8,
     size: u8,
     pos: u32,
+    /// Target label once bound, next jump index while on a forward chain.
     label: u32,
     /// A wide `if_false` emitted right after a one-byte `lt`/`eq`
     /// instruction, so shortening it to `if_false8` may fuse that compare.
     /// Recorded at emission: after layout the byte before the jump may be
     /// an operand, never safe to read as an opcode.
     follows_fusable_compare: bool = false,
+    /// Operand bytes discarded during branch relaxation.
+    removed: u8 = 0,
 };
 
 fn fillLabelBind(slot: labels.LabelSlot, label_index: usize) temp_stream.BindEntry {
@@ -235,6 +232,33 @@ const fusion_b: OpSet = set: {
     break :set set;
 };
 
+// Only the declared fusion starters need storage for pairs. Row zero
+// represents an opcode with no fusions.
+const FusionLookup = struct {
+    const Row = struct {
+        sz: u8 = 0,
+        count: u8 = 0,
+        pairs: [max_fusions]Fusion = @splat(.{ .b = 0, .fused = 0 }),
+    };
+    index: [256]u8 = @splat(0),
+    rows: [1 + fusion_a.count()]Row = @splat(.{}),
+};
+
+const fusion_lookup: FusionLookup = table: {
+    var table: FusionLookup = .{};
+    var next: usize = 1;
+    for (fusion_rows, 0..) |rule, opcode_id| {
+        const rule_row = rule orelse continue;
+        table.index[opcode_id] = @intCast(next);
+        const row = &table.rows[next];
+        row.sz = @intCast(rule_row.sz);
+        row.count = @intCast(rule_row.fusions.len);
+        @memcpy(row.pairs[0..rule_row.fusions.len], rule_row.fusions);
+        next += 1;
+    }
+    break :table table;
+};
+
 const Resolver = struct {
     function: *bytecode.Bytecode,
     fd: ?*const bytecode.function_def.FunctionDef,
@@ -247,10 +271,6 @@ const Resolver = struct {
     addr: []u32 = &.{},
     binds: []temp_stream.BindEntry = &.{},
     jump_slots: []JumpSlot = &.{},
-
-    relocs: []FinalReloc = &.{},
-    reloc_capacity: usize = 0,
-    reloc_len: u32 = 0,
 
     output: []u8 = &.{},
     output_capacity: usize = 0,
@@ -274,6 +294,7 @@ const Resolver = struct {
     /// tables (`refreshBindFrontier` / `refreshSourceFrontier` there).
     next_bind_offset: u64 = std.math.maxInt(u64),
     jump_count: u32 = 0,
+    needs_catch_positions: bool = false,
     atom_cursor: u32 = 0,
     source_cursor: u32 = 0,
     source_attach_cursor: u32 = 0,
@@ -301,7 +322,6 @@ const Resolver = struct {
         if (self.output_capacity != 0) self.memory.free(self.output);
         if (self.output_source_capacity != 0)
             self.memory.free(self.output_sources);
-        if (self.reloc_capacity != 0) self.memory.free(self.relocs);
         if (self.addr.len != 0) self.memory.free(self.addr);
         if (self.binds.len != 0) self.memory.free(self.binds);
         if (self.jump_slots.len != 0) self.memory.free(self.jump_slots);
@@ -315,9 +335,6 @@ const Resolver = struct {
         self.output_sources = &.{};
         self.output_source_capacity = 0;
         self.output_source_len = 0;
-        self.relocs = &.{};
-        self.reloc_capacity = 0;
-        self.reloc_len = 0;
         self.addr = &.{};
         self.binds = &.{};
         self.jump_slots = &.{};
@@ -328,16 +345,22 @@ const Resolver = struct {
         // ledger is a retained subsequence of S3. Prove that before dropping
         // the input streams. The ids are borrowed (rooted by the compile's
         // CompileAtomScope), so nothing moves or is released per atom.
-        var input_index: usize = 0;
-        var output_index: usize = 0;
-        while (output_index < self.output_atom_len) : (output_index += 1) {
-            const output_atom = self.output_atoms[output_index];
-            while (input_index < self.input_atoms.len and
-                self.input_atoms[input_index] != output_atom) : (input_index += 1)
-            {}
-            if (input_index == self.input_atoms.len)
-                return error.InvalidBytecode;
-            input_index += 1;
+        if (self.output_atom_capacity != 0) {
+            var input_index: usize = 0;
+            for (self.output_atoms[0..self.output_atom_len]) |output_atom| {
+                while (input_index < self.input_atoms.len and
+                    self.input_atoms[input_index] != output_atom) : (input_index += 1)
+                {}
+                if (input_index == self.input_atoms.len)
+                    return error.InvalidBytecode;
+                input_index += 1;
+            }
+        } else if (self.output_atom_len != 0) {
+            // Each retained id already matched the corresponding input prefix.
+            // Transfer the owned backing now that the walk can no longer read it.
+            self.output_atoms = self.product.atom_operands;
+            self.output_atom_capacity = self.product.atom_capacity;
+            self.product.atom_capacity = 0;
         }
         self.code = &.{};
         self.input_atoms = &.{};
@@ -408,22 +431,6 @@ const Resolver = struct {
                 8,
             );
         }
-
-        // resolve_labels only drops or retains atom-bearing instructions; it
-        // never synthesizes another atom owner. Reserve the exact hard upper
-        // bound once, then publish borrowed ids in the hot walk without a
-        // retain and without geometric ledger growth.
-        if (self.input_atoms.len != 0) {
-            try builder.reserve(
-                core.atom.Atom,
-                self.memory,
-                &self.output_atoms,
-                &self.output_atom_capacity,
-                0,
-                self.input_atoms.len,
-                8,
-            );
-        }
     }
 
     noinline fn growOutput(self: *Resolver, need: usize) Error!void {
@@ -470,7 +477,9 @@ const Resolver = struct {
         return self.growOutputSources(need);
     }
 
-    inline fn appendByte(self: *Resolver, value: u8) Error!void {
+    // The walk has many single-byte emission sites. Share their capacity
+    // check and store so a short script touches fewer compiler code pages.
+    noinline fn appendByte(self: *Resolver, value: u8) Error!void {
         try self.ensureOutput(1);
         self.output[self.output_len] = value;
         self.output_len += 1;
@@ -480,13 +489,10 @@ const Resolver = struct {
     /// single forward walk — maybeFusePrev is O(1) and does not rescan pairs.
     inline fn noteFusionA(self: *Resolver, opc: u8, pc: u32) void {
         self.last_pc = pc;
-        const row = fusion_rows[opc] orelse {
-            self.fusion_count = 0;
-            return;
-        };
+        const row = &fusion_lookup.rows[fusion_lookup.index[opc]];
         self.last_sz = row.sz;
-        @memcpy(self.fusions[0..row.fusions.len], row.fusions);
-        self.fusion_count = @intCast(row.fusions.len);
+        self.fusions = row.pairs;
+        self.fusion_count = row.count;
     }
 
     /// Whether the last emitted instruction is an unbound one-byte `lt`/`eq`
@@ -552,10 +558,26 @@ const Resolver = struct {
     fn appendOutputAtom(self: *Resolver, atom_id: core.atom.Atom) Error!void {
         if (self.output_atom_len == std.math.maxInt(u32))
             return error.BytecodeOverflow;
-        if (self.output_atom_len >= self.output_atom_capacity)
+        if (self.output_atom_len >= self.input_atoms.len)
             return error.InvalidBytecode;
+        if (self.output_atom_capacity == 0) {
+            if (self.product.atom_capacity == self.product.atom_operands.len and
+                self.input_atoms[self.output_atom_len] == atom_id)
+            {
+                self.output_atom_len += 1;
+                return;
+            }
+            try self.copyAtomPrefix();
+        }
         self.output_atoms[self.output_atom_len] = atom_id;
         self.output_atom_len += 1;
+    }
+
+    // A rewrite omitted an interior id, or the product has a borrowed ledger.
+    // Keep the product readable until every encoded atom has been checked.
+    noinline fn copyAtomPrefix(self: *Resolver) Error!void {
+        try builder.reserve(core.atom.Atom, self.memory, &self.output_atoms, &self.output_atom_capacity, 0, self.input_atoms.len, 8);
+        @memcpy(self.output_atoms[0..self.output_atom_len], self.input_atoms[0..self.output_atom_len]);
     }
 
     fn consumeAtomsRange(
@@ -608,7 +630,7 @@ const Resolver = struct {
         self.atom_cursor += 1;
     }
 
-    fn absorbSources(self: *Resolver, limit: u32) void {
+    noinline fn absorbSources(self: *Resolver, limit: u32) void {
         while (self.source_cursor < self.input_sources.len and
             self.input_sources[self.source_cursor].temp_offset < limit)
         {
@@ -645,7 +667,7 @@ const Resolver = struct {
     /// still dedupe before pc2line encoding.
     /// Publish input source `index` at output `pc` unless it repeats the last
     /// published point. The caller reserves the output-source capacity.
-    inline fn publishSource(self: *Resolver, index: u32, pc: u32) void {
+    noinline fn publishSource(self: *Resolver, index: u32, pc: u32) void {
         const source = self.input_sources[index];
         const point = temp_stream.SourcePoint{ .line = source.line, .col = source.col };
         if (self.last_attached_source) |last| {
@@ -662,29 +684,19 @@ const Resolver = struct {
 
     inline fn attachSource(self: *Resolver) Error!void {
         if (self.source_attach_cursor == self.source_cursor) return;
-        if (self.source_attach_cursor > self.source_cursor)
-            return error.InvalidBytecode;
-
-        // The normal walk consumes one instruction's source event and emits
-        // it immediately.  Keep that overwhelmingly common case inline; only
-        // peepholes spanning several instructions need the outlined range
-        // loop below.
-        if (self.source_attach_cursor == self.source_cursor - 1) {
-            try self.ensureOutputSources(1);
-            self.publishSource(self.source_attach_cursor, self.output_len);
-            self.source_attach_cursor += 1;
-            return;
-        }
         return self.attachSourceSlow();
     }
 
     noinline fn attachSourceSlow(self: *Resolver) Error!void {
-        const pending_count = self.source_cursor - self.source_attach_cursor;
-        std.debug.assert(pending_count != 0);
-        try self.ensureOutputSources(pending_count);
-        while (self.source_attach_cursor < self.source_cursor) : (self.source_attach_cursor += 1) {
-            self.publishSource(self.source_attach_cursor, self.output_len);
-        }
+        if (self.source_attach_cursor > self.source_cursor)
+            return error.InvalidBytecode;
+
+        const start = self.source_attach_cursor;
+        const end = self.source_cursor;
+        try self.ensureOutputSources(end - start);
+        var index = start;
+        while (index < end) : (index += 1) self.publishSource(index, self.output_len);
+        self.source_attach_cursor = end;
     }
 
     /// Publish an already-consumed input-source subrange at a later output
@@ -891,26 +903,13 @@ const Resolver = struct {
         return self.matchSeq(start, &pattern);
     }
 
-    fn addReloc(self: *Resolver, label_index: u32, addr_value: u32, size: u8) Error!void {
-        if (label_index >= self.product.label_len) return error.InvalidBytecode;
-        if (self.reloc_len == labels.no_reloc) return error.BytecodeOverflow;
-        try builder.reserve(
-            FinalReloc,
-            self.memory,
-            &self.relocs,
-            &self.reloc_capacity,
-            self.reloc_len,
-            1,
-            8,
-        );
+    /// The target label owns its pending list. Until it binds, use the jump's
+    /// label field for the next link. Binding restores every target before
+    /// branch relaxation reads the jump table.
+    fn linkForwardJump(self: *Resolver, label_index: u32, jump_index: u32) void {
         const slot = &self.product.label_slots[label_index];
-        self.relocs[self.reloc_len] = .{
-            .next = slot.first_reloc,
-            .addr = addr_value,
-            .size = size,
-        };
-        slot.first_reloc = self.reloc_len;
-        self.reloc_len += 1;
+        self.jump_slots[jump_index].label = slot.first_reloc;
+        slot.first_reloc = jump_index;
     }
 
     fn writeRelative(self: *Resolver, operand_pos: u32, size: u8, diff: i64) Error!void {
@@ -1012,12 +1011,13 @@ const Resolver = struct {
             var reloc_index = slot.first_reloc;
             var walked: u32 = 0;
             while (reloc_index != labels.no_reloc) {
-                if (reloc_index >= self.reloc_len or walked >= self.reloc_len)
+                if (reloc_index >= self.jump_count or walked >= self.jump_count)
                     return error.InvalidBytecode;
-                const relocation = self.relocs[reloc_index];
-                const diff = @as(i64, self.output_len) - @as(i64, relocation.addr);
-                try self.writeRelative(relocation.addr, relocation.size, diff);
-                reloc_index = relocation.next;
+                const jump = &self.jump_slots[reloc_index];
+                const diff = @as(i64, self.output_len) - @as(i64, jump.pos);
+                try self.writeRelative(jump.pos, jump.size, diff);
+                reloc_index = jump.label;
+                jump.label = entry.label_index;
                 walked += 1;
             }
             slot.first_reloc = labels.no_reloc;
@@ -1652,7 +1652,7 @@ const Resolver = struct {
                 const operand_pos = self.output_len;
                 self.jump_slots[jump_index].pos = operand_pos;
                 try self.appendByte(0);
-                try self.addReloc(label_index, operand_pos, 1);
+                self.linkForwardJump(label_index, jump_index);
                 return position_next;
             }
             if (estimated < 32768 and op_id == op.goto) {
@@ -1662,7 +1662,7 @@ const Resolver = struct {
                 const operand_pos = self.output_len;
                 self.jump_slots[jump_index].pos = operand_pos;
                 try self.appendU16(0);
-                try self.addReloc(label_index, operand_pos, 2);
+                self.linkForwardJump(label_index, jump_index);
                 return position_next;
             }
         } else if (layout == .short) {
@@ -1700,7 +1700,7 @@ const Resolver = struct {
         self.jump_slots[jump_index].pos = operand_pos;
         if (self.addr[label_index] == labels.unbound) {
             try self.appendU32(0);
-            try self.addReloc(label_index, operand_pos, 4);
+            self.linkForwardJump(label_index, jump_index);
         } else {
             const diff = @as(i64, self.addr[label_index]) - @as(i64, operand_pos);
             if (diff < std.math.minInt(i32) or diff > std.math.maxInt(i32))
@@ -1918,7 +1918,7 @@ const Resolver = struct {
             if (!slot.flags.bound or slot.bound_offset == labels.unbound)
                 return error.InvalidBytecode;
             try self.appendU32(0);
-            try self.addReloc(label_index, operand_pos, 4);
+            self.linkForwardJump(label_index, jump_index);
         } else {
             const diff = @as(i64, self.addr[label_index]) - @as(i64, operand_pos);
             if (diff < std.math.minInt(i32) or diff > std.math.maxInt(i32))
@@ -2020,6 +2020,7 @@ const Resolver = struct {
                 // qjs:34999-35010. The disabled empty-finalizer fold stays
                 // disabled; S3 already removes that shape.
                 .gosub, .@"catch" => {
+                    if (instruction.form == .@"catch") self.needs_catch_positions = true;
                     position_next = try self.emitHasLabel(
                         layout,
                         position,
@@ -2690,6 +2691,11 @@ const Resolver = struct {
                 try self.copyDefault(layout, position, instruction);
             },
 
+            .for_of_start, .for_await_of_start, .nip_catch => {
+                self.needs_catch_positions = true;
+                try self.copyDefault(layout, position, instruction);
+            },
+
             // qjs:35587-35592.
             else => try self.copyDefault(layout, position, instruction),
         }
@@ -2703,55 +2709,51 @@ const Resolver = struct {
     /// then the stream, labels, jumps and sources are compacted once.
     fn relaxJumps(self: *Resolver) Error!void {
         const jumps = self.jump_slots[0..self.jump_count];
-        const shrink_pos = try self.memory.alloc(u32, jumps.len);
-        defer self.memory.free(shrink_pos);
-        // Bytes removed by shrinks[0..k+1].
-        const shrink_removed = try self.memory.alloc(u32, jumps.len);
-        defer self.memory.free(shrink_removed);
-        var label_at = try std.DynamicBitSetUnmanaged.initEmpty(self.memory, @as(usize, self.output_len) + 1);
-        defer label_at.deinit(self.memory);
-        for (self.addr) |label_addr| {
-            if (label_addr != labels.unbound and label_addr <= self.output_len) label_at.set(label_addr);
-        }
-
-        const Removals = struct {
-            pos: []const u32,
-            removed: []const u32,
-
-            /// Bytes removed before `pc` (by shrinks at lower positions).
-            fn before(r: @This(), pc: u32) u32 {
-                var lo: usize = 0;
-                var hi: usize = r.pos.len;
-                while (lo < hi) {
-                    const mid = lo + (hi - lo) / 2;
-                    if (r.pos[mid] < pc) lo = mid + 1 else hi = mid;
-                }
-                return if (lo == 0) 0 else r.removed[lo - 1];
+        var has_wide_jump = false;
+        for (jumps) |jump| {
+            if (jump.label >= self.product.label_len or self.addr[jump.label] == labels.unbound)
+                return error.InvalidBytecode;
+            switch (jump.op) {
+                op.goto16, op.if_false, op.if_true, op.goto => has_wide_jump = true,
+                else => {},
             }
-        };
+        }
+        if (has_wide_jump) try self.relaxWideJumps(jumps);
+    }
 
-        var shrink_count: usize = 0;
+    // Binds are already in input order. Every live bind was assigned the
+    // output cursor during the forward walk, so their output offsets are
+    // ordered as well. Rebase each address once when the sweep reaches it.
+    fn rebaseLabelsThrough(self: *Resolver, cursor: *usize, end: u32, removed: u32) void {
+        while (cursor.* < self.binds.len) : (cursor.* += 1) {
+            const addr = &self.addr[self.binds[cursor.*].label_index];
+            if (addr.* == labels.unbound) continue;
+            if (addr.* > end) break;
+            addr.* -= removed;
+        }
+    }
+
+    noinline fn relaxWideJumps(self: *Resolver, jumps: []JumpSlot) Error!void {
+        var bind_cursor: usize = 0;
         var removed_total: u32 = 0;
         var previous_pos: u32 = 0;
         for (jumps) |*jump| {
-            if (jump.label >= self.product.label_len or
-                self.addr[jump.label] == labels.unbound)
-            {
-                return error.InvalidBytecode;
-            }
-
+            // Both the label and source cursors follow the jump table in
+            // emission order, including jumps whose width is already final.
+            if (jump.pos > self.output_len or jump.pos < previous_pos) return error.InvalidBytecode;
+            previous_pos = jump.pos;
             var delta: u32 = 3;
             switch (jump.op) {
                 op.goto16 => delta = 1,
                 op.if_false, op.if_true, op.goto => {},
                 else => continue,
             }
-            // Jumps are recorded in stream order; the prefix sums rely on it.
-            if (jump.pos > self.output_len or jump.pos < previous_pos) return error.InvalidBytecode;
-            previous_pos = jump.pos;
-            const removals: Removals = .{ .pos = shrink_pos[0..shrink_count], .removed = shrink_removed[0..shrink_count] };
-            const label_addr = self.addr[jump.label];
-            const diff = @as(i64, label_addr - removals.before(label_addr)) - @as(i64, jump.pos - removed_total);
+            self.rebaseLabelsThrough(&bind_cursor, jump.pos, removed_total);
+            // Earlier targets have already been rebased. Forward targets
+            // still use their original offsets and cross every prior gap.
+            const target = self.addr[jump.label];
+            const adjusted_target = if (target > jump.pos) target - removed_total else target;
+            const diff = @as(i64, adjusted_target) - @as(i64, jump.pos - removed_total);
 
             var new_size: ?u8 = null;
             var new_op = jump.op;
@@ -2781,7 +2783,9 @@ const Resolver = struct {
             self.output[jump.pos - 1] = new_op;
             // Jump shortening is when `if_false8` first exists. Fold lt→
             // cmp_if_false8 here instead of rescanning the whole stream.
-            if (new_op == op.if_false8 and jump.follows_fusable_compare and !label_at.isSet(jump.pos - 1)) {
+            // The emission cursor and all bound labels advance monotonically.
+            // lastIsFusableCompare already excluded a label at this branch.
+            if (new_op == op.if_false8 and jump.follows_fusable_compare) {
                 const a_pc = jump.pos - 2;
                 if (self.output[a_pc] == op.lt)
                     self.output[a_pc] = op.cmp_if_false8
@@ -2791,37 +2795,33 @@ const Resolver = struct {
             jump.op = new_op;
             jump.size = compact_size;
             removed_total += delta;
-            shrink_pos[shrink_count] = jump.pos;
-            shrink_removed[shrink_count] = removed_total;
-            shrink_count += 1;
+            jump.removed = @intCast(delta);
         }
-        if (shrink_count == 0) return;
+        if (removed_total == 0) return;
+        self.rebaseLabelsThrough(&bind_cursor, self.output_len, removed_total);
 
-        // Close the gaps: each shrunk jump drops the bytes after its new
-        // operand.
-        const removals: Removals = .{ .pos = shrink_pos[0..shrink_count], .removed = shrink_removed[0..shrink_count] };
         var write: usize = 0;
         var read: usize = 0;
-        var removed_so_far: u32 = 0;
-        for (removals.pos, removals.removed) |pos, removed| {
-            const delta = removed - removed_so_far;
-            removed_so_far = removed;
-            // The kept operand is one byte, or two for goto → goto16.
-            const gap_start = pos + @as(u32, if (delta == 2) 2 else 1);
+        var removed: u32 = 0;
+        var source_index: usize = 0;
+        for (jumps) |*jump| {
+            while (source_index < self.output_source_len) : (source_index += 1) {
+                const source = &self.output_sources[source_index];
+                if (source.pc > jump.pos) break;
+                source.pc -= removed;
+            }
+            const original_pos = jump.pos;
+            jump.pos -= removed;
+            if (jump.removed == 0) continue;
+            const gap_start = original_pos + jump.size;
             std.mem.copyForwards(u8, self.output[write..][0 .. gap_start - read], self.output[read..gap_start]);
             write += gap_start - read;
-            read = gap_start + delta;
+            read = gap_start + jump.removed;
+            removed += jump.removed;
         }
+        for (self.output_sources[source_index..self.output_source_len]) |*source| source.pc -= removed;
         std.mem.copyForwards(u8, self.output[write..][0 .. self.output_len - read], self.output[read..self.output_len]);
         self.output_len -= removed_total;
-
-        for (self.addr) |*label_addr| {
-            if (label_addr.* != labels.unbound) label_addr.* -= removals.before(label_addr.*);
-        }
-        for (jumps) |*jump| jump.pos -= removals.before(jump.pos);
-        for (self.output_sources[0..self.output_source_len]) |*source| {
-            source.pc -= removals.before(source.pc);
-        }
 
         for (jumps) |jump| {
             const diff = @as(i64, self.addr[jump.label]) - @as(i64, jump.pos);
@@ -2860,6 +2860,8 @@ const Resolver = struct {
     /// operation is allocation-free and infallible, so no observable
     /// half-install can escape by construction.
     fn commit(self: *Resolver) void {
+        self.function.has_catch_positions = self.needs_catch_positions;
+        self.function.linear_control_flow = self.product.label_len == 0 and !self.needs_catch_positions;
         self.function.prop_site_count = self.propSiteCount();
         const owned_code = self.output[0..self.output_len];
         const owned_code_capacity = self.output_capacity;
@@ -2973,6 +2975,200 @@ const ResolveLabelsTestHarness = struct {
         return resolve_variables.run(&harness.function, &harness.fd);
     }
 };
+
+test "compiler.fuse: compact lookup preserves every declared pair and absent starter" {
+    for (fusion_rows, 0..) |rule, id| {
+        const index = fusion_lookup.index[id];
+        const row = &fusion_lookup.rows[index];
+        if (rule) |expected| {
+            try std.testing.expect(index != 0);
+            try std.testing.expectEqual(expected.sz, row.sz);
+            try std.testing.expectEqualSlices(Fusion, expected.fusions, row.pairs[0..row.count]);
+        } else {
+            try std.testing.expectEqual(@as(u8, 0), index);
+            try std.testing.expectEqual(@as(u8, 0), row.count);
+        }
+    }
+}
+
+test "compiler.resolve_labels: interleaved forward chains restore jump targets at bind" {
+    var harness: ResolveLabelsTestHarness = undefined;
+    try harness.init(std.testing.allocator);
+    defer harness.deinit();
+    var slots = [_]labels.LabelSlot{ .{}, .{} };
+    var product: resolve_variables.ResolvedProduct = .{
+        .memory = harness.rt.nativeAllocator(),
+        .atoms = harness.rt.atoms,
+        .label_slots = &slots,
+        .label_len = slots.len,
+    };
+    var jumps = [_]JumpSlot{
+        .{ .op = op.if_false8, .size = 1, .pos = 1, .label = 1 },
+        .{ .op = op.goto16, .size = 2, .pos = 3, .label = 0 },
+        .{ .op = op.goto, .size = 4, .pos = 6, .label = 1 },
+    };
+    var binds = [_]temp_stream.BindEntry{
+        .{ .input_offset = 14, .label_index = 0 },
+        .{ .input_offset = 17, .label_index = 1 },
+    };
+    var addresses: [2]u32 = @splat(labels.unbound);
+    var output: [12]u8 = @splat(0);
+    var resolver: Resolver = .{
+        .function = &harness.function,
+        .fd = null,
+        .product = &product,
+        .memory = std.testing.failing_allocator,
+        .code = &.{},
+        .input_atoms = &.{},
+        .input_sources = &.{},
+        .addr = &addresses,
+        .binds = &binds,
+        .jump_slots = &jumps,
+        .jump_count = jumps.len,
+        .output = &output,
+        .output_len = 10,
+    };
+    for (&jumps, 0..) |jump, i| resolver.linkForwardJump(jump.label, @intCast(i));
+    resolver.refreshBindFrontier();
+    try resolver.processBindsAt(14);
+    resolver.output_len = 12;
+    try resolver.processBindsAt(17);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 12 }, &addresses);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 11, 0, 7, 0, 0, 6, 0, 0, 0, 0, 0 }, &output);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0, 1 }, &.{ jumps[0].label, jumps[1].label, jumps[2].label });
+    for (slots) |slot| try std.testing.expectEqual(labels.no_reloc, slot.first_reloc);
+}
+
+test "compiler.resolve_labels: jump shortening rebases aliases, backward targets and sources without allocation" {
+    var harness: ResolveLabelsTestHarness = undefined;
+    try harness.init(std.testing.allocator);
+    defer harness.deinit();
+    var product: resolve_variables.ResolvedProduct = .{
+        .memory = harness.rt.nativeAllocator(),
+        .atoms = harness.rt.atoms,
+        .label_len = 6,
+    };
+    var addresses = [_]u32{ 27, 0, 1, 6, 27, labels.unbound };
+    var binds = [_]temp_stream.BindEntry{
+        .{ .input_offset = 0, .label_index = 1 },
+        .{ .input_offset = 1, .label_index = 2 },
+        .{ .input_offset = 5, .label_index = 5, .dead_skipped = true },
+        .{ .input_offset = 6, .label_index = 3 },
+        .{ .input_offset = 27, .label_index = 0 },
+        .{ .input_offset = 27, .label_index = 4 },
+    };
+    var jumps = [_]JumpSlot{
+        .{ .op = op.if_false, .size = 4, .pos = 2, .label = 0 },
+        .{ .op = op.if_false, .size = 4, .pos = 8, .label = 1, .follows_fusable_compare = true },
+        .{ .op = op.goto16, .size = 2, .pos = 13, .label = 4 },
+        .{ .op = op.if_true, .size = 4, .pos = 16, .label = 3 },
+        .{ .op = op.if_false, .size = 4, .pos = 21, .label = 4 },
+    };
+    var output = [_]u8{
+        op.lt,      op.if_false, 0, 0, 0, 0,           op.eq, op.if_false, 0, 0, 0,         0,               op.goto16, 0, 0,
+        op.if_true, 0,           0, 0, 0, op.if_false, 0,     0,           0, 0, op.object, op.return_undef,
+    };
+    var sources = [_]SourceLocSlot{
+        .{ .pc = 0, .line_num = 1, .col_num = 1 },
+        .{ .pc = 6, .line_num = 2, .col_num = 1 },
+        .{ .pc = 25, .line_num = 3, .col_num = 1 },
+        .{ .pc = 25, .line_num = 3, .col_num = 2 },
+    };
+    var resolver: Resolver = .{
+        .function = &harness.function,
+        .fd = null,
+        .product = &product,
+        .memory = std.testing.failing_allocator,
+        .code = &.{},
+        .input_atoms = &.{},
+        .input_sources = &.{},
+        .addr = &addresses,
+        .binds = &binds,
+        .jump_slots = &jumps,
+        .jump_count = jumps.len,
+        .output = &output,
+        .output_len = output.len,
+        .output_sources = &sources,
+        .output_source_len = sources.len,
+    };
+    try resolver.relaxJumps();
+    try std.testing.expectEqualSlices(u8, &.{
+        op.lt,       op.if_false8, 12,           op.eq_if_false8, op.if_false8, 0xfb,            op.goto8, 7,
+        op.if_true8, 0xfa,         op.if_false8, 3,               op.object,    op.return_undef,
+    }, output[0..resolver.output_len]);
+    try std.testing.expectEqualSlices(u32, &.{ 14, 0, 1, 3, 14, labels.unbound }, &addresses);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3, 12, 12 }, &.{ sources[0].pc, sources[1].pc, sources[2].pc, sources[3].pc });
+}
+
+test "compiler.resolve_labels: finished jump widths need no relaxation storage" {
+    var harness: ResolveLabelsTestHarness = undefined;
+    try harness.init(std.testing.allocator);
+    defer harness.deinit();
+    var product: resolve_variables.ResolvedProduct = .{
+        .memory = harness.rt.nativeAllocator(),
+        .atoms = harness.rt.atoms,
+        .label_len = 1,
+    };
+    var addresses = [_]u32{0};
+    var jumps = [_]JumpSlot{.{ .op = op.goto8, .size = 1, .pos = 1, .label = 0 }};
+    var resolver: Resolver = .{
+        .function = &harness.function,
+        .fd = null,
+        .product = &product,
+        .memory = std.testing.failing_allocator,
+        .code = &.{},
+        .input_atoms = &.{},
+        .input_sources = &.{},
+        .addr = &addresses,
+        .jump_slots = &jumps,
+        .output_len = 2,
+    };
+    try resolver.relaxJumps();
+    resolver.jump_count = 1;
+    try resolver.relaxJumps();
+    addresses[0] = labels.unbound;
+    try std.testing.expectError(error.InvalidBytecode, resolver.relaxJumps());
+}
+
+test "compiler.resolve_labels: pending source range survives failed reservation" {
+    var harness: ResolveLabelsTestHarness = undefined;
+    try harness.init(std.testing.allocator);
+    defer harness.deinit();
+    var product: resolve_variables.ResolvedProduct = .{
+        .memory = harness.rt.nativeAllocator(),
+        .atoms = harness.rt.atoms,
+    };
+    const sources = [_]builder.SourceSlot{
+        .{ .temp_offset = 0, .line = 2, .col = 3 },
+        .{ .temp_offset = 1, .line = 4, .col = 5 },
+    };
+    var resolver: Resolver = .{
+        .function = &harness.function,
+        .fd = null,
+        .product = &product,
+        .memory = std.testing.failing_allocator,
+        .code = &.{},
+        .input_atoms = &.{},
+        .input_sources = &sources,
+        .source_cursor = sources.len,
+        .output_len = 7,
+    };
+    try std.testing.expectError(error.OutOfMemory, resolver.attachSource());
+    try std.testing.expectEqual(0, resolver.output_source_len);
+    try std.testing.expectEqual(0, resolver.source_attach_cursor);
+
+    var slots: [sources.len]SourceLocSlot = undefined;
+    resolver.output_sources = &slots;
+    resolver.output_source_capacity = slots.len;
+    try resolver.attachSource();
+    try resolver.attachSource();
+    try std.testing.expectEqual(sources.len, resolver.source_attach_cursor);
+    try std.testing.expectEqual(slots.len, resolver.output_source_len);
+    try std.testing.expectEqualDeep([_]SourceLocSlot{
+        .{ .pc = 7, .line_num = 2, .col_num = 3 },
+        .{ .pc = 7, .line_num = 4, .col_num = 5 },
+    }, slots);
+}
 
 test "compiler.resolve_labels: straight-line slot shortening and source dedupe" {
     var harness: ResolveLabelsTestHarness = undefined;
@@ -3917,6 +4113,7 @@ test "compiler.resolve_labels: boolean constant tests become goto or nothing" {
             &.{ op.goto8, 1, op.object },
             harness.function.code,
         );
+        try std.testing.expect(!harness.function.linear_control_flow);
         try std.testing.expectEqual(@as(u32, 1), product.label_slots[target.index()].ref_count);
     }
 
@@ -4053,6 +4250,54 @@ test "compiler.resolve_labels: integer negation and short constants are byte exa
         &.{ op.push_5, op.push_3 },
         harness.function.code,
     );
+    try std.testing.expect(harness.function.linear_control_flow);
+}
+
+test "compiler.resolve_labels: retained atom prefix reuses its owned backing" {
+    var harness: ResolveLabelsTestHarness = undefined;
+    try harness.init(std.testing.allocator);
+    defer harness.deinit();
+    const input = harness.input();
+    try input.emitAtomOpOwned(op.get_field, core.atom.ids.name);
+    try input.emitAtomOpOwned(op.get_field, core.atom.ids.length);
+    var product = try harness.resolve();
+    defer product.deinitUncommitted();
+    const backing = product.atom_operands.ptr;
+    const capacity = product.atom_capacity;
+    try run(.short, &harness.function, null, &product);
+    try std.testing.expectEqualSlices(core.atom.Atom, &.{core.atom.ids.name}, harness.function.atom_operands);
+    try std.testing.expectEqual(backing, harness.function.atom_operands.ptr);
+    try std.testing.expectEqual(capacity, harness.function.atom_operands_capacity);
+    try std.testing.expectEqual(@as(usize, 0), product.atom_capacity);
+}
+
+test "compiler.resolve_labels: retained atoms after an omitted field stay in order" {
+    var harness: ResolveLabelsTestHarness = undefined;
+    try harness.init(std.testing.allocator);
+    defer harness.deinit();
+    const input = harness.input();
+    for ([_]core.atom.Atom{ core.atom.ids.name, core.atom.ids.length, core.atom.ids.prototype, core.atom.ids.name }) |key|
+        try input.emitAtomOpOwned(op.get_field, key);
+    var product = try harness.resolve();
+    defer product.deinitUncommitted();
+    try run(.short, &harness.function, null, &product);
+    try std.testing.expectEqualSlices(core.atom.Atom, &.{ core.atom.ids.name, core.atom.ids.prototype, core.atom.ids.name }, harness.function.atom_operands);
+}
+
+test "compiler.resolve_labels: a borrowed atom ledger stays with the caller" {
+    var harness: ResolveLabelsTestHarness = undefined;
+    try harness.init(std.testing.allocator);
+    defer harness.deinit();
+    try harness.input().emitAtomOpOwned(op.get_field, core.atom.ids.name);
+    var product = try harness.resolve();
+    defer product.deinitUncommitted();
+    var borrowed = [_]core.atom.Atom{core.atom.ids.name};
+    product.memory.free(product.atom_operands);
+    product.atom_operands = &borrowed;
+    product.atom_capacity = 0;
+    try run(.short, &harness.function, null, &product);
+    try std.testing.expectEqualSlices(core.atom.Atom, &borrowed, harness.function.atom_operands);
+    try std.testing.expect(harness.function.atom_operands.ptr != borrowed[0..].ptr);
 }
 
 test "compiler.resolve_labels: dropped atom and length field balance ownership" {
@@ -4197,6 +4442,9 @@ fn resolveLabelsOomScript(allocator: std.mem.Allocator) !void {
     while (index < 30) : (index += 1)
         try input.emitOpU32(op.push_i32, 1);
     try input.addSourceMarker(20, 2);
+    // get_length omits this atom. Keeping the following field exercises
+    // the fallible allocation of a distinct output ledger.
+    try input.emitAtomOpOwned(op.get_field, core.atom.ids.length);
     try input.emitAtomOpOwned(op.get_field, name);
     try input.bindLabel(target);
     try input.addSourceMarker(30, 3);

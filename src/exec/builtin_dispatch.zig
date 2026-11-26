@@ -1588,13 +1588,14 @@ fn managedGeneric(comptime body: core.host_function.NativeGenericFn) core.native
     }.thunk;
 }
 
-fn managedGenericMagic(comptime body: core.host_function.NativeGenericMagicFn) core.native_entry.ManagedFn {
-    return &struct {
+// Include the body name in the trampoline symbol for the cold-start linker layout.
+fn ManagedGenericMagic(comptime body: core.host_function.NativeGenericMagicFn) type {
+    return struct {
         fn thunk(ctx: *core.JSContext, this: JSValue, argv: [*]const JSValue, argc: u32, entry: *const NativeEntry, func_obj: ?*core.Object) callconv(.c) JSValue {
             _ = func_obj;
             return hostResultToValue(ctx, body(ctx, this, argvSlice(argv, argc), @intCast(entry.magic)));
         }
-    }.thunk;
+    };
 }
 
 fn getterThunk(comptime body: core.host_function.NativeGetterFn) core.native_entry.GetterFn {
@@ -1662,7 +1663,7 @@ pub fn entryFromInternal(comptime e: InternalEntry) NativeEntry {
             entry.kind = .managed;
         },
         .generic_magic => {
-            entry.target = NativeEntry.code(managedGenericMagic(native.generic_magic));
+            entry.target = NativeEntry.code(&ManagedGenericMagic(native.generic_magic).thunk);
             entry.kind = .managed;
         },
         .constructor => {
@@ -1670,7 +1671,7 @@ pub fn entryFromInternal(comptime e: InternalEntry) NativeEntry {
             entry.kind = .constructor;
         },
         .constructor_magic => {
-            entry.target = NativeEntry.code(managedGenericMagic(native.constructor_magic));
+            entry.target = NativeEntry.code(&ManagedGenericMagic(native.constructor_magic).thunk);
             entry.kind = .constructor;
         },
         .constructor_or_func => {
@@ -1678,7 +1679,7 @@ pub fn entryFromInternal(comptime e: InternalEntry) NativeEntry {
             entry.kind = .constructor_or_func;
         },
         .constructor_or_func_magic => {
-            entry.target = NativeEntry.code(managedGenericMagic(native.constructor_or_func_magic));
+            entry.target = NativeEntry.code(&ManagedGenericMagic(native.constructor_or_func_magic).thunk);
             entry.kind = .constructor_or_func;
         },
         .getter => {
@@ -1694,14 +1695,14 @@ pub fn entryFromInternal(comptime e: InternalEntry) NativeEntry {
             entry.kind = .leaf;
             entry.sig = sig_f64_to_f64;
             entry.effect = core.native_entry.Effect.leaf;
-            entry.fallback = if (e.fallback_function) |fb| managedGenericMagic(fb) else null;
+            entry.fallback = if (e.fallback_function) |fb| &ManagedGenericMagic(fb).thunk else null;
         },
         .f_f_f => {
             entry.target = NativeEntry.code(leafF64F64(native.f_f_f));
             entry.kind = .leaf;
             entry.sig = sig_f64_f64_to_f64;
             entry.effect = core.native_entry.Effect.leaf;
-            entry.fallback = if (e.fallback_function) |fb| managedGenericMagic(fb) else null;
+            entry.fallback = if (e.fallback_function) |fb| &ManagedGenericMagic(fb).thunk else null;
         },
     }
     return primLeafOrManaged(e, entry);

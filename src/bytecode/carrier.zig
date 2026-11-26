@@ -154,6 +154,9 @@ pub const BytecodeImpl = struct {
     arg_count: u16 = 0,
     var_count: u16 = 0,
     stack_size: u16 = 0,
+    /// Transient S4 fact consumed by the stack verifier before publication.
+    linear_control_flow: bool = false,
+    has_catch_positions: bool = true,
     open_var_ref_count: u16 = 0,
     /// Exact stack-BFS result published by the normal stack-size pass.
     /// This prevents leaf classification from rerunning an allocating scan
@@ -187,7 +190,7 @@ pub const BytecodeImpl = struct {
         self.script_or_module = atom.null_atom;
         freeGrowableSlice(atom.Atom, self.allocator, &self.atom_operands, &self.atom_operands_capacity);
         freeGrowableSlice(u8, self.allocator, &self.code, &self.code_capacity);
-        freeGrowableSlice(pipeline_pc2line.SourceLocSlot, self.allocator, &self.source_loc_slots, &self.source_loc_capacity);
+        self.releaseSourceLocations();
         const pc2line_buf = self.pc2line_buf;
         const owns_pc2line_buf = self.owns_pc2line_buf;
         self.pc2line_buf = &.{};
@@ -236,6 +239,10 @@ pub const BytecodeImpl = struct {
         self.pc2line_buf = owned;
         self.owns_pc2line_buf = owned.len != 0;
         if (old_owned and old.len != 0) self.pc2line_allocator.free(old);
+    }
+
+    pub fn releaseSourceLocations(self: *BytecodeImpl) void {
+        freeGrowableSlice(pipeline_pc2line.SourceLocSlot, self.allocator, &self.source_loc_slots, &self.source_loc_capacity);
     }
 
     /// Replace the `atom_operands` buffer with a caller-owned backing

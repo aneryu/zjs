@@ -39,6 +39,15 @@ pub fn propertyCapacityForNeeded(needed: usize) usize {
     return capacity;
 }
 
+/// A second Realm installs many immutable builtin tables of known length.
+/// With multiple live instances their allocator size classes are populated.
+/// A single Realm keeps geometric reservations to avoid sparse pages.
+pub fn initialPropertyCapacity(rt: *const JSRuntime, needed: usize) usize {
+    if (needed > 8 and rt.contexts.constructingAdditionalRealm())
+        return needed;
+    return propertyCapacityForNeeded(needed);
+}
+
 /// 8-byte property record, bit-for-bit faithful to qjs `JSShapeProperty`:
 /// `hash_next:26` and `flags:6` share one 32-bit word,
 /// followed by the 32-bit atom. `packed struct(u64)` keeps `hash_next`/`flags`/
@@ -87,9 +96,7 @@ fn famRegionBytes(prop_capacity: usize, bucket_count: usize) usize {
 }
 
 /// Reuses Shape's historical `is_hashed + 3B padding` word for the
-/// copy-on-write uniqueness record. The tracer owns Shape lifetime; this word
-/// only answers "may the holder mutate in place?" (qjs `sh->header.ref_count
-/// == 1` after `js_dup_shape`).
+/// copy-on-write and intrinsic-layout flags. The tracer owns Shape lifetime.
 ///
 /// `shared` is set the moment a second holder adopts the shape (hash-table
 /// hit, cached transition hit, template/initial-shape adoption) and is never
@@ -98,6 +105,28 @@ fn famRegionBytes(prop_capacity: usize, bucket_count: usize) usize {
 /// unique; the clone itself starts unshared.
 pub const ShapeOwnership = extern struct {
     shared: u32 = 0,
+
+    const shared_flag = 1;
+    const intrinsic_layout_flag = 2;
+};
+
+/// Only predefined keys and hash indices live here. Each Shape retains its
+/// own prototype and identity. The last referencing Shape releases the layout.
+const IntrinsicLayout = extern struct {
+    next: ?*IntrinsicLayout,
+    owners: usize,
+    capacity: u32,
+    count: u32,
+    buckets: u32,
+
+    fn data(self: *IntrinsicLayout) [*]u8 {
+        return @as([*]u8, @ptrCast(self)) + @sizeOf(IntrinsicLayout);
+    }
+
+    fn allocationWords(capacity: u32, buckets: u32) usize {
+        // The bucket array is empty or contains at least four power-of-two entries.
+        return @divExact(@sizeOf(IntrinsicLayout) + famRegionBytes(capacity, buckets), @sizeOf(u64));
+    }
 };
 
 /// Arbitrary-unlink acceleration for the main GC list. Header pointers are at
@@ -227,11 +256,20 @@ pub const Shape = extern struct {
     // bucket base needs one prop_size shift-add, paid once per hash lookup.
     // Addressed through famBase()/hashBuckets()/props().
 
-    /// Base of the inline FAM region (just past the struct fields). Mirrors qjs
-    /// `(uint32_t *)(sh + 1)` (get_shape_prop, quickjs.c).
+    /// Ordinary shapes own the array just past the header. Frozen intrinsic
+    /// shapes store a pointer there and share the array across realms.
     inline fn famBase(self: *const Shape) [*]u8 {
         const bytes: [*]u8 = @ptrCast(@constCast(self));
+        if (self.hasIntrinsicLayout()) return self.layoutSlot().*.data();
         return bytes + @sizeOf(Shape);
+    }
+
+    inline fn layoutSlot(self: *const Shape) **IntrinsicLayout {
+        return @ptrFromInt(@intFromPtr(self) + @sizeOf(Shape));
+    }
+
+    pub inline fn hasIntrinsicLayout(self: *const Shape) bool {
+        return self.ownership.shared & ShapeOwnership.intrinsic_layout_flag != 0;
     }
 
     inline fn bucketCount(self: *const Shape) usize {
@@ -246,18 +284,15 @@ pub const Shape = extern struct {
     }
 
     pub inline fn props(self: *const Shape) []Property {
-        // Constant offset — the property-array analogue of qjs
-        // `get_shape_prop(sh) == (JSShapeProperty *)(sh + 1)`. The old
-        // buckets-first layout re-derived this base from the bucket count on
-        // every property access (a load + csel + shift-add chain that showed
-        // up as the top stall of the shape-transition probe).
+        // Property records precede the buckets in both storage forms.
         std.debug.assert(self.prop_size != 0);
         const ptr: [*]Property = @ptrCast(@alignCast(self.famBase()));
         return ptr[0..self.prop_size];
     }
 
-    /// Byte size of this shape's inline FAM region (hash table + prop array).
+    /// Physical tail bytes owned by this particular shape allocation.
     pub inline fn famByteSize(self: *const Shape) usize {
+        if (self.hasIntrinsicLayout()) return @sizeOf(*IntrinsicLayout);
         return famRegionBytes(self.prop_size, self.bucketCount());
     }
 
@@ -279,7 +314,7 @@ pub const Shape = extern struct {
     /// A second holder adopted this shape: from now on every mutation must
     /// clone first (qjs clone-before-mutate on `ref_count != 1`).
     pub inline fn markShared(self: *Shape) void {
-        self.ownership.shared = 1;
+        self.ownership.shared |= ShapeOwnership.shared_flag;
     }
 
     pub inline fn isShared(self: *const Shape) bool {
@@ -372,6 +407,7 @@ pub const transition_memo_size = 256;
 pub const transition_memo_ways = 2;
 
 pub const Registry = struct {
+    intrinsic_layouts: ?*IntrinsicLayout = null,
     storage_allocator: std.mem.Allocator,
     allocator: std.mem.Allocator,
     atoms: *atom.AtomTable,
@@ -388,7 +424,8 @@ pub const Registry = struct {
     /// Memo of `findHashedShapeProperty` answers (see `TransitionMemo`), and
     /// whether it has to be emptied before its next use: once per wrap of
     /// the epoch half its entries carry.
-    transition_memo: [transition_memo_size]TransitionMemo = @splat(.{}),
+    initial_transition_memo: [16]TransitionMemo = @splat(.{}),
+    transition_memo: []TransitionMemo,
     transition_memo_stale: bool = false,
     /// Shape cells released so far (wrapping). A cache that guards on a
     /// layout identity compares it across two misses to tell a layout that
@@ -416,7 +453,7 @@ pub const Registry = struct {
     /// Cell operations receive Runtime explicitly; caller releases with destroy.
     pub fn create(allocator: std.mem.Allocator, storage_allocator: std.mem.Allocator, atoms: *atom.AtomTable, gc_registry: *gc.Registry) !*Registry {
         const self = try allocator.create(Registry);
-        self.* = .{ .allocator = allocator, .storage_allocator = storage_allocator, .atoms = atoms, .gc_registry = gc_registry };
+        self.* = .{ .allocator = allocator, .storage_allocator = storage_allocator, .atoms = atoms, .gc_registry = gc_registry, .transition_memo = &self.initial_transition_memo };
         return self;
     }
 
@@ -430,8 +467,11 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         // Live shapes are torn down by `gc.Registry.deinit`, which walks the GC
         // object list — the same way qjs `JS_FreeRuntime` relies on `gc_obj_list`.
-        // Here we only release the shape-hash bucket array, mirroring qjs's
-        // `js_free_rt(rt, rt->shape_hash)`.
+        if (self.transition_memo.ptr != self.initial_transition_memo[0..].ptr) {
+            self.storage_allocator.free(self.transition_memo);
+            self.transition_memo = &self.initial_transition_memo;
+        }
+        self.resetTransitionMemo();
         const buckets = self.shape_hash_buckets;
         self.shape_hash_buckets = &.{};
         self.shape_hash_bits = initial_shape_hash_bits;
@@ -540,7 +580,7 @@ pub const Registry = struct {
     }
 
     pub fn sharedShapeWithProperties(self: *Registry, rt: *JSRuntime, proto: ?*Object, properties: []const InitialProperty, reserve: usize) !*Shape {
-        const capacity = propertyCapacityForNeeded(properties.len + reserve);
+        const capacity = initialPropertyCapacity(rt, properties.len + reserve);
         var hash = initialHash(proto);
         for (properties) |prop| hash = transitionHash(hash, prop.atom_id, prop.flags);
         var current = self.firstShapeWithHash(hash);
@@ -572,7 +612,7 @@ pub const Registry = struct {
     /// the caller publishes it once its owner exists.
     fn createShapeImpl(self: *Registry, rt: *JSRuntime, proto: ?*Object, property_capacity: usize, comptime publication: ShapePublication) !*Shape {
         std.debug.assert(property_capacity != 0);
-        const bucket_count: usize = @max(initial_hash_size, nextPowerOfTwo(property_capacity + 1));
+        const bucket_count = lockstepBucketCount(initial_hash_size, property_capacity);
         const fam_bytes = famRegionBytes(property_capacity, bucket_count);
         const shape = try rt.gc.createWithFam(Shape, fam_bytes);
         errdefer self.releaseShapeCell(rt, shape, fam_bytes);
@@ -647,11 +687,13 @@ pub const Registry = struct {
     inline fn transitionMemoSet(self: *Registry, parent_identity: u64, atom_id: atom.Atom) *[transition_memo_ways]TransitionMemo {
         comptime std.debug.assert(transition_memo_size == 256 and transition_memo_ways == 2);
         const mixed = (parent_identity ^ (@as(u64, atom_id.raw()) << 32)) *% 0x9E3779B97F4A7C15;
-        return self.transition_memo[(mixed >> 57) * transition_memo_ways ..][0..transition_memo_ways];
+        const mask = self.transition_memo.len - transition_memo_ways;
+        const offset = ((mixed >> 57) * transition_memo_ways) & mask;
+        return self.transition_memo[offset..][0..transition_memo_ways];
     }
 
     noinline fn resetTransitionMemo(self: *Registry) void {
-        self.transition_memo = @splat(.{});
+        @memset(self.transition_memo, .{});
         self.transition_memo_stale = false;
     }
 
@@ -962,13 +1004,9 @@ pub const Registry = struct {
         std.debug.assert(old.deletedPropCount() != 0);
 
         const live_count = old.prop_count - old.deletedPropCount();
-        // Object value-buffer frees derive their exact allocation length from
-        // shape.prop_size. Keep zjs's power-of-two buffer-capacity invariant
-        // while reclaiming every logical tombstone from prop_count; otherwise a
-        // 77-slot compact followed by the ordinary 128-slot value grow would let
-        // the shape's doubling path report 154 slots for a 128-slot allocation.
-        const new_prop_size: u32 = @intCast(propertyCapacityForNeeded(@max(initial_prop_size, live_count)));
-        std.debug.assert(new_prop_size <= old.prop_size);
+        // Keep the value buffer and layout at the same capacity. Compaction
+        // may retain a smaller exact reservation from intrinsic construction.
+        const new_prop_size: u32 = @intCast(@min(old.prop_size, propertyCapacityForNeeded(@max(initial_prop_size, live_count))));
 
         var new_bucket_count = old.bucketCount();
         while (new_bucket_count / 2 >= new_prop_size) : (new_bucket_count /= 2) {}
@@ -1082,14 +1120,16 @@ pub const Registry = struct {
         // The relocation updates only this single owner's pointer (shape_ptr),
         // so the layout being restored must not be shared (qjs clone-before-mutate).
         std.debug.assert(!old.isShared());
-        var target_capacity: usize = if (old.prop_size == 0) initial_prop_size else old.prop_size;
-        while (target_capacity < baseline_props.len) : (target_capacity *= 2) {}
+        const target_capacity: usize = if (old.prop_size >= baseline_props.len and old.prop_size != 0)
+            old.prop_size
+        else
+            propertyCapacityForNeeded(@max(initial_prop_size, baseline_props.len));
         // Keep bucket_count >= prop_size (qjs resize_properties invariant): size the
         // table for the deleted-inclusive baseline, then lockstep-grow it to cover
         // the (possibly larger) retained prop capacity so a later append needs no
         // rehash.
         const bucket_count: usize = lockstepBucketCount(
-            @max(initial_hash_size, nextPowerOfTwo(baseline_props.len + baseline_deleted_count + 1)),
+            @max(initial_hash_size, nextPowerOfTwo(baseline_props.len + baseline_deleted_count)),
             target_capacity,
         );
 
@@ -1136,8 +1176,7 @@ pub const Registry = struct {
     pub fn reserveProperties(self: *Registry, rt: *JSRuntime, shape_ptr: **Shape, needed: usize) !void {
         const shape = shape_ptr.*;
         if (needed <= shape.prop_size) return;
-        var next_capacity: usize = shape.prop_size;
-        while (next_capacity < needed) : (next_capacity *= 2) {}
+        const next_capacity = propertyCapacityForNeeded(needed);
         // Grow the hash table alongside the prop array (qjs resize_properties,
         // quickjs.c) so bucket_count >= prop_size continues to hold and
         // a subsequent appendProperty needs no hash rebuild.
@@ -1157,8 +1196,10 @@ pub const Registry = struct {
         if (post_append_count > no_property_index) return error.OutOfMemory;
         const needed_properties = @max(requested_property_capacity, post_append_count);
 
-        var property_capacity: usize = if (shape.prop_size == 0) initial_prop_size else shape.prop_size;
-        while (property_capacity < needed_properties) : (property_capacity *= 2) {}
+        const property_capacity: usize = if (needed_properties <= shape.prop_size)
+            shape.prop_size
+        else
+            propertyCapacityForNeeded(needed_properties);
 
         const minimum_hash_capacity = post_append_count + @as(usize, shape.deletedPropCount());
         var bucket_count = lockstepBucketCount(shape.bucketCount(), property_capacity);
@@ -1172,7 +1213,7 @@ pub const Registry = struct {
         const shape = shape_ptr.*;
         const minimum = needed + shape.deletedPropCount();
         if (shape.hasPropertyHash() and minimum <= shape.prop_hash_mask + 1) return;
-        try self.rebuildPropertyHash(rt, shape_ptr, @max(initial_hash_size, nextPowerOfTwo(minimum + 1)));
+        try self.rebuildPropertyHash(rt, shape_ptr, @max(initial_hash_size, nextPowerOfTwo(minimum)));
     }
 
     pub fn hasReservedOwnPropertyCapacity(self: *Registry, shape: *const Shape, needed: usize) bool {
@@ -1193,6 +1234,73 @@ pub const Registry = struct {
     /// what a list carrier's `mark_epoch` field carries once the sweep has
     /// pulled it off `lists.objects` -- the O(1) membership answer the intrusive
     /// list cannot give.
+    fn acquireIntrinsicLayout(self: *Registry, source: *const Shape) !*IntrinsicLayout {
+        const records = std.mem.sliceAsBytes(source.props()[0..source.prop_count]);
+        const buckets = source.hashBuckets();
+        const bucket_bytes = std.mem.sliceAsBytes(buckets);
+        const offset = @as(usize, source.prop_size) * @sizeOf(Property);
+        var current = self.intrinsic_layouts;
+        while (current) |layout| : (current = layout.next) {
+            if (layout.capacity != source.prop_size or layout.count != source.prop_count or layout.buckets != buckets.len) continue;
+            const data = layout.data();
+            if (std.mem.eql(u8, records, data[0..records.len]) and
+                std.mem.eql(u8, bucket_bytes, data[offset..][0..bucket_bytes.len]))
+            {
+                layout.owners += 1;
+                return layout;
+            }
+        }
+        const bucket_count: u32 = @intCast(buckets.len);
+        const storage = try self.storage_allocator.alloc(u64, IntrinsicLayout.allocationWords(source.prop_size, bucket_count));
+        const layout: *IntrinsicLayout = @ptrCast(storage.ptr);
+        layout.* = .{ .next = self.intrinsic_layouts, .owners = 1, .capacity = source.prop_size, .count = source.prop_count, .buckets = bucket_count };
+        @memcpy(layout.data()[0..records.len], records);
+        @memcpy(layout.data()[offset..][0..bucket_bytes.len], bucket_bytes);
+        self.intrinsic_layouts = layout;
+        return layout;
+    }
+
+    fn releaseIntrinsicLayout(self: *Registry, layout: *IntrinsicLayout) void {
+        layout.owners -= 1;
+        if (layout.owners != 0) return;
+        var link_ptr = &self.intrinsic_layouts;
+        while (link_ptr.* != layout) link_ptr = &link_ptr.*.?.next;
+        link_ptr.* = layout.next;
+        const storage: [*]u64 = @ptrCast(layout);
+        self.storage_allocator.free(storage[0..IntrinsicLayout.allocationWords(layout.capacity, layout.buckets)]);
+    }
+
+    /// The caller roots the owner in a mutable window throughout allocation.
+    /// Its mutable values stay in its property storage. The shared flag sends
+    /// later layout changes through the existing clone-before-mutation path.
+    pub fn shareIntrinsicLayout(self: *Registry, rt: *JSRuntime, owner: *JSValue) !void {
+        const old = Object.fromHeader(owner.refHeader().?).shape_ref;
+        if (old.hasIntrinsicLayout() or old.prop_count < 4 or old.deletedPropCount() != 0) return;
+        for (old.props()[0..old.prop_count]) |prop| if (!prop.atom_id.isConst()) return;
+        const layout = try self.acquireIntrinsicLayout(old);
+        errdefer self.releaseIntrinsicLayout(layout);
+
+        const bytes = @sizeOf(*IntrinsicLayout);
+        const replacement = try rt.gc.createWithFam(Shape, bytes);
+        errdefer self.releaseShapeCell(rt, replacement, bytes);
+        const obj = Object.fromHeader(owner.refHeader().?);
+        const source = obj.shape_ref;
+        replacement.* = .{
+            .ownership = .{ .shared = ShapeOwnership.shared_flag | ShapeOwnership.intrinsic_layout_flag },
+            .hash = source.hash,
+            .prop_count = source.prop_count,
+            .prop_size = source.prop_size,
+            .prop_hash_mask = source.prop_hash_mask,
+            .proto = source.proto,
+        };
+        replacement.layoutSlot().* = layout;
+        try self.link(replacement, .unhashed);
+        self.gc_registry.addInitializedShape(&replacement.header, replacement.accountedAllocationSize());
+        obj.shape_ref = replacement;
+        self.adoptionBarrier(obj, replacement);
+        self.dropUnshared(rt, source);
+    }
+
     pub fn dropUnshared(self: *Registry, rt: *JSRuntime, shape: *Shape) void {
         if (shape.isShared()) return;
         if (self.gc_registry.hot.phase == .deinit) return;
@@ -1214,6 +1322,7 @@ pub const Registry = struct {
         const fam_bytes = accounted - @sizeOf(Shape);
         self.gc_registry.unlinkObjectWithBytes(&shape.header, accounted);
         self.unlink(shape);
+        if (shape.hasIntrinsicLayout()) self.releaseIntrinsicLayout(shape.layoutSlot().*);
         // qjs js_free_shape0 releases the prop atoms + proto before the single
         // allocation; here the atoms are not owned by the shape and the proto
         // is a traced edge, so only the block goes.
@@ -1238,7 +1347,7 @@ pub const Registry = struct {
         const bucket_count: usize = if (source.bucketCount() != 0)
             lockstepBucketCount(source.bucketCount(), capacity)
         else
-            lockstepBucketCount(@max(initial_hash_size, nextPowerOfTwo(source.prop_count + source.deletedPropCount() + 1)), capacity);
+            lockstepBucketCount(@max(initial_hash_size, nextPowerOfTwo(source.prop_count + source.deletedPropCount())), capacity);
         // Single contiguous block (struct + inline FAM) = qjs js_clone_shape's
         // js_malloc(get_shape_size(...)).
         const fam_bytes = famRegionBytes(capacity, bucket_count);
@@ -1398,6 +1507,14 @@ pub const Registry = struct {
         const bucket_count = @as(usize, 1) << next_bits;
         const next = try self.storage_allocator.alloc(?*Shape, bucket_count);
         errdefer self.storage_allocator.free(next);
+        // Keep the non-owning cache small until the registry has enough
+        // distinct shapes to fill the full table. Rehashing is already a
+        // fallible allocation boundary; transition lookups stay allocation-free.
+        if (self.transition_memo.len < transition_memo_size and self.shape_hash_count + additional > transition_memo_size) {
+            const memo = try self.storage_allocator.alloc(TransitionMemo, transition_memo_size);
+            @memset(memo, .{});
+            self.transition_memo = memo;
+        }
         @memset(next, null);
         // Re-link every hashed shape by walking the OLD buckets, not a separate
         // shapes array — faithful to qjs `resize_shape_hash`.
@@ -1659,12 +1776,14 @@ test "shape registry hash grows and reuses object root shapes" {
     const rt = try JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
 
-    var shapes: [70]*Shape = undefined;
+    try std.testing.expect(rt.shapes.transition_memo.len < transition_memo_size);
+    var shapes: [transition_memo_size + 1]*Shape = undefined;
     for (&shapes) |*slot| {
         slot.* = try rt.shapes.createShape(rt, null);
     }
     try std.testing.expect(rt.shapes.shape_hash_buckets.len >= 128);
     try std.testing.expect(rt.shapes.shape_hash_bits > initial_shape_hash_bits);
+    try std.testing.expectEqual(transition_memo_size, rt.shapes.transition_memo.len);
 
     const first = try rt.shapes.createObjectRoot(rt, null);
     const second = try rt.shapes.createObjectRoot(rt, null);
@@ -1705,6 +1824,8 @@ test "reserved object root shapes reuse only an exact property capacity" {
     try std.testing.expect(four != eight);
     try std.testing.expectEqual(@as(u32, 4), four.prop_size);
     try std.testing.expectEqual(@as(u32, 8), eight.prop_size);
+    try std.testing.expectEqual(4, four.hashBuckets().len);
+    try std.testing.expectEqual(8, eight.hashBuckets().len);
 
     const four_object = try Object.createWithOwnPropertyCapacity(rt, class.ids.object, null, 4);
     const eight_object = try Object.createWithOwnPropertyCapacity(rt, class.ids.object, null, 8);

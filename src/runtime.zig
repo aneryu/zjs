@@ -393,7 +393,7 @@ pub const JSRuntime = struct {
         self.exception.clear();
         self.microtasks.clearKeptObjects(self.nativeAllocator());
         self.job_queue.deinit();
-        self.strings = .{};
+        string_cache.deinit(self);
         // Teardown does not own public handles or root providers: every
         // scope/persistent/weak/provider owner must close its edge first.
         self.roots.assertNoOutstanding();
@@ -474,6 +474,7 @@ pub const JSRuntime = struct {
 
     // Native allocation belongs to Runtime; GC-prefixed types use Registry.
     pub const allocNative = native_allocation.alloc;
+    pub const allocNativeZeroedBytes = native_allocation.allocZeroedBytes;
     pub const freeNative = native_allocation.free;
     pub const createNative = native_allocation.create;
     pub const createNativeNoTrigger = native_allocation.createNoTrigger;

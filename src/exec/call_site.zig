@@ -594,8 +594,8 @@ noinline fn resolveRoute(
 // the embedder's `JSContext.callFunction` reuses across calls.
 //
 // Building a fresh execution root per embedder call (`runWithArgsState`:
-// frame arena mark, Frame, Machine with its 4 KiB chunk array + first 4 KiB
-// chunk, backtrace view, ActiveInvocation) and tearing it down again costs
+// frame arena mark, Frame, Machine and its first chunk, backtrace view,
+// ActiveInvocation) and tearing it down again costs
 // ~1500 instructions per call against QuickJS's ~290 for `JS_Call`. This
 // keeps ONE Machine per runtime alive between
 // calls and enters the callee exactly the way a builtin enters a callback:

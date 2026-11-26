@@ -634,8 +634,8 @@ pub const AllocInfo = packed struct(u8) {
     /// The allocation has been published to the live heap. Kept separate from
     /// size_class because slab-overlaid metadata reserves that field.
     heap_accounted: bool = false,
-    /// The metadata is a dedicated prefix ahead of the object (slab-ineligible
-    /// or over-aligned allocation); `size_class` then holds encoded heap bytes.
+    /// The metadata is a dedicated prefix ahead of the object, including cells
+    /// allocated before their class starts pooling. `size_class` then holds encoded heap bytes.
     /// When false the metadata occupies the small-object slab's allocator
     /// header and `size_class` is the allocator's block index.
     standalone: bool = false,
@@ -674,7 +674,7 @@ pub const TraceHeaderState = extern struct {
 /// the JSMallocBlockHeader ABI. The tail stores the mark epoch and the
 /// finalizer-debt bit.
 /// For slab-backed objects these 8 bytes ARE the allocator block header;
-/// persistent/over-aligned objects keep a standalone prefix.
+/// standalone allocations keep their own prefix.
 pub const Metadata = extern struct {
     /// Standalone prefix: encoded heap bytes. Slab overlay: allocator block
     /// index (or free-list link while free). Check alloc_info.standalone before
@@ -3389,9 +3389,10 @@ pub const Registry = struct {
         // This runs on every publication, and page_allocator turns each
         // hash-map rehash and each page-bucket growth into an mmap/munmap
         // syscall pair -- which profiled at 97% of the tracing build's time.
-        // A general-purpose allocator keeps the independence and amortizes
-        // the syscalls.
-        return std.heap.smp_allocator;
+        // libc can serve these small records from the existing process heap.
+        // The SMP allocator opens a separate slab for each size class used by
+        // the registry, even for a process that runs just one short script.
+        return if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
     }
 
     /// Register a young survivor that was just copied into an old-generation
@@ -3620,8 +3621,7 @@ pub const Registry = struct {
         // Slab-backed objects need no entry: their arena is registered, the
         // mask finds it, and the `heap_accounted` bit set just above this call
         // is the same "live GC object" answer the table was storing. Only
-        // standalone-prefix allocations -- past the slab's 512-byte class
-        // ceiling, or over-aligned -- are unreachable that way.
+        // standalone-prefix allocations require a separate occupant entry.
         if (address_class.needs_occupant) {
             @branchHint(.unlikely);
             self.insertLiveAddressCold(header, bytes);

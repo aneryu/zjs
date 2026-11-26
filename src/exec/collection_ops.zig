@@ -476,7 +476,7 @@ fn methodCallDroppedResult(rt: *core.JSRuntime, object: *core.Object, method: u3
     }
 }
 
-pub fn groupByWithCallbackHost(
+pub noinline fn groupByWithCallbackHost(
     rt: *core.JSRuntime,
     args: []const core.JSValue,
     prototype: ?*core.Object,
@@ -1800,7 +1800,7 @@ fn collectionReceiverMessage(owner_class: core.ClassId) []const u8 {
     return "not an object";
 }
 
-fn mapAppendGroupByValue(
+noinline fn mapAppendGroupByValue(
     ctx: *core.JSContext,
     global: *core.Object,
     values: *[5]core.JSValue,

@@ -60,6 +60,8 @@ pub const State = struct {
     /// No compilation has taken the spare arena since the last collection
     /// (`releaseIdleCompileArena`).
     spare_compile_arena_idle: bool = false,
+    /// A second compilation took the first one's spare arena.
+    compile_arena_reused: bool = false,
     /// When a compilation that needed more than `idle_compile_arena_bytes`
     /// last finished, on the collector's scheduling clock, and how many such
     /// compilations have followed one another within
@@ -221,8 +223,8 @@ pub const compile_run_min: u8 = 4;
 /// scripts at start-up wants the opposite: whatever the arena keeps is
 /// resident while the heap takes its first shape, which is where a small
 /// program's peak is. The two are told apart by repetition: the fourth
-/// large compilation in a row keeps its largest chunk, the first three keep
-/// what every compilation keeps. Tests leave the clock out and see every
+/// large compilation in a row keeps its largest chunk. Once a second compile
+/// takes the spare, smaller runs keep at most the idle limit. Tests see every
 /// large compilation as part of one run.
 pub fn compileArenaRetainLimit(rt: *JSRuntime, arena_bytes: usize) usize {
     if (arena_bytes <= idle_compile_arena_bytes) return idle_compile_arena_bytes;

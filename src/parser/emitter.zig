@@ -4,7 +4,6 @@ const std = @import("std");
 const bytecode = @import("../bytecode.zig");
 const atom_module = @import("../core/atom.zig");
 const core = @import("../core/root.zig");
-const array_list_erased = @import("../core/array_list_erased.zig");
 const JSValue = @import("../core/value.zig").JSValue;
 const compiler = @import("../compiler/root.zig");
 const opcode = bytecode.opcode;
@@ -223,25 +222,29 @@ pub noinline fn emitGrammarSource(s: *State, source: SourcePosition) Error!void 
 }
 
 pub fn pushBreakFrame(s: *State) Error!void {
-    try s.break_frame_lens.append(s.scratch, s.break_fixups.items.len);
-    try s.continue_frame_lens.append(s.scratch, s.continue_fixups.items.len);
-    try s.continue_frame_break_frame_indices.append(s.scratch, s.break_frame_lens.items.len - 1);
-    try s.break_frame_catch_marker_depths.append(s.scratch, s.active_catch_marker_depth);
-    try s.break_frame_cleanup_drops.append(s.scratch, 0);
-    try s.break_frame_cross_cleanup_drops.append(s.scratch, 0);
-    try s.continue_frame_catch_marker_depths.append(s.scratch, s.active_catch_marker_depth);
-    try s.continue_frame_cleanup_drops.append(s.scratch, 0);
-    // qjs push_break_entry order: label_cont first, then label_break.
-    try array_list_erased.append(&s.continue_frame_labels, s.scratch, try Emitter.newLabel(s));
-    try array_list_erased.append(&s.break_frame_labels, s.scratch, try Emitter.newLabel(s));
+    try s.break_frames.ensureUnusedCapacity(s.scratch, 1);
+    try s.continue_frames.ensureUnusedCapacity(s.scratch, 1);
+    // Preserve the bytecode label order used by push_break_entry.
+    const continue_label = try Emitter.newLabel(s);
+    const break_label = try Emitter.newLabel(s);
+    s.continue_frames.appendAssumeCapacity(.{
+        .fixup_start = s.continue_fixups.items.len,
+        .label = continue_label,
+        .catch_marker_depth = s.active_catch_marker_depth,
+    });
+    s.break_frames.appendAssumeCapacity(.{
+        .fixup_start = s.break_fixups.items.len,
+        .label = break_label,
+        .catch_marker_depth = s.active_catch_marker_depth,
+    });
 }
 
 pub fn pushBreakOnlyFrame(s: *State) Error!void {
-    try s.break_frame_lens.append(s.scratch, s.break_fixups.items.len);
-    try s.break_frame_catch_marker_depths.append(s.scratch, s.active_catch_marker_depth);
-    try s.break_frame_cleanup_drops.append(s.scratch, 0);
-    try s.break_frame_cross_cleanup_drops.append(s.scratch, 0);
-    try array_list_erased.append(&s.break_frame_labels, s.scratch, try Emitter.newLabel(s));
+    try s.break_frames.append(s.scratch, .{
+        .fixup_start = s.break_fixups.items.len,
+        .label = try Emitter.newLabel(s),
+        .catch_marker_depth = s.active_catch_marker_depth,
+    });
 }
 
 /// Put a real break/continue target in the same ordered environment chain
@@ -285,14 +288,8 @@ pub fn popControlBlock(s: *State, block: *BlockEnv) void {
 }
 
 pub fn setCurrentBreakCleanupDrops(s: *State, drops: u8) void {
-    if (s.break_frame_cleanup_drops.items.len == 0) return;
-    s.break_frame_cleanup_drops.items[s.break_frame_cleanup_drops.items.len - 1] = drops;
-    s.break_frame_cross_cleanup_drops.items[s.break_frame_cross_cleanup_drops.items.len - 1] = drops;
-}
-
-pub fn setCurrentBreakCrossCleanupDrops(s: *State, drops: u8) void {
-    if (s.break_frame_cross_cleanup_drops.items.len == 0) return;
-    s.break_frame_cross_cleanup_drops.items[s.break_frame_cross_cleanup_drops.items.len - 1] = drops;
+    if (s.break_frames.items.len == 0) return;
+    s.break_frames.items[s.break_frames.items.len - 1].cleanup_drops = drops;
 }
 
 fn emitUnlabelledBreakCleanup(s: *State, cleanup_drops: u8) Error!void {
@@ -358,31 +355,31 @@ pub fn emitUsingDisposesForCatchMarkerDepth(s: *State, depth: u32) Error!void {
         i -= 1;
         const frame = s.using_block_frames.items[i];
         if (frame.catch_marker_depth != depth) continue;
-        const stack_loc = frame.stack_loc orelse continue;
+        const stack_loc = frame.stack_loc;
         try statements.emitUsingDisposeStack(s, stack_loc, frame.seen_async_hint);
         try s.emitCloseLoc(stack_loc);
     }
 }
 
 pub fn emitUnlabelledBreak(s: *State) Error!void {
-    if (s.break_frame_lens.items.len == 0) return;
+    if (s.break_frames.items.len == 0) return;
     try emitControlThroughFinally(s, .{ .kind = .@"break" });
 }
 
 pub fn emitUnlabelledContinue(s: *State) Error!void {
-    if (s.continue_frame_lens.items.len == 0) return;
+    if (s.continue_frames.items.len == 0) return;
     try emitControlThroughFinally(s, .{ .kind = .@"continue" });
 }
 
 pub fn enterSwitchContinueCleanup(s: *State) void {
-    for (s.continue_frame_cleanup_drops.items) |*drops| {
-        if (drops.* != shared_iterator_close_marker and drops.* != direct_iterator_close_marker) drops.* += 1;
+    for (s.continue_frames.items) |*frame| {
+        if (frame.cleanup_drops != shared_iterator_close_marker and frame.cleanup_drops != direct_iterator_close_marker) frame.cleanup_drops += 1;
     }
 }
 
 pub fn leaveSwitchContinueCleanup(s: *State) void {
-    for (s.continue_frame_cleanup_drops.items) |*drops| {
-        if (drops.* != shared_iterator_close_marker and drops.* != direct_iterator_close_marker and drops.* > 0) drops.* -= 1;
+    for (s.continue_frames.items) |*frame| {
+        if (frame.cleanup_drops != shared_iterator_close_marker and frame.cleanup_drops != direct_iterator_close_marker and frame.cleanup_drops > 0) frame.cleanup_drops -= 1;
     }
 }
 
@@ -422,36 +419,22 @@ pub fn emitPlainTailForTest(s: *State) Error!void {
 }
 
 pub fn patchContinueFrame(s: *State) Error!void {
-    if (s.continue_frame_labels.items.len == 0) return Error.ParserInvariant;
-    try Emitter.bind(s, s.continue_frame_labels.getLast());
+    if (s.continue_frames.items.len == 0) return Error.ParserInvariant;
+    try Emitter.bind(s, s.continue_frames.getLast().label);
 }
 
-pub fn popBreakFrameAndPatch(s: *State) Error!void {
-    if (s.break_frame_lens.items.len == 0 or s.continue_frame_lens.items.len == 0) return Error.ParserInvariant;
-    _ = s.continue_frame_lens.pop().?;
-    _ = s.continue_frame_break_frame_indices.pop().?;
-    _ = s.continue_frame_catch_marker_depths.pop().?;
-    _ = s.continue_frame_cleanup_drops.pop().?;
-    const start = s.break_frame_lens.pop().?;
-    _ = s.break_frame_catch_marker_depths.pop().?;
-    _ = s.break_frame_cleanup_drops.pop().?;
-    _ = s.break_frame_cross_cleanup_drops.pop().?;
-    // The continue label was bound by patchContinueFrame; only pop it.
-    _ = s.continue_frame_labels.pop() orelse return Error.ParserInvariant;
-    const break_label = s.break_frame_labels.pop() orelse return Error.ParserInvariant;
-    try Emitter.bind(s, break_label);
-    std.debug.assert(s.break_fixups.items.len == start);
+// Loop forms share the bind and pop path in the compiler text layout.
+pub noinline fn popBreakFrameAndPatch(s: *State) Error!void {
+    if (s.break_frames.items.len == 0) return Error.ParserInvariant;
+    const frame = s.continue_frames.pop() orelse return Error.ParserInvariant;
+    std.debug.assert(s.continue_fixups.items.len == frame.fixup_start);
+    try popBreakOnlyFrameAndPatch(s);
 }
 
 pub fn popBreakOnlyFrameAndPatch(s: *State) Error!void {
-    if (s.break_frame_lens.items.len == 0) return Error.ParserInvariant;
-    const start = s.break_frame_lens.pop().?;
-    _ = s.break_frame_catch_marker_depths.pop().?;
-    _ = s.break_frame_cleanup_drops.pop().?;
-    _ = s.break_frame_cross_cleanup_drops.pop().?;
-    const break_label = s.break_frame_labels.pop() orelse return Error.ParserInvariant;
-    try Emitter.bind(s, break_label);
-    std.debug.assert(s.break_fixups.items.len == start);
+    const frame = s.break_frames.pop() orelse return Error.ParserInvariant;
+    try Emitter.bind(s, frame.label);
+    std.debug.assert(s.break_fixups.items.len == frame.fixup_start);
 }
 
 pub fn emitStringLiteralValue(s: *State, bytes: []const u8) Error!void {
@@ -487,8 +470,8 @@ pub fn pushReturnFinallyFrame(
         .finally_label = finally_label,
         .scope_level = s.scope_level,
         .catch_marker_depth = catch_marker_depth,
-        .break_depth = s.break_frame_lens.items.len,
-        .continue_depth = s.continue_frame_lens.items.len,
+        .break_depth = s.break_frames.items.len,
+        .continue_depth = s.continue_frames.items.len,
         .label_depth = s.label_frames.items.len,
         .block_boundary = s.top_break,
     });
@@ -559,8 +542,8 @@ fn controlTargetCrossesFinallyFrame(s: *State, target: FinallyControlTarget, fra
         return label_frame_index < frame.label_depth;
     }
     return switch (target.kind) {
-        .@"break" => s.break_frame_lens.items.len <= frame.break_depth,
-        .@"continue" => s.continue_frame_lens.items.len <= frame.continue_depth,
+        .@"break" => s.break_frames.items.len <= frame.break_depth,
+        .@"continue" => s.continue_frames.items.len <= frame.continue_depth,
     };
 }
 
@@ -588,8 +571,8 @@ pub fn parseSharedFinallyBlock(s: *State) Error!void {
     try s.finally_body_control_frames.append(s.scratch, .{
         .block = &block,
         .catch_marker_depth = s.active_catch_marker_depth,
-        .break_depth = s.break_frame_lens.items.len,
-        .continue_depth = s.continue_frame_lens.items.len,
+        .break_depth = s.break_frames.items.len,
+        .continue_depth = s.continue_frames.items.len,
         .label_depth = s.label_frames.items.len,
     });
     defer _ = s.finally_body_control_frames.pop().?;
@@ -766,7 +749,7 @@ fn resolveFinallyControlTarget(s: *State, target: FinallyControlTarget) Error!Re
                 .depth = label_frame.break_frame_depth,
                 .catch_marker_depth = label_frame.catch_marker_depth,
                 .cleanup_drops = if (label_frame.allow_continue and label_frame.break_frame_depth > 0)
-                    s.break_frame_cleanup_drops.items[label_frame.break_frame_depth - 1]
+                    s.break_frames.items[label_frame.break_frame_depth - 1].cleanup_drops
                 else
                     0,
                 .label_frame_index = label_index,
@@ -778,7 +761,7 @@ fn resolveFinallyControlTarget(s: *State, target: FinallyControlTarget) Error!Re
                 break :blk .{
                     .depth = label_frame.control_frame_depth,
                     .catch_marker_depth = label_frame.catch_marker_depth,
-                    .cleanup_drops = s.continue_frame_cleanup_drops.items[label_frame.control_frame_depth - 1],
+                    .cleanup_drops = s.continue_frames.items[label_frame.control_frame_depth - 1].cleanup_drops,
                     .label_frame_index = label_index,
                 };
             },
@@ -787,20 +770,20 @@ fn resolveFinallyControlTarget(s: *State, target: FinallyControlTarget) Error!Re
 
     return switch (target.kind) {
         .@"break" => blk: {
-            if (s.break_frame_lens.items.len == 0) return Error.ParserInvariant;
+            if (s.break_frames.items.len == 0) return Error.ParserInvariant;
             break :blk .{
-                .depth = s.break_frame_lens.items.len,
-                .catch_marker_depth = s.break_frame_catch_marker_depths.getLast(),
-                .cleanup_drops = s.break_frame_cleanup_drops.getLast(),
+                .depth = s.break_frames.items.len,
+                .catch_marker_depth = s.break_frames.getLast().catch_marker_depth,
+                .cleanup_drops = s.break_frames.getLast().cleanup_drops,
                 .label_frame_index = null,
             };
         },
         .@"continue" => blk: {
-            if (s.continue_frame_lens.items.len == 0) return Error.ParserInvariant;
+            if (s.continue_frames.items.len == 0) return Error.ParserInvariant;
             break :blk .{
-                .depth = s.continue_frame_lens.items.len,
-                .catch_marker_depth = s.continue_frame_catch_marker_depths.getLast(),
-                .cleanup_drops = s.continue_frame_cleanup_drops.getLast(),
+                .depth = s.continue_frames.items.len,
+                .catch_marker_depth = s.continue_frames.getLast().catch_marker_depth,
+                .cleanup_drops = s.continue_frames.getLast().cleanup_drops,
                 .label_frame_index = null,
             };
         },
@@ -832,12 +815,12 @@ fn emitResolvedControlJump(
         .@"continue" => s.label_frames.items[label_index].continue_label,
     } else switch (target.kind) {
         .@"break" => blk: {
-            if (resolved.depth == 0 or resolved.depth > s.break_frame_labels.items.len) break :blk null;
-            break :blk s.break_frame_labels.items[resolved.depth - 1];
+            if (resolved.depth == 0 or resolved.depth > s.break_frames.items.len) break :blk null;
+            break :blk s.break_frames.items[resolved.depth - 1].label;
         },
         .@"continue" => blk: {
-            if (resolved.depth == 0 or resolved.depth > s.continue_frame_labels.items.len) break :blk null;
-            break :blk s.continue_frame_labels.items[resolved.depth - 1];
+            if (resolved.depth == 0 or resolved.depth > s.continue_frames.items.len) break :blk null;
+            break :blk s.continue_frames.items[resolved.depth - 1].label;
         },
     };
     const label_id = label orelse return Error.ParserInvariant;

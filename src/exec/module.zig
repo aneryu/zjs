@@ -177,21 +177,6 @@ fn pendingMetadataError(err: anyerror) error{ OutOfMemory, InvalidBytecode } {
     };
 }
 
-fn preloadFileModuleGraph(
-    env: ModuleEnv,
-    context: *core.JSContext,
-    root_source: []const u8,
-    root_path: []const u8,
-) !void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        var keys = seen.keyIterator();
-        while (keys.next()) |path| env.allocator.free(path.*);
-        seen.deinit(env.allocator);
-    }
-    try preloadFileModuleGraphInner(env, context, root_source, root_path, &seen);
-}
-
 fn resolveModuleSource(context: *core.JSContext, allocator: std.mem.Allocator, referrer: ?[]const u8, specifier: []const u8, mode: core.context.ModuleSourceLoader.Resolution) ![]u8 {
     const loader = context.module_source_loader orelse return error.ModuleNotFound;
     const resolved = try loader.resolve(loader.ptr, allocator, referrer, specifier, mode);
@@ -590,7 +575,7 @@ fn retainLocalExports(
     }
 }
 
-fn rollbackActiveLinkStack(state: *LinkState) void {
+noinline fn rollbackActiveLinkStack(state: *LinkState) void {
     while (state.stack) |record| {
         state.stack = record.link_stack_prev;
         rollbackRecordLinkArtifacts(state.ctx, record);
@@ -629,8 +614,18 @@ pub fn runModuleDeclarationInstantiation(
     ctx: *core.JSContext,
     record: *core.module.ModuleRecord,
 ) !void {
+    _ = try runNonSuspendingModule(ctx, record, .instantiate);
+}
+
+/// Declaration instantiation and evaluation without top-level await both
+/// return from their initial frame. Only evaluation exposes the output sink.
+pub noinline fn runNonSuspendingModule(
+    ctx: *core.JSContext,
+    record: *core.module.ModuleRecord,
+    phase: enum { instantiate, evaluate },
+) !core.JSValue {
     if (!record.requestsResolved()) return error.ModuleNotFound;
-    if (record.synthetic_kind != .none) return;
+    if (record.synthetic_kind != .none) return core.JSValue.undefinedValue();
     const object = try moduleFunctionObject(record);
     const function = try moduleFunctionBytecode(record);
     try object.sealModuleCaptures();
@@ -638,15 +633,16 @@ pub fn runModuleDeclarationInstantiation(
     var stack = stack_mod.Stack.init(ctx.runtime, ctx.stackLimit());
     defer stack.deinit(ctx.runtime);
     try stack.reserveAdditional(function.stack_size);
-    _ = try @import("zjs_vm.zig").runWithCallEnv(.{
+    return @import("zjs_vm.zig").runWithCallEnvGuardOrder(.{
         .ctx = ctx,
         .stack = &stack,
         .function = function,
-        .initial_this_value = core.JSValue.boolean(true),
+        .initial_this_value = if (phase == .instantiate) core.JSValue.boolean(true) else core.JSValue.undefinedValue(),
         .var_refs = object.functionCaptures(),
+        .output = if (phase == .evaluate) ctx.runtime.execution.output else null,
         .global = global,
         .current_function_value = record.funcObjectValue(),
-    });
+    }, if (phase == .evaluate) .before_interrupt else .after_interrupt);
 }
 
 pub fn runModuleEvaluationStep(
@@ -766,10 +762,12 @@ fn initializeCanonicalModuleNamespace(
 ) !void {
     var exports = std.ArrayList(core.Atom).empty;
     defer exports.deinit(ctx.runtime.nativeAllocator());
-    try collectCanonicalModuleNamespaceExports(ctx, record, &exports);
-    sort_erased.heap(core.Atom, exports.items, ctx.runtime, atomLessThan);
+    var small: [8]core.Atom = undefined;
+    const names = try moduleNamespaceNames(ctx, record, &exports, &small);
+    sort_erased.heap(core.Atom, names, ctx.runtime, atomLessThan);
 
-    for (exports.items) |export_name| {
+    for (names, 0..) |export_name, index| {
+        if (index != 0 and names[index - 1] == export_name) continue;
         const resolution = try resolveExportChecked(ctx, record, export_name);
         const binding = switch (resolution) {
             .not_found, .ambiguous => continue,
@@ -817,6 +815,26 @@ fn defineCanonicalModuleNamespaceToStringTag(
         tag_atom,
         core.Descriptor.data(tag_value, .none),
     );
+}
+
+/// Direct and named re-exports need no graph traversal. The caller sorts
+/// these names and skips duplicates before publishing namespace properties.
+fn moduleNamespaceNames(
+    ctx: *core.JSContext,
+    record: *core.module.ModuleRecord,
+    overflow: *std.ArrayList(core.Atom),
+    small: []core.Atom,
+) ![]core.Atom {
+    if (record.star_exports.len != 0) {
+        try collectCanonicalModuleNamespaceExports(ctx, record, overflow);
+        return overflow.items;
+    }
+
+    const count = record.exports.len + record.indirect_exports.len;
+    const names = if (count <= small.len) small[0..count] else try overflow.addManyAsSlice(ctx.runtime.nativeAllocator(), count);
+    for (record.exports, names[0..record.exports.len]) |entry, *name| name.* = entry.export_name;
+    for (record.indirect_exports, names[record.exports.len..]) |entry, *name| name.* = entry.export_name;
+    return names;
 }
 
 /// GetExportedNames (§16.2.1.7.2.1) over `export *` edges, with an explicit
@@ -916,6 +934,99 @@ fn exportNameBytes(rt: *core.JSRuntime, atom_id: core.Atom, digits: *[10]u8) []c
     return rt.atoms.name(atom_id) orelse "";
 }
 
+test "preloading a leaf module needs no traversal allocations" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const ctx = try @import("../js_context.zig").JSContext.create(rt, .{});
+    defer ctx.destroy();
+
+    const env = ModuleEnv{ .io = std.testing.io, .allocator = .failing, .max_source_size = 1024 };
+    const path = "leaf.mjs";
+    try preloadFileModuleGraph(env, ctx.core, .{ .borrowed = "export const value = 42;" }, path);
+    const record = ctx.core.modules.find(try rt.internAtom(path)).?;
+    try std.testing.expect(record.requestsResolved());
+    try preloadFileModuleGraph(env, ctx.core, .{ .borrowed = "" }, path);
+    try std.testing.expectEqual(record, ctx.core.modules.find(try rt.internAtom(path)).?);
+}
+
+test "module entry source is freed after preloading and on parse or resolution failure" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const ctx = try @import("../js_context.zig").JSContext.create(rt, .{});
+    defer ctx.destroy();
+
+    // Count only the caller's file buffers. Module records use the runtime allocator.
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const env = ModuleEnv{ .io = std.testing.io, .allocator = backing.allocator(), .max_source_size = 1024 };
+    const leaf = try env.allocator.dupe(u8, "export function answer() { return 42; }");
+    try preloadFileModuleGraph(env, ctx.core, .{ .owned = leaf }, "leaf.mjs");
+    try std.testing.expectEqual(leaf.len, backing.freed_bytes);
+
+    const invalid = try env.allocator.dupe(u8, "export const x = ;");
+    try std.testing.expectError(error.SyntaxError, preloadFileModuleGraph(env, ctx.core, .{ .owned = invalid }, "invalid.mjs"));
+    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+    ctx.core.clearException();
+
+    const unresolved = try env.allocator.dupe(u8, "export default 1;");
+    var output: std.Io.Writer = .fixed(&.{});
+    try std.testing.expectError(error.JSException, evalModuleGraphSource(rt, ctx.core, .{ .owned = unresolved }, &output, "unresolved.mjs", env));
+    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+}
+
+test "resolving a terminal module export needs no traversal allocations" {
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const rt = try core.JSRuntime.create(backing.allocator(), .{});
+    defer rt.destroy();
+    const ctx = try @import("../js_context.zig").JSContext.create(rt, .{});
+    defer ctx.destroy();
+
+    const path = "exports.mjs";
+    const env = ModuleEnv{ .io = std.testing.io, .allocator = .failing, .max_source_size = 1024 };
+    try preloadFileModuleGraph(env, ctx.core, .{ .borrowed = "export const x = 1; export {x as y};" }, path);
+    const registry = &ctx.core.modules;
+    const record = registry.find(try rt.internAtom(path)).?;
+    const alias = try rt.internAtom("y");
+    const missing = try rt.internAtom("missing");
+
+    backing.fail_index = backing.alloc_index;
+    defer backing.fail_index = std.math.maxInt(usize);
+    const result = try registry.resolveExport(record, alias);
+    try std.testing.expect(result == .resolved and result.resolved.module == record);
+    try std.testing.expectEqual(alias, record.exports[result.resolved.entry.local_export].export_name);
+    try std.testing.expect((try registry.resolveExport(record, missing)) == .not_found);
+}
+
+test "flat module namespace names fit caller storage and retry an overflow allocation" {
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const rt = try core.JSRuntime.create(backing.allocator(), .{});
+    defer rt.destroy();
+    const ctx = try @import("../js_context.zig").JSContext.create(rt, .{});
+    defer ctx.destroy();
+
+    const path = "names.mjs";
+    const env = ModuleEnv{ .io = std.testing.io, .allocator = .failing, .max_source_size = 1024 };
+    try preloadFileModuleGraph(env, ctx.core, .{ .borrowed = "export const a = 1; export {a as b};" }, path);
+    const record = ctx.core.modules.find(try rt.internAtom(path)).?;
+    const expected = [_]core.Atom{ try rt.internAtom("a"), try rt.internAtom("b") };
+    var small: [expected.len]core.Atom = undefined;
+    var overflow = std.ArrayList(core.Atom).empty;
+    defer overflow.deinit(rt.nativeAllocator());
+
+    {
+        backing.fail_index = backing.alloc_index;
+        defer backing.fail_index = std.math.maxInt(usize);
+        const names = try moduleNamespaceNames(ctx.core, record, &overflow, &small);
+        try std.testing.expectEqualSlices(core.Atom, &expected, names);
+        try std.testing.expect(names.ptr == small[0..].ptr);
+        try std.testing.expectError(error.OutOfMemory, moduleNamespaceNames(ctx.core, record, &overflow, small[0..1]));
+        try std.testing.expectEqual(@as(usize, 0), overflow.items.len);
+    }
+    const allocations = backing.allocations;
+    const names = try moduleNamespaceNames(ctx.core, record, &overflow, small[0..1]);
+    try std.testing.expectEqualSlices(core.Atom, &expected, names);
+    try std.testing.expectEqual(allocations + 1, backing.allocations);
+}
+
 /// Load the graph below `path` depth-first with an explicit stack, so a long
 /// import chain costs heap, not native stack. Dependencies are visited in
 /// request order.
@@ -923,12 +1034,11 @@ fn exportNameBytes(rt: *core.JSRuntime, atom_id: core.Atom, digits: *[10]u8) []c
 /// Skipping already-preloaded modules is not a caller-selectable mode: the
 /// `seen` set plus the "record with resolved requests is done" check give
 /// every entry point the same behaviour.
-fn preloadFileModuleGraphInner(
+fn preloadFileModuleGraph(
     env: ModuleEnv,
     context: *core.JSContext,
-    source_text: []const u8,
+    source: EntrySource,
     path: []const u8,
-    seen: *std.StringHashMapUnmanaged(void),
 ) !void {
     const allocator = env.allocator;
     const runtime = context.runtime;
@@ -936,7 +1046,13 @@ fn preloadFileModuleGraphInner(
     var frames: std.ArrayList(Frame) = .empty;
     defer frames.deinit(allocator);
 
-    const root = (try preloadModuleRecord(context, allocator, source_text, path, seen)) orelse return;
+    // Installed records retain their interned names throughout this traversal.
+    var seen: std.AutoHashMapUnmanaged(core.Atom, void) = .empty;
+    defer seen.deinit(allocator);
+    const root = blk: {
+        defer source.release(allocator);
+        break :blk (try preloadModuleRecord(context, allocator, source.bytes(), path, &seen)) orelse return;
+    };
     try frames.append(allocator, .{ .record = root });
     while (frames.items.len != 0) {
         const frame = &frames.items[frames.items.len - 1];
@@ -965,11 +1081,11 @@ fn preloadFileModuleGraphInner(
             context.modules.find(request.module_name);
         var loaded: ?*core.module.ModuleRecord = null;
         if ((existing_dependency == null or !existing_dependency.?.requestsResolved()) and
-            !seen.contains(dependency_name))
+            !seen.contains(request.module_name))
         {
             const dependency_source = try readModuleSourceOrThrow(context, env, dependency_name, dependency_name);
             defer allocator.free(dependency_source);
-            loaded = try preloadModuleRecord(context, allocator, dependency_source, dependency_name, seen);
+            loaded = try preloadModuleRecord(context, allocator, dependency_source, dependency_name, &seen);
         }
         const dependency = context.modules.find(request.module_name) orelse
             return error.ModuleNotFound;
@@ -979,33 +1095,39 @@ fn preloadFileModuleGraphInner(
     }
 }
 
-/// Mark `path` seen and compile it unless the registry already holds its
-/// record. Null when there is nothing left to walk: the path was seen, or its
-/// record already resolved its requests.
+/// Compile a missing record and schedule a walk of its outstanding requests.
 fn preloadModuleRecord(
     context: *core.JSContext,
     allocator: std.mem.Allocator,
     source_text: []const u8,
     path: []const u8,
-    seen: *std.StringHashMapUnmanaged(void),
+    seen: *std.AutoHashMapUnmanaged(core.Atom, void),
 ) !?*core.module.ModuleRecord {
     const runtime = context.runtime;
-    const seen_entry = try seen.getOrPut(allocator, path);
-    if (seen_entry.found_existing) return null;
-    seen_entry.key_ptr.* = allocator.dupe(u8, path) catch |err| {
-        seen.removeByPtr(seen_entry.key_ptr);
-        return err;
-    };
     const module_name = try runtime.internAtom(path);
     // TGC S3 §4 class B: held across compilation of the module source.
     var module_name_roots = core.runtime.rootAtoms(.{&module_name});
     module_name_roots.activate(runtime);
     defer module_name_roots.deactivate(runtime);
 
-    if (context.modules.find(module_name)) |existing| {
-        if (existing.requestsResolved()) return null;
-        return existing;
+    const record = context.modules.find(module_name) orelse
+        try compilePreloadedModuleRecord(context, source_text, path, module_name);
+    if (record.requestsResolved()) return null;
+    if (record.requests.len == 0) {
+        record.markRequestsResolvedNoFail();
+        return null;
     }
+    try seen.put(allocator, module_name, {});
+    return record;
+}
+
+fn compilePreloadedModuleRecord(
+    context: *core.JSContext,
+    source_text: []const u8,
+    path: []const u8,
+    module_name: core.Atom,
+) !*core.module.ModuleRecord {
+    const runtime = context.runtime;
     // Realm intrinsics must exist before parse-time constants take them.
     _ = try @import("zjs_vm.zig").contextGlobal(context);
     // Roots the parsed record's names from the compile until the install
@@ -1029,13 +1151,12 @@ fn preloadModuleRecord(
     }
     const artifact = parsed.takeModuleArtifact() orelse
         return error.InvalidBytecode;
-    const installed = try installParsedModuleArtifact(
+    return installParsedModuleArtifact(
         context,
         module_name,
         artifact,
         path,
     );
-    return installed;
 }
 
 /// Read a module's source. Allocation failure propagates, a missing file is
@@ -1883,6 +2004,25 @@ pub fn installDynamicImport(state: *DynamicImportState) !DynamicImportScope {
     };
 }
 
+/// The caller supplies the matching allocator when passing an owned entry buffer.
+pub const EntrySource = union(enum) {
+    borrowed: []const u8,
+    owned: []const u8,
+
+    pub fn bytes(self: EntrySource) []const u8 {
+        return switch (self) {
+            inline else => |text| text,
+        };
+    }
+
+    pub fn release(self: EntrySource, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .owned => |text| allocator.free(text),
+            .borrowed => {},
+        }
+    }
+};
+
 /// Evaluate `source_text` as entry module `filename` together with its static
 /// graph. Every dependency is resolved and read through the Context's
 /// `ModuleSourceLoader`; module continuations and dynamic imports are drained
@@ -1891,6 +2031,19 @@ pub fn evalModuleGraph(
     runtime: *core.JSRuntime,
     context: *core.JSContext,
     source_text: []const u8,
+    output: *std.Io.Writer,
+    filename: []const u8,
+    env: ModuleEnv,
+) !core.JSValue {
+    return evalModuleGraphSource(runtime, context, .{ .borrowed = source_text }, output, filename, env);
+}
+
+/// Consumes an owned source on success or error. Once the root record is
+/// compiled it owns the source ranges needed by diagnostics and toString.
+pub fn evalModuleGraphSource(
+    runtime: *core.JSRuntime,
+    context: *core.JSContext,
+    source: EntrySource,
     output: *std.Io.Writer,
     filename: []const u8,
     env: ModuleEnv,
@@ -1904,10 +2057,13 @@ pub fn evalModuleGraph(
     // covers it; this tightens it for the running thread (test262 workers run on
     // a different C stack than where the runtime was constructed).
     if (context.runtime.stack.call_depth == 0) runtime.stack.captureNativeTop();
-    const normalized_filename = try resolveModuleSourceOrThrow(context, allocator, null, filename, .entry);
+    const normalized_filename = resolveModuleSourceOrThrow(context, allocator, null, filename, .entry) catch |err| {
+        source.release(allocator);
+        return err;
+    };
     defer allocator.free(normalized_filename);
 
-    try preloadFileModuleGraph(env, context, source_text, normalized_filename);
+    try preloadFileModuleGraph(env, context, source, normalized_filename);
     const root_module_name = try runtime.internAtom(normalized_filename);
     // TGC S3 §4 class B: bare module-name id held across module work.
     var root_module_name_roots = core.runtime.rootAtoms(.{&root_module_name});
@@ -2254,11 +2410,8 @@ fn stepModuleBody(
 /// ExecuteModule for a module without top-level await. Synthetic modules
 /// were initialized when they loaded.
 fn executeModuleSync(context: *core.JSContext, module: *ModuleRecord) !void {
-    if (module.synthetic_kind != .none) return;
-    switch (try stepModuleBody(context, module, null, null)) {
-        .completed => {},
-        .suspended => return error.InvalidBytecode,
-    }
+    _ = runNonSuspendingModule(context, module, .evaluate) catch |err|
+        return moduleResolutionError(err);
 }
 
 /// ExecuteAsyncModule (§16.2.1.5.3.3): run the body up to its first await;
@@ -2671,8 +2824,7 @@ fn evalDynamicImportModule(
     if (existing_record == null or !existing_record.?.requestsResolved()) {
         if (!is_synthetic) {
             const source = try readModuleSourceOrThrow(context, env, target_path, target_path);
-            defer allocator.free(source);
-            try preloadFileModuleGraph(env, context, source, target_path);
+            try preloadFileModuleGraph(env, context, .{ .owned = source }, target_path);
         } else {
             _ = try preloadSyntheticFileModuleTracked(context, target_path, synthetic_kind.?);
         }
@@ -2727,7 +2879,7 @@ pub fn linkModuleOrThrow(
     };
 }
 
-fn throwModuleLinkError(
+noinline fn throwModuleLinkError(
     runtime: *core.JSRuntime,
     context: *core.JSContext,
     filename: []const u8,

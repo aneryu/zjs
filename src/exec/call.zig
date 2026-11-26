@@ -291,14 +291,27 @@ fn createBoundFunction(
         &rooted_bound_this,
         &rooted_prototype,
     };
-    var rooted_bound_args_buffer = try core.runtime.ValueRootBuffer.initCopy(rt, bound_args);
-    defer rooted_bound_args_buffer.deinit();
-    const rooted_bound_args = rooted_bound_args_buffer.values();
+    var inline_args: [2]core.JSValue = undefined;
+    var slices = [_]core.runtime.ValueRootSlice{.{ .borrowed = bound_args }};
     var root_frame = core.runtime.ValueRootFrame{
         .values = &root_values,
+        .slices = &slices,
     };
     root_frame.activate(rt);
     defer root_frame.deactivate(rt);
+
+    var args_buffer: core.runtime.ValueRootBuffer = .{};
+    defer args_buffer.deinit();
+    const rooted_bound_args: []const core.JSValue = if (bound_args.len <= inline_args.len) inline_copy: {
+        const copied = inline_args[0..bound_args.len];
+        @memcpy(copied, bound_args);
+        break :inline_copy copied;
+    } else overflow: {
+        args_buffer = try core.runtime.ValueRootBuffer.initCopy(rt, bound_args);
+        break :overflow args_buffer.values();
+    };
+    // A proxy trap or accessor below can overwrite the caller's argument window.
+    slices[0] = .{ .borrowed = rooted_bound_args };
 
     const target_object = thisObject(rooted_target) orelse return error.TypeError;
     // BoundFunctionCreate step 1, ? Target.[[GetPrototypeOf]](), precedes the
@@ -399,6 +412,49 @@ test "createBoundFunction roots bound this and args while creating function" {
     _ = try rt.collectForTest();
     try std.testing.expect(rt.atoms.name(this_atom) == null);
     try std.testing.expect(rt.atoms.name(arg_atom) == null);
+}
+
+test "createBoundFunction snapshots short and overflow argument windows before property lookup" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const ctx = try core.JSContext.create(rt, .{});
+    defer ctx.destroy();
+    _ = try installTestStandardRealm(ctx);
+    const target = try core.function.nativeFunction(ctx, "target", 0);
+
+    const Probe = struct {
+        rt: *core.JSRuntime,
+        source: []core.JSValue,
+        expected_buffers: usize,
+        max_buffers: usize = 0,
+        changed: bool = false,
+
+        fn run(context: ?*anyopaque, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const buffers = self.rt.roots.value_root_buffers;
+            self.max_buffers = @max(self.max_buffers, buffers);
+            if (self.changed or buffers != self.expected_buffers) return;
+            @memset(self.source, core.JSValue.undefinedValue());
+            self.changed = true;
+        }
+    };
+
+    const original = [_]core.JSValue{ core.JSValue.int32(2), core.JSValue.int32(3), core.JSValue.int32(5) };
+    for (0..original.len + 1) |count| {
+        var source = original;
+        var probe = Probe{ .rt = rt, .source = source[0..count], .expected_buffers = @intFromBool(count > 2) };
+        const bound_value = bind: {
+            const previous = rt.gc.heap_budget.installProbe(.{ .run = Probe.run, .context = &probe });
+            defer rt.gc.heap_budget.restoreProbe(previous);
+            break :bind try createBoundFunction(ctx, null, target, core.JSValue.undefinedValue(), probe.source);
+        };
+        try std.testing.expect(probe.changed);
+        try std.testing.expectEqual(probe.expected_buffers, probe.max_buffers);
+        try std.testing.expectEqual(@as(usize, 0), rt.roots.value_root_buffers);
+        const bound = thisObject(bound_value) orelse return error.TypeError;
+        try std.testing.expectEqual(count, bound.boundArgs().len);
+        for (bound.boundArgs(), original[0..count]) |actual, expected| try std.testing.expect(actual.same(expected));
+    }
 }
 
 test "callValueOrBytecodeRoot roots inline args before bound argument merge" {

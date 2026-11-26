@@ -47,6 +47,21 @@ fn s3RunMajor(rt: *core.JSRuntime) !void {
     _ = try rt.forceGC(null);
 }
 
+test "TGC S3: birth and holder edges share the current atom liveness stamp" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    rt.forcePreciseRootScanForTest();
+    try s3RunMajor(rt);
+    const id = try rt.atoms.newValueSymbol("born during this epoch");
+    const value = try rt.symbolValue(id);
+    const epoch = s3MarkEpoch(rt);
+    try std.testing.expect(epoch != 0);
+    try std.testing.expectEqual(epoch, s3AtomEntry(rt, id).mark_epoch);
+    try std.testing.expect(rt.atoms.markAtomAtEpoch(id, epoch) == value.asSymbolBody().?.header());
+    try s3RunMajor(rt);
+    try std.testing.expect(rt.atoms.name(id) == null);
+}
+
 test "TGC S3: a shape property key is an atom trace edge" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();

@@ -2047,7 +2047,7 @@ pub const Object = extern struct {
         const property_capacity: usize = if (property_template) |template|
             template.shape_ref.prop_size
         else
-            shape.propertyCapacityForNeeded(own_property_capacity);
+            shape.initialPropertyCapacity(rt, own_property_capacity);
         const shape_ref = if (property_template) |template| blk: {
             std.debug.assert(template.shape_ref.proto == prototype);
             std.debug.assert(template.entries.len == template.shape_ref.prop_count);
@@ -3002,8 +3002,7 @@ pub const Object = extern struct {
     /// old, already-marked realm and never reaches the young value.
     pub noinline fn setCachedRealmValue(self: *Object, rt: *JSRuntime, slot: RealmValueSlot, next_value: ?JSValue) !void {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return error.InvalidBuiltinRegistry;
-        const cached = &ctx.cached_values[@backingInt(slot)];
-        cached.* = next_value;
+        ctx.cached_values.set(slot, next_value);
         if (next_value) |stored| {
             if (ctx.header.metaConst().alloc_info.heap_accounted) rt.gc.generationalBarrier(&ctx.header, stored.cycleMarkHeader());
         }
@@ -3029,7 +3028,7 @@ pub const Object = extern struct {
 
     pub fn cachedRealmValue(self: *const Object, rt: *const JSRuntime, slot: RealmValueSlot) ?JSValue {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return null;
-        return ctx.cached_values[@backingInt(slot)];
+        return ctx.cached_values.get(slot);
     }
 
     pub fn cachedThrowTypeErrorIntrinsic(self: *const Object, rt: *const JSRuntime) ?JSValue {
@@ -3622,14 +3621,17 @@ pub const Object = extern struct {
         payload.target = null;
     }
 
-    /// qjs-shaped growth (start at 8, then double) kept exactly: the
-    /// allocation sizes are part of the Map/Set memory profile.
+    /// A singleton needs one entry. Grow to four on the next insertion so
+    /// short runs of inserts need only one more allocation.
+    fn collectionEntryCapacity(min_capacity: usize) error{OutOfMemory}!usize {
+        if (min_capacity == 1) return 1;
+        return std.math.ceilPowerOfTwo(usize, @max(min_capacity, 4)) catch error.OutOfMemory;
+    }
+
     pub fn ensureCollectionEntryCapacity(self: *Object, rt: *JSRuntime, min_capacity: usize) !void {
         const entries = self.collectionEntriesSlot();
         if (entries.capacity >= min_capacity) return;
-        var next_capacity = if (entries.capacity != 0) entries.capacity else entries.items.len;
-        if (next_capacity < 8) next_capacity = 8;
-        while (next_capacity < min_capacity) next_capacity *= 2;
+        const next_capacity = try collectionEntryCapacity(min_capacity);
         try entries.ensureTotalCapacityPrecise(rt.nativeAllocator(), next_capacity);
     }
 
@@ -3664,9 +3666,7 @@ pub const Object = extern struct {
     pub fn ensureWeakCollectionEntryCapacity(self: *Object, rt: *JSRuntime, min_capacity: usize) !void {
         const entries = self.weakCollectionEntriesSlot();
         if (entries.capacity >= min_capacity) return;
-        var next_capacity = if (entries.capacity != 0) entries.capacity else entries.items.len;
-        if (next_capacity < 4) next_capacity = 4;
-        while (next_capacity < min_capacity) next_capacity *= 2;
+        const next_capacity = try collectionEntryCapacity(min_capacity);
         try entries.ensureTotalCapacityPrecise(rt.nativeAllocator(), next_capacity);
     }
 
@@ -5386,13 +5386,13 @@ pub const Object = extern struct {
     /// share one RealmContext lookup, mirroring a direct JSContext field read.
     pub inline fn installedRealmRegExpLegacyStatics(self: *Object, rt: *JSRuntime) ?*RegExpLegacyStatics {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return null;
-        if (ctx.cached_values[@backingInt(RealmValueSlot.regexp_constructor)] == null) return null;
+        if (ctx.cached_values.get(.regexp_constructor) == null) return null;
         return ctx.regexp_legacy_statics;
     }
 
     pub fn ensureInstalledRealmRegExpLegacyStatics(self: *Object, rt: *JSRuntime) !?*RegExpLegacyStatics {
         const ctx = rt.contexts.forGlobal(self, .include_constructing) orelse return null;
-        if (ctx.cached_values[@backingInt(RealmValueSlot.regexp_constructor)] == null) return null;
+        if (ctx.cached_values.get(.regexp_constructor) == null) return null;
         if (ctx.regexp_legacy_statics) |legacy| return legacy;
         const legacy = try rt.createNative(RegExpLegacyStatics);
         legacy.* = .{};
@@ -7281,7 +7281,12 @@ pub const Object = extern struct {
                 expected_slot.moduleOwner() orelse return error.InvalidBuiltinRegistry,
                 expected_atom,
             ),
-            .prop => .{ .value = try materializePropAutoInit(realm, expected_slot.descriptor() orelse return error.InvalidBuiltinRegistry) },
+            .prop, .prop_table => blk: {
+                const info = expected_slot.descriptorForKey(expected_atom) orelse return error.InvalidBuiltinRegistry;
+                const materialized = try materializePropAutoInit(realm, info);
+                if (info.kind == .native_getter) return self.commitNativeGetter(rt, index, expected_atom, expected_slot, materialized);
+                break :blk .{ .value = materialized };
+            },
         };
 
         return switch (result) {
@@ -7350,6 +7355,28 @@ pub const Object = extern struct {
         return cell.varRefValue();
     }
 
+    noinline fn commitNativeGetter(self: *Object, rt: *JSRuntime, index: usize, key: atom.Atom, expected: *const property.AutoInitSlot, getter: JSValue) PropertyReadError!JSValue {
+        const values = [_]JSValue{getter};
+        const slices = [_]runtime_mod.ValueRootSlice{.{ .borrowed = &values }};
+        var roots = runtime_mod.ValueRootFrame{ .slices = &slices };
+        roots.activate(rt);
+        defer roots.deactivate(rt);
+        const pair = try createAccessorPair(rt, getter, JSValue.undefinedValue());
+        const headers = [_]runtime_mod.HeaderRootValue{.{ .header = accessorPairHeader(pair) }};
+        var pair_root = runtime_mod.ValueRootFrame{ .headers = &headers };
+        pair_root.activate(rt);
+        defer pair_root.deactivate(rt);
+        if (!self.autoInitSlotStillMatches(index, key, expected)) return error.IncompatibleDescriptor;
+        try self.prepareShapeForFlagUpdate(rt);
+        if (!self.autoInitSlotStillMatches(index, key, expected)) return error.IncompatibleDescriptor;
+        const flags = self.propFlagsAt(index).withKind(.accessor);
+        const slot = property.Slot{ .accessor = pair };
+        self.propertyEntry(index).slot = slot;
+        self.barrierPropertySlot(rt, flags, slot);
+        self.updateShapePropertyFlags(rt, index, flags);
+        return getter;
+    }
+
     fn commitAutoInitVarRef(self: *Object, rt: *JSRuntime, index: usize, cell: *var_ref_mod.VarRef) JSValue {
         const old_flags = self.propFlagsAt(index);
         self.propertyEntry(index).*.slot = .{ .var_ref = cell };
@@ -7365,11 +7392,14 @@ pub const Object = extern struct {
         _ = try materializeAutoInit(self, index);
     }
 
-    /// True if the own property at `index` is an accessor. Auto-init
-    /// placeholders are data-like: native accessors are installed eagerly.
-    fn isAccessorOrAccessorPlaceholderAt(self: *const Object, index: usize) bool {
-        const flags = self.propFlagsAt(index);
-        return !flags.deleted and flags.kind == .accessor;
+    fn readOnlySetError(self: *const Object, index: usize) error{ ReadOnly, AccessorWithoutSetter } {
+        if (self.isAutoInitAt(index)) {
+            const slot = self.propertyEntry(index).slot.auto_init;
+            if (slot.descriptorForKey(self.propAtomAt(index))) |info| {
+                if (info.kind == .native_getter) return error.AccessorWithoutSetter;
+            }
+        }
+        return error.ReadOnly;
     }
 
     /// qjs `JS_DefineAutoInitProperty` on a freshly
@@ -7739,6 +7769,17 @@ pub const Object = extern struct {
         realm: *context_mod.RealmContext,
         descriptors: []const property.AutoInit,
     ) !usize {
+        return self.defineAutoInitTablePrefix(rt, flags, realm, .{ .entries = descriptors });
+    }
+
+    pub fn defineAutoInitTablePrefix(
+        self: *Object,
+        rt: *JSRuntime,
+        flags: property.Flags,
+        realm: *context_mod.RealmContext,
+        table: property.AutoInitTable,
+    ) !usize {
+        const descriptors = if (table.predefined_prefix) |prefix| table.entries[0..prefix.keys.len] else table.entries;
         self.assertPlainAppendTarget();
         std.debug.assert(realm.runtime == rt);
         const first: usize = self.shape_ref.prop_count;
@@ -7752,19 +7793,25 @@ pub const Object = extern struct {
         const needed = first + descriptors.len;
         try self.reserveOwnPropertyCapacityAssumingPlain(rt, needed);
         try self.ensureUniqueShapeForMutation(rt);
-        // One record a slot, taken as a run before the loop so the loop
-        // itself cannot fail between a shape append and its slot.
-        const records = try realm.auto_init.records.reserve(rt, descriptors.len);
-
         const entry_flags = flags.withKind(.auto_init);
         const entries = self.propertyStorageEntries(needed)[first..];
         var installed: usize = 0;
-        for (descriptors, entries, records) |*info, *entry, *record| {
-            const key = atom.predefinedId(info.name, .string) orelse break;
-            rt.shapes.appendReservedUniqueProperty(self.shape_ref, key, entry_flags.bits());
-            record.* = property.AutoInitSlot.initProp(&realm.header, info);
-            entry.* = .{ .slot = .{ .auto_init = record } };
-            installed += 1;
+        if (table.predefined_prefix) |prefix| {
+            const record = try realm.auto_init.records.add(rt, property.AutoInitSlot.initTable(&realm.header, prefix));
+            for (prefix.keys, entries) |id, *entry| {
+                rt.shapes.appendReservedUniqueProperty(self.shape_ref, atom.Atom.fromRaw(id), entry_flags.bits());
+                entry.* = .{ .slot = .{ .auto_init = record } };
+            }
+            installed = prefix.keys.len;
+        } else {
+            const records = try realm.auto_init.records.reserve(rt, descriptors.len);
+            for (descriptors, entries, records) |*info, *entry, *record| {
+                const key = atom.predefinedId(info.name, .string) orelse break;
+                rt.shapes.appendReservedUniqueProperty(self.shape_ref, key, entry_flags.bits());
+                record.* = property.AutoInitSlot.initProp(&realm.header, info);
+                entry.* = .{ .slot = .{ .auto_init = record } };
+                installed += 1;
+            }
         }
         // No safepoint occurs in the append loop. Publish the trace projection
         // and remember the common Realm edge before returning to the caller.
@@ -8354,16 +8401,13 @@ pub const Object = extern struct {
             return;
         }
         if (self.findProperty(atom_id)) |index| {
-            // Accessor (or accessor-destined placeholder): materialize so the
-            // real getter/setter exist, then route to the setter.
-            if (self.isAccessorOrAccessorPlaceholderAt(index)) {
-                try self.materializeAutoInitEntryForMutation(index);
+            const entry_flags = self.propFlagsAt(index);
+            if (entry_flags.isAccessor()) {
                 const entry = self.propertyEntry(index);
                 if (entry.slot.accessor.setterIsUndefined()) return error.AccessorWithoutSetter;
                 return;
             }
-            const entry_flags = self.propFlagsAt(index);
-            if (!entry_flags.writable) return error.ReadOnly;
+            if (!entry_flags.writable) return self.readOnlySetError(index);
             const entry = self.propertyEntry(index);
             if (entry_flags.kind == .var_ref) {
                 const cell = entry.slot.var_ref;
@@ -8411,13 +8455,12 @@ pub const Object = extern struct {
             // property whether or not it has been created yet.
             if (proto.lazyStringIndex(atom_id) != null) return error.ReadOnly;
             if (proto.findProperty(atom_id)) |index| {
-                const is_accessor = proto.isAccessorOrAccessorPlaceholderAt(index);
-                if (is_accessor) {
-                    try proto.materializeAutoInitEntryForMutation(index);
+                const flags = proto.propFlagsAt(index);
+                if (flags.isAccessor()) {
                     const inherited = proto.propertyEntry(index).*;
                     if (inherited.slot.accessor.setterIsUndefined()) return error.AccessorWithoutSetter;
-                } else if (!proto.propFlagsAt(index).writable) {
-                    return error.ReadOnly;
+                } else if (!flags.writable) {
+                    return proto.readOnlySetError(index);
                 }
                 // qjs JS_SetPropertyInternal retry2:
                 // first own hit on the proto chain stops the walk. A closer
@@ -8497,8 +8540,7 @@ pub const Object = extern struct {
         if (self.class_id == class.ids.module_ns) return false;
         if (self.findProperty(atom_id)) |index| {
             const entry_flags = self.propFlagsAt(index);
-            if (self.isAccessorOrAccessorPlaceholderAt(index)) return false;
-            if (entry_flags.deleted or !entry_flags.writable) return false;
+            if (entry_flags.deleted or entry_flags.kind == .accessor or !entry_flags.writable) return false;
             const entry = self.propertyEntry(index);
             if (atom_id != atom.ids.Private_brand) {
                 switch (entry_flags.kind) {
@@ -8723,10 +8765,9 @@ pub const Object = extern struct {
                 },
                 // Data-destined AUTOINIT (quickjs.c instantiates and
                 // retries; the retry lands in the fast case): discard the lazy
-                // default and flip the kind in lockstep. Auto-init entries are
-                // always data-destined (native accessors install eagerly, see
-                // isAccessorOrAccessorPlaceholderAt); non-writable placeholders
-                // were deferred above.
+                // default and flip the kind in lockstep. Getter-only
+                // placeholders have their writable bit clear and were
+                // deferred above.
                 .auto_init => {
                     // Shape-clone OOM: leave new_value with the caller and
                     // decline so setValueProperty (still `!T`) is the OOM

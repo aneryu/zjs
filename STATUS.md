@@ -32,6 +32,49 @@ See [Compatibility](COMPATIBILITY.md) for the selection rules.
 
 ## Performance
 
+### Small-script cold memory, 2026-11-26
+
+On Linux AArch64, the default ReleaseFast CLI still used more cold peak
+memory than QuickJS on unseen package entries. The comparison used Zig
+0.17.1, the short compiler layout and stripped executables. Each invocation
+started in a fresh cgroup with the main executable's file cache cold.
+For each CPU and input, take the median of 21 runs per engine, then average
+the paired differences across inputs. Positive values mean zjs used more.
+
+| Final workload | Mean cold cgroup peak difference on the two CPUs |
+| --- | ---: |
+| 16 new packages, ESM entries | +294.2 / +300.8 KiB |
+| Same 16 packages, classic scripts | +271.2 / +279.8 KiB |
+| 11 earlier held-out packages, ESM entries | +344.0 / +354.5 KiB |
+
+In a separate default-linked minimal embedding, evaluating `6*7` produced
+the correct result in both engines. At return, zjs had 44 KiB less anonymous
+RSS on both CPUs, 1,328 KiB more of the main executable in the file cache,
+and a 1,332 / 1,340 KiB higher cgroup peak. The latter includes file cache and
+kernel charges. This leaves the executable pages brought in from runtime
+creation through first evaluation as the largest measured gap in this probe.
+
+The change shares immutable intrinsic shape layouts across Realms, defers
+small-function binding indexes, and makes constructor call-site metadata grow
+with use. Built-in methods and getter-only properties share lazy descriptor
+records. The last change set reduced the records per fresh Realm from 174
+to 114 and the allocation from three blocks to two, saving 1,000 bytes.
+The default AArch64 ELF CLI link also groups code by workload and bounds
+adjacent page reads using separate executable mappings.
+
+The preceding regular build averaged 19–25 KiB below QuickJS on 748 short
+scripts and 183–185 KiB above it on 130 package entries. Both full-set
+remeasurements were incomplete at close-out. Experimental LLVM layouts
+were evaluated separately. The measured final CLI and QuickJS SHA-256
+fingerprints were `5877cd0c5d86819d1953ea290c0e6a4a2cf830892896a9ca3bdb0291bed89c38`
+and `7f979cbec2d7a6bf1c2f679d0b5701f782b0920cc4dd3ce040a9b9f16d708eb0`.
+
+Debug check and project tests passed. Eight focused test262 directories
+gave 157 passes and one feature skip. A separate 1,005-execution sample
+gave the same 1,003 passes and two non-strict tail-call stack overflows on
+both zjs builds. All 381 bytecode fingerprints and 37 syntax diagnostics
+matched the preceding build.
+
 Historical bench-v8 measurements and reference fingerprints are available
 in Git history. The recorded suite is Octane 2.0 / V8 suite v9;
 its GCC-16 QuickJS yardstick was selected on 2026-08-26. Ratios cannot be

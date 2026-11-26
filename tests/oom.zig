@@ -968,7 +968,8 @@ fn expectIntrinsicBootstrapCleared(ctx: *core.JSContext) !void {
     try std.testing.expect(ctx.preallocated_oom_error == null);
     try std.testing.expect(ctx.cached_function_proto == null);
     try std.testing.expect(ctx.cached_promise_proto == null);
-    for (ctx.cached_values) |value| try std.testing.expect(value == null);
+    try std.testing.expectEqual(@as(usize, 0), ctx.cached_values.present.count());
+    for (ctx.cached_values.values) |value| try std.testing.expect(value.is(.null_value));
     for (ctx.native_error_prototypes) |value| try std.testing.expect(value.is(.null_value));
     try std.testing.expect(ctx.array_shape == null);
     try std.testing.expect(ctx.arguments_shape == null);

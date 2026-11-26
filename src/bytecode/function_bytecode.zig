@@ -1331,7 +1331,9 @@ pub const FunctionBytecodeImpl = extern struct {
             const pc2line_buf = self.pc2lineBuf();
             dbg.pc2line_buf = null;
             dbg.pc2line_len = 0;
-            if (pc2line_buf.len != 0) mem.freeNative(u8, pc2line_buf);
+            // Finalization and small-inline cloning both use nativeAllocator.
+            // Optimized builds allocate these bytes outside the block cache.
+            mem.nativeAllocator().free(pc2line_buf);
             if (dbg.source) |text| {
                 dbg.source = null;
                 dbg.source_off = 0;

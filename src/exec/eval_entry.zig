@@ -286,6 +286,10 @@ noinline fn prepareRootFunction(
 }
 
 pub fn eval(ctx: *core.JSContext, source_text: []const u8, options: core.context.ContextEvalOptions) !core.JSValue {
+    return evalWithSourceOwner(ctx, source_text, options, null);
+}
+
+pub fn evalWithSourceOwner(ctx: *core.JSContext, source_text: []const u8, options: core.context.ContextEvalOptions, owner: ?*const std.mem.Allocator) !core.JSValue {
     const rt = ctx.runtime;
     const output_scope = core.execution.OutputScope.enter(&rt.execution, options.output);
     defer output_scope.leave();
@@ -306,14 +310,20 @@ pub fn eval(ctx: *core.JSContext, source_text: []const u8, options: core.context
     // cannot fix that shape -- only getting the slots out of the frame that is
     // live while the VM runs can, and a `noinline` callee costs nothing at
     // runtime because the phase runs once per script either way.
-    const module_name = try resolveModuleName(ctx, options);
+    const module_name = resolveModuleName(ctx, options) catch |err| {
+        if (owner) |allocator| allocator.free(source_text);
+        return err;
+    };
     // TGC S3 §4 class B: bare id held across compilation and evaluation of
     // the whole module body.
     var module_name_roots = core.runtime.rootAtoms(.{&module_name});
     module_name_roots.activate(rt);
     defer module_name_roots.deactivate(rt);
 
-    const prepared = try prepareRootFunction(ctx, source_text, options, module_name);
+    const prepared = blk: {
+        defer if (owner) |allocator| allocator.free(source_text);
+        break :blk try prepareRootFunction(ctx, source_text, options, module_name);
+    };
     const first_execute_start = prepared.first_execute_start;
     const module_record = prepared.module_record;
     const should_evaluate_module = prepared.should_evaluate_module;
@@ -447,6 +457,13 @@ fn runEvalModule(
     record: *core.module.ModuleRecord,
     timing: ?*core.context.ContextEvalTiming,
 ) !core.JSValue {
+    if (!record.has_top_level_await) {
+        const vm_start = if (timing != null) ctx.runtime.diagnosticNanos() else 0;
+        const result = module_mod.runNonSuspendingModule(ctx, record, .evaluate) catch |err|
+            return module_mod.moduleResolutionError(err);
+        if (timing) |item| item.vm_run_ns += ctx.runtime.diagnosticElapsedSince(vm_start);
+        return result;
+    }
     const rt = ctx.runtime;
     const module_state_value = (try core.Object.create(rt, core.class.ids.generator, null)).value();
     const module_state = try property_ops.expectObject(module_state_value);

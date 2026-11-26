@@ -868,9 +868,9 @@ pub const Registry = struct {
     ) !ResolvedExport {
         if (record.registry != self) return error.ForeignModuleRecord;
         const allocator = self.runtime.nativeAllocator();
-        // `resolve_set` keeps every pair the whole call visited, as the spec's
-        // resolveSet does, so a diamond of `export *` edges is explored once
-        // rather than once per path.
+        // Keep the initial pair and the table entries for the entire call,
+        // as the spec's resolveSet does, so a diamond of `export *` edges
+        // is explored once rather than once per path.
         var resolve_set: std.AutoHashMapUnmanaged(ResolutionVisit, void) = .empty;
         defer resolve_set.deinit(allocator);
         // Re-export chains are user-controlled in depth, so the recursion of
@@ -880,12 +880,20 @@ pub const Registry = struct {
         var stars: std.ArrayList(StarScan) = .empty;
         defer stars.deinit(allocator);
 
+        var first_visit = true;
         var current = record;
         var name = export_name;
         next: while (true) {
             const terminal: ?ResolvedExport = resolve: {
-                if ((try resolve_set.getOrPut(allocator, .{ .module = current, .export_name = name })).found_existing)
+                // The initial pair is kept in the arguments. Only a traversal
+                // to another pair needs storage in the resolve set.
+                if (first_visit) {
+                    first_visit = false;
+                } else if ((current == record and name == export_name) or
+                    (try resolve_set.getOrPut(allocator, .{ .module = current, .export_name = name })).found_existing)
+                {
                     break :resolve .not_found;
+                }
 
                 for (current.exports, 0..) |entry, index| {
                     if (entry.export_name != name) continue;

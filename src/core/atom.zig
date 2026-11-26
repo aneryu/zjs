@@ -120,15 +120,9 @@ pub const DynamicAtom = struct {
     kind: AtomKind,
     /// In use, or free-listed. `sweepDead` decides liveness.
     occupied: bool,
-    /// TGC S3. Last major mark epoch that
-    /// reached this entry through a `visitAtom` edge, a root, the insertion
-    /// barrier or black allocation; `Heap.mark_epoch` is even and non-zero, so
-    /// `0` reads as "never marked".
+    /// Major epoch in which this entry was created or most recently traced.
+    /// Both keep the entry live through the same sweep.
     mark_epoch: u64 = 0,
-    /// Epoch this entry was interned in (`internDynamic`). An atom born inside
-    /// an open marking window cannot have been reached by the trace that
-    /// started before it existed, so it is live for that cycle by construction.
-    born_epoch: u64 = 0,
     /// P-class explicit host pins (`pinForHost` / `unpinForHost`).
     /// The only remaining count in the table, and the only one an embedder can
     /// move (§2.5).
@@ -195,30 +189,8 @@ const EntryIndex = u32;
 const no_free_slot: EntryIndex = std.math.maxInt(EntryIndex);
 
 // ---------------------------------------------------------------------------
-// Atom hash: QuickJS's chained table, mirrored.
-//
-// QuickJS keeps every interned atom in one chained hash. `rt->atom_hash` holds
-// the bucket heads (atom indices), each atom stores the full spelling hash in
-// `JSString.hash` and the next atom of its bucket in `JSString.hash_next`:
-//
-// lookup quickjs.c (`__JS_NewAtom`) and 3348-3375 (`__JS_FindAtom`)
-// insert quickjs.c (splice at the bucket head, then resize check)
-// unlink quickjs.c (`JS_FreeAtomStruct`)
-// resize quickjs.c (`JS_ResizeAtomHash`)
-//
-// Two properties matter and are reproduced exactly:
-//   * the *stored full hash* gates the byte comparison, so a chain step that is
-// not the answer never reads the spelling (quickjs.c `p->hash == h`);
-//   * insert and unlink are O(1)/O(chain) pointer splices, never a probe to a
-//     free slot, so intern/free churn cannot degrade the table.
-//
-// QuickJS's atom hash stores atom ids for both predefined and dynamic atoms.
-// Use the same value here so the chain can hold predefined atoms and answer the
-// steady-state lookup with one bucket load regardless of atom lifetime; the
-// predefined half lives in comptime storage (`predefined_atoms`), so its
-// mutable chain links live in `AtomTable.predefined_hash_next` instead of in an
-// entry record.
-// ---------------------------------------------------------------------------
+// Dynamic string and global-symbol atoms share a chained table. Predefined
+// strings live in the immutable spelling index in atom_predefined.zig.
 
 /// qjs seeds the spelling hash with the atom type (quickjs.c
 /// `hash_string(str, atom_type)`), so one table can hold the same spelling
@@ -237,7 +209,7 @@ fn atomHashSeed(kind: AtomKind) u64 {
 /// The spelling hash stored in the atom. qjs keeps 30 bits (`JS_ATOM_HASH_MASK`,
 /// quickjs.c) because it packs `hash` into a bitfield next to `atom_type`;
 /// zjs has a whole word, so it keeps all 32.
-fn spellingHash(bytes: []const u8, kind: AtomKind) u32 {
+pub fn spellingHash(bytes: []const u8, kind: AtomKind) u32 {
     // qjs `hash_string8`: `h = h * 263 + c`, seeded with the
     // atom type and `static inline`, so the lookup never pays a call to hash
     // its own key.
@@ -246,21 +218,7 @@ fn spellingHash(bytes: []const u8, kind: AtomKind) u32 {
     return h;
 }
 
-/// Stored hash of every predefined atom, indexed by `id - 1`. This is the
-/// comptime half of `JSString.hash`.
-const predefined_hash = blk: {
-    @setEvalBranchQuota(200000);
-    var out: [predefined_count]u32 = undefined;
-    for (predefined_atoms, 0..) |entry, i| out[i] = spellingHash(entry.name, entry.kind);
-    break :blk out;
-};
-
-/// qjs sizes the bucket array once for the predefined set — `JS_ResizeAtomHash(rt, 512)`
-/// with the comment "there are at least 504 predefined atoms" —
-/// and doubles it whenever the atom count reaches `JS_ATOM_COUNT_RESIZE`
-/// (quickjs.c, `2 * size`). zjs has 640 predefined string atoms, so the
-/// same rule ("next power of two that holds the predefined set") gives 1024.
-const atom_hash_initial_size: u32 = 1024;
+const atom_hash_initial_size: u32 = 32;
 
 /// `bytes` with every high-surrogate/low-surrogate pair of 3-byte WTF-8
 /// sequences replaced by the 4-byte UTF-8 of the code point they encode, or
@@ -302,6 +260,9 @@ fn joinSplitSurrogatePairs(allocator: std.mem.Allocator, bytes: []const u8) !?[]
 }
 
 pub const AtomTable = struct {
+    const BodyGroup = [32]?*gc.Header;
+    const body_group_count = (predefined_count + 31) / 32;
+
     /// Extra table state carried only by `-Dzjs_ownership_audit` builds.
     ///
     /// The audit's one and only job is to break the *slot-reuse coincidence*
@@ -368,11 +329,6 @@ pub const AtomTable = struct {
     live_after_sweep: u32 = 0,
     /// qjs `JSRuntime.atom_count_resize` = 2 * bucket count.
     atom_count_resize: u32 = 0,
-    /// Chain links for the predefined atoms. QuickJS keeps predefined atoms in
-    /// `atom_array` next to the dynamic ones and threads them through the same
-    /// `hash_next` field; zjs holds the predefined half in comptime storage, so
-    /// only their mutable link lives here. Indexed by `id - 1`.
-    predefined_hash_next: [predefined_count]Atom = @splat(null_atom),
     /// Head of the dead-slot free list threaded through
     /// `DynamicAtom.next_free`. Slots (and therefore ids) are recycled
     /// only after a sweep proved them unreachable, so no live holder can be
@@ -388,7 +344,7 @@ pub const AtomTable = struct {
     /// Lazily materialized strings for predefined string-kind atoms and
     /// predefined symbol bodies, indexed by `id - 1`. Predefined ids are never
     /// recycled, so entries here are released only by `releaseCachedStrings`.
-    predefined_bodies: [predefined_count]?*gc.Header = @splat(null),
+    predefined_bodies: [body_group_count]?*BodyGroup = @splat(null),
     /// TGC S3 §2.2: innermost active `CompileAtomScope`. Non-null only while a
     /// compile is in flight; every intern/dup entry point notes into it so the
     /// front end's plain-`u32` atom fields have an interval root.
@@ -412,11 +368,7 @@ pub const AtomTable = struct {
     /// §2.2 makes a symbol atom's body live through its HOLDERS' `visitAtom`
     /// edges, and that rule is complete for a MAJOR only. A minor walks the
     /// roots plus the remembered set, so an OLD shape's property keys are
-    /// never visited; and even when the holder IS traced, `markAtomAtEpoch`
-    /// short-circuits on `entry.mark_epoch == epoch` -- the epoch only moves
-    /// at `beginMajor`, so the second and later minors of a major epoch (and
-    /// every minor before the first major, where both sides read 0) reach the
-    /// entry and shade nothing. No barrier covers the gap either: the
+    /// never visited. No barrier covers the gap either: the
     /// generational barrier prices JSValue stores, and a shape's property key
     /// is a plain `u32`. The minor then sweeps the young body, the destroy
     /// handshake runs `onSymbolBodyDead`, and the entry is retired (or
@@ -461,11 +413,15 @@ pub const AtomTable = struct {
     /// are roots. Ordinary dynamic entries are only an index; their string
     /// caches remain droppable and unpinned unique Symbols can die.
     pub fn traceRoots(self: *AtomTable, visitor: *runtime_mod.RootVisitor) runtime_mod.RootTraceError!void {
-        for (&self.predefined_bodies, predefined_atoms) |*slot, pre| {
-            const body = slot.* orelse continue;
-            var value = if (pre.kind == .string) JSValue.string(body) else JSValue.symbol(body);
-            defer slot.* = value.cycleMarkHeader();
-            try visitor.value(&value);
+        for (self.predefined_bodies, 0..) |maybe_group, i| {
+            const group = maybe_group orelse continue;
+            for (group, i * group.len + 1..) |*slot, raw_id| {
+                const body = slot.* orelse continue;
+                const atom_kind = atom_predefined.predefinedKind(Atom.fromRaw(@intCast(raw_id)));
+                var value = if (atom_kind == .string) JSValue.string(body) else JSValue.symbol(body);
+                defer slot.* = value.cycleMarkHeader();
+                try visitor.value(&value);
+            }
         }
         if (self.rooted_symbol_overflow) {
             for (self.entries) |*entry| {
@@ -585,7 +541,7 @@ pub const AtomTable = struct {
         const buckets = self.atom_hash;
         self.atom_hash = &.{};
         self.storage_allocator.free(buckets);
-        for (&self.predefined_bodies) |slot| std.debug.assert(slot == null);
+        for (self.predefined_bodies) |group| std.debug.assert(group == null);
         for (entries) |*entry| {
             std.debug.assert(entry.body == null);
             self.storage_allocator.free(entry.bytes);
@@ -610,11 +566,8 @@ pub const AtomTable = struct {
         self.young_symbol_atoms.clearRetainingCapacity();
         self.young_string_atoms.clearRetainingCapacity();
         for (&self.predefined_bodies) |*slot| {
-            if (slot.* != null) {
-                slot.* = null;
-                // Predefined ids are never recycled, so the weak
-                // back-pointer can stay valid on the string.
-            }
+            if (slot.*) |group| self.native_allocator.destroy(group);
+            slot.* = null;
         }
         for (self.entries) |*entry| {
             entry.unbindBody();
@@ -638,48 +591,8 @@ pub const AtomTable = struct {
         }
     }
 
-    /// Mutable chain link of any atom id, the `p->hash_next` of quickjs.c.
-    /// Predefined ids read from the table-owned side array, dynamic ids from
-    /// their entry; both are plain `Atom` slots, so this is an address select.
     inline fn hashNextPtr(self: *AtomTable, id: Atom) *Atom {
-        return if (id.raw() < first_dynamic_atom)
-            &self.predefined_hash_next[id.raw() - 1]
-        else
-            &self.entries[id.raw() - first_dynamic_atom].hash_next;
-    }
-
-    /// Stored spelling hash of any atom id, the `p->hash` of quickjs.c.
-    inline fn storedHash(self: *const AtomTable, id: Atom) u32 {
-        return if (id.raw() < first_dynamic_atom)
-            predefined_hash[id.raw() - 1]
-        else
-            self.entries[id.raw() - first_dynamic_atom].hash;
-    }
-
-    /// qjs `JS_InitAtoms`: size the bucket array once and
-    /// enter every predefined *string* atom into the chain the dynamic atoms
-    /// share. Predefined unique symbols and private names stay out, exactly as
-    /// qjs keeps `JS_ATOM_TYPE_SYMBOL` out of `atom_hash`.
-    fn initAtomHash(self: *AtomTable) !void {
-        std.debug.assert(self.atom_hash.len == 0);
-        const buckets = try self.storage_allocator.alloc(Atom, atom_hash_initial_size);
-        @memset(buckets, null_atom);
-        self.atom_hash = buckets;
-        self.atom_count_resize = atom_hash_initial_size * 2;
-        self.atom_hash_count = 0;
-        const mask = atom_hash_initial_size - 1;
-        for (predefined_atoms, 0..) |entry, i| {
-            if (entry.kind != .string) continue;
-            const id: Atom = Atom.fromRaw(@intCast(i + 1));
-            const bucket = &buckets[predefined_hash[i] & mask];
-            self.predefined_hash_next[i] = bucket.*;
-            bucket.* = id;
-            self.atom_hash_count += 1;
-        }
-    }
-
-    inline fn ensureAtomHash(self: *AtomTable) !void {
-        if (self.atom_hash.len == 0) try self.initAtomHash();
+        return &self.entries[id.raw() - first_dynamic_atom].hash_next;
     }
 
     /// qjs `JS_ResizeAtomHash`: allocate the new bucket
@@ -695,7 +608,7 @@ pub const AtomTable = struct {
             while (i != null_atom) {
                 const next_ptr = self.hashNextPtr(i);
                 const following = next_ptr.*;
-                const j = self.storedHash(i) & new_mask;
+                const j = self.entries[i.raw() - first_dynamic_atom].hash & new_mask;
                 next_ptr.* = new_hash[j];
                 new_hash[j] = i;
                 i = following;
@@ -712,26 +625,15 @@ pub const AtomTable = struct {
     /// the length gate the byte comparison, so a chain step that is not the
     /// answer never touches the spelling.
     inline fn findAtom(self: *const AtomTable, bytes: []const u8, atom_kind: AtomKind, h: u32) Atom {
+        if (atom_kind == .string) {
+            if (atom_predefined.predefinedStringIdHashed(bytes, h)) |id| return id;
+        }
         if (self.atom_hash.len == 0) return null_atom;
         var i = self.atom_hash[h & (self.atom_hash.len - 1)];
         while (i != null_atom) {
-            if (i.raw() < first_dynamic_atom) {
-                const p = &predefined_atoms[i.raw() - 1];
-                if (predefined_hash[i.raw() - 1] == h and p.kind == atom_kind and
-                    p.name.len == bytes.len and std.mem.eql(u8, p.name, bytes))
-                {
-                    return i;
-                }
-                i = self.predefined_hash_next[i.raw() - 1];
-            } else {
-                const entry = &self.entries[i.raw() - first_dynamic_atom];
-                if (entry.hash == h and entry.kind == atom_kind and
-                    entry.name().len == bytes.len and std.mem.eql(u8, entry.name(), bytes))
-                {
-                    return i;
-                }
-                i = entry.hash_next;
-            }
+            const entry = &self.entries[i.raw() - first_dynamic_atom];
+            if (entry.hash == h and entry.kind == atom_kind and std.mem.eql(u8, entry.name(), bytes)) return i;
+            i = entry.hash_next;
         }
         return null_atom;
     }
@@ -795,7 +697,6 @@ pub const AtomTable = struct {
     /// an array index (a tagged-int key the caller handles separately). Every
     /// property key is an atom, so a miss means no ordinary property has it.
     pub fn lookupAsciiString(self: *const AtomTable, bytes: []const u8) ?Atom {
-        if (self.atom_hash.len == 0) return null;
         if (parseArrayIndex(bytes) != null) return null;
         // One pass for the ASCII test and the `.string` spelling hash.
         var h: u32 = @intCast(atomHashSeed(.string));
@@ -816,7 +717,6 @@ pub const AtomTable = struct {
     pub fn internAsciiString(self: *AtomTable, bytes: []const u8) !Atom {
         std.debug.assert(std.mem.indexOfScalar(u8, bytes, 0xED) == null);
         const id = if (parseArrayIndex(bytes)) |n| Atom.taggedInt(n) else blk: {
-            try self.ensureAtomHash();
             const hash = spellingHash(bytes, .string);
             const found = self.findAtom(bytes, .string, hash);
             break :blk if (found != null_atom) found else try self.internDynamic(bytes, .string, .{ .lookup = hash });
@@ -832,7 +732,6 @@ pub const AtomTable = struct {
     pub fn internAsciiIdentifier(self: *AtomTable, bytes: []const u8, hash: u32) !Atom {
         std.debug.assert(bytes.len != 0 and !std.ascii.isDigit(bytes[0]));
         std.debug.assert(hash == spellingHash(bytes, .string));
-        try self.ensureAtomHash();
         const found = self.findAtom(bytes, .string, hash);
         const id = if (found != null_atom) found else try self.internDynamic(bytes, .string, .{ .lookup = hash });
         self.noteCompileScope(id);
@@ -857,7 +756,6 @@ pub const AtomTable = struct {
         // Match JS_NewAtomLen's digit gate: integer atoms do not need a
         // string hash at all (quickjs.c `is_digit(*str)`).
         if (parseArrayIndex(bytes)) |n| return Atom.taggedInt(n);
-        try self.ensureAtomHash();
         const hash = spellingHash(bytes, .string);
         const found = self.findAtom(bytes, .string, hash);
         if (found != null_atom) {
@@ -889,7 +787,6 @@ pub const AtomTable = struct {
     }
 
     fn internGlobalSymbolInner(self: *AtomTable, description: []const u8) !Atom {
-        try self.ensureAtomHash();
         const hash = spellingHash(description, .global_symbol);
         const found = self.findAtom(description, .global_symbol, hash);
         if (found != null_atom) {
@@ -907,7 +804,6 @@ pub const AtomTable = struct {
     }
 
     fn internRegisteredValueSymbolInner(self: *AtomTable, description: []const u8) !Atom {
-        try self.ensureAtomHash();
         const hash = spellingHash(description, .global_symbol);
         const found = self.findAtom(description, .global_symbol, hash);
         if (found != null_atom) {
@@ -1040,7 +936,6 @@ pub const AtomTable = struct {
             const entry = &self.entries[idx];
             if (!entry.slotOccupied()) continue;
             if (entry.mark_epoch == from) entry.mark_epoch = to;
-            if (entry.born_epoch == from) entry.born_epoch = to;
         }
     }
 
@@ -1048,10 +943,8 @@ pub const AtomTable = struct {
     /// cannot have been reachable from the roots that window snapshotted, so
     /// it is live for this cycle by construction.
     fn stampBirthEpoch(self: *AtomTable, entry: *DynamicAtom) void {
-        const epoch = self.traceEpoch();
-        entry.born_epoch = epoch;
+        entry.mark_epoch = self.traceEpoch();
         entry.host_pins = 0;
-        entry.mark_epoch = 0;
     }
 
     /// §2.2 compile scope: record `id` in the innermost active
@@ -1111,7 +1004,6 @@ pub const AtomTable = struct {
             if (!entry.occupied) continue;
             const body_marked = if (entry.body) |body| rt.gc.headerMarked(body) else false;
             const live = entry.mark_epoch == epoch or
-                entry.born_epoch == epoch or
                 entry.host_pins != 0 or
                 body_marked;
             if (live) {
@@ -1228,7 +1120,7 @@ pub const AtomTable = struct {
     pub inline fn isNamedStringAtom(self: *const AtomTable, atom_id: Atom) bool {
         if (atom_id == null_atom or atom_id.isTaggedInt()) return false;
         // No predefined name is all digits.
-        if (atom_id.raw() < first_dynamic_atom) return predefined_atoms[atom_id.raw() - 1].kind == .string;
+        if (atom_id.raw() < first_dynamic_atom) return atom_predefined.predefinedKind(atom_id) == .string;
         const idx: usize = @intCast(atom_id.raw() - first_dynamic_atom);
         if (idx >= self.entries.len) return false;
         const entry = &self.entries[idx];
@@ -1265,8 +1157,8 @@ pub const AtomTable = struct {
     /// `top_ptr` were kept alive by the atom table rather than by the stack.
     pub inline fn cachedPushValue(self: *AtomTable, atom_id: Atom) ?JSValue {
         if (atom_id != null_atom and atom_id.raw() < first_dynamic_atom) {
-            if (predefined_atoms[atom_id.raw() - 1].kind != .string) return null;
-            if (self.predefined_bodies[atom_id.raw() - 1]) |cached| return JSValue.string(cached);
+            if (atom_predefined.predefinedKind(atom_id) != .string) return null;
+            if (self.predefinedBody(atom_id)) |cached| return JSValue.string(cached);
             return null;
         }
         if (atom_id.raw() >= first_dynamic_atom and atom_id.raw() < tagged_int_bit) {
@@ -1333,7 +1225,7 @@ pub const AtomTable = struct {
                 const created = try string.String.createUtf8(rt, text);
                 return created.value();
             }
-            const slot = &self.predefined_bodies[atom_id.raw() - 1];
+            const slot = try self.predefinedBodySlot(atom_id);
             if (slot.*) |cached| return JSValue.string(cached);
             const created = try string.String.createUtf8(rt, text);
             created.atom_id = atom_id;
@@ -1391,12 +1283,31 @@ pub const AtomTable = struct {
     pub fn cachedString(self: *const AtomTable, atom_id: Atom) ?*string.String {
         if (atom_id == null_atom or atom_id.isTaggedInt()) return null;
         if (atom_id.isConst()) {
-            if (predefined_atoms[atom_id.raw() - 1].kind != .string) return null;
-            return string.String.fromHeader(self.predefined_bodies[atom_id.raw() - 1] orelse return null);
+            if (atom_predefined.predefinedKind(atom_id) != .string) return null;
+            return string.String.fromHeader(self.predefinedBody(atom_id) orelse return null);
         }
         const entry = self.findDynamicConst(atom_id) orelse return null;
         if (!entry.isLive()) return null;
         return entry.stringBody();
+    }
+
+    inline fn predefinedBody(self: *const AtomTable, id: Atom) ?*gc.Header {
+        const index = id.raw() - 1;
+        const group = self.predefined_bodies[index / 32] orelse return null;
+        return group[index % 32];
+    }
+
+    fn predefinedBodySlot(self: *AtomTable, id: Atom) !*?*gc.Header {
+        const index = id.raw() - 1;
+        const group = self.predefined_bodies[index / 32] orelse blk: {
+            // This allocator cannot collect. In particular, cacheString can
+            // bind a just-created body without adding a root around this call.
+            const new = try self.native_allocator.create(BodyGroup);
+            new.* = @splat(null);
+            self.predefined_bodies[index / 32] = new;
+            break :blk new;
+        };
+        return &group[index % 32];
     }
 
     /// Bind `s` as the materialized string for `atom_id`, if the slot is
@@ -1417,12 +1328,14 @@ pub const AtomTable = struct {
         }
         if (atom_id == null_atom) return;
         if (atom_id.isConst()) {
-            const pre = predefined_atoms[atom_id.raw() - 1];
+            const pre = predefinedById(atom_id).?;
             if (pre.kind != .string) return;
             // Predefined ids are never recycled either, so the weak
             // back-pointer is safe even when the cache slot is taken.
             s.atom_id = atom_id;
-            const slot = &self.predefined_bodies[atom_id.raw() - 1];
+            // Interning an existing string only needs the permanent id above.
+            // Caching its body is optional; a subsequent conversion can retry.
+            const slot = self.predefinedBodySlot(atom_id) catch return;
             if (slot.* == null) {
                 slot.* = s.header();
             }
@@ -1514,12 +1427,12 @@ pub const AtomTable = struct {
     fn symbolBodyIfLive(self: *const AtomTable, rt: *const JSRuntime, atom_id: Atom) ?*Symbol {
         if (atom_id == null_atom or atom_id.isTaggedInt()) return null;
         if (atom_id.isConst()) {
-            const pre = predefined_atoms[atom_id.raw() - 1];
+            const pre = predefinedById(atom_id).?;
             if (!isValueSymbolKind(pre.kind)) return null;
             // Predefined bodies are unconditional trace roots (`traceRoots`),
             // so they are marked whenever a sweep is running; the phase test
             // rides along rather than special-casing them.
-            const body = Symbol.fromHeader(self.predefined_bodies[atom_id.raw() - 1] orelse return null);
+            const body = Symbol.fromHeader(self.predefinedBody(atom_id) orelse return null);
             if (!bodyLiveForCurrentPhase(rt, body)) return null;
             return body;
         }
@@ -1536,9 +1449,9 @@ pub const AtomTable = struct {
     fn ensureSymbolBody(self: *AtomTable, rt: *JSRuntime, atom_id: Atom) !*Symbol {
         if (atom_id == null_atom or atom_id.isTaggedInt()) return error.InvalidAtom;
         if (atom_id.isConst()) {
-            const pre = predefined_atoms[atom_id.raw() - 1];
+            const pre = predefinedById(atom_id).?;
             if (!isValueSymbolKind(pre.kind)) return error.InvalidAtom;
-            const slot = &self.predefined_bodies[atom_id.raw() - 1];
+            const slot = try self.predefinedBodySlot(atom_id);
             if (slot.*) |cached| return Symbol.fromHeader(cached);
             const body = try Symbol.create(rt, atom_id, pre.name);
             slot.* = body.header();
@@ -1606,8 +1519,13 @@ pub const AtomTable = struct {
 
     fn internDynamicInner(self: *AtomTable, bytes: []const u8, atom_kind: AtomKind, options: DynamicIntern) !Atom {
         std.debug.assert(options.lookup == null or atom_kind == .string or atom_kind == .global_symbol);
-        std.debug.assert(options.lookup == null or self.atom_hash.len != 0);
-        if (options.lookup != null) self.growHashForInsert();
+        if (options.lookup != null) {
+            if (self.atom_hash.len == 0) {
+                self.atom_hash = try self.storage_allocator.alloc(Atom, atom_hash_initial_size);
+                @memset(self.atom_hash, null_atom);
+                self.atom_count_resize = atom_hash_initial_size * 2;
+            } else self.growHashForInsert();
+        }
 
         const owned: []u8 = if (bytes.len == 0) &.{} else try self.storage_allocator.alloc(u8, bytes.len);
         errdefer if (owned.len != 0) self.storage_allocator.free(owned);
@@ -1741,10 +1659,9 @@ pub const AtomTable = struct {
         entry.no_symbol_description = false;
         entry.registry_managed_symbol = false;
         // A recycled slot must not inherit the previous tenant's TGC S3
-        // stamps; `internDynamic` re-stamps on the way out, this closes the
+        // stamp; `internDynamic` re-stamps on the way out, this closes the
         // window where a dead slot still reads "marked this epoch".
         entry.mark_epoch = 0;
-        entry.born_epoch = 0;
         entry.host_pins = 0;
         // Recycle the slot: nobody holds the id anymore, so the next
         // intern may rebind it. See `internDynamic` for the pop side.
@@ -1862,7 +1779,57 @@ test "predefined atoms preserve QuickJS order and kinds" {
 
     for (predefined_atoms, 0..) |entry, index| {
         try std.testing.expectEqual(Atom.fromRaw(@intCast(index + 1)), entry.id);
+        const decoded = predefinedById(entry.id).?;
+        try std.testing.expectEqual(entry.id, decoded.id);
+        try std.testing.expectEqual(entry.kind, decoded.kind);
+        try std.testing.expectEqualStrings(entry.name, decoded.name);
     }
+}
+
+test "predefined strings need no runtime hash buckets" {
+    const rt = try JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    for (predefined_atoms) |entry| {
+        if (entry.kind == .string) try std.testing.expectEqual(entry.id, try rt.internAtom(entry.name));
+    }
+    try std.testing.expectEqual(0, rt.atoms.atom_hash.len);
+    try std.testing.expectEqual(ids.length, rt.atoms.lookupAsciiString("length").?);
+    const sym = try rt.atoms.internGlobalSymbol("length");
+    try std.testing.expect(sym != ids.length);
+    try std.testing.expectEqual(ids.length, try rt.internAtom("length"));
+}
+
+test "predefined string lookup distinguishes colliding bucket fingerprints" {
+    for ([_][2][]const u8{ .{ "flat", "cosh" }, .{ "errors", "unregistered44" } }) |pair| {
+        const first = spellingHash(pair[0], .string);
+        const second = spellingHash(pair[1], .string);
+        try std.testing.expectEqual(first & 0x7fff, second & 0x7fff);
+    }
+    try std.testing.expectEqualStrings("flat", predefinedName(predefinedId("flat", .string).?));
+    try std.testing.expectEqualStrings("cosh", predefinedName(predefinedId("cosh", .string).?));
+    try std.testing.expect(predefinedId("unregistered44", .string) == null);
+}
+
+test "predefined body storage starts empty and retries an unsuccessful first allocation" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const rt = try JSRuntime.create(failing.allocator(), .{});
+    defer rt.destroy();
+    const table = rt.atoms;
+    for (table.predefined_bodies) |group| try std.testing.expect(group == null);
+    const id = try rt.internAtom("length");
+    try std.testing.expect(table.cachedString(id) == null);
+    const key = try string.String.createAscii(rt, "length");
+    failing.fail_index = failing.alloc_index;
+    table.cacheString(rt, id, key);
+    try std.testing.expectEqual(id, key.atom_id);
+    for (table.predefined_bodies) |group| try std.testing.expect(group == null);
+    try std.testing.expectError(error.OutOfMemory, table.symbolValue(rt, ids.Symbol_iterator));
+    for (table.predefined_bodies) |group| try std.testing.expect(group == null);
+    failing.fail_index = std.math.maxInt(usize);
+    table.cacheString(rt, id, try string.String.createAscii(rt, "length"));
+    try std.testing.expect(table.cachedString(id) != null);
+    const identity = try table.symbolValue(rt, ids.Symbol_iterator);
+    try std.testing.expectEqual(identity, try table.symbolValue(rt, ids.Symbol_iterator));
 }
 
 test "atom table interns predefined dynamic and integer atoms" {
@@ -1906,7 +1873,7 @@ test "root adapter atom bodies write back before propagating visitor failure" {
             defer if (mode == 1) rt.atoms.unpinForHost(id);
             const replacement_id = try rt.atoms.newValueSymbol("root-adapter-replacement");
             const replacement = try rt.atoms.symbolValue(rt, replacement_id);
-            const slot = if (mode == 0) &rt.atoms.predefined_bodies[id.raw() - 1] else &rt.atoms.findDynamic(id).?.body;
+            const slot = if (mode == 0) try rt.atoms.predefinedBodySlot(id) else &rt.atoms.findDynamic(id).?.body;
             // This probe simulates relocation with a distinct allocation. Put
             // back the real identity before the atom table/heap are destroyed.
             defer slot.* = original.cycleMarkHeader();

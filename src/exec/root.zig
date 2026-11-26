@@ -29,6 +29,7 @@ pub const builtin_dispatch = @import("builtin_dispatch.zig");
 pub const internal_builtins = @import("internal_builtins.zig");
 pub const native_legacy = @import("builtin_dispatch.zig");
 pub const eval_entry = @import("eval_entry.zig");
+pub const evalInput = @import("../js_context.zig").evalInput;
 pub const module = @import("module.zig");
 pub const module_graph = @import("module.zig");
 pub const value_ops = @import("value_ops.zig");

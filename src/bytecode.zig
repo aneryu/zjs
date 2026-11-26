@@ -85,8 +85,7 @@ pub const carrier = @import("bytecode/carrier.zig");
 
 pub const dump = @import("bytecode/dump.zig");
 
-// Historical sparse representations are retained only for equivalence tests.
-// Production decoding uses the direct authoritative tables above.
+// Compare production decoding with the historical indexed representations.
 const SparseDecodeTestOracle = struct {
     const logical = opcode.logical;
     const OperandLayout = opcode.decode.OperandLayout;
@@ -167,6 +166,33 @@ test "operand layout pool preserves every declared layout and absent row" {
         }
     }
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(D.Header));
+}
+
+test "operand layouts preserve the full declared range of embedded constants" {
+    for (opcode.logical.legacy_embedded) |run| {
+        for (0..run.count) |step| {
+            const form: opcode.logical.LogicalOpcode = @fromBackingInt(@backingInt(run.first) + @as(u16, @intCast(step)));
+            const slot = opcode.decode.layoutOf(form).slots[run.operand_index];
+            try std.testing.expect(slot.offset == null);
+            try std.testing.expectEqual(run.base_value + @as(i33, @intCast(step)), @as(i33, slot.fixed));
+        }
+    }
+}
+
+test "short opcode selection preserves declared forms at every index width" {
+    const D = opcode.decode;
+    for (std.enums.values(opcode.logical.LogicalOpcode)) |wide| {
+        const row = D.short_selection_table[@backingInt(wide)];
+        for ([_]u16{ 0, 1, 2, 3, 4, 255, 256, 65535 }) |idx| {
+            const expected = if (idx < row.burned.len)
+                row.burned[idx] orelse row.byte
+            else if (idx <= std.math.maxInt(u8))
+                row.byte
+            else
+                null;
+            try std.testing.expectEqual(expected, D.selectSlotShortForm(wide, idx));
+        }
+    }
 }
 
 test "dynamic shape index preserves all declared effects and absent forms" {

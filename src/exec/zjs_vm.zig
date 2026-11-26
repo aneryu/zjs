@@ -306,10 +306,16 @@ pub noinline fn preflightResidentEntry(
 }
 
 pub fn runWithCallEnv(env: CallEnv) HostError!core.JSValue {
+    return runWithCallEnvGuardOrder(env, if (env.generator_state != null) .before_interrupt else .after_interrupt);
+}
+
+/// Module evaluation shares the resident entry guard even when synchronous
+/// bytecode can run to completion without allocating a continuation.
+pub fn runWithCallEnvGuardOrder(env: CallEnv, order: enum { before_interrupt, after_interrupt }) HostError!core.JSValue {
     env.ctx.runtime.assertExecutionAllowed();
     const pinned_global = pinGlobalForInvocation(env);
     defer unpinGlobalForInvocation(env, pinned_global);
-    if (env.generator_state != null and !env.call_depth_precharged) {
+    if (order == .before_interrupt and !env.call_depth_precharged) {
         // async_func_resume performs js_check_stack_overflow(rt, 0) before
         // its inner JS_CallInternal poll. Cover generator/async/module
         // resident entries that do not already carry an outer guard.

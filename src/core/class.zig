@@ -323,18 +323,11 @@ pub const Table = struct {
     allocator: std.mem.Allocator,
     owner_thread_id: std.Thread.Id,
     next_dynamic_id: u32 = ids.init_count,
-    records: []Record = &.{},
-    records_inline: [ids.init_count]Record = @splat(.{}),
+    /// Reads use one class-id-indexed slice. The first dynamic registration
+    /// copies the standard prefix into an owned, growable table.
+    records: []const Record = &standard_records,
+    owned_records: []Record = &.{},
     registration_states: []RegistrationState = &.{},
-    registration_states_inline: [ids.init_count]RegistrationState = @splat(.{}),
-    /// Registration-time cache of every standard id's immutable DefinitionPlan.
-    /// Standard classes are runtime-lifetime, so `registerAtom` writes each entry at most once
-    /// and every allocation/destruction reads one indexed struct instead of the
-    /// recordPtr + per-field load chain — mirroring how qjs reads its immutable
-    /// `rt->class_array` scalars with no per-alloc bookkeeping. Ids below
-    /// `ids.proxy` are registered from `standard_meta`. Later standard ids stay
-    /// unregistered, so their plans remain the `standardPayloadKind` fallback.
-    standard_plans: [ids.init_count]DefinitionPlan = undefined,
 
     /// Create the owned class table, including standard definitions, without
     /// reading Runtime storage. Borrows atoms and storage_allocator; caller
@@ -346,16 +339,7 @@ pub const Table = struct {
             .storage_allocator = storage_allocator,
             .owner_thread_id = std.Thread.getCurrentId(),
             .atoms = atoms,
-            .records_inline = undefined,
-            .standard_plans = undefined,
         };
-        fillStandardPlanFallbacks(&self.standard_plans);
-        self.records = self.records_inline[0..ids.init_count];
-        self.registration_states = self.registration_states_inline[0..ids.init_count];
-        fillDefaultRecords(self.records);
-        @memset(self.registration_states, .{});
-        errdefer self.destroy();
-        try self.registerStandardClasses();
         return self;
     }
 
@@ -375,23 +359,6 @@ pub const Table = struct {
         try context_registry.ensureClassPrototypeCapacity(rt, id);
         try self.register(id, definition);
         return .{ .owner = rt, .id = id };
-    }
-
-    fn registerStandardClasses(self: *Table) !void {
-        for (standard_meta[1..ids.proxy], 1..) |meta, id| {
-            try self.registerAtom(@intCast(id), meta.name, .{
-                .class_name = "",
-                .payload_kind = meta.kind,
-            });
-        }
-    }
-
-    fn usingInlineRecords(self: *const Table) bool {
-        return self.records.ptr == self.records_inline[0..].ptr;
-    }
-
-    fn usingInlineRegistrationStates(self: *const Table) bool {
-        return self.registration_states.ptr == self.registration_states_inline[0..].ptr;
     }
 
     pub fn isOwnerThread(self: *const Table) bool {
@@ -419,16 +386,12 @@ pub const Table = struct {
     }
 
     pub fn deinit(self: *Table) void {
-        // `create` rolls its own records back before the caller observes
-        // the error. A second deinit from a later errdefer must not free them
-        // again. An untouched table is not empty; only a completed deinit is.
-        if (self.records.len == 0 and self.registration_states.len == 0) return;
+        if (self.records.len == 0) return;
         self.assertOwnerThread();
-        const records = self.records;
-        const using_inline = self.usingInlineRecords();
+        const records = self.owned_records;
         const registration_states = self.registration_states;
-        const using_inline_states = self.usingInlineRegistrationStates();
         self.records = &.{};
+        self.owned_records = &.{};
         self.registration_states = &.{};
         for (records) |rec| {
             if (rec.isRegistered()) {
@@ -436,16 +399,8 @@ pub const Table = struct {
             }
         }
         for (registration_states) |state| std.debug.assert(!state.isPinned());
-        if (using_inline) {
-            fillDefaultRecords(records);
-        } else if (records.len != 0) {
-            self.storage_allocator.free(records);
-        }
-        if (using_inline_states) {
-            @memset(registration_states, .{});
-        } else if (registration_states.len != 0) {
-            self.storage_allocator.free(registration_states);
-        }
+        self.storage_allocator.free(records);
+        self.storage_allocator.free(registration_states);
     }
 
     fn register(self: *Table, id: ClassId, def: Definition) !void {
@@ -482,7 +437,7 @@ pub const Table = struct {
     }
 
     /// Standard-id construction: runtime-lifetime definitions have no failure
-    /// path and no pin traffic — the registration-time plan cache is the whole
+    /// path and no pin traffic — the immutable standard plan is the whole
     /// read (qjs js_create_object reads rt->class_array scalars the same way).
     pub fn beginStandardConstruction(self: *Table, id: ClassId) Construction {
         self.assertOwnerThread();
@@ -497,15 +452,15 @@ pub const Table = struct {
     /// By-value plan read for a standard id. Callers that never pin (standard
     /// construction and destruction) use this directly so no `Construction`
     /// address ever escapes into a defer — the plan stays register-resident.
-    pub fn standardPlan(self: *const Table, id: ClassId) DefinitionPlan {
+    pub fn standardPlan(_: *const Table, id: ClassId) DefinitionPlan {
         std.debug.assert(id < ids.init_count);
-        return self.standard_plans[id];
+        return standard_plans[id];
     }
 
     /// Reacquire the immutable destruction scalars for an object without
     /// retaining a pointer across cleanup or finalizer callbacks.
     pub fn destructionPlan(self: *const Table, id: ClassId) ?DefinitionPlan {
-        if (id < ids.init_count) return self.standard_plans[id];
+        if (id < ids.init_count) return self.standardPlan(id);
         if (id >= self.records.len) return null;
         const state = self.registration_states[id];
         if (state.live_object_pins == 0) return null;
@@ -614,7 +569,7 @@ pub const Table = struct {
 
     fn registerAtom(self: *Table, id: ClassId, name_atom: atom.Atom, def: Definition) !void {
         try self.requireOwnerThread();
-        if (id == invalid_class_id) return error.InvalidClassId;
+        if (id < ids.init_count) return error.InvalidClassId;
         // `ClassId` is already u16, so 65535 is QuickJS's final legal id.
         // Widen before adding one to avoid wrapping the capacity bound.
         try self.ensureCapacity(@as(usize, id) + 1);
@@ -625,14 +580,11 @@ pub const Table = struct {
         if (state.generation == 0) state.generation = 1;
         var stored = def;
         stored.has_exotic = def.has_exotic or def.exotic_methods != null;
-        self.records[id] = .{
+        self.owned_records[id] = .{
             .id = id,
             .class_name = self.atoms.noteHolderStore(name_atom),
             .def = stored,
         };
-        if (id < ids.init_count) {
-            self.standard_plans[id] = definitionPlan(&self.records[id], id, state.generation);
-        }
     }
 
     fn ensureCapacity(self: *Table, needed: usize) !void {
@@ -654,30 +606,15 @@ pub const Table = struct {
         }
         fillDefaultRecords(next);
         @memset(next_states, .{});
-        const old_records = self.records;
+        const old_records = self.owned_records;
         const old_states = self.registration_states;
-        if (old_records.len != 0) @memcpy(next[0..old_records.len], old_records);
+        @memcpy(next[0..self.records.len], self.records);
         if (old_states.len != 0) @memcpy(next_states[0..old_states.len], old_states);
-        const old_using_inline = self.usingInlineRecords();
-        const old_states_using_inline = self.usingInlineRegistrationStates();
         self.records = next;
+        self.owned_records = next;
         self.registration_states = next_states;
-        if (old_using_inline) {
-            fillDefaultRecords(old_records);
-        } else if (old_records.len != 0) {
-            self.storage_allocator.free(old_records);
-        }
-        if (old_states_using_inline) {
-            @memset(old_states, .{});
-        } else if (old_states.len != 0) {
-            self.storage_allocator.free(old_states);
-        }
-    }
-
-    fn fillStandardPlanFallbacks(plans: *[ids.init_count]DefinitionPlan) void {
-        for (plans, 0..) |*plan, id| {
-            plan.* = .{ .payload_kind = standardPayloadKind(@intCast(id)) };
-        }
+        self.storage_allocator.free(old_records);
+        self.storage_allocator.free(old_states);
     }
 
     fn definitionPlan(definition_view: ?*const Record, id: ClassId, generation: u64) DefinitionPlan {
@@ -699,7 +636,7 @@ pub const Table = struct {
 
     fn pinCallback(self: *Table, id: ClassId) ?u64 {
         _ = self.recordPtr(id) orelse return null;
-        if (id < ids.init_count) return self.registration_states[id].generation;
+        if (id < ids.init_count) return self.standardPlan(id).generation;
         const state = &self.registration_states[id];
         state.callback_pins += 1;
         return state.generation;
@@ -712,6 +649,28 @@ pub const Table = struct {
         std.debug.assert(state.callback_pins != 0);
         state.callback_pins -= 1;
     }
+};
+
+// Standard definitions only refer to permanent, process-stable atom ids.
+// No host callback, mutable pin state or runtime-owned atom lives here.
+const standard_records = blk: {
+    var records: [ids.init_count]Record = @splat(.{});
+    for (standard_meta[1..ids.proxy], 1..) |meta, id| {
+        records[id] = .{
+            .id = @intCast(id),
+            .class_name = meta.name,
+            .def = .{ .class_name = "", .payload_kind = meta.kind },
+        };
+    }
+    break :blk records;
+};
+
+const standard_plans = blk: {
+    var plans: [ids.init_count]Table.DefinitionPlan = undefined;
+    for (&plans, standard_meta, standard_records) |*plan, meta, rec| {
+        plan.* = .{ .payload_kind = meta.kind, .generation = @intFromBool(rec.isRegistered()) };
+    }
+    break :blk plans;
 };
 
 fn standardName(comptime bytes: []const u8) atom.Atom {

@@ -2000,6 +2000,45 @@ test "RegExp lazy native accessors preserve descriptor and mutation semantics" {
     try std.testing.expect(result.is(.undefined_value));
 }
 
+test "getter-only builtins materialize an accessor once in their defining realm" {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    _ = try js.eval("globalThis.viewChild = Object.create(DataView.prototype);");
+    const global = try zjs.exec.zjs_vm.contextGlobal(js.context);
+    const child = try core.Object.expect(try global.getProperty(try js.runtime.internAtom("viewChild")));
+    const proto = child.getPrototype().?;
+    const length = core.atom.predefinedId("byteLength", .string).?;
+    const offset = core.atom.predefinedId("byteOffset", .string).?;
+    const buffer = core.atom.predefinedId("buffer", .string).?;
+    try std.testing.expect(proto.isAutoInitAt(proto.findProperty(length).?));
+    try std.testing.expectError(error.AccessorWithoutSetter, child.setProperty(js.runtime, length, core.JSValue.undefinedValue()));
+    try std.testing.expect(child.findProperty(length) == null);
+    try std.testing.expect(proto.isAutoInitAt(proto.findProperty(length).?));
+    try std.testing.expectError(error.AccessorWithoutSetter, proto.setProperty(js.runtime, offset, core.JSValue.undefinedValue()));
+    try std.testing.expect(proto.isAutoInitAt(proto.findProperty(buffer).?));
+    try std.testing.expect(try zjs.exec.object_ops.ownDataOrAutoInitPropertyValue(proto, buffer) == null);
+    _ = try js.eval(
+        \\const view = new DataView(new ArrayBuffer(8), 2, 5);
+        \\assert.sameValue(view.byteLength, 5);
+        \\const p = DataView.prototype;
+        \\const d = Object.getOwnPropertyDescriptor(p, "byteOffset");
+        \\assert.sameValue(d.get.call(view), 2);
+        \\assert.sameValue(d.get, Object.getOwnPropertyDescriptor(p, "byteOffset").get);
+        \\assert.sameValue(d.set, undefined);
+        \\assert.sameValue(d.get.name, "get byteOffset");
+        \\assert.sameValue(Reflect.set(viewChild, "buffer", null), false);
+        \\assert.sameValue(Object.hasOwn(viewChild, "buffer"), false);
+        \\assert.sameValue(Reflect.deleteProperty(RegExp, "$9"), true);
+        \\Object.defineProperty(RegExp, "$8", { value: 8 });
+        \\assert.sameValue(RegExp.$8, 8);
+        \\Object.freeze(RegExp);
+        \\const cap = Object.getOwnPropertyDescriptor(RegExp, "$7");
+        \\assert.sameValue(cap.get.name, "get $7");
+        \\assert.sameValue(cap.configurable, false);
+    );
+    try std.testing.expectEqual(core.property.Kind.accessor, proto.propKindAt(proto.findProperty(length).?));
+}
+
 test "Buffer and TypedArray lazy native accessors preserve descriptor semantics" {
     const js = helpers.sharedTestEngine();
     defer helpers.endSharedTest();

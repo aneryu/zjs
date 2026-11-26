@@ -1,5 +1,6 @@
 //! CLI boundary for script/module evaluation, host loading, job draining, and exception/rejection reporting.
-//! Source buffers live through evaluation; `--leak-check` selects explicit event-loop, context, and runtime teardown.
+//! Evaluation releases the input file buffer after preparing the root script or module.
+//! `--leak-check` selects explicit event-loop, context, and runtime teardown.
 const runtime_owner = @import("zjs").core.runtime;
 const std = @import("std");
 const cli_process = @import("cli_process.zig");
@@ -312,19 +313,39 @@ fn pinLibcMmapThreshold() void {
     _ = mallopt(m_mmap_threshold, libc_mmap_threshold_bytes);
 }
 
-pub fn main(init: std.process.Init) !void {
+// The CLI reads arguments and inherits the process environment directly.
+// Optimized executables can skip building a second, owned environment map.
+// Checked builds use std.start's validating allocator for --leak-check.
+const ProcessInit = switch (@import("builtin").mode) {
+    .fast, .small => std.process.Init.Minimal,
+    .debug, .safe => std.process.Init,
+};
+
+pub fn main(init: ProcessInit) !void {
     pinLibcMmapThreshold();
-    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    if (comptime ProcessInit == std.process.Init)
+        return run(init.minimal.args, init.arena.allocator(), init.gpa, init.io);
+
+    const allocator = std.heap.c_allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var threaded = std.Io.Threaded.init(allocator, .{ .argv0 = .init(init.args), .environ = init.environ });
+    defer threaded.deinit();
+    return run(init.args, arena.allocator(), allocator, threaded.io());
+}
+
+fn run(args: std.process.Args, args_allocator: std.mem.Allocator, allocator: std.mem.Allocator, io: std.Io) !void {
+    const argv = try args.toSlice(args_allocator);
     var problem: ?UsageProblem = null;
     var command = parseArgsExplained(argv[1..], &problem) catch {
         if (problem) |p| {
             const separator: []const u8 = if (p.arg.len == 0) "" else ": ";
-            cli_process.printErrorJoin(init.io, &.{ "zjs: ", p.what, separator, p.arg, "\n" });
+            cli_process.printErrorJoin(io, &.{ "zjs: ", p.what, separator, p.arg, "\n" });
         }
-        printUsage(init.io);
+        printUsage(io);
         std.process.exit(2);
     };
-    execute(init, &command) catch |err| {
+    execute(allocator, io, &command) catch |err| {
         // A closed or full stdout (`zjs ... | head -1`): exit like SIGPIPE,
         // without a trace.
         if (@as(anyerror, err) == error.WriteFailed) std.process.exit(141);
@@ -332,12 +353,10 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-fn execute(init: std.process.Init, command: *Command) !void {
-    const allocator = init.gpa;
-    const io = init.io;
+fn execute(allocator: std.mem.Allocator, io: std.Io, command: *Command) !void {
     const runtime_options = command.options;
 
-    const owned_source = loadSource(command, allocator, io);
+    var owned_source = loadSource(command, allocator, io);
     defer if (owned_source) |bytes| allocator.free(bytes);
     const source = command.source.?;
     const path = command.path;
@@ -353,7 +372,6 @@ fn execute(init: std.process.Init, command: *Command) !void {
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, if (stdout_is_tty) &.{} else &stdout_buf);
     const stdout = &stdout_writer.interface;
     var opcode_profile: zjs.OpcodeProfile = undefined;
-    initOpcodeProfile(&opcode_profile);
 
     const rt = zjs.Runtime.create(allocator, .{
         .diagnostic_clock = if (runtime_options.gc_stats or runtime_options.profile_opcodes) host.clock.diagnostic_clock else null,
@@ -405,9 +423,14 @@ fn execute(init: std.process.Init, command: *Command) !void {
     runIncludeFiles(ctx, runtime_options, stdout, io, allocator) catch |err|
         try failEvaluation(ctx, rt, stdout, io, err);
 
+    const entry: zjs.exec.module_graph.EntrySource = if (owned_source != null)
+        .{ .owned = source }
+    else
+        .{ .borrowed = source };
+    owned_source = null;
     const value = evalSource(
         ctx,
-        source,
+        entry,
         stdout,
         path,
         mode,
@@ -502,17 +525,29 @@ fn setupHost(
         if (!zjs.opcode_profile_build_enabled) {
             cli_process.fatal(io, 2, &.{"zjs: --profile-opcodes requires a profiling build; run 'zig build zjs-profile' or rebuild with -Dzjs_enable_opcode_profile=true (refusing to emit an all-zero profile)\n"});
         }
+        initOpcodeProfile(opcode_profile);
         rt.opcode_profile = opcode_profile;
     }
     // Arguments are bytes; a JS string needs well-formed UTF-8. Like node,
     // decode them lossily rather than refusing to run.
     var args_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer args_arena.deinit();
-    const js_args = try args_arena.allocator().alloc([]const u8, script_args.len);
-    for (script_args, js_args) |arg, *js_arg| js_arg.* = try utf8Lossy(args_arena.allocator(), arg);
+    const js_args = try normalizedScriptArgs(args_arena.allocator(), script_args);
     ctx.defineScriptArgs(js_args) catch |err|
         cli_process.fatal(io, 1, &.{ "zjs: scriptArgs setup failed: ", @errorName(err), "\n" });
     ctx.setPreserveUncaughtException(true);
+}
+
+/// Borrow argv through defineScriptArgs when every argument is valid. The
+/// arena owns the replacement list and decoded strings when a repair is needed.
+fn normalizedScriptArgs(arena: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
+    for (args, 0..) |arg, i| {
+        if (std.unicode.utf8ValidateSlice(arg)) continue;
+        const repaired = try arena.dupe([]const u8, args);
+        for (repaired[i..]) |*bytes| bytes.* = try utf8Lossy(arena, bytes.*);
+        return repaired;
+    }
+    return args;
 }
 
 /// `bytes` with each ill-formed UTF-8 sequence replaced by U+FFFD (WHATWG
@@ -559,7 +594,7 @@ const max_source_size = 64 * 1024 * 1024;
 
 fn evalSource(
     ctx: *zjs.Context,
-    source_text: []const u8,
+    source: zjs.exec.module_graph.EntrySource,
     output: *std.Io.Writer,
     path: []const u8,
     mode: zjs.Context.EvalMode,
@@ -567,16 +602,16 @@ fn evalSource(
     allocator: std.mem.Allocator,
 ) !zjs.Value {
     if (mode == .module) {
-        return zjs.exec.module_graph.evalModuleGraph(
+        return zjs.exec.module_graph.evalModuleGraphSource(
             ctx.runtimePtr(),
             ctx.core,
-            source_text,
+            source,
             output,
             path,
             .{ .io = io, .allocator = allocator, .max_source_size = max_source_size },
         );
     }
-    return ctx.eval(source_text, .{
+    return zjs.exec.evalInput(ctx, source, allocator, .{
         .mode = .script,
         .filename = path,
         .output = output,
@@ -595,11 +630,10 @@ fn runIncludeFiles(
 ) !void {
     for (runtime_options.includes()) |path| {
         const source = readSourceOrExit(io, path, allocator);
-        defer allocator.free(source);
         // An include defines globals for what follows, so it runs as a
         // script; `.mjs` files are modules.
         const mode: zjs.Context.EvalMode = if (std.mem.endsWith(u8, path, ".mjs")) .module else .script;
-        _ = try evalSource(ctx, source, output, path, mode, io, allocator);
+        _ = try evalSource(ctx, .{ .owned = source }, output, path, mode, io, allocator);
     }
 }
 
@@ -607,7 +641,7 @@ fn runIncludeFiles(
 /// stable hash of the whole FunctionBytecode tree (code bytes, counts, and
 /// every nested child in cpool order). Two engine builds that print the same
 /// line for a corpus produce byte-identical bytecode for it.
-fn printBytecodeFingerprint(
+noinline fn printBytecodeFingerprint(
     output: *std.Io.Writer,
     ctx: *zjs.Context,
     source_text: []const u8,
@@ -824,7 +858,7 @@ fn reportPendingException(io: std.Io, ctx: *zjs.Context, rt: *zjs.Runtime) !void
 /// Mirrors qjs `js_std_promise_rejection_check` (quickjs-libc.c:4276-4290):
 /// every still-unhandled rejection is reported, in rejection order, before
 /// the process exits with 1.
-fn reportUnhandledRejections(io: std.Io, ctx: *zjs.Context, rt: *zjs.Runtime) !void {
+noinline fn reportUnhandledRejections(io: std.Io, ctx: *zjs.Context, rt: *zjs.Runtime) !void {
     var stderr_buf: [4096]u8 = undefined;
     var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
     const stderr = &stderr_writer.interface;
@@ -838,7 +872,7 @@ fn reportUnhandledRejections(io: std.Io, ctx: *zjs.Context, rt: *zjs.Runtime) !v
     }
 }
 
-fn dumpMemoryUsage(output: *std.Io.Writer, runtime: *zjs.Runtime) !void {
+noinline fn dumpMemoryUsage(output: *std.Io.Writer, runtime: *zjs.Runtime) !void {
     try dumpMemorySnapshot(output, runtime.memoryUsage());
 }
 
@@ -888,7 +922,7 @@ fn dumpRequested(
     }
 }
 
-fn dumpGcPanels(writer: *std.Io.Writer, runtime: *zjs.Runtime, runtime_options: RuntimeOptions) !void {
+noinline fn dumpGcPanels(writer: *std.Io.Writer, runtime: *zjs.Runtime, runtime_options: RuntimeOptions) !void {
     if (runtime_options.gc_gate_settle) {
         try dumpGcDoomedState(writer, "endpoint", runtime);
         zjs.core.runtime.auditDoomedStateForGateStats(runtime);
@@ -1388,6 +1422,23 @@ test "zjs decodes ill-formed UTF-8 arguments lossily" {
     // A truncated sequence is one maximal subpart; an overlong one is two.
     try std.testing.expectEqualStrings("\u{FFFD}", try utf8Lossy(allocator, "\xe4\xb8"));
     try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD}", try utf8Lossy(allocator, "\xc0\xaf"));
+}
+
+test "zjs scriptArgs borrow valid argv and repair only invalid strings" {
+    const args = [_][]const u8{ "script.js", "猫", "a\xffb", "ok", "\xe4\xb8" };
+    const valid = try normalizedScriptArgs(std.testing.failing_allocator, args[0..2]);
+    try std.testing.expectEqual(args[0..2].ptr, valid.ptr);
+    try std.testing.expectEqual(@as(usize, 0), (try normalizedScriptArgs(std.testing.failing_allocator, &.{})).len);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const repaired = try normalizedScriptArgs(arena.allocator(), &args);
+    try std.testing.expectEqual(args.len, repaired.len);
+    try std.testing.expectEqual(args[0].ptr, repaired[0].ptr);
+    try std.testing.expectEqual(args[1].ptr, repaired[1].ptr);
+    try std.testing.expectEqualStrings("a\u{FFFD}b", repaired[2]);
+    try std.testing.expectEqual(args[3].ptr, repaired[3].ptr);
+    try std.testing.expectEqualStrings("\u{FFFD}", repaired[4]);
 }
 
 test "zjs args accept eval, file, and module jobs" {

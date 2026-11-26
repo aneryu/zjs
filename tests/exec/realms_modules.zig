@@ -1880,6 +1880,42 @@ fn expectBareModuleOrder(label: []const u8, source: []const u8, expect: []const 
     try std.testing.expectEqualStrings(expect, output.buffered());
 }
 
+test "synchronous module evaluation runs without a generator continuation" {
+    const Probe = struct {
+        fn count(ptr: *anyopaque, _: core.host_function.ExternalCall) anyerror!core.JSValue {
+            const rt: *core.JSRuntime = @ptrCast(@alignCast(ptr));
+            var objects = rt.gc.objectIterator(.all);
+            var count_generators: i32 = 0;
+            while (objects.next()) |header| {
+                if (header.metaConst().flags.kind == .object and
+                    core.Object.fromHeader(header).class_id == core.class.ids.generator)
+                    count_generators += 1;
+            }
+            return core.JSValue.int32(count_generators);
+        }
+    };
+    const source =
+        \\print(countGenerators() === generatorsBefore, this === undefined);
+        \\const held = (function* () {})();
+        \\print(countGenerators() > generatorsBefore, held.next().done);
+    ;
+    for ([_]bool{ false, true }) |use_graph| {
+        var js = try helpers.TestEngine.init(std.testing.allocator);
+        defer js.deinit();
+        try js.ensureTest262GlobalsInstalled();
+        try js.defineGlobalExternalHostFunction("countGenerators", 0, js.runtime, Probe.count, null);
+        _ = try js.eval("globalThis.generatorsBefore = countGenerators();");
+        var buf: [64]u8 = undefined;
+        var output = std.Io.Writer.fixed(&buf);
+        if (use_graph) {
+            _ = try js.evalModuleGraph(source, &output, "sync-graph.mjs", std.testing.io, std.testing.allocator, 4096);
+        } else {
+            _ = try evalBareModule(&js, "sync-bare.mjs", source, &output);
+        }
+        try std.testing.expectEqualStrings("true true\ntrue true\n", output.buffered());
+    }
+}
+
 fn expectGraphModuleOrder(label: []const u8, source: []const u8, expect: []const u8) !void {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();

@@ -382,6 +382,14 @@ pub fn allocAlignedBytesNoTrigger(self: *JSRuntime, byte_count: usize, alignment
     return allocAlignedBytesInternal(self, byte_count, alignment, false);
 }
 
+/// Zero-initialized byte storage owned by the runtime. Release with free(u8).
+pub fn allocZeroedBytes(self: *JSRuntime, byte_count: usize) ![]u8 {
+    if (comptime oom_coverage_enabled) oom_coverage.record(@returnAddress());
+    if (byte_count == 0) return &.{};
+    const ptr = try allocRawSlow(self, byte_count, .of(u8), true, .zeroed_bytes);
+    return ptr[0..byte_count];
+}
+
 fn allocAlignedBytesInternal(self: *JSRuntime, byte_count: usize, alignment: std.mem.Alignment, comptime trigger_gc: bool) ![]u8 {
     if (comptime oom_coverage_enabled) oom_coverage.record(@returnAddress());
     if (byte_count == 0) return &.{};
@@ -391,15 +399,24 @@ fn allocAlignedBytesInternal(self: *JSRuntime, byte_count: usize, alignment: std
 
 /// Native backing allocation with optional diagnostic limit and probe.
 /// `@returnAddress()` stays in this noinline frame so each caller remains its own rawAlloc site.
-noinline fn allocRawSlow(self: *JSRuntime, byte_count: usize, alignment: std.mem.Alignment, comptime trigger_gc: bool, comptime kind: NativeAccounting) ![*]u8 {
+noinline fn allocRawSlow(self: *JSRuntime, byte_count: usize, alignment: std.mem.Alignment, comptime trigger_gc: bool, comptime kind: enum { alloc, create, zeroed_bytes }) ![*]u8 {
     try checkAllocation(self, byte_count);
     if (comptime trigger_gc) self.gc.noteAllocationProbe(byte_count);
-    const ptr = if (self.block_cache.take(self.allocator, byte_count, alignment, @returnAddress())) |block|
-        try block
-    else
-        self.allocator.rawAlloc(byte_count, alignment, @returnAddress()) orelse return error.OutOfMemory;
+    // calloc can leave fresh pages untouched. Only use it for byte-aligned
+    // allocations owned by libc and too large for the runtime's block cache.
+    const ptr: [*]u8 = if (kind == .zeroed_bytes and builtin.link_libc and
+        byte_count > BlockCache.max_block_bytes and self.allocator.vtable == std.heap.c_allocator.vtable)
+        @ptrCast(std.c.calloc(1, byte_count) orelse return error.OutOfMemory)
+    else blk: {
+        const bytes = if (self.block_cache.take(self.allocator, byte_count, alignment, @returnAddress())) |block|
+            try block
+        else
+            self.allocator.rawAlloc(byte_count, alignment, @returnAddress()) orelse return error.OutOfMemory;
+        if (kind == .zeroed_bytes) @memset(bytes[0..byte_count], 0);
+        break :blk bytes;
+    };
     creditAlloc(self, byte_count);
-    noteAllocDiagnostics(self, kind);
+    noteAllocDiagnostics(self, if (kind == .create) .create else .alloc);
     return ptr;
 }
 
@@ -522,6 +539,34 @@ noinline fn destroySlow(self: *JSRuntime, bytes: []u8, alignment: std.mem.Alignm
     noteFreeDiagnostics(self, .create);
     if (self.block_cache.give(bytes, alignment)) return;
     self.allocator.rawFree(bytes, alignment, @returnAddress());
+}
+
+test "zeroed native bytes clear recycled storage and preserve allocation accounting" {
+    const allocators = if (builtin.link_libc)
+        &[_]std.mem.Allocator{ std.testing.allocator, std.heap.c_allocator }
+    else
+        &[_]std.mem.Allocator{std.testing.allocator};
+    for (allocators) |allocator| {
+        const rt = try JSRuntime.create(allocator, .{});
+        defer rt.destroy();
+        const before = rt.allocation_diagnostics;
+        for ([_]usize{ 0, 64, BlockCache.max_block_bytes, BlockCache.max_block_bytes + 1, 256 * 1024 }) |size| {
+            const dirty = try alloc(rt, u8, size);
+            @memset(dirty, 0xa5);
+            free(rt, u8, dirty);
+
+            const bytes = try allocZeroedBytes(rt, size);
+            defer free(rt, u8, bytes);
+            try std.testing.expectEqual(size, bytes.len);
+            try std.testing.expect(std.mem.allEqual(u8, bytes, 0));
+            try std.testing.expectEqual(before.allocated_bytes + size, rt.allocation_diagnostics.allocated_bytes);
+        }
+        try std.testing.expectEqual(before.allocation_count, rt.allocation_diagnostics.allocation_count);
+        setLimit(rt, before.allocated_bytes);
+        defer setLimit(rt, null);
+        try std.testing.expectError(error.OutOfMemory, allocZeroedBytes(rt, BlockCache.max_block_bytes + 1));
+        try std.testing.expectEqual(before.allocated_bytes, rt.allocation_diagnostics.allocated_bytes);
+    }
 }
 
 test "BlockCache hands a freed small block back to the next request of its class and refuses what it cannot vouch for" {

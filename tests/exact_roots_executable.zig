@@ -87,6 +87,7 @@ pub fn main() !void {
     try verifyBareNumberAutoInitRoots();
     try verifyNumberParseCoercionRoots();
     try verifyBitmapHeapBudgetReclaim();
+    try verifyLineTableReclamation();
     try verifyRawJsonConstructionRoots();
     const rt = try core.JSRuntime.create(std.heap.page_allocator, .{});
     defer rt.destroy();
@@ -1374,7 +1375,12 @@ fn verifyNamedNativePublicationRoots() !void {
                 .{ .name = "isNative", .id = .callsite_is_native },
             };
             for (methods) |expected| {
-                const method = try object.getProperty(try rt.internAtom(expected.name));
+                const key = try rt.internAtom(expected.name);
+                const index = object.findProperty(key) orelse return error.MissingCallSiteMethod;
+                if (object.propKindAt(index) != .auto_init) return error.EagerCallSiteMethod;
+                const method = try object.getProperty(key);
+                try require(object.propKindAt(index) == .data);
+                try require((try object.getProperty(key)).same(method));
                 try require(zjs.exec.call_runtime.isCallableValue(method));
                 const function = core.Object.fromHeader(method.refHeader().?);
                 try require(function.nativeFunctionId() == core.function.nativeBuiltinId(.engine_helper, @backingInt(expected.id)));
@@ -3314,6 +3320,29 @@ fn verifyNumberAndIndexCoercionRoots(comptime index_read: bool) !void {
                 try require(rt.active_value_roots == null);
             }
         }
+    }
+}
+
+fn verifyLineTableReclamation() !void {
+    const rt = try core.JSRuntime.create(std.heap.c_allocator, .{});
+    defer rt.destroy();
+    if (!rt.block_cache.enabled) return;
+
+    // Finalization and small-inline cloning allocate debug tables through
+    // nativeAllocator. Releasing one table at a time should reach steady
+    // state after the first, including in a non-test optimized executable.
+    var after_first: usize = 0;
+    for (0..32) |i| {
+        {
+            const fb = try zjs.bytecode.FunctionBytecode.createFixture(rt, .{ .has_debug = true });
+            defer fb.destroyUnpublishedFixture(rt);
+            const table = try rt.nativeAllocator().alloc(u8, 16);
+            const debug = fb.debugInfoMut().?;
+            debug.pc2line_buf = table.ptr;
+            debug.pc2line_len = @intCast(table.len);
+        }
+        if (i == 0) after_first = rt.block_cache.cached_bytes;
+        try require(rt.block_cache.cached_bytes == after_first);
     }
 }
 

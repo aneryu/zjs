@@ -92,10 +92,13 @@ const SlowLayout = struct {
 /// Shared GC cold path: admission, storage, prefix, and raw carrier audit.
 /// The constructor still owns initialization and Registry publication.
 noinline fn allocSlowErased(self: *Registry, l: SlowLayout) ![*]u8 {
-    const slab_index = if (self.cell_storage.slab_enabled)
+    const size_class = if (self.cell_storage.slab_enabled)
         SmallObjectSlab.classIndex(l.payload_bytes, l.alignment)
     else
         null;
+    const slab = &self.cell_storage.slab;
+    const sparse = if (size_class) |i| slab.standalone_bytes[i] < SmallObjectSlab.pooling_threshold else false;
+    const slab_index = if (sparse) null else size_class;
     const prefix = if (slab_index != null) 0 else l.standalone_prefix;
     const bytes = prefix + l.payload_bytes;
     try admitHeapCharge(self, l.payload_bytes, l.trigger_gc);
@@ -106,6 +109,10 @@ noinline fn allocSlowErased(self: *Registry, l: SlowLayout) ![*]u8 {
     const track_extent = carrier_audit_enabled;
     const carrier_reservation = if (comptime track_extent) try reserveGcExtent(self) else {};
     const raw = try rawAllocForGc(self, bytes, l.alignment, slab_index);
+    if (sparse) {
+        const i = size_class.?;
+        slab.standalone_bytes[i] +|= @intCast(SmallObjectSlab.blockSize(i));
+    }
     const obj_addr = @intFromPtr(raw) + prefix;
     initGcPrefixTagged(l.kind_tag, @ptrFromInt(obj_addr - gc_prefix_size), slab_index);
     creditAlloc(self, if (slab_index != null) l.payload_bytes else bytes, slab_index);
@@ -598,7 +605,7 @@ noinline fn destroyErased(self: *Registry, ptr: [*]u8, l: DestroyLayout) void {
     }
     // Compatibility slab; standalone GC allocations use the backing below.
     if (l.slab_class) |slab_class| {
-        if (self.cell_storage.slab_enabled) {
+        if (gcAllocInfoByte(ptr) & alloc_info_standalone == 0) {
             std.debug.assert(gcAllocInfoByte(ptr) & (alloc_info_standalone | alloc_info_class_mask) == slab_class);
             if (comptime carrier_audit_enabled) beginGcRawFree(self, @intFromPtr(ptr));
             debitAlloc(self, l.payload_size, slab_class);
@@ -1393,7 +1400,19 @@ test "small slab GC allocation reuses allocator header for metadata" {
     account.gc.enableSmallObjectSlab();
     defer account.gc.deinitSmallObjectSlab();
 
+    // Keep the first standalone allocation alive across the change of route.
+    // The fixed-size destructor must return both forms to their actual owner.
+    const sparse = try account.gc.createCell(TestGc);
+    try std.testing.expect(gcAllocInfoByte(sparse) & alloc_info_standalone != 0);
+    const index = SmallObjectSlab.classIndex(@sizeOf(TestGc), gcAlignment(TestGc)).?;
+    while (account.gc.cell_storage.slab.standalone_bytes[index] < SmallObjectSlab.pooling_threshold) {
+        const cell = try account.gc.createCell(TestGc);
+        try std.testing.expect(gcAllocInfoByte(cell) & alloc_info_standalone != 0);
+        account.gc.destroyCell(TestGc, cell);
+    }
+    try std.testing.expect(account.gc.cell_storage.slab.arenas[index] == null);
     const first = try account.gc.createCell(TestGc);
+    account.gc.destroyCell(TestGc, sparse);
     first.* = .{};
     const second = try account.gc.createCell(TestGc);
     second.* = .{};

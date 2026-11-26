@@ -889,8 +889,13 @@ pub const L0State = struct {
     suspend_on_module_await: bool = false,
 };
 
-const entries_per_chunk: usize = 16;
-const max_chunks: usize = 512;
+const entries_per_chunk: usize = 4;
+const max_chunks: usize = 8192 / entries_per_chunk;
+const FrameChunk = [entries_per_chunk]Entry;
+const FirstFrameChunk = struct {
+    entries: FrameChunk,
+    directory: [4]*FrameChunk,
+};
 
 /// A stack-local view over one contiguous segment of a Machine. The outer
 /// view is frozen at a native fence while a synchronous callback installs a
@@ -1371,10 +1376,9 @@ pub const Machine = struct {
     /// shell's continuation was then reached through a stale pointer.
     l0: *L0State,
     /// Chunked entry storage; only the first `chunk_count` slots are valid.
-    /// The chunk-pointer array is heap-allocated lazily on the first inline
-    /// push (capacity `max_chunks`), so a Machine that never pushes carries
-    /// only a 16-byte empty slice instead of a 4 KiB inline array.
-    chunks: []*[entries_per_chunk]Entry = &.{},
+    /// The first chunk includes a small directory. Only the directory moves
+    /// when deeper frames need more slots, preserving all live Entry pointers.
+    chunks: []*FrameChunk = &.{},
     chunk_count: usize = 0,
     depth: usize = 0,
     /// Current (innermost) live Entry, or null at depth 0 — qjs
@@ -1438,30 +1442,22 @@ pub const Machine = struct {
     pub fn deinitStorage(self: *Machine, rt: *core.JSRuntime) void {
         std.debug.assert(self.depth == 0);
         self.async_completions.deinit(rt);
-        if (self.chunk_count != 0 and rt.execution.spare_frame_storage == null) {
-            // Hand the table and its first chunk to the next Machine.
-            for (self.chunks[1..self.chunk_count]) |chunk| rt.nativeAllocator().destroy(chunk);
-            rt.execution.spare_frame_storage = .{ .ptr = @ptrCast(self.chunks.ptr), .retire = retireSpareFrameStorage };
-            self.chunk_count = 0;
-            self.chunks = &.{};
-            return;
-        }
-        for (self.chunks[0..self.chunk_count]) |chunk| {
-            rt.nativeAllocator().destroy(chunk);
+        if (self.chunk_count == 0) return;
+        const first: *FirstFrameChunk = @fieldParentPtr("entries", self.chunks[0]);
+        for (self.chunks[1..self.chunk_count]) |chunk| rt.nativeAllocator().destroy(chunk);
+        if (self.chunks.ptr != first.directory[0..].ptr) rt.nativeAllocator().free(self.chunks);
+        if (rt.execution.spare_frame_storage == null) {
+            rt.execution.spare_frame_storage = .{ .ptr = first, .retire = retireSpareFrameStorage };
+        } else {
+            rt.nativeAllocator().destroy(first);
         }
         self.chunk_count = 0;
-        if (self.chunks.len != 0) {
-            rt.nativeAllocator().free(self.chunks);
-            self.chunks = &.{};
-        }
+        self.chunks = &.{};
     }
 
-    /// The spare is a full chunk table whose slot 0 holds one chunk.
     fn retireSpareFrameStorage(rt: *core.JSRuntime, ptr: *anyopaque) void {
-        const table: [*]*[entries_per_chunk]Entry = @ptrCast(@alignCast(ptr));
-        rt.nativeAllocator().destroy(table[0]);
-        const slots: []*[entries_per_chunk]Entry = table[0..max_chunks];
-        rt.nativeAllocator().free(slots);
+        const first: *FirstFrameChunk = @ptrCast(@alignCast(ptr));
+        rt.nativeAllocator().destroy(first);
     }
 
     /// Drains any leftover inline frames (error propagation out of the
@@ -1547,19 +1543,26 @@ pub const Machine = struct {
             return error.StackOverflow;
         }
         if (self.chunks.len == 0) {
-            if (self.ctx.runtime.execution.spare_frame_storage) |spare| {
-                // Adopt what the last Machine left: its table and one chunk.
-                // The slots hold stale frames, exactly like slots this
-                // Machine has already popped.
+            const first: *FirstFrameChunk = if (self.ctx.runtime.execution.spare_frame_storage) |spare| first: {
                 self.ctx.runtime.execution.spare_frame_storage = null;
-                const table: [*]*[entries_per_chunk]Entry = @ptrCast(@alignCast(spare.ptr));
-                self.chunks = table[0..max_chunks];
-                self.chunk_count = 1;
-                // Still one chunk acquired by this Machine, whoever paid for it.
-                if (comptime builtin.is_test) TestMetricStorage.metrics.entry_chunk_allocations += 1;
-            } else {
-                self.chunks = try self.ctx.runtime.nativeAllocator().alloc(*[entries_per_chunk]Entry, max_chunks);
-            }
+                break :first @ptrCast(@alignCast(spare.ptr));
+            } else first: {
+                const fresh = try self.ctx.runtime.nativeAllocator().create(FirstFrameChunk);
+                for (&fresh.entries) |*virgin| virgin.frame.var_refs = &.{};
+                break :first fresh;
+            };
+            first.directory[0] = &first.entries;
+            self.chunks = &first.directory;
+            self.chunk_count = 1;
+            if (comptime builtin.is_test) TestMetricStorage.metrics.entry_chunk_allocations += 1;
+        }
+        if (chunk_index >= self.chunks.len) {
+            const capacity = @min(max_chunks, @max(self.chunks.len * 2, chunk_index + 1));
+            const directory = try self.ctx.runtime.nativeAllocator().alloc(*FrameChunk, capacity);
+            @memcpy(directory[0..self.chunk_count], self.chunks[0..self.chunk_count]);
+            const first: *FirstFrameChunk = @fieldParentPtr("entries", self.chunks[0]);
+            if (self.chunks.ptr != first.directory[0..].ptr) self.ctx.runtime.nativeAllocator().free(self.chunks);
+            self.chunks = directory;
         }
         // `depth` also counts lean entries, which live in their CallSite
         // rather than a slot, so a run of them can move `index` past chunks
@@ -2159,8 +2162,7 @@ pub const Machine = struct {
         // JS_CallInternal's `local_buf = alloca(alloca_size)`; the VM stack arena is
         // zjs's C stack. Warm arm first: one `carveActiveMarked` snapshot
         // yields the watermark and the window behind a single capacity branch
-        // against the active chunk's actual length (4 KiB for the compact
-        // first chunk, chunk_slots thereafter), and `entry.arena_mark` is
+        // against the active chunk's actual length, and `entry.arena_mark` is
         // published only after the carve, so LLVM no longer reloads
         // chunk_count/active/used across a may-alias Entry store the way the
         // previous mark()+carve() pair did. A miss is pure (arena untouched);
@@ -2434,12 +2436,12 @@ pub const Machine = struct {
         const arena = &rt.vm_stack;
         if (arena.chunk_count == 0) return null;
         const active = arena.active;
-        const used = arena.used[active];
-        const chunk = arena.chunks[active];
+        const used = arena.used;
+        const chunk = arena.active_chunk;
         if (chunk.len - used < total) return null;
 
         rt.stack.commitFrame(rt.stack.call_depth, accumulated);
-        arena.used[active] = used + total;
+        arena.used = used + total;
         const slab_values = chunk[used .. used + total];
 
         const entry = self.entryAt(index);
@@ -5687,6 +5689,37 @@ pub const Store = struct {
         self.chunks = null;
     }
 };
+
+test "shallow inline frame storage stays compact after a deep invocation" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const rt = try core.JSRuntime.create(failing.allocator(), .{});
+    defer rt.destroy();
+    const ctx = try core.JSContext.create(rt, .{});
+    defer ctx.destroy();
+    const global = try ctx.globalObject();
+    var l0: L0State = undefined;
+    var machine = Machine.init(ctx, global, &l0);
+    defer machine.deinitStorage(rt);
+
+    const first = try machine.acquireSlot(global);
+    const shallow_slots = machine.chunks.len;
+    try std.testing.expect(shallow_slots < max_chunks);
+    const deep_index = shallow_slots * entries_per_chunk;
+    // Grow the directory, then fail partway through filling the skipped
+    // chunks. Both the original frame and the new prefix survive the retry.
+    failing.fail_index = failing.alloc_index + 2;
+    try std.testing.expectError(error.OutOfMemory, machine.acquireSlotSlow(global, deep_index, shallow_slots));
+    try std.testing.expectEqual(@as(usize, 2), machine.chunk_count);
+    const second = machine.entryAt(entries_per_chunk);
+    failing.fail_index = std.math.maxInt(usize);
+    const deep = try machine.acquireSlotSlow(global, deep_index, shallow_slots);
+    try std.testing.expectEqual(deep, machine.entryAt(deep_index));
+    try std.testing.expectEqual(second, machine.entryAt(entries_per_chunk));
+    try std.testing.expectEqual(first, machine.entryAt(0));
+    machine.deinitStorage(rt);
+    try std.testing.expectEqual(first, try machine.acquireSlot(global));
+    try std.testing.expectEqual(shallow_slots, machine.chunks.len);
+}
 
 test "fast method frame clears exactly its open var-ref window" {
     var marker: core.VarRef = undefined;

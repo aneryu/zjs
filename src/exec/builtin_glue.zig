@@ -722,28 +722,4 @@ noinline fn defineNativeDataMethodMaybeId(
     try (try property_ops.expectObject(values[0])).defineOwnProperty(rt, atom_id, core.Descriptor.data(values[1], .method));
 }
 
-/// Bytes-taking form for the one caller whose method name comes out of a table
-/// rather than a predefined-atom constant (`object_ops` CallSite prototype).
-pub fn defineNativeDataMethodNamedWithNativeId(rt: *core.JSRuntime, global: *core.Object, object: *core.Object, name: []const u8, length: i32, native_builtin_id: i32) !void {
-    var values = [_]core.JSValue{ object.value(), core.JSValue.undefinedValue() };
-    var slots: []core.JSValue = &values;
-    const globals = [_]core.JSValue{global.value()};
-    const slices = [_]core.runtime.ValueRootSlice{ .{ .mutable = &slots }, .{ .borrowed = &globals } };
-    var roots = core.runtime.ValueRootFrame{ .slices = &slices };
-    roots.activate(rt);
-    defer roots.deactivate(rt);
-    // Same protocol as `standard_globals.temporaryStringAtom` (TGC S3 §4
-    // class B): a name outside `predefined_atoms` interns to a bare id that
-    // the tracer cannot see, and it has to survive the two allocating calls
-    // below before the property table takes it over. Pin it for the window.
-    // Both helpers are no-ops for const/tagged-int ids.
-    const atom_id = try rt.internAtom(name);
-    rt.atoms.pinForHost(atom_id);
-    defer rt.atoms.unpinForHost(atom_id);
-    values[1] = try core.function.nativeFunctionForGlobal(rt, global, name, length);
-    const method_object = try property_ops.expectObject(values[1]);
-    method_object.setNativeBuiltinIdAndRecord(native_builtin_id);
-    try (try property_ops.expectObject(values[0])).defineOwnProperty(rt, atom_id, core.Descriptor.data(values[1], .method));
-}
-
 // --- Primitive coercion moved to value_ops.zig ---

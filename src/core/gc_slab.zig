@@ -122,6 +122,11 @@ pub const Slab = struct {
         return block_sizes[index];
     }
 
+    // A sparsely used size class can charge an entire physical page for a
+    // single live cell. Start pooling after two pages' worth of successful
+    // allocation requests in that class.
+    pub const pooling_threshold = 2 * arena_size;
+    standalone_bytes: [block_sizes.len]u16 = @splat(0),
     arenas: [block_sizes.len]?*Arena = @splat(null),
     free_arenas: [block_sizes.len]?*Arena = @splat(null),
     /// Trace-only physical backing for the 4 KiB arenas. Logical payload

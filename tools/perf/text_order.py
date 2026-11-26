@@ -1,11 +1,9 @@
 """Order the executable's functions by which workloads run them.
 
-File-backed text is resident in 64 KiB windows: the kernel maps the pages
-around every fault. With functions in source order, the fifth of the engine
-that an empty script executes is spread over most of those windows, and 2 MB
-of a 2.8 MB text segment is resident before the script has done anything.
-Placing the functions every run needs first, then the rest by how many
-workloads need them, leaves only the code a run executes resident.
+One fault can make several adjacent pages of file-backed text resident. On
+the AArch64 profiling host a fully cached executable often gained 128 KiB
+at once. Grouping functions by the workloads that execute them can reduce
+the number of such ranges a short script touches.
 
     text_order.py profile-script OUT.ld
         The linker script for the profiling link: one section per function
@@ -24,13 +22,22 @@ workloads need them, leaves only the code a run executes resident.
         shell on its own workloads): the list is by function name and each
         link takes the names it has.
 
-The checked-in block was trained with the zjs CLI on an empty script and
-tools/perf/pgo_inputs/, and with a JetStream 3 shell on all 56 cases:
+With --window-bytes, the writer places functions reached by the same
+workloads together up to the specified size. The AArch64 layout was first
+grouped in 64 KiB windows. Its 69 classic-script/utility inputs had twice
+the weight of its 46 file/module inputs (pass a profile twice to double its
+weight). A later startup profile promoted functions whose original ranges
+would otherwise go untouched by a script. The shipped order also rearranges
+adjacent groups of selectors using instruction and data accesses within the
+groups, accounting for pages that a single file-backed fault brings in.
+--keep-unobserved preserves earlier CLI and JetStream selectors and the
+mapping boundaries attached to them. A fresh profile starts a single group.
+Build the profiling binary with the generated profiling linker script:
 
     zig build zjs -Doptimize=ReleaseFast -Dzjs_text_layout=$PWD/profile.ld
 
-Names that no longer exist match nothing, and new functions fall into the
-default `.text` after the ordered block: a stale order costs resident pages,
+Names that no longer exist match nothing, and new functions fall through to
+the subsystem sections or default `.text`: a stale order costs resident pages,
 never correctness. Linux, Python 3.12+, GNU readelf.
 """
 
@@ -184,8 +191,72 @@ def section_patterns(function):
     return [".text." + escaped, ".text.unlikely." + escaped]
 
 
-def write(args):
+def window_order(profiles, sizes, selectors, capacity):
+    """Order linker selectors by the extra bytes brought in on each workload."""
+    lengths = collections.Counter()
+    masks = collections.Counter()
+    for name, length in sizes.items():
+        lengths[selectors[name]] += length
+    bit = 1
+    for profile in profiles:
+        for workload in profile["workloads"]:
+            for name in profile["touched"][workload]:
+                if selectors[name]:
+                    masks[selectors[name]] |= bit
+            bit <<= 1
+
+    # All instantiations matched by a wildcard travel together, including
+    # those with no observed execution. Account for their combined length.
+    seeds = sorted(masks, key=lambda key: (-masks[key].bit_count(), key))
+    remaining = set(seeds)
+    rank = {key: index for index, key in enumerate(seeds)}
+    order = []
+    for seed in seeds:
+        if seed not in remaining:
+            continue
+        current = seed
+        used = mask = 0
+        while current is not None:
+            remaining.remove(current)
+            order.append(current)
+            used += lengths[current]
+            mask |= masks[current]
+
+            # A new workload pays for the current window. Each current
+            # workload missing the candidate pays for the candidate's bytes.
+            def cost(key):
+                added = (masks[key] & ~mask).bit_count() * used
+                return (added / max(1, lengths[key]) + (mask & ~masks[key]).bit_count(), rank[key])
+
+            current = min((key for key in remaining if used + lengths[key] <= capacity),
+                          key=cost, default=None)
+    return order
+
+
+def write(args, *, keep_unobserved=False, window_bytes=None):
     profiles = [json.loads(path.read_text()) for path in args.profile]
+    head, rest = args.layout.read_text().split(BEGIN, 1)
+    previous, tail = rest.split(END, 1)
+    # An explicit selector outside the generated block owns its inputs.
+    # A profile may observe the same function under one of its aliases.
+    fixed = {pattern for line in (head + tail).splitlines() if line.lstrip().startswith('*("')
+             for pattern in re.findall(r'"([^"]+)"', line)}
+    dispatch_families = set(re.findall(r'^    \*\("\.text\.zjs\.dispatch\.(\w+)"', previous, re.MULTILINE))
+
+    def input_patterns(name):
+        # A generic handler can have several machine symbols sharing the
+        # one input section declared on its handler family in Zig.
+        handler = re.fullmatch(r"exec\.tailcall_dispatch\.(\w+?)(?:__struct_\d+\.handler)?", name)
+        patterns = section_patterns(name)
+        if handler:
+            family = "zjs.dispatch." + handler[1]
+            if handler[1] in dispatch_families:
+                return section_patterns(family)
+            # A new layout has no previous selectors to identify a named
+            # handler. Let the linker match either kind of input section.
+            patterns.append(".text." + family)
+        return patterns
+
     size = {}
     for data in profiles:
         for name, length in data["symbols"]:
@@ -195,21 +266,59 @@ def write(args):
     for data in profiles:
         for name, others in data.get("aliases", {}).items():
             aliases[name] = sorted(set(aliases[name]) | set(others))
+    selectors = {}
+    for function in size:
+        names = [function, *aliases[function]]
+        selectors[function] = tuple(dict.fromkeys(pattern for name in names for pattern in input_patterns(name)
+                                                   if pattern not in fixed))
+    order = (window_order(profiles, size, selectors, window_bytes) if window_bytes is not None
+             else dict.fromkeys(selectors[function] for function in functions))
+    emitted = {}
+    for patterns in order:
+        if not patterns:
+            continue
+        quoted = " ".join(f'"{pattern}"' for pattern in patterns)
+        selector = f"    *({quoted})\n"
+        emitted[selector] = None
+    boundary_alignment = {}
+    page_aligned = set()
+    page_alignment = f"    . = ALIGN({PAGE});\n"
+    if keep_unobserved:
+        next_alignment = None
+        begins_page = False
+        for line in previous.splitlines(keepends=True):
+            if line.startswith("  .text.zjs.ordered.part"):
+                alignment = re.search(r"ALIGN\(\., (\d+)\)", line)
+                next_alignment = int(alignment[1]) if alignment else PAGE
+            elif line == page_alignment:
+                begins_page = True
+            elif line.startswith("    *("):
+                emitted[line] = None
+                if next_alignment is not None:
+                    boundary_alignment[line] = next_alignment
+                    next_alignment = None
+                if begins_page:
+                    page_aligned.add(line)
+                    begins_page = False
     lines = [BEGIN, "  .text.zjs.ordered :\n", "  {\n"]
-    emitted = set()
-    for function in functions:
-        patterns = " ".join(f'"{pattern}"' for name in [function, *aliases[function]] for pattern in section_patterns(name))
-        if patterns not in emitted:
-            emitted.add(patterns)
-            lines.append(f"    *({patterns})\n")
+    part = 0
+    for index, selector in enumerate(emitted):
+        if index and selector in boundary_alignment:
+            part += 1
+            name = f".text.zjs.ordered.part{part}"
+            # The first ordered section can already follow a virtual gap
+            # between handler mappings. Preserve its load-address offset.
+            lines += ["  }\n", f"  {name} (ALIGN(., {boundary_alignment[selector]}) + CONSTANT(MAXPAGESIZE)) : "
+                      f"AT(LOADADDR(.text.zjs.ordered) + (ADDR({name}) - ADDR(.text.zjs.ordered)) "
+                      f"- {part} * CONSTANT(MAXPAGESIZE))\n", "  {\n"]
+        elif selector in page_aligned:
+            lines.append(page_alignment)
+        lines.append(selector)
     lines += ["  }\n", END]
-    text = args.layout.read_text()
-    head, rest = text.split(BEGIN, 1)
-    _, tail = rest.split(END, 1)
     args.layout.write_text(head + "".join(lines) + tail)
     ordered = sum(size[function] for function in functions)
-    print(f"{len(functions)} functions, {ordered // 1024} KiB ordered; "
-          f"{len(size) - len(functions)} functions, {(sum(size.values()) - ordered) // 1024} KiB left to .text")
+    print(f"{len(functions)} functions, {ordered // 1024} KiB observed in the input profiles; "
+          f"{len(emitted)} selectors written")
 
 
 def main():
@@ -228,13 +337,18 @@ def main():
     emit = commands.add_parser("write")
     emit.add_argument("profile", type=Path, nargs="+", help="one per profiled executable; list the one whose start-up order should lead first")
     emit.add_argument("--layout", type=Path, default=LAYOUT)
+    emit.add_argument("--window-bytes", type=int, help="pack co-executed functions into windows of this many bytes")
+    emit.add_argument("--keep-unobserved", action="store_true",
+                      help="append existing selectors absent from the new profiles in their previous order")
     args = parser.parse_args()
     if args.command == "profile-script":
         profile_script(args.out)
     elif args.command == "profile":
         profile(args)
     else:
-        write(args)
+        if args.window_bytes is not None and args.window_bytes <= 0:
+            emit.error("--window-bytes must be positive")
+        write(args, keep_unobserved=args.keep_unobserved, window_bytes=args.window_bytes)
 
 
 if __name__ == "__main__":

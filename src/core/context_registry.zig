@@ -26,6 +26,10 @@ pub const Lists = struct {
     constructing_head: ?*JSContext = null,
     constructing_tail: ?*JSContext = null,
 
+    pub inline fn constructingAdditionalRealm(self: *const Lists) bool {
+        return self.live_head != null and self.constructing_head != null;
+    }
+
     pub const Scope = enum { live_only, include_constructing };
 
     /// Published realms first, then (for `.include_constructing`) realms
@@ -159,10 +163,10 @@ pub fn invalidateStandardArrayPrototype(rt: *JSRuntime, object_prototype: *Objec
 
 fn invalidateOneStandardArrayPrototype(ctx: *JSContext, object_prototype: *Object) void {
     // Cached realm prototypes are objects; a non-object is a broken cache.
-    const object_value = ctx.cached_values[@backingInt(object_mod.RealmValueSlot.object_prototype)] orelse return;
+    const object_value = ctx.cached_values.get(.object_prototype) orelse return;
     const realm_object_prototype = Object.expect(object_value) catch unreachable;
     if (realm_object_prototype != object_prototype) return;
-    const array_value = ctx.cached_values[@backingInt(object_mod.RealmValueSlot.array_prototype)] orelse return;
+    const array_value = ctx.cached_values.get(.array_prototype) orelse return;
     const array_prototype = Object.expect(array_value) catch unreachable;
     array_prototype.flags.is_std_array_prototype = false;
 }

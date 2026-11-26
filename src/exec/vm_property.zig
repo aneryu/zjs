@@ -1554,12 +1554,14 @@ pub const site_proto2: u8 = @backingInt(PropSiteCache.State.proto2);
 const site_proto_accessor: u8 = @backingInt(PropSiteCache.State.proto_accessor);
 pub const site_own_add: u8 = @backingInt(PropSiteCache.State.own_add);
 pub const site_mega: u8 = @backingInt(PropSiteCache.State.mega);
-var no_prop_sites: [256]PropSiteCache = @splat(.{ .state = site_mega });
+// A disabled mirror publishes this one-element slice. Larger indices take
+// the bounds miss and resolve to the same retired site.
+var no_prop_sites: [1]PropSiteCache = .{.{ .state = site_mega }};
 pub inline fn noPropSite() *PropSiteCache {
     return &no_prop_sites[0];
 }
 
-pub inline fn noPropSiteBase() [*]PropSiteCache {
+pub inline fn noPropSiteBase() *[1]PropSiteCache {
     return &no_prop_sites;
 }
 
@@ -1567,15 +1569,9 @@ pub inline fn noPropSiteBase() [*]PropSiteCache {
 /// array exists (`FunctionBytecode.materializePropSites`): empty, so no guard
 /// matches and the miss reaches the capture tail, which materializes the
 /// array before it writes. Nothing ever writes here.
-var unmaterialized_prop_sites: [256]PropSiteCache = @splat(.{});
-pub inline fn unmaterializedPropSiteBase() [*]PropSiteCache {
-    return &unmaterialized_prop_sites;
-}
-
-pub inline fn isUnmaterializedPropSite(site: *const PropSiteCache) bool {
-    const addr = @intFromPtr(site);
-    const base = @intFromPtr(&unmaterialized_prop_sites);
-    return addr >= base and addr < base + @sizeOf(@TypeOf(unmaterialized_prop_sites));
+var unmaterialized_prop_site: PropSiteCache = .{};
+pub inline fn unmaterializedPropSite() *PropSiteCache {
+    return &unmaterialized_prop_site;
 }
 
 /// A guard miss may overwrite the entry (Hermes overwrites rather than

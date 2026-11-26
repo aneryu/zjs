@@ -153,22 +153,8 @@ pub const FunctionDefImpl = struct {
     // Variables
     vars: []VarDef = &.{},
     vars_capacity: usize = 0,
-    /// Newest scope-0 (function-level) row per name: the flat `find_var`
-    /// pass that follows a lexical-chain miss (qjs `var_htab`). Built on
-    /// demand once the function has enough rows for the linear scan to
-    /// matter, and brought up to date on demand: rows are append-only and
-    /// a row never changes scope, so catching up is exact.
-    function_var_index: std.AutoHashMapUnmanaged(u32, u16) = .empty,
-    function_var_indexed_len: usize = 0,
-    /// Memo of one scope-chain walk (`scopeChainFirstVar`): the first var
-    /// per name along the chain from `scope_chain_start`, valid while
-    /// `vars` keeps `scope_chain_vars_len` rows.
-    scope_chain_names: std.AutoHashMapUnmanaged(u32, u16) = .empty,
-    scope_chain_start: i32 = -1,
-    scope_chain_vars_len: usize = 0,
-    /// The `scope_next` that ended the walk.
-    scope_chain_end: i32 = -1,
-    scope_chain_has_with: bool = false,
+    /// Small functions resolve bindings by walking their rows and scope links.
+    binding_indexes: ?*BindingIndexes = null,
     /// Direct-eval code whose caller's environment includes a `with` object
     /// (seeded as a `with_object` closure variable).
     eval_inside_with: bool = false,
@@ -176,31 +162,9 @@ pub const FunctionDefImpl = struct {
     /// the var row keeps its first origin scope, so the redeclaration check
     /// for a later lexical declaration also consults these.
     reused_var_origins: std.ArrayList(ReusedVarOrigin) = .empty,
-    /// Oldest `closure_var` row per name, and the rows naming a dynamic
-    /// environment object (`<with>`, `<var>`, `<arg_var>`) in row order:
-    /// the eval-root scan children repeat for every free name. Maintained
-    /// like `function_var_index` (rows are append-only, names fixed).
-    closure_row_index: std.AutoHashMapUnmanaged(u32, ClosureRowNames) = .empty,
-    /// Per indexed row: the next row with the same name, or `no_closure_row`.
-    closure_row_next: std.ArrayList(u32) = .empty,
-    closure_dynamic_env_rows: std.ArrayList(u16) = .empty,
-    closure_rows_indexed_len: usize = 0,
+    /// Allocate the lookup tables only when a closure scan needs an index.
+    closure_indexes: ?*ClosureIndexes = null,
     closure_names_scanned: bool = false,
-    /// Oldest `closure_var` row per (closure_type, var_idx), the identity
-    /// QuickJS's get_closure_var matches on. Maintained like
-    /// `closure_row_index`.
-    closure_source_index: std.AutoHashMapUnmanaged(u32, u16) = .empty,
-    closure_sources_indexed_len: usize = 0,
-    /// Parse-time index over `global_vars` (append-only, names and
-    /// lexicality fixed at append): first row per name and whether any row
-    /// of that name is lexical.
-    global_var_names: std.AutoHashMapUnmanaged(u32, GlobalVarName) = .empty,
-    global_vars_indexed_len: usize = 0,
-    /// Newest `vars` row per (scope, name), for the scope-chain lookup of
-    /// large functions: one probe per scope on the chain. Rows are
-    /// append-only and never change name or scope, so catching up is exact.
-    scope_var_index: std.AutoHashMapUnmanaged(u64, u16) = .empty,
-    scope_var_indexed_len: usize = 0,
     var_count: i32 = 0,
     args: []VarDef = &.{},
     args_capacity: usize = 0,
@@ -525,8 +489,10 @@ pub const FunctionDefImpl = struct {
         self.global_vars = &.{};
         self.global_vars_capacity = 0;
         self.global_var_count = 0;
-        self.global_var_names.clearRetainingCapacity();
-        self.global_vars_indexed_len = 0;
+        if (self.binding_indexes) |indexes| {
+            indexes.global_var_names.clearRetainingCapacity();
+            indexes.global_vars_indexed_len = 0;
+        }
         for (globals) |*gv| {
             gv.var_name = atom.null_atom;
         }
@@ -831,10 +797,11 @@ pub const FunctionDefImpl = struct {
     /// vars (§10.2.11) and is found last (`lookupCurrentFunctionName`).
     pub fn findFunctionVar(self: *FunctionDefImpl, name: atom.Atom) ?u16 {
         if (self.vars.len < function_var_index_threshold) return self.scanFunctionVar(name);
-        if (self.function_var_indexed_len < self.vars.len) {
-            self.catchUpFunctionVarIndex() catch return self.scanFunctionVar(name);
+        const indexes = self.ensureBindingIndexes() catch return self.scanFunctionVar(name);
+        if (indexes.function_var_indexed_len < self.vars.len) {
+            self.catchUpFunctionVarIndex(indexes) catch return self.scanFunctionVar(name);
         }
-        return self.function_var_index.get(name.raw());
+        return indexes.function_var_index.get(name.raw());
     }
 
     fn scanFunctionVar(self: *const FunctionDefImpl, name: atom.Atom) ?u16 {
@@ -847,21 +814,21 @@ pub const FunctionDefImpl = struct {
         return null;
     }
 
-    fn catchUpFunctionVarIndex(self: *FunctionDefImpl) !void {
+    fn catchUpFunctionVarIndex(self: *FunctionDefImpl, indexes: *BindingIndexes) !void {
         // The artifact facade, not the native allocator: FunctionDefs
         // outlive the parser's arena redirect and must free where they
         // allocated.
         const allocator = self.artifacts;
-        try self.function_var_index.ensureUnusedCapacity(allocator, @intCast(self.vars.len - self.function_var_indexed_len));
-        for (self.vars[self.function_var_indexed_len..], self.function_var_indexed_len..) |vd, i| {
+        try indexes.function_var_index.ensureUnusedCapacity(allocator, @intCast(self.vars.len - indexes.function_var_indexed_len));
+        for (self.vars[indexes.function_var_indexed_len..], indexes.function_var_indexed_len..) |vd, i| {
             // Later rows overwrite earlier ones: newest wins, as in the scan.
-            if (vd.scope_level == 0 and vd.var_kind != .function_name) self.function_var_index.putAssumeCapacity(vd.var_name.raw(), @intCast(i));
+            if (vd.scope_level == 0 and vd.var_kind != .function_name) indexes.function_var_index.putAssumeCapacity(vd.var_name.raw(), @intCast(i));
         }
-        self.function_var_indexed_len = self.vars.len;
+        indexes.function_var_indexed_len = self.vars.len;
     }
 
     pub const ScopeChainLookup = union(enum) {
-        /// The chain holds a `with` object; walk it to thread the object.
+        /// Walk the short chain directly, or thread a captured `with` object.
         walk,
         found: u16,
         /// Not on the chain; the walk ended at `end` (-1 or the argument
@@ -874,39 +841,43 @@ pub const FunctionDefImpl = struct {
     /// one scope would otherwise walk its whole chain once per capture.
     /// Requires final scope links.
     pub fn scopeChainFirstVar(self: *FunctionDefImpl, start_scope: i32, name: atom.Atom) !ScopeChainLookup {
-        if (self.scope_chain_start != start_scope or self.scope_chain_vars_len != self.vars.len) {
-            self.scope_chain_names.clearRetainingCapacity();
-            self.scope_chain_start = -1;
-            self.scope_chain_has_with = false;
+        if (self.vars.len < function_var_index_threshold) return .walk;
+        const indexes = try self.ensureBindingIndexes();
+        if (indexes.scope_chain_start != start_scope or indexes.scope_chain_vars_len != self.vars.len) {
+            indexes.scope_chain_names.clearRetainingCapacity();
+            indexes.scope_chain_start = -1;
+            indexes.scope_chain_has_with = false;
             var var_idx = self.scopes[@intCast(start_scope)].first;
             while (var_idx >= 0) {
                 const vd = self.vars[@intCast(var_idx)];
-                if (vd.var_name == atom.ids.with_object) self.scope_chain_has_with = true;
-                const entry = try self.scope_chain_names.getOrPut(self.artifacts, vd.var_name.raw());
+                if (vd.var_name == atom.ids.with_object) indexes.scope_chain_has_with = true;
+                const entry = try indexes.scope_chain_names.getOrPut(self.artifacts, vd.var_name.raw());
                 if (!entry.found_existing) entry.value_ptr.* = @intCast(var_idx);
                 var_idx = vd.scope_next;
             }
-            self.scope_chain_end = var_idx;
-            self.scope_chain_start = start_scope;
-            self.scope_chain_vars_len = self.vars.len;
+            indexes.scope_chain_end = var_idx;
+            indexes.scope_chain_start = start_scope;
+            indexes.scope_chain_vars_len = self.vars.len;
         }
-        if (self.scope_chain_has_with) return .walk;
-        if (self.scope_chain_names.get(name.raw())) |row| return .{ .found = row };
-        return .{ .missing = self.scope_chain_end };
+        if (indexes.scope_chain_has_with) return .walk;
+        if (indexes.scope_chain_names.get(name.raw())) |row| return .{ .found = row };
+        return .{ .missing = indexes.scope_chain_end };
     }
 
     /// The newest var named `name` declared directly in `scope`.
     pub fn newestVarInScope(self: *FunctionDefImpl, scope: i32, name: atom.Atom) !?u16 {
-        if (self.scope_var_indexed_len < self.vars.len) {
+        if (self.vars.len == 0) return null;
+        const indexes = try self.ensureBindingIndexes();
+        if (indexes.scope_var_indexed_len < self.vars.len) {
             const allocator = self.artifacts;
-            try self.scope_var_index.ensureUnusedCapacity(allocator, @intCast(self.vars.len - self.scope_var_indexed_len));
-            for (self.vars[self.scope_var_indexed_len..], self.scope_var_indexed_len..) |vd, i| {
+            try indexes.scope_var_index.ensureUnusedCapacity(allocator, @intCast(self.vars.len - indexes.scope_var_indexed_len));
+            for (self.vars[indexes.scope_var_indexed_len..], indexes.scope_var_indexed_len..) |vd, i| {
                 // Later rows overwrite earlier ones: newest wins on a tie.
-                self.scope_var_index.putAssumeCapacity(scopeVarKey(vd.scope_level, vd.var_name), @intCast(i));
+                indexes.scope_var_index.putAssumeCapacity(scopeVarKey(vd.scope_level, vd.var_name), @intCast(i));
             }
-            self.scope_var_indexed_len = self.vars.len;
+            indexes.scope_var_indexed_len = self.vars.len;
         }
-        return self.scope_var_index.get(scopeVarKey(scope, name));
+        return indexes.scope_var_index.get(scopeVarKey(scope, name));
     }
 
     fn scopeVarKey(scope: i32, name: atom.Atom) u64 {
@@ -914,6 +885,78 @@ pub const FunctionDefImpl = struct {
     }
 
     pub const GlobalVarName = struct { first: u32, has_lexical: bool };
+
+    const BindingIndexes = struct {
+        /// Newest scope-0 (function-level) row per name: the flat `find_var`
+        /// pass that follows a lexical-chain miss (qjs `var_htab`). Built on
+        /// demand once the function has enough rows for the linear scan to
+        /// matter, and brought up to date on demand: rows are append-only and
+        /// a row never changes scope, so catching up is exact.
+        function_var_index: std.AutoHashMapUnmanaged(u32, u16) = .empty,
+        function_var_indexed_len: usize = 0,
+        /// Memo of one scope-chain walk (`scopeChainFirstVar`): the first var
+        /// per name along the chain from `scope_chain_start`, valid while
+        /// `vars` keeps `scope_chain_vars_len` rows.
+        scope_chain_names: std.AutoHashMapUnmanaged(u32, u16) = .empty,
+        scope_chain_start: i32 = -1,
+        scope_chain_vars_len: usize = 0,
+        /// The `scope_next` that ended the walk.
+        scope_chain_end: i32 = -1,
+        scope_chain_has_with: bool = false,
+        /// Parse-time index over `global_vars` (append-only, names and
+        /// lexicality fixed at append): first row per name and whether any row
+        /// of that name is lexical.
+        global_var_names: std.AutoHashMapUnmanaged(u32, GlobalVarName) = .empty,
+        global_vars_indexed_len: usize = 0,
+        /// Newest `vars` row per (scope, name), for the scope-chain lookup of
+        /// large functions: one probe per scope on the chain. Rows are
+        /// append-only and never change name or scope, so catching up is exact.
+        scope_var_index: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+        scope_var_indexed_len: usize = 0,
+
+        fn deinit(indexes: *BindingIndexes, allocator: std.mem.Allocator) void {
+            indexes.function_var_index.deinit(allocator);
+            indexes.scope_chain_names.deinit(allocator);
+            indexes.global_var_names.deinit(allocator);
+            indexes.scope_var_index.deinit(allocator);
+            allocator.destroy(indexes);
+        }
+    };
+
+    fn ensureBindingIndexes(self: *FunctionDefImpl) error{OutOfMemory}!*BindingIndexes {
+        if (self.binding_indexes) |indexes| return indexes;
+        const indexes = try self.artifacts.create(BindingIndexes);
+        indexes.* = .{};
+        self.binding_indexes = indexes;
+        return indexes;
+    }
+
+    const ClosureIndexes = struct {
+        /// Oldest and newest row per name. Duplicate names link in append order.
+        by_name: std.AutoHashMapUnmanaged(u32, ClosureRowNames) = .empty,
+        next_row: std.ArrayList(u32) = .empty,
+        dynamic_rows: std.ArrayList(u16) = .empty,
+        indexed_rows: usize = 0,
+        /// Oldest row per (closure type, variable index).
+        by_source: std.AutoHashMapUnmanaged(u32, u16) = .empty,
+        indexed_sources: usize = 0,
+
+        fn deinit(indexes: *ClosureIndexes, allocator: std.mem.Allocator) void {
+            indexes.by_name.deinit(allocator);
+            indexes.next_row.deinit(allocator);
+            indexes.dynamic_rows.deinit(allocator);
+            indexes.by_source.deinit(allocator);
+            allocator.destroy(indexes);
+        }
+    };
+
+    fn ensureClosureIndexes(self: *FunctionDefImpl) error{OutOfMemory}!*ClosureIndexes {
+        if (self.closure_indexes) |indexes| return indexes;
+        const indexes = try self.artifacts.create(ClosureIndexes);
+        indexes.* = .{};
+        self.closure_indexes = indexes;
+        return indexes;
+    }
 
     pub const ClosureRowNames = struct { first: u16, last: u16 };
     pub const ReusedVarOrigin = struct { name: atom.Atom, scope: i32 };
@@ -946,8 +989,9 @@ pub const FunctionDefImpl = struct {
     /// The first `global_vars` row named `name` and whether any is lexical.
     pub fn findGlobalVarName(self: *FunctionDefImpl, name: atom.Atom) ?GlobalVarName {
         if (self.global_vars.len < function_var_index_threshold) return self.scanGlobalVarName(name);
-        self.catchUpGlobalVarIndex() catch return self.scanGlobalVarName(name);
-        return self.global_var_names.get(name.raw());
+        const indexes = self.ensureBindingIndexes() catch return self.scanGlobalVarName(name);
+        self.catchUpGlobalVarIndex(indexes) catch return self.scanGlobalVarName(name);
+        return indexes.global_var_names.get(name.raw());
     }
 
     fn scanGlobalVarName(self: *const FunctionDefImpl, name: atom.Atom) ?GlobalVarName {
@@ -963,56 +1007,65 @@ pub const FunctionDefImpl = struct {
         return found;
     }
 
-    fn catchUpGlobalVarIndex(self: *FunctionDefImpl) !void {
-        if (self.global_vars_indexed_len == self.global_vars.len) return;
+    fn catchUpGlobalVarIndex(self: *FunctionDefImpl, indexes: *BindingIndexes) !void {
+        if (indexes.global_vars_indexed_len == self.global_vars.len) return;
         const allocator = self.artifacts;
-        try self.global_var_names.ensureUnusedCapacity(allocator, @intCast(self.global_vars.len - self.global_vars_indexed_len));
-        for (self.global_vars[self.global_vars_indexed_len..], self.global_vars_indexed_len..) |gv, i| {
-            const entry = self.global_var_names.getOrPutAssumeCapacity(gv.var_name.raw());
+        try indexes.global_var_names.ensureUnusedCapacity(allocator, @intCast(self.global_vars.len - indexes.global_vars_indexed_len));
+        for (self.global_vars[indexes.global_vars_indexed_len..], indexes.global_vars_indexed_len..) |gv, i| {
+            const entry = indexes.global_var_names.getOrPutAssumeCapacity(gv.var_name.raw());
             if (entry.found_existing) {
                 entry.value_ptr.has_lexical = entry.value_ptr.has_lexical or gv.is_lexical;
             } else {
                 entry.value_ptr.* = .{ .first = @intCast(i), .has_lexical = gv.is_lexical };
             }
         }
-        self.global_vars_indexed_len = self.global_vars.len;
+        indexes.global_vars_indexed_len = self.global_vars.len;
     }
 
     /// The oldest `closure_var` row named `name`.
     pub fn findClosureRow(self: *FunctionDefImpl, name: atom.Atom) error{ OutOfMemory, BytecodeOverflow }!?u16 {
-        try self.catchUpClosureRowIndex();
-        const rows = self.closure_row_index.get(name.raw()) orelse return null;
-        return rows.first;
+        var rows = try self.closureRowsNamed(name);
+        return rows.next();
     }
 
     /// Every `closure_var` row named `name`, oldest first. Consume the
     /// borrowed iterator before appending more closure rows.
     pub fn closureRowsNamed(self: *FunctionDefImpl, name: atom.Atom) error{ OutOfMemory, BytecodeOverflow }!ClosureRowIterator {
+        if (self.closure_var.len < function_var_index_threshold)
+            return .{ .scan = .{ .rows = self.closure_var, .name = name } };
         // A single free name needs at most one scan of the closure rows.
         // Build the index when another lookup can reuse it.
-        if (self.closure_rows_indexed_len == 0 and !self.closure_names_scanned and self.closure_var.len != 0) {
+        const indexed_rows = if (self.closure_indexes) |indexes| indexes.indexed_rows else 0;
+        if (indexed_rows == 0 and !self.closure_names_scanned) {
             if (self.closure_var.len > std.math.maxInt(u16) + 1) return error.BytecodeOverflow;
             self.closure_names_scanned = true;
             return .{ .scan = .{ .rows = self.closure_var, .name = name } };
         }
-        try self.catchUpClosureRowIndex();
-        const rows = self.closure_row_index.get(name.raw());
-        return .{ .indexed = .{ .next_rows = self.closure_row_next.items, .row = if (rows) |r| r.first else no_closure_row } };
+        const indexes = try self.catchUpClosureRowIndex();
+        const rows = indexes.by_name.get(name.raw());
+        return .{ .indexed = .{ .next_rows = indexes.next_row.items, .row = if (rows) |r| r.first else no_closure_row } };
     }
 
     /// The oldest `closure_var` row of type `closure_type` whose `var_idx`
     /// is `var_idx`.
     pub fn findClosureSource(self: *FunctionDefImpl, closure_type: ClosureType, var_idx: u16) error{OutOfMemory}!?u16 {
-        if (self.closure_sources_indexed_len != self.closure_var.len) {
+        if (self.closure_var.len < function_var_index_threshold) {
+            for (self.closure_var, 0..) |cv, row| {
+                if (cv.var_idx == var_idx and cv.closureType() == closure_type) return @intCast(row);
+            }
+            return null;
+        }
+        const indexes = try self.ensureClosureIndexes();
+        if (indexes.indexed_sources != self.closure_var.len) {
             const allocator = self.artifacts;
-            try self.closure_source_index.ensureUnusedCapacity(allocator, @intCast(self.closure_var.len - self.closure_sources_indexed_len));
-            for (self.closure_var[self.closure_sources_indexed_len..], self.closure_sources_indexed_len..) |cv, i| {
-                const entry = self.closure_source_index.getOrPutAssumeCapacity(closureSourceKey(cv.closureType(), cv.var_idx));
+            try indexes.by_source.ensureUnusedCapacity(allocator, @intCast(self.closure_var.len - indexes.indexed_sources));
+            for (self.closure_var[indexes.indexed_sources..], indexes.indexed_sources..) |cv, i| {
+                const entry = indexes.by_source.getOrPutAssumeCapacity(closureSourceKey(cv.closureType(), cv.var_idx));
                 if (!entry.found_existing) entry.value_ptr.* = @intCast(i);
             }
-            self.closure_sources_indexed_len = self.closure_var.len;
+            indexes.indexed_sources = self.closure_var.len;
         }
-        return self.closure_source_index.get(closureSourceKey(closure_type, var_idx));
+        return indexes.by_source.get(closureSourceKey(closure_type, var_idx));
     }
 
     fn closureSourceKey(closure_type: ClosureType, var_idx: u16) u32 {
@@ -1021,29 +1074,39 @@ pub const FunctionDefImpl = struct {
 
     /// The rows naming a dynamic environment object, in row order.
     pub fn closureDynamicEnvRows(self: *FunctionDefImpl) error{ OutOfMemory, BytecodeOverflow }![]const u16 {
-        try self.catchUpClosureRowIndex();
-        return self.closure_dynamic_env_rows.items;
+        if (self.closure_var.len < function_var_index_threshold) {
+            for (self.closure_var) |cv| {
+                if (binding_rules.isDynamicEnvObjectAtom(cv.var_name)) break;
+            } else return &.{};
+        }
+        const indexes = try self.catchUpClosureRowIndex();
+        return indexes.dynamic_rows.items;
     }
 
-    fn catchUpClosureRowIndex(self: *FunctionDefImpl) error{ OutOfMemory, BytecodeOverflow }!void {
-        if (self.closure_rows_indexed_len == self.closure_var.len) return;
+    fn catchUpClosureRowIndex(self: *FunctionDefImpl) error{ OutOfMemory, BytecodeOverflow }!*ClosureIndexes {
         if (self.closure_var.len > std.math.maxInt(u16) + 1) return error.BytecodeOverflow;
+        const indexes = try self.ensureClosureIndexes();
+        if (indexes.indexed_rows == self.closure_var.len) return indexes;
         const allocator = self.artifacts;
-        try self.closure_row_index.ensureUnusedCapacity(allocator, @intCast(self.closure_var.len - self.closure_rows_indexed_len));
-        try self.closure_row_next.ensureTotalCapacity(allocator, self.closure_var.len);
-        for (self.closure_var[self.closure_rows_indexed_len..], self.closure_rows_indexed_len..) |cv, i| {
+        try indexes.by_name.ensureUnusedCapacity(allocator, @intCast(self.closure_var.len - indexes.indexed_rows));
+        try indexes.next_row.ensureTotalCapacity(allocator, self.closure_var.len);
+        for (self.closure_var[indexes.indexed_rows..], indexes.indexed_rows..) |cv, i| {
             const row: u16 = @intCast(i);
-            self.closure_row_next.appendAssumeCapacity(no_closure_row);
-            const entry = self.closure_row_index.getOrPutAssumeCapacity(cv.var_name.raw());
+            if (binding_rules.isDynamicEnvObjectAtom(cv.var_name)) {
+                indexes.dynamic_rows.append(allocator, row) catch |err| {
+                    indexes.indexed_rows = i;
+                    return err;
+                };
+            }
+            indexes.next_row.appendAssumeCapacity(no_closure_row);
+            const entry = indexes.by_name.getOrPutAssumeCapacity(cv.var_name.raw());
             if (entry.found_existing) {
-                self.closure_row_next.items[entry.value_ptr.last] = row;
+                indexes.next_row.items[entry.value_ptr.last] = row;
                 entry.value_ptr.last = row;
             } else entry.value_ptr.* = .{ .first = row, .last = row };
-            if (cv.var_name == atom.ids.with_object or cv.var_name == atom.ids.var_object or cv.var_name == atom.ids.arg_var_object) {
-                try self.closure_dynamic_env_rows.append(allocator, row);
-            }
         }
-        self.closure_rows_indexed_len = self.closure_var.len;
+        indexes.indexed_rows = self.closure_var.len;
+        return indexes;
     }
 
     /// Find a var by name, searching newest-first. Returns the var
@@ -1132,16 +1195,11 @@ pub const FunctionDefImpl = struct {
         }
 
         freeGrowableSlice(VarDef, self.allocator, &self.vars, &self.vars_capacity);
-        self.function_var_index.deinit(self.artifacts);
-        self.closure_row_index.deinit(self.artifacts);
-        self.closure_row_next.deinit(self.artifacts);
-        self.closure_source_index.deinit(self.artifacts);
-        self.global_var_names.deinit(self.artifacts);
-        self.scope_var_index.deinit(self.artifacts);
-        self.scope_chain_names.deinit(self.artifacts);
+        if (self.closure_indexes) |indexes| indexes.deinit(self.artifacts);
+        self.closure_indexes = null;
         self.reused_var_origins.deinit(self.artifacts);
-        self.closure_dynamic_env_rows.deinit(self.artifacts);
-        self.function_var_indexed_len = 0;
+        if (self.binding_indexes) |indexes| indexes.deinit(self.artifacts);
+        self.binding_indexes = null;
 
         freeGrowableSlice(VarDef, self.allocator, &self.args, &self.args_capacity);
 
@@ -1195,7 +1253,7 @@ test "closure name scans and the lazy index preserve shadowing order" {
     try std.testing.expectEqual(@as(?u16, 0), scan.next());
     try std.testing.expectEqual(@as(?u16, 2), scan.next());
     try std.testing.expectEqual(@as(?u16, null), scan.next());
-    try std.testing.expectEqual(0, fd.closure_row_index.count());
+    try std.testing.expect(fd.closure_indexes == null);
 
     var indexed = try fd.closureRowsNamed(atom.ids.name);
     try std.testing.expectEqual(@as(?u16, 0), indexed.next());
@@ -1207,6 +1265,51 @@ test "closure name scans and the lazy index preserve shadowing order" {
     try std.testing.expectEqual(@as(?u16, 2), appended.next());
     try std.testing.expectEqual(@as(?u16, 3), appended.next());
     try std.testing.expectEqual(@as(?u16, null), appended.next());
+}
+
+test "small closure lookups stay allocation-free before promotion" {
+    const rt = try runtime.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var fd = FunctionDefImpl.init(rt.nativeAllocator(), rt.nativeAllocator(), rt.atoms, atom.ids.name);
+    defer fd.deinit(rt);
+    for (0..FunctionDefImpl.function_var_index_threshold - 1) |i| {
+        _ = try fd.addClosureVar(.{ .closure_type = .local, .var_name = atom.ids.name, .var_idx = @intCast(i) });
+    }
+    {
+        const allocator = fd.artifacts;
+        fd.artifacts = std.testing.failing_allocator;
+        defer fd.artifacts = allocator;
+        try std.testing.expectEqual(@as(?u16, 0), try fd.findClosureRow(atom.ids.name));
+        var rows = try fd.closureRowsNamed(atom.ids.name);
+        for (0..fd.closure_var.len) |i| try std.testing.expectEqual(@as(?u16, @intCast(i)), rows.next());
+        try std.testing.expectEqual(@as(?u16, null), rows.next());
+        try std.testing.expectEqual(@as(?u16, 1), try fd.findClosureSource(.local, 1));
+        try std.testing.expectEqual(@as(usize, 0), (try fd.closureDynamicEnvRows()).len);
+    }
+    const dynamic = try fd.addClosureVar(.{ .closure_type = .local, .var_name = atom.ids.var_object, .var_idx = 1 });
+    // Promotion itself can fail before any index is attached.
+    {
+        const allocator = fd.artifacts;
+        fd.artifacts = std.testing.failing_allocator;
+        defer fd.artifacts = allocator;
+        try std.testing.expectError(error.OutOfMemory, fd.closureDynamicEnvRows());
+        try std.testing.expect(fd.closure_indexes == null);
+    }
+    const indexes = try fd.ensureClosureIndexes();
+    // Fail at the dynamic row after the earlier ordinary rows were indexed.
+    try indexes.by_name.ensureUnusedCapacity(fd.artifacts, @intCast(fd.closure_var.len));
+    try indexes.next_row.ensureTotalCapacity(fd.artifacts, fd.closure_var.len);
+    {
+        const allocator = fd.artifacts;
+        fd.artifacts = std.testing.failing_allocator;
+        defer fd.artifacts = allocator;
+        try std.testing.expectError(error.OutOfMemory, fd.closureDynamicEnvRows());
+    }
+    try std.testing.expectEqualSlices(u16, &.{@intCast(dynamic)}, try fd.closureDynamicEnvRows());
+    try std.testing.expectEqual(fd.closure_var.len, indexes.next_row.items.len);
+    try std.testing.expectEqual(@as(?u16, 1), try fd.findClosureSource(.local, 1));
+    try std.testing.expect(indexes.by_name.count() != 0);
+    try std.testing.expect(indexes.by_source.count() != 0);
 }
 
 test "findFunctionVar returns the newest scope-0 row through the lazy index" {
@@ -1221,6 +1324,7 @@ test "findFunctionVar returns the newest scope-0 row through the lazy index" {
     _ = try fd.appendVar(.{ .var_name = target, .scope_level = 0 });
     try std.testing.expectEqual(@as(?u16, 0), fd.findFunctionVar(target));
     try std.testing.expectEqual(@as(?u16, null), fd.findFunctionVar(other));
+    try std.testing.expect(fd.binding_indexes == null);
     // Grow past the threshold; a block-scoped row with the name must
     // not shadow the function-level one, a newer function-level row must.
     for (0..FunctionDefImpl.function_var_index_threshold) |_| {
@@ -1228,6 +1332,7 @@ test "findFunctionVar returns the newest scope-0 row through the lazy index" {
     }
     try std.testing.expectEqual(@as(?u16, 0), fd.findFunctionVar(target));
     try std.testing.expectEqual(@as(?u16, null), fd.findFunctionVar(other));
+    try std.testing.expect(fd.binding_indexes != null);
     const newest = try fd.appendVar(.{ .var_name = target, .scope_level = 0 });
     try std.testing.expectEqual(@as(?u16, @intCast(newest)), fd.findFunctionVar(target));
     const other_fn = try fd.appendVar(.{ .var_name = other, .scope_level = 0 });

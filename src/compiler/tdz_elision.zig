@@ -58,30 +58,26 @@ const max_instructions = 1 << 16;
 const max_code_bytes = 2048;
 
 pub fn run(product: *resolve_variables.ResolvedProduct) void {
-    runChecked(product) catch {};
-}
-
-fn runChecked(product: *resolve_variables.ResolvedProduct) !void {
-    const code = product.code[0..product.code_len];
-    // Most functions are small: keep the pass's tables on the stack. Every
-    // compiled function runs it, and code-load benchmarks are mostly that.
-    var scratch_buffer: [16 * 1024]u8 = undefined;
-    var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buffer, product.memory);
-    const allocator = scratch.allocator();
-
     // Only functions with a loop: that is where a removed check repeats and
     // where the plain forms let `resolve_labels` fuse `i++` and friends.
     // The labels already say whether any jump goes backward, so straight-line
     // code -- most of what a large script compiles -- pays nothing more.
-    if (code.len > max_code_bytes) return;
-    var has_loop = false;
+    if (product.code_len > max_code_bytes) return;
     for (product.label_slots[0..product.label_len]) |slot| {
         if (slot.flags.backward_target) {
-            has_loop = true;
-            break;
+            // An allocation failure leaves the original runtime checks intact.
+            runChecked(product) catch return;
+            return;
         }
     }
-    if (!has_loop) return;
+}
+
+// Keep the analysis buffer off the compiler's stack for straight-line code.
+noinline fn runChecked(product: *resolve_variables.ResolvedProduct) !void {
+    const code = product.code[0..product.code_len];
+    var scratch_buffer: [4 * 1024]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buffer, product.memory);
+    const allocator = scratch.allocator();
 
     // One decode walk into compact nodes; bail on anything this pass does
     // not model. Effects and jump targets are resolved once here, so the

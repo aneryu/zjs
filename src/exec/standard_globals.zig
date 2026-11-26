@@ -34,6 +34,8 @@ pub const Flags = core.property.Attrs;
 /// A standard method table entry is the immutable PROP descriptor itself. Its
 /// address is stored directly in the two-word AUTOINIT property slot.
 pub const Method = core.property.AutoInit;
+const MethodTable = core.property.AutoInitTable;
+const methodTable = MethodTable.fromStatic;
 
 const MethodTableKind = enum {
     /// Descriptor-shaped tables whose entries carry their own explicit id (or
@@ -376,20 +378,12 @@ fn cacheTypedArrayConstructors(rt: *core.JSRuntime, global: *core.Object, constr
         }
         break :mapping result;
     };
-    var entries: [kinds.len + 1]core.JSValue = undefined;
-    entries[0] = core.JSValue.undefinedValue();
-    for (kinds, entries[1..]) |kind, *entry| {
-        entry.* = (installedConstructor(constructors, kind) orelse return error.InvalidBuiltinRegistry).value();
+    const realm = rt.contexts.forGlobal(global, .include_constructing) orelse return error.InvalidBuiltinRegistry;
+    for (kinds, realm.cached_values.typedArraySlots()) |kind, *entry| {
+        const ctor = installedConstructor(constructors, kind) orelse return error.InvalidBuiltinRegistry;
+        entry.* = ctor.value();
+        if (realm.header.metaConst().alloc_info.heap_accounted) rt.gc.generationalBarrier(&realm.header, ctor.gcHeader());
     }
-    var table_value = core.JSValue.undefinedValue();
-    const slots: []core.JSValue = &entries;
-    var roots = core.runtime.ValueRootFrame{ .slices = &.{.{ .mutable = &slots }}, .values = &.{&table_value} };
-    roots.activate(rt);
-    defer roots.deactivate(rt);
-    const table = try core.Object.createArray(rt, null);
-    table_value = table.value();
-    try table.initDenseArrayLiteralValuesOwnedTrusted(rt, &entries);
-    try global.setCachedRealmValue(rt, .typed_array_constructors, table_value);
 }
 
 fn nativeConstructorKind(kind: ConstructorKind) core.host_function.NativeConstructorKind {
@@ -694,6 +688,13 @@ pub fn defineNativeMethodsAssumingNew(rt: *core.JSRuntime, target: *core.Object,
 }
 
 fn defineNativeMethodsAssumingNewWithRealm(rt: *core.JSRuntime, target: *core.Object, methods: []const Method, realm_global: ?*core.Object) !void {
+    return defineMethodTable(rt, target, &.{ .entries = methods }, realm_global);
+}
+
+/// Install distinct methods on a fresh target. The descriptors must outlive
+/// the properties that refer to them.
+pub fn defineMethodTable(rt: *core.JSRuntime, target: *core.Object, table: *const MethodTable, realm_global: ?*core.Object) !void {
+    const methods = table.entries;
     if (methods.len == 0) return;
     // The table installer borrows raw receivers across both capacity growth
     // and dynamic atom interning, outside the individual property transactions.
@@ -706,22 +707,11 @@ fn defineNativeMethodsAssumingNewWithRealm(rt: *core.JSRuntime, target: *core.Ob
     // the auto-init define below writes into the property table.
     const flags = core.property.Flags.data(method_flags);
     const realm = try bootstrapPropertyRealm(rt, target, realm_global);
-    const installed = try target.definePredefinedAutoInitPrefix(rt, flags, realm, methods);
+    const installed = try target.defineAutoInitTablePrefix(rt, flags, realm, table.*);
     for (methods[installed..]) |*method| {
         const key = try temporaryStringAtom(rt, method.name);
         defer freeTemporaryStringAtom(rt, key);
         try target.defineAutoInitPropertyFromDescriptorWithResolvedRealm(rt, key, flags, realm, method);
-    }
-}
-
-fn defineGlobalLazyMethods(rt: *core.JSRuntime, global: *core.Object, methods: []const Method) !void {
-    const flags = core.property.Flags.data(global_flags);
-    if (methods.len == 0) return;
-    const realm = try bootstrapPropertyRealm(rt, global, global);
-    for (methods) |*method| {
-        const key = try temporaryStringAtom(rt, method.name);
-        defer freeTemporaryStringAtom(rt, key);
-        try global.defineAutoInitPropertyFromDescriptorWithResolvedRealm(rt, key, flags, realm, method);
     }
 }
 
@@ -768,7 +758,7 @@ fn publishTypedArrayToStringAlias(
     try publishMethodAliasValue(rt, target, atom_id, value, true);
 }
 
-fn createNamespaceObject(rt: *core.JSRuntime, global: *core.Object, methods: []const Method, extra_property_count: usize) !*core.Object {
+fn createNamespaceObject(rt: *core.JSRuntime, global: *core.Object, comptime methods: []const Method, extra_property_count: usize) !*core.Object {
     const namespace = try core.Object.createWithOwnPropertyCapacity(
         rt,
         core.class.ids.object,
@@ -777,7 +767,7 @@ fn createNamespaceObject(rt: *core.JSRuntime, global: *core.Object, methods: []c
     );
     // Namespace is freshly created and method-table entries are unique
     // within `methods`; safe to skip the duplicate-property scan.
-    try defineNativeMethodsAssumingNewWithRealm(rt, namespace, methods, global);
+    try defineMethodTable(rt, namespace, methodTable(methods), global);
     return namespace;
 }
 
@@ -983,6 +973,42 @@ fn prototypeMethodsAreInstalledByExtras(kind: ConstructorKind) bool {
     };
 }
 
+const ConstructorBootstrapInfo = struct {
+    native_kind: core.host_function.NativeConstructorKind,
+    class_id: ?core.ClassId,
+    error_kind: ?core.context.NativeErrorKind,
+    prototype_slot: ?core.context.RealmValueSlot,
+    constructor_slot: ?core.context.RealmValueSlot,
+    call_id: ?i32,
+    constructor_base_capacity: u8,
+    prototype_base_capacity: u8,
+    typed_array_element: bool,
+    static_methods_first: bool,
+    prototype_methods_in_extras: bool,
+};
+
+const constructor_bootstrap_info = blk: {
+    @setEvalBranchQuota(20000);
+    var table: [constructor_kind_count]ConstructorBootstrapInfo = undefined;
+    for (&table, 0..) |*row, i| {
+        const kind: ConstructorKind = @fromBackingInt(@intCast(i));
+        row.* = .{
+            .native_kind = nativeConstructorKind(kind),
+            .class_id = constructorClassPrototypeId(kind),
+            .error_kind = nativeErrorKind(kind),
+            .prototype_slot = prototypeCacheSlot(kind),
+            .constructor_slot = constructorCacheSlot(kind),
+            .call_id = if (constructorCallBuiltin(kind)) |b| core.function.nativeBuiltinId(b.domain, b.id) else null,
+            .constructor_base_capacity = @intCast(constructorOwnPropertyCapacity(kind, 0)),
+            .prototype_base_capacity = @intCast(prototypeOwnPropertyCapacity(kind, 0)),
+            .typed_array_element = constructorElement(kind) != null,
+            .static_methods_first = constructorStaticMethodsBeforePrototype(kind),
+            .prototype_methods_in_extras = prototypeMethodsAreInstalledByExtras(kind),
+        };
+    }
+    break :blk table;
+};
+
 fn defineConstructor(
     rt: *core.JSRuntime,
     global: *core.Object,
@@ -992,16 +1018,17 @@ fn defineConstructor(
     name: []const u8,
     kind: ConstructorKind,
     length: i32,
-    static_methods: []const Method,
-    prototype_methods: []const Method,
+    static_methods: *const MethodTable,
+    prototype_methods: *const MethodTable,
 ) !core.JSValue {
     const realm = rt.contexts.forGlobal(global, .include_constructing) orelse return error.InvalidBuiltinRegistry;
+    const info = &constructor_bootstrap_info[@backingInt(kind)];
     const constructor_value = try core.function.nativeFunctionWithPrototypeAndCapacity(
         realm,
         constructor_parent,
         name,
         length,
-        constructorOwnPropertyCapacity(kind, static_methods.len),
+        static_methods.entries.len + info.constructor_base_capacity,
     );
     // Prototype/method intern can collect before `.prototype` and the global
     // property exist. Exact-mark tests do not treat this Zig local as a root.
@@ -1012,7 +1039,7 @@ fn defineConstructor(
     const constructor = expectObjectAssumeBootstrap(live_constructor);
 
     if (kind != .proxy) {
-        const prototype_capacity = prototypeOwnPropertyCapacity(kind, prototype_methods.len);
+        const prototype_capacity = prototype_methods.entries.len + info.prototype_base_capacity;
         const prototype_value = if (existing_prototype) |prototype|
             prototype.value()
         else if (kind == .function)
@@ -1038,8 +1065,8 @@ fn defineConstructor(
             try defineDatePrototypeMethodsAssumingNew(rt, global, prototype)
         else if (kind == .object)
             try defineObjectPrototypeMethodsAssumingNew(rt, global, prototype)
-        else if (!prototypeMethodsAreInstalledByExtras(kind))
-            try defineNativeMethodsAssumingNewWithRealm(rt, prototype, prototype_methods, global);
+        else if (!info.prototype_methods_in_extras)
+            try defineMethodTable(rt, prototype, prototype_methods, global);
         if (kind == .number) {
             try prototype.setOptionalValueSlot(rt, prototype.objectDataSlot(), core.JSValue.int32(0));
         }
@@ -1050,14 +1077,14 @@ fn defineConstructor(
         if (kind == .boolean) {
             try prototype.setOptionalValueSlot(rt, prototype.objectDataSlot(), core.JSValue.boolean(false));
         }
-        if (nativeErrorKind(kind) != null) {
+        if (info.error_kind != null) {
             try defineStringConstantAtomAssumingNewWithRealm(rt, prototype, core.atom.ids.name, name, .method, global);
             try defineStringConstantAtomAssumingNewWithRealm(rt, prototype, core.atom.predefinedId("message", .string).?, "", .method, global);
         }
-        if (constructorStaticMethodsBeforePrototype(kind)) {
+        if (info.static_methods_first) {
             // QuickJS's intrinsic setup installs `JSCFunctionListEntry` static
             // entries before `JS_SetConstructor2` attaches `.prototype`.
-            try defineNativeMethodsAssumingNew(rt, constructor, static_methods);
+            try defineMethodTable(rt, constructor, static_methods, null);
         }
         if (kind == .number) {
             try installNumberConstants(rt, constructor);
@@ -1086,7 +1113,8 @@ fn defineConstructor(
     // Other callers of `defineConstructor` are absent today (this entry
     // point is internal to bootstrap); add a duplicate-tolerant
     // wrapper here if that ever changes.
-    try defineDataAssumingNew(rt, global, name, live_constructor, global_flags);
+    // The rooted constructor already carries the atom interned from name.
+    try defineDataAtomAssumingNew(rt, global, constructor.nativeDispatchName(), live_constructor, global_flags);
     return live_constructor;
 }
 
@@ -1130,16 +1158,17 @@ fn installStandardConstructorWithPrototype(
     name: []const u8,
     kind: ConstructorKind,
     length: i32,
-    static_methods: []const Method,
-    prototype_methods: []const Method,
+    static_methods: *const MethodTable,
+    prototype_methods: *const MethodTable,
     existing_prototype: ?*core.Object,
 ) !void {
     const function_proto = global.cachedFunctionProto(rt) orelse return error.InvalidBuiltinRegistry;
+    const info = &constructor_bootstrap_info[@backingInt(kind)];
     // NativeError, AggregateError and SuppressedError inherit from Error.
-    const is_error_subclass = kind != .error_ and nativeErrorKind(kind) != null;
+    const is_error_subclass = kind != .error_ and info.error_kind != null;
     const constructor_parent = if (is_error_subclass)
         installedConstructor(constructors, .error_) orelse return error.InvalidBuiltinRegistry
-    else if (constructorElement(kind) != null)
+    else if (info.typed_array_element)
         installedConstructor(constructors, .typed_array) orelse return error.InvalidBuiltinRegistry
     else
         function_proto;
@@ -1149,7 +1178,7 @@ fn installStandardConstructorWithPrototype(
     else if (is_error_subclass) blk: {
         const error_ctor = installedConstructor(constructors, .error_) orelse return error.InvalidBuiltinRegistry;
         break :blk constructorPrototypeObject(error_ctor) orelse return error.InvalidBuiltinRegistry;
-    } else if (constructorElement(kind) != null) blk: {
+    } else if (info.typed_array_element) blk: {
         const typed_array_ctor = installedConstructor(constructors, .typed_array) orelse return error.InvalidBuiltinRegistry;
         break :blk constructorPrototypeObject(typed_array_ctor) orelse return error.InvalidBuiltinRegistry;
     } else blk: {
@@ -1170,30 +1199,30 @@ fn installStandardConstructorWithPrototype(
         prototype_methods,
     );
     const constructor = expectObjectAssumeBootstrap(constructor_value);
-    constructor.setNativeConstructorKind(nativeConstructorKind(kind));
+    constructor.setNativeConstructorKind(info.native_kind);
     constructors[@backingInt(kind)] = constructor;
 
     const realm = rt.contexts.forGlobal(global, .include_constructing) orelse return error.InvalidBuiltinRegistry;
     const prototype = constructorPrototypeObject(constructor);
-    if (constructorClassPrototypeId(kind)) |class_id| {
+    if (info.class_id) |class_id| {
         try realm.setClassPrototype(class_id, prototype orelse return error.InvalidBuiltinRegistry);
     }
-    if (nativeErrorKind(kind)) |error_kind| {
+    if (info.error_kind) |error_kind| {
         realm.setNativeErrorPrototype(error_kind, prototype orelse return error.InvalidBuiltinRegistry);
     }
 
     // The constructor is fresh: static names cannot collide with the visible
     // length/name/prototype fields (Proxy has no prototype field).
-    if (!constructorStaticMethodsBeforePrototype(kind)) try defineNativeMethodsAssumingNew(rt, constructor, static_methods);
+    if (!info.static_methods_first) try defineMethodTable(rt, constructor, static_methods, null);
     // Cache slot, then call id, then constructor slot. That is the order each
     // kind used when these three facts lived inside its own arm.
-    if (prototypeCacheSlot(kind)) |slot| {
+    if (info.prototype_slot) |slot| {
         try global.setCachedRealmValue(rt, slot, (prototype orelse return error.InvalidBuiltinRegistry).value());
     }
-    if (constructorCallBuiltin(kind)) |builtin| {
-        constructor.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(builtin.domain, builtin.id));
+    if (info.call_id) |id| {
+        constructor.setNativeBuiltinIdAndRecord(id);
     }
-    if (constructorCacheSlot(kind)) |slot| {
+    if (info.constructor_slot) |slot| {
         try global.setCachedRealmValue(rt, slot, constructor.value());
     }
     try installConstructorKindExtras(rt, global, prototype, constructor, kind);
@@ -1289,18 +1318,18 @@ const standard_constructors = [_]struct {
     name: []const u8,
     kind: ConstructorKind,
     length: i32,
-    static_methods: []const Method = &.{},
-    prototype_methods: []const Method = &.{},
+    static_methods: *const MethodTable = methodTable(&.{}),
+    prototype_methods: *const MethodTable = methodTable(&.{}),
 }{
-    .{ .name = "Array", .kind = .array, .length = 1, .static_methods = &array_static, .prototype_methods = &array_prototype },
-    .{ .name = "String", .kind = .string, .length = 1, .static_methods = &string_static, .prototype_methods = &string_prototype },
-    .{ .name = "Number", .kind = .number, .length = 1, .static_methods = &number_static, .prototype_methods = &number_prototype },
-    .{ .name = "Boolean", .kind = .boolean, .length = 1, .prototype_methods = &boolean_prototype },
-    .{ .name = "Symbol", .kind = .symbol, .length = 0, .static_methods = &symbol_static, .prototype_methods = &symbol_prototype },
-    .{ .name = "BigInt", .kind = .bigint, .length = 1, .static_methods = &bigint_static, .prototype_methods = &bigint_prototype },
-    .{ .name = "Date", .kind = .date, .length = 7, .static_methods = &date_static, .prototype_methods = &date_prototype },
-    .{ .name = "RegExp", .kind = .regexp, .length = 2, .prototype_methods = &regexp_prototype },
-    .{ .name = "Error", .kind = .error_, .length = 1, .static_methods = &error_static, .prototype_methods = &error_prototype },
+    .{ .name = "Array", .kind = .array, .length = 1, .static_methods = methodTable(&array_static), .prototype_methods = methodTable(&array_prototype) },
+    .{ .name = "String", .kind = .string, .length = 1, .static_methods = methodTable(&string_static), .prototype_methods = methodTable(&string_prototype) },
+    .{ .name = "Number", .kind = .number, .length = 1, .static_methods = methodTable(&number_static), .prototype_methods = methodTable(&number_prototype) },
+    .{ .name = "Boolean", .kind = .boolean, .length = 1, .prototype_methods = methodTable(&boolean_prototype) },
+    .{ .name = "Symbol", .kind = .symbol, .length = 0, .static_methods = methodTable(&symbol_static), .prototype_methods = methodTable(&symbol_prototype) },
+    .{ .name = "BigInt", .kind = .bigint, .length = 1, .static_methods = methodTable(&bigint_static), .prototype_methods = methodTable(&bigint_prototype) },
+    .{ .name = "Date", .kind = .date, .length = 7, .static_methods = methodTable(&date_static), .prototype_methods = methodTable(&date_prototype) },
+    .{ .name = "RegExp", .kind = .regexp, .length = 2, .prototype_methods = methodTable(&regexp_prototype) },
+    .{ .name = "Error", .kind = .error_, .length = 1, .static_methods = methodTable(&error_static), .prototype_methods = methodTable(&error_prototype) },
     .{ .name = "EvalError", .kind = .eval_error, .length = 1 },
     .{ .name = "RangeError", .kind = .range_error, .length = 1 },
     .{ .name = "ReferenceError", .kind = .reference_error, .length = 1 },
@@ -1310,18 +1339,18 @@ const standard_constructors = [_]struct {
     .{ .name = "InternalError", .kind = .internal_error, .length = 1 },
     .{ .name = "AggregateError", .kind = .aggregate_error, .length = 2 },
     .{ .name = "SuppressedError", .kind = .suppressed_error, .length = 3 },
-    .{ .name = "DisposableStack", .kind = .disposable_stack, .length = 0, .prototype_methods = &disposable_stack_prototype },
-    .{ .name = "AsyncDisposableStack", .kind = .async_disposable_stack, .length = 0, .prototype_methods = &async_disposable_stack_prototype },
-    .{ .name = "Promise", .kind = .promise, .length = 1, .static_methods = &promise_static, .prototype_methods = &promise_prototype },
-    .{ .name = "Map", .kind = .map, .length = 0, .static_methods = &map_static, .prototype_methods = &map_prototype },
-    .{ .name = "Set", .kind = .set, .length = 0, .prototype_methods = &set_prototype },
-    .{ .name = "WeakMap", .kind = .weak_map, .length = 0, .prototype_methods = &weak_map_prototype },
-    .{ .name = "WeakSet", .kind = .weak_set, .length = 0, .prototype_methods = &weak_set_prototype },
-    .{ .name = "WeakRef", .kind = .weak_ref, .length = 1, .prototype_methods = &weak_ref_prototype },
-    .{ .name = "FinalizationRegistry", .kind = .finalization_registry, .length = 1, .prototype_methods = &finalization_registry_prototype },
-    .{ .name = "ArrayBuffer", .kind = .array_buffer, .length = 1, .static_methods = &array_buffer_static, .prototype_methods = &buffer_prototype },
-    .{ .name = "SharedArrayBuffer", .kind = .shared_array_buffer, .length = 1, .prototype_methods = &shared_buffer_prototype },
-    .{ .name = "TypedArray", .kind = .typed_array, .length = 0, .static_methods = &typed_array_static, .prototype_methods = &typed_array_prototype },
+    .{ .name = "DisposableStack", .kind = .disposable_stack, .length = 0, .prototype_methods = methodTable(&disposable_stack_prototype) },
+    .{ .name = "AsyncDisposableStack", .kind = .async_disposable_stack, .length = 0, .prototype_methods = methodTable(&async_disposable_stack_prototype) },
+    .{ .name = "Promise", .kind = .promise, .length = 1, .static_methods = methodTable(&promise_static), .prototype_methods = methodTable(&promise_prototype) },
+    .{ .name = "Map", .kind = .map, .length = 0, .static_methods = methodTable(&map_static), .prototype_methods = methodTable(&map_prototype) },
+    .{ .name = "Set", .kind = .set, .length = 0, .prototype_methods = methodTable(&set_prototype) },
+    .{ .name = "WeakMap", .kind = .weak_map, .length = 0, .prototype_methods = methodTable(&weak_map_prototype) },
+    .{ .name = "WeakSet", .kind = .weak_set, .length = 0, .prototype_methods = methodTable(&weak_set_prototype) },
+    .{ .name = "WeakRef", .kind = .weak_ref, .length = 1, .prototype_methods = methodTable(&weak_ref_prototype) },
+    .{ .name = "FinalizationRegistry", .kind = .finalization_registry, .length = 1, .prototype_methods = methodTable(&finalization_registry_prototype) },
+    .{ .name = "ArrayBuffer", .kind = .array_buffer, .length = 1, .static_methods = methodTable(&array_buffer_static), .prototype_methods = methodTable(&buffer_prototype) },
+    .{ .name = "SharedArrayBuffer", .kind = .shared_array_buffer, .length = 1, .prototype_methods = methodTable(&shared_buffer_prototype) },
+    .{ .name = "TypedArray", .kind = .typed_array, .length = 0, .static_methods = methodTable(&typed_array_static), .prototype_methods = methodTable(&typed_array_prototype) },
     .{ .name = "Int8Array", .kind = .int8_array, .length = 3 },
     .{ .name = "Uint8Array", .kind = .uint8_array, .length = 3 },
     .{ .name = "Uint8ClampedArray", .kind = .uint8_clamped_array, .length = 3 },
@@ -1334,9 +1363,9 @@ const standard_constructors = [_]struct {
     .{ .name = "Float64Array", .kind = .float64_array, .length = 3 },
     .{ .name = "BigInt64Array", .kind = .bigint64_array, .length = 3 },
     .{ .name = "BigUint64Array", .kind = .biguint64_array, .length = 3 },
-    .{ .name = "DataView", .kind = .data_view, .length = 1, .prototype_methods = &data_view_prototype },
-    .{ .name = "Proxy", .kind = .proxy, .length = 2, .static_methods = &proxy_static },
-    .{ .name = "Iterator", .kind = .iterator, .length = 0, .static_methods = &iterator_static, .prototype_methods = &iterator_prototype },
+    .{ .name = "DataView", .kind = .data_view, .length = 1, .prototype_methods = methodTable(&data_view_prototype) },
+    .{ .name = "Proxy", .kind = .proxy, .length = 2, .static_methods = methodTable(&proxy_static) },
+    .{ .name = "Iterator", .kind = .iterator, .length = 0, .static_methods = methodTable(&iterator_static), .prototype_methods = methodTable(&iterator_prototype) },
 };
 
 fn installStandardConstructors(
@@ -1377,8 +1406,8 @@ fn installStandardConstructors(
     function_proto.setNativeBuiltinIdAndRecord(core.function.nativeBuiltinId(.function, @backingInt(function_ops.IntrinsicMethod.function_prototype)));
     try global.setCachedFunctionProto(rt, function_proto);
 
-    try installStandardConstructorWithPrototype(rt, global, constructors, "Object", .object, 1, &object_static, &object_prototype, object_proto);
-    try installStandardConstructorWithPrototype(rt, global, constructors, "Function", .function, 1, &no_methods, &function_prototype, function_proto);
+    try installStandardConstructorWithPrototype(rt, global, constructors, "Object", .object, 1, methodTable(&object_static), methodTable(&object_prototype), object_proto);
+    try installStandardConstructorWithPrototype(rt, global, constructors, "Function", .function, 1, methodTable(&no_methods), methodTable(&function_prototype), function_proto);
     for (&standard_constructors) |spec| {
         try installStandardConstructorWithPrototype(rt, global, constructors, spec.name, spec.kind, spec.length, spec.static_methods, spec.prototype_methods, null);
     }
@@ -1413,10 +1442,10 @@ pub fn installStandardGlobals(ctx: *core.JSContext, global: *core.Object) !void 
     try defineLazyNamespace(rt, global, core.atom.ids.Reflect, .reflect_namespace);
     try defineLazyNamespace(rt, global, core.atom.ids.Atomics, .atomics_namespace);
 
-    try defineGlobalLazyMethods(rt, global, global_function_methods[0..2]);
+    try defineMethodTable(rt, global, methodTable(global_function_methods[0..2]), global);
     const number_constructor = installedConstructor(&installed_constructors, .number).?;
     try installNumberParseAliases(rt, global, number_constructor);
-    try defineGlobalLazyMethods(rt, global, global_function_methods[2..]);
+    try defineMethodTable(rt, global, methodTable(global_function_methods[2..]), global);
     const array_ctor = installedConstructor(&installed_constructors, .array).?;
     const regexp_ctor = installedConstructor(&installed_constructors, .regexp).?;
     const array_proto = constructorPrototypeObject(array_ctor) orelse return error.InvalidBuiltinRegistry;
@@ -1426,6 +1455,45 @@ pub fn installStandardGlobals(ctx: *core.JSContext, global: *core.Object) !void 
     // complete. Indexed mutation of this Array prototype (or its matching
     // Object prototype) clears the marker permanently, as in QuickJS.
     array_proto.publishStandardArrayPrototype();
+    if (rt.contexts.constructingAdditionalRealm()) try shareIntrinsicLayouts(rt, global, &installed_constructors);
+}
+
+// Keep the additional Realm's root window off the first Realm's native stack.
+noinline fn shareIntrinsicLayouts(rt: *core.JSRuntime, global: *core.Object, constructors: *const [constructor_kind_count]?*core.Object) !void {
+    var values: [1 + 2 * constructor_kind_count]core.JSValue = undefined;
+    values[0] = global.value();
+    var count: usize = 1;
+    for (constructors) |maybe_constructor| {
+        const constructor = maybe_constructor orelse continue;
+        values[count] = constructor.value();
+        count += 1;
+        if (constructorPrototypeObject(constructor)) |proto| {
+            values[count] = proto.value();
+            count += 1;
+        }
+    }
+    var owners = values[0..count];
+    var roots = core.runtime.ValueRootFrame{ .slices = &.{.{ .mutable = &owners }} };
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    for (owners, 0..) |*owner, i| {
+        const old = core.Object.fromHeader(owner.refHeader().?).shape_ref;
+        if (old.hasIntrinsicLayout() or old.prop_count < 4) continue;
+        const identity = old.identity;
+        const shared = old.isShared();
+        try rt.shapes.shareIntrinsicLayout(rt, owner);
+        if (!shared) continue;
+        const replacement = core.Object.fromHeader(owner.refHeader().?).shape_ref;
+        if (!replacement.hasIntrinsicLayout()) continue;
+        // Constructors with the same original Shape within this realm
+        // continue to share a single Shape and its prototype.
+        for (owners[i + 1 ..]) |other| {
+            const obj = core.Object.fromHeader(other.refHeader().?);
+            if (obj.shape_ref.identity != identity) continue;
+            obj.shape_ref = replacement;
+            rt.shapes.adoptionBarrier(obj, replacement);
+        }
+    }
 }
 
 fn installNumberParseAliases(rt: *core.JSRuntime, global: *core.Object, number: *core.Object) !void {
@@ -1485,7 +1553,7 @@ fn installTypedArrayIntrinsicExtras(rt: *core.JSRuntime, global: *core.Object, c
     if (!array_proto_value.is(.object)) return error.InvalidBuiltinRegistry;
     const array_proto = expectObjectAssumeBootstrap(array_proto_value);
     try publishTypedArrayToStringAlias(rt, proto, array_proto, to_string_atom);
-    try defineNativeMethodsAssumingNewWithRealm(rt, proto, &typed_array_intrinsic_extra_methods, global);
+    try defineMethodTable(rt, proto, methodTable(&typed_array_intrinsic_extra_methods), global);
     const values_atom = comptime core.atom.predefinedId("values", .string).?;
     const iterator_atom = comptime core.atom.predefinedId("Symbol.iterator", .symbol).?;
     try publishMethodAlias(rt, proto, proto, values_atom, iterator_atom, false);
@@ -1519,13 +1587,13 @@ fn installMathConstants(rt: *core.JSRuntime, math: *core.Object) !void {
 fn defineCollectionPrototypeMethodsAssumingNew(rt: *core.JSRuntime, global: *core.Object, proto: *core.Object, name: []const u8) !void {
     // Only Map and Set reach here (installCollectionExtras).
     if (std.mem.eql(u8, name, "Map")) {
-        try defineNativeMethodsAssumingNewWithRealm(rt, proto, map_prototype[0..7], global);
+        try defineMethodTable(rt, proto, methodTable(map_prototype[0..7]), global);
         try defineCollectionSizeAccessorAssumingNew(rt, global, proto, core.class.ids.map);
-        try defineNativeMethodsAssumingNewWithRealm(rt, proto, map_prototype[7..], global);
+        try defineMethodTable(rt, proto, methodTable(map_prototype[7..]), global);
     } else {
-        try defineNativeMethodsAssumingNewWithRealm(rt, proto, set_prototype[0..4], global);
+        try defineMethodTable(rt, proto, methodTable(set_prototype[0..4]), global);
         try defineCollectionSizeAccessorAssumingNew(rt, global, proto, core.class.ids.set);
-        try defineNativeMethodsAssumingNewWithRealm(rt, proto, set_prototype[4..], global);
+        try defineMethodTable(rt, proto, methodTable(set_prototype[4..]), global);
     }
 }
 
@@ -1563,19 +1631,19 @@ fn installTypedArrayConstructorElementSize(rt: *core.JSRuntime, ctor: *core.Obje
 }
 
 fn installUint8ArrayConstructorCodecExtras(rt: *core.JSRuntime, ctor: *core.Object) !void {
-    try defineNativeMethodsAssumingNew(rt, ctor, &uint8_array_constructor_codec_methods);
+    try defineMethodTable(rt, ctor, methodTable(&uint8_array_constructor_codec_methods), null);
 }
 
 fn installUint8ArrayCodecExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Object) !void {
     // defineConstructor already installed the constructor's codec statics.
     const proto = constructorPrototypeObject(ctor) orelse return error.InvalidBuiltinRegistry;
-    try defineNativeMethodsAssumingNewWithRealm(rt, proto, &uint8_array_prototype_codec_methods, global);
+    try defineMethodTable(rt, proto, methodTable(&uint8_array_prototype_codec_methods), global);
 }
 
 fn installTypedArrayPrototypeAccessors(rt: *core.JSRuntime, global: *core.Object, proto: *core.Object) !void {
     const flags: Flags = .{ .configurable = true };
-    try installPredefinedStringAccessors(rt, global, proto, &typed_array_prototype_accessors, 1);
-    try defineLazyNativeGetterAtomWithRealm(rt, proto, core.atom.predefinedId("Symbol.toStringTag", .symbol).?, "get [Symbol.toStringTag]", bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.to_string_tag)), flags, global);
+    try installPredefinedStringAccessors(rt, global, proto, getterTable(&typed_array_prototype_accessors), 1);
+    try defineLazyNativeGetterAtomWithRealm(rt, proto, core.atom.predefinedId("Symbol.toStringTag", .symbol).?, "get [Symbol.toStringTag]", core.function.nativeBuiltinId(.buffer, @backingInt(buffer_ops.TypedArrayAccessorMethod.to_string_tag)), flags, global);
 }
 
 // Object's constructor properties mirror QuickJS `js_object_funcs` order. The
@@ -2209,58 +2277,85 @@ fn installArrayPrototypeSymbols(rt: *core.JSRuntime, global: *core.Object, ctor:
     );
 }
 
-const BufferCtorAccessor = struct {
-    property_name: []const u8,
-    getter_name: []const u8,
-    native_id: i32,
+const PredefinedGetter = struct {
+    atom_id: core.Atom,
+    info: Method,
 };
 
-fn bufferAccessorNativeId(id: u32) i32 {
-    return core.function.nativeBuiltinId(.buffer, id);
+fn nativeGetter(comptime name: []const u8, native_id: i32) Method {
+    return .{ .kind = .native_getter, .name = "get " ++ name, .length = 0, .native_builtin_id = native_id };
 }
 
-const typed_array_prototype_accessors = [_]BufferCtorAccessor{
-    .{ .property_name = "buffer", .getter_name = "get buffer", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.buffer)) },
-    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.byte_length)) },
-    .{ .property_name = "byteOffset", .getter_name = "get byteOffset", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.byte_offset)) },
-    .{ .property_name = "length", .getter_name = "get length", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.TypedArrayAccessorMethod.length)) },
+fn bufferGetter(comptime name: []const u8, method: anytype) PredefinedGetter {
+    return predefinedGetter(name, core.function.nativeBuiltinId(.buffer, @backingInt(method)));
+}
+
+fn predefinedGetter(comptime name: []const u8, native_id: i32) PredefinedGetter {
+    return .{
+        .atom_id = core.atom.predefinedId(name, .string).?,
+        .info = nativeGetter(name, native_id),
+    };
+}
+
+/// A getter's function name includes "get ", while its property key does not.
+/// Keep the keys and their immutable descriptors in the same order.
+fn getterTable(comptime getters: []const PredefinedGetter) *const MethodTable {
+    const Static = struct {
+        const keys = blk: {
+            var ids: [getters.len]u16 = undefined;
+            for (getters, &ids) |getter, *id| id.* = @intCast(getter.atom_id.raw());
+            break :blk ids;
+        };
+        const entries = blk: {
+            var infos: [getters.len]Method = undefined;
+            for (getters, &infos) |getter, *info| info.* = getter.info;
+            break :blk infos;
+        };
+        const table: MethodTable = .{ .entries = &entries, .predefined_prefix = &.{ .keys = &keys, .entries = &entries } };
+    };
+    return &Static.table;
+}
+
+const typed_array_prototype_accessors = [_]PredefinedGetter{
+    bufferGetter("buffer", buffer_ops.TypedArrayAccessorMethod.buffer),
+    bufferGetter("byteLength", buffer_ops.TypedArrayAccessorMethod.byte_length),
+    bufferGetter("byteOffset", buffer_ops.TypedArrayAccessorMethod.byte_offset),
+    bufferGetter("length", buffer_ops.TypedArrayAccessorMethod.length),
 };
 
-/// Predefined string-atom getters shared by TypedArray.prototype and the
-/// ArrayBuffer family. `extra_slots` is the toStringTag installed by the caller
-/// after this loop, so the reserve stays one walk.
+/// Install a static table of distinct getter-only properties on a fresh builtin.
+/// Reserve any trailing properties that the caller will append.
 fn installPredefinedStringAccessors(
     rt: *core.JSRuntime,
     global: *core.Object,
     proto: *core.Object,
-    accessors: []const BufferCtorAccessor,
+    accessors: *const MethodTable,
     extra_slots: usize,
 ) !void {
     const accessor_flags: Flags = .{ .configurable = true };
-    try proto.reserveOwnPropertyCapacityAssumingPlain(rt, proto.shape_ref.prop_count + accessors.len + extra_slots);
-    for (accessors) |accessor| {
-        const atom = core.atom.predefinedId(accessor.property_name, .string) orelse return error.InvalidBuiltinRegistry;
-        try defineLazyNativeGetterAtomWithRealm(rt, proto, atom, accessor.getter_name, accessor.native_id, accessor_flags, global);
-    }
+    try proto.reserveOwnPropertyCapacityAssumingPlain(rt, proto.shape_ref.prop_count + accessors.entries.len + extra_slots);
+    const realm = try bootstrapPropertyRealm(rt, proto, global);
+    const installed = try proto.defineAutoInitTablePrefix(rt, core.property.Flags.accessorFlags(accessor_flags), realm, accessors.*);
+    std.debug.assert(installed == accessors.entries.len);
 }
 
-const array_buffer_ctor_accessors = [_]BufferCtorAccessor{
-    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.ArrayBufferAccessorMethod.byte_length)) },
-    .{ .property_name = "maxByteLength", .getter_name = "get maxByteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.ArrayBufferAccessorMethod.max_byte_length)) },
-    .{ .property_name = "resizable", .getter_name = "get resizable", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.ArrayBufferAccessorMethod.resizable)) },
-    .{ .property_name = "detached", .getter_name = "get detached", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.ArrayBufferAccessorMethod.detached)) },
+const array_buffer_ctor_accessors = [_]PredefinedGetter{
+    bufferGetter("byteLength", buffer_ops.ArrayBufferAccessorMethod.byte_length),
+    bufferGetter("maxByteLength", buffer_ops.ArrayBufferAccessorMethod.max_byte_length),
+    bufferGetter("resizable", buffer_ops.ArrayBufferAccessorMethod.resizable),
+    bufferGetter("detached", buffer_ops.ArrayBufferAccessorMethod.detached),
 };
 
-const shared_array_buffer_ctor_accessors = [_]BufferCtorAccessor{
-    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.SharedArrayBufferAccessorMethod.byte_length)) },
-    .{ .property_name = "maxByteLength", .getter_name = "get maxByteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.SharedArrayBufferAccessorMethod.max_byte_length)) },
-    .{ .property_name = "growable", .getter_name = "get growable", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.SharedArrayBufferAccessorMethod.growable)) },
+const shared_array_buffer_ctor_accessors = [_]PredefinedGetter{
+    bufferGetter("byteLength", buffer_ops.SharedArrayBufferAccessorMethod.byte_length),
+    bufferGetter("maxByteLength", buffer_ops.SharedArrayBufferAccessorMethod.max_byte_length),
+    bufferGetter("growable", buffer_ops.SharedArrayBufferAccessorMethod.growable),
 };
 
-const data_view_accessors = [_]BufferCtorAccessor{
-    .{ .property_name = "buffer", .getter_name = "get buffer", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.DataViewAccessorMethod.buffer)) },
-    .{ .property_name = "byteLength", .getter_name = "get byteLength", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.DataViewAccessorMethod.byte_length)) },
-    .{ .property_name = "byteOffset", .getter_name = "get byteOffset", .native_id = bufferAccessorNativeId(@backingInt(buffer_ops.DataViewAccessorMethod.byte_offset)) },
+const data_view_accessors = [_]PredefinedGetter{
+    bufferGetter("buffer", buffer_ops.DataViewAccessorMethod.buffer),
+    bufferGetter("byteLength", buffer_ops.DataViewAccessorMethod.byte_length),
+    bufferGetter("byteOffset", buffer_ops.DataViewAccessorMethod.byte_offset),
 };
 
 inline fn installArrayBufferExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Object) !void {
@@ -2268,10 +2363,9 @@ inline fn installArrayBufferExtras(rt: *core.JSRuntime, global: *core.Object, ct
         rt,
         global,
         ctor,
-        &array_buffer_ctor_accessors,
-        &buffer_prototype,
+        getterTable(&array_buffer_ctor_accessors),
+        methodTable(&buffer_prototype),
         "ArrayBuffer",
-        false,
         true,
     );
 }
@@ -2281,10 +2375,9 @@ inline fn installSharedArrayBufferExtras(rt: *core.JSRuntime, global: *core.Obje
         rt,
         global,
         ctor,
-        &shared_array_buffer_ctor_accessors,
-        &shared_buffer_prototype,
+        getterTable(&shared_array_buffer_ctor_accessors),
+        methodTable(&shared_buffer_prototype),
         "SharedArrayBuffer",
-        true,
         true,
     );
 }
@@ -2294,10 +2387,9 @@ inline fn installDataViewExtras(rt: *core.JSRuntime, global: *core.Object, ctor:
         rt,
         global,
         ctor,
-        &data_view_accessors,
-        &data_view_prototype,
+        getterTable(&data_view_accessors),
+        methodTable(&data_view_prototype),
         "DataView",
-        true,
         false,
     );
 }
@@ -2310,10 +2402,9 @@ noinline fn installBufferConstructorExtras(
     rt: *core.JSRuntime,
     global: *core.Object,
     ctor: *core.Object,
-    accessors: []const BufferCtorAccessor,
-    methods: []const Method,
+    accessors: *const MethodTable,
+    methods: *const MethodTable,
     tag: []const u8,
-    predefined_atoms: bool,
     install_species: bool,
 ) !void {
     const accessor_flags: Flags = .{ .configurable = true };
@@ -2323,33 +2414,20 @@ noinline fn installBufferConstructorExtras(
     }
 
     const proto = constructorPrototypeObject(ctor) orelse return error.InvalidBuiltinRegistry;
-    if (predefined_atoms) {
-        try installPredefinedStringAccessors(rt, global, proto, accessors, 1);
-    } else {
-        try proto.reserveOwnPropertyCapacityAssumingPlain(rt, proto.shape_ref.prop_count + accessors.len + 1);
-        for (accessors) |accessor| {
-            const atom = try temporaryStringAtom(rt, accessor.property_name);
-            defer freeTemporaryStringAtom(rt, atom);
-            try defineLazyNativeGetterAtomWithRealm(rt, proto, atom, accessor.getter_name, accessor.native_id, accessor_flags, global);
-        }
-    }
+    try installPredefinedStringAccessors(rt, global, proto, accessors, 1);
 
-    try defineNativeMethodsAssumingNewWithRealm(rt, proto, methods, global);
+    try defineMethodTable(rt, proto, methods, global);
     try defineStringConstantAtomAssumingNewWithRealm(rt, proto, core.atom.predefinedId("Symbol.toStringTag", .symbol).?, tag, .{ .configurable = true }, global);
 }
 
 fn defineDatePrototypeMethodsAssumingNew(rt: *core.JSRuntime, global: *core.Object, proto: *core.Object) !void {
-    const flags = core.property.Flags.data(method_flags);
-    if (date_prototype.len != 0) try proto.reserveOwnPropertyCapacityAssumingPlain(rt, proto.shape_ref.prop_count + date_prototype.len + 1);
-    const realm = try bootstrapPropertyRealm(rt, proto, global);
-    for (&date_prototype) |*method| {
-        const key = try temporaryStringAtom(rt, method.name);
-        defer freeTemporaryStringAtom(rt, key);
-        try proto.defineAutoInitPropertyFromDescriptorWithResolvedRealm(rt, key, flags, realm, method);
-        if (std.mem.eql(u8, method.name, "toUTCString")) {
-            try installNativeMethodAlias(rt, proto, "toUTCString", "toGMTString");
-        }
-    }
+    const after_utc = comptime for (date_prototype, 0..) |method, i| {
+        if (std.mem.eql(u8, method.name, "toUTCString")) break i + 1;
+    } else @compileError("Date.prototype.toGMTString needs its source method");
+    try proto.reserveOwnPropertyCapacityAssumingPlain(rt, proto.shape_ref.prop_count + date_prototype.len + 1);
+    try defineMethodTable(rt, proto, methodTable(date_prototype[0..after_utc]), global);
+    try installNativeMethodAlias(rt, proto, "toUTCString", "toGMTString");
+    try defineMethodTable(rt, proto, methodTable(date_prototype[after_utc..]), global);
 }
 
 /// Leftover Date `[Symbol.toPrimitive]` / Function `[Symbol.hasInstance]`
@@ -2467,7 +2545,7 @@ fn installStringPrototypeAliases(rt: *core.JSRuntime, global: *core.Object, ctor
 }
 
 fn defineObjectPrototypeMethodsAssumingNew(rt: *core.JSRuntime, global: *core.Object, proto: *core.Object) !void {
-    try defineNativeMethodsAssumingNewWithRealm(rt, proto, object_prototype[0..6], global);
+    try defineMethodTable(rt, proto, methodTable(object_prototype[0..6]), global);
 
     const proto_key = core.atom.ids.__proto__;
     try defineLazyNativeAccessorPairAtom(
@@ -2482,7 +2560,27 @@ fn defineObjectPrototypeMethodsAssumingNew(rt: *core.JSRuntime, global: *core.Ob
         global,
     );
 
-    try defineNativeMethodsAssumingNewWithRealm(rt, proto, object_prototype[6..], global);
+    try defineMethodTable(rt, proto, methodTable(object_prototype[6..]), global);
+}
+
+const regexp_prototype_getters = blk: {
+    const names = [_][]const u8{ "source", "flags", "global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky", "hasIndices", "unicodeSets" };
+    var accessors: [names.len]PredefinedGetter = undefined;
+    for (names, &accessors) |name, *entry| {
+        const id = regexp_builtin.accessorMethodId(name).?;
+        entry.* = .{
+            .atom_id = core.atom.predefinedId(name, .string).?,
+            .info = nativeGetter(name, core.function.nativeBuiltinId(.regexp, id)),
+        };
+    }
+    break :blk accessors;
+};
+
+pub fn regexpPrototypeGetter(comptime getter: core.host_function.builtin_method_ids.regexp.AccessorMethod) *const PredefinedGetter {
+    inline for (&regexp_prototype_getters) |*entry| {
+        if (comptime entry.info.native_builtin_id == core.function.nativeBuiltinId(.regexp, @backingInt(getter))) return entry;
+    }
+    @compileError("missing RegExp prototype getter");
 }
 
 fn installRegExpExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Object) !void {
@@ -2493,7 +2591,7 @@ fn installRegExpExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Ob
     const escape_flags = core.property.Flags.data(method_flags);
     try ctor.defineAutoInitPropertyFromDescriptor(rt, escape_key, escape_flags, null, &regexp_escape_auto_init);
 
-    try proto.reserveOwnPropertyCapacityAssumingPlain(rt, proto.shape_ref.prop_count + regexp_symbol_auto_init.len + 10);
+    try proto.reserveOwnPropertyCapacityAssumingPlain(rt, proto.shape_ref.prop_count + regexp_symbol_auto_init.len + regexp_prototype_getters.len);
     const realm = try bootstrapPropertyRealm(rt, proto, global);
     for (&regexp_symbol_auto_init) |*method| {
         const flags = core.property.Flags.data(method_flags);
@@ -2507,28 +2605,8 @@ fn installRegExpExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Ob
     }
 
     const accessor_flags: Flags = .{ .configurable = true };
-    const accessors = [_]struct {
-        property_name: []const u8,
-        getter_name: []const u8,
-    }{
-        .{ .property_name = "source", .getter_name = "get source" },
-        .{ .property_name = "flags", .getter_name = "get flags" },
-        .{ .property_name = "global", .getter_name = "get global" },
-        .{ .property_name = "ignoreCase", .getter_name = "get ignoreCase" },
-        .{ .property_name = "multiline", .getter_name = "get multiline" },
-        .{ .property_name = "dotAll", .getter_name = "get dotAll" },
-        .{ .property_name = "unicode", .getter_name = "get unicode" },
-        .{ .property_name = "sticky", .getter_name = "get sticky" },
-        .{ .property_name = "hasIndices", .getter_name = "get hasIndices" },
-        .{ .property_name = "unicodeSets", .getter_name = "get unicodeSets" },
-    };
-    for (accessors) |accessor| {
-        const native_id = if (regexp_builtin.accessorMethodId(accessor.property_name)) |id|
-            core.function.nativeBuiltinId(.regexp, id)
-        else
-            0;
-        const key = core.atom.predefinedId(accessor.property_name, .string) orelse return error.InvalidBuiltinRegistry;
-        try defineLazyNativeGetterAtomWithRealm(rt, proto, key, accessor.getter_name, native_id, accessor_flags, global);
+    for (&regexp_prototype_getters) |*entry| {
+        try proto.defineAutoInitPropertyFromDescriptorWithResolvedRealm(rt, entry.atom_id, core.property.Flags.accessorFlags(accessor_flags), realm, &entry.info);
     }
 
     try defineLazyNativeGetterAtom(rt, ctor, core.atom.predefinedId("Symbol.species", .symbol).?, "get [Symbol.species]", core.function.nativeBuiltinId(.engine_helper, @backingInt(core.function.EngineHelperMethod.species_getter)), accessor_flags);
@@ -2536,68 +2614,49 @@ fn installRegExpExtras(rt: *core.JSRuntime, global: *core.Object, ctor: *core.Ob
     try installRegExpLegacyAccessors(rt, ctor);
 }
 
-fn installRegExpLegacyAccessors(rt: *core.JSRuntime, ctor: *core.Object) !void {
-    const flags: Flags = .{ .configurable = true };
-    const accessors = [_]struct {
-        name: []const u8,
-        getter_name: []const u8,
-        getter: regexp_builtin.LegacyAccessorMethod,
-        setter: ?regexp_builtin.LegacyAccessorMethod = null,
-    }{
-        .{ .name = "input", .getter_name = "get input", .getter = .get_input, .setter = .set_input },
-        .{ .name = "$_", .getter_name = "get $_", .getter = .get_input, .setter = .set_input },
-        .{ .name = "lastMatch", .getter_name = "get lastMatch", .getter = .get_last_match },
-        .{ .name = "$&", .getter_name = "get $&", .getter = .get_last_match },
-        .{ .name = "lastParen", .getter_name = "get lastParen", .getter = .get_last_paren },
-        .{ .name = "$+", .getter_name = "get $+", .getter = .get_last_paren },
-        .{ .name = "leftContext", .getter_name = "get leftContext", .getter = .get_left_context },
-        .{ .name = "$`", .getter_name = "get $`", .getter = .get_left_context },
-        .{ .name = "rightContext", .getter_name = "get rightContext", .getter = .get_right_context },
-        .{ .name = "$'", .getter_name = "get $'", .getter = .get_right_context },
-        .{ .name = "$1", .getter_name = "get $1", .getter = .get_capture_1 },
-        .{ .name = "$2", .getter_name = "get $2", .getter = .get_capture_2 },
-        .{ .name = "$3", .getter_name = "get $3", .getter = .get_capture_3 },
-        .{ .name = "$4", .getter_name = "get $4", .getter = .get_capture_4 },
-        .{ .name = "$5", .getter_name = "get $5", .getter = .get_capture_5 },
-        .{ .name = "$6", .getter_name = "get $6", .getter = .get_capture_6 },
-        .{ .name = "$7", .getter_name = "get $7", .getter = .get_capture_7 },
-        .{ .name = "$8", .getter_name = "get $8", .getter = .get_capture_8 },
-        .{ .name = "$9", .getter_name = "get $9", .getter = .get_capture_9 },
-    };
-    try ctor.reserveOwnPropertyCapacityAssumingPlain(rt, ctor.shape_ref.prop_count + accessors.len);
-    for (accessors) |accessor| {
-        try defineRegExpLegacyAccessor(rt, ctor, accessor.name, accessor.getter_name, accessor.getter, accessor.setter, flags);
-    }
+fn legacyGetter(comptime name: []const u8, method: regexp_builtin.LegacyAccessorMethod) PredefinedGetter {
+    return predefinedGetter(name, core.function.nativeBuiltinId(.regexp, @backingInt(method)));
 }
 
-fn defineRegExpLegacyAccessor(
-    rt: *core.JSRuntime,
-    ctor: *core.Object,
-    name: []const u8,
-    getter_name: []const u8,
-    getter_method: regexp_builtin.LegacyAccessorMethod,
-    setter_method: ?regexp_builtin.LegacyAccessorMethod,
-    flags: Flags,
-) !void {
-    const realm_global = ctor.nativeFunctionRealmGlobalPtr() orelse return error.InvalidBuiltinRegistry;
-    const key = try temporaryStringAtom(rt, name);
-    defer freeTemporaryStringAtom(rt, key);
-    const getter_id = core.function.nativeBuiltinId(.regexp, @backingInt(getter_method));
-    if (setter_method) |method| {
+const regexp_legacy_getters = [_]PredefinedGetter{
+    legacyGetter("lastMatch", .get_last_match),
+    legacyGetter("$&", .get_last_match),
+    legacyGetter("lastParen", .get_last_paren),
+    legacyGetter("$+", .get_last_paren),
+    legacyGetter("leftContext", .get_left_context),
+    legacyGetter("$`", .get_left_context),
+    legacyGetter("rightContext", .get_right_context),
+    legacyGetter("$'", .get_right_context),
+    legacyGetter("$1", .get_capture_1),
+    legacyGetter("$2", .get_capture_2),
+    legacyGetter("$3", .get_capture_3),
+    legacyGetter("$4", .get_capture_4),
+    legacyGetter("$5", .get_capture_5),
+    legacyGetter("$6", .get_capture_6),
+    legacyGetter("$7", .get_capture_7),
+    legacyGetter("$8", .get_capture_8),
+    legacyGetter("$9", .get_capture_9),
+};
+
+fn installRegExpLegacyAccessors(rt: *core.JSRuntime, ctor: *core.Object) !void {
+    const writable_inputs = .{ "input", "$_" };
+    const flags: Flags = .{ .configurable = true };
+    try ctor.reserveOwnPropertyCapacityAssumingPlain(rt, ctor.shape_ref.prop_count + writable_inputs.len + regexp_legacy_getters.len);
+    const global = ctor.nativeFunctionRealmGlobalPtr() orelse return error.InvalidBuiltinRegistry;
+    inline for (writable_inputs) |name| {
         try defineLazyNativeAccessorPairAtom(
             rt,
             ctor,
-            key,
-            getter_name,
-            getter_id,
+            comptime core.atom.predefinedId(name, .string).?,
+            "get " ++ name,
+            core.function.nativeBuiltinId(.regexp, @backingInt(regexp_builtin.LegacyAccessorMethod.get_input)),
             1,
-            core.function.nativeBuiltinId(.regexp, @backingInt(method)),
+            core.function.nativeBuiltinId(.regexp, @backingInt(regexp_builtin.LegacyAccessorMethod.set_input)),
             flags,
-            realm_global,
+            global,
         );
-    } else {
-        try defineLazyNativeGetterAtomWithRealm(rt, ctor, key, getter_name, getter_id, flags, realm_global);
     }
+    try installPredefinedStringAccessors(rt, global, ctor, getterTable(&regexp_legacy_getters), 0);
 }
 
 fn installNativeMethodAlias(rt: *core.JSRuntime, proto: *core.Object, target: []const u8, alias: []const u8) !void {
@@ -3030,6 +3089,7 @@ test "bootstrap aliases retain exact native identity and records" {
     defer freeTemporaryStringAtom(rt, to_utc_string_atom);
     const to_gmt_string_atom = try temporaryStringAtom(rt, "toGMTString");
     defer freeTemporaryStringAtom(rt, to_gmt_string_atom);
+    try std.testing.expectEqual(date_proto.findProperty(to_utc_string_atom).? + 1, date_proto.findProperty(to_gmt_string_atom).?);
     try expectNativeAliasForTest(
         rt,
         date_proto,
@@ -3204,6 +3264,35 @@ test "Realm bootstrap publishes eager and alias function metadata without repair
     }
 }
 
+test "RegExp prototype flag probes preserve lazy getters until a descriptor is read" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var intrinsics = try Intrinsics.init(rt);
+    defer intrinsics.deinit();
+
+    const proto = expectObjectAssumeBootstrap(try getConstructorPrototypeForTest(rt, intrinsics.global, "RegExp"));
+    const instance = try core.Object.create(rt, core.class.ids.regexp, proto);
+    var live_instance = instance.value();
+    var root = core.runtime.rootValues(.{&live_instance});
+    root.activate(rt);
+    defer root.deactivate(rt);
+
+    const flags_atom = comptime core.atom.predefinedId("flags", .string).?;
+    const global_atom = comptime core.atom.predefinedId("global", .string).?;
+    try std.testing.expect(@import("object_ops.zig").regExpFlagsGettersAreDefault(rt, instance));
+    try expectAutoInitOwnPropertyForTest(proto, flags_atom);
+    const flags = (try proto.getOwnProperty(rt, flags_atom)).?;
+    try std.testing.expectEqual(core.property.Kind.accessor, proto.propKindAt(proto.findProperty(flags_atom).?));
+    try std.testing.expect(flags.setter.is(.undefined_value));
+    try std.testing.expect(flags.getter.same((try proto.getOwnProperty(rt, flags_atom)).?.getter));
+    try std.testing.expect(@import("object_ops.zig").regExpFlagsGettersAreDefault(rt, instance));
+    try expectAutoInitOwnPropertyForTest(proto, global_atom);
+
+    // A builtin getter for a different flag must still take the observable path.
+    try proto.defineOwnProperty(rt, global_atom, core.Descriptor.accessor(flags.getter, flags.setter, .{ .configurable = true }));
+    try std.testing.expect(!@import("object_ops.zig").regExpFlagsGettersAreDefault(rt, instance));
+}
+
 test "lazy builtin namespaces remain AUTOINIT after Realm bootstrap" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
@@ -3215,6 +3304,52 @@ test "lazy builtin namespaces remain AUTOINIT after Realm bootstrap" {
         const atom_id = try temporaryStringAtom(rt, name);
         defer freeTemporaryStringAtom(rt, atom_id);
         try expectAutoInitOwnPropertyForTest(intrinsics.global, atom_id);
+    }
+}
+
+test "builtin getter tables resolve the property key after a deletion" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var intrinsics = try Intrinsics.init(rt);
+    defer intrinsics.deinit();
+    const data_view = expectObjectAssumeBootstrap(try getConstructorPrototypeForTest(rt, intrinsics.global, "DataView"));
+    const regexp = expectObjectAssumeBootstrap(try intrinsics.global.getProperty(core.atom.ids.RegExp));
+    for ([_]struct { owner: *core.Object, removed: core.Atom, kept: core.Atom, name: []const u8 }{
+        .{ .owner = data_view, .removed = core.atom.ids.buffer, .kept = core.atom.ids.byteLength, .name = "get byteLength" },
+        .{ .owner = regexp, .removed = comptime core.atom.predefinedId("$1", .string).?, .kept = comptime core.atom.predefinedId("$2", .string).?, .name = "get $2" },
+    }) |pair| {
+        try expectAutoInitOwnPropertyForTest(pair.owner, pair.removed);
+        try expectAutoInitOwnPropertyForTest(pair.owner, pair.kept);
+        const first = pair.owner.findProperty(pair.removed).?;
+        const second = pair.owner.findProperty(pair.kept).?;
+        try std.testing.expectEqual(pair.owner.propertyEntry(first).slot.auto_init, pair.owner.propertyEntry(second).slot.auto_init);
+        try std.testing.expect(try pair.owner.deleteProperty(rt, pair.removed));
+        const desc = (try pair.owner.getOwnProperty(rt, pair.kept)).?;
+        try std.testing.expect(desc.setter.is(.undefined_value));
+        try std.testing.expectEqual(try rt.internAtom(pair.name), expectObjectAssumeBootstrap(desc.getter).nativeDispatchName());
+        try std.testing.expect(desc.getter.same((try pair.owner.getOwnProperty(rt, pair.kept)).?.getter));
+    }
+}
+
+test "global and buffer methods share bootstrap records until materialization" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var intrinsics = try Intrinsics.init(rt);
+    defer intrinsics.deinit();
+
+    const data_view = expectObjectAssumeBootstrap(try getConstructorPrototypeForTest(rt, intrinsics.global, "DataView"));
+    for ([_]struct { owner: *core.Object, first: core.Atom, second: core.Atom }{
+        .{ .owner = intrinsics.global, .first = core.atom.ids.encodeURI, .second = core.atom.ids.decodeURI },
+        .{ .owner = data_view, .first = core.atom.ids.getUint8, .second = core.atom.ids.setUint8 },
+    }) |pair| {
+        try expectAutoInitOwnPropertyForTest(pair.owner, pair.first);
+        try expectAutoInitOwnPropertyForTest(pair.owner, pair.second);
+        const first = pair.owner.findProperty(pair.first).?;
+        const second = pair.owner.findProperty(pair.second).?;
+        try std.testing.expectEqual(pair.owner.propertyEntry(first).slot.auto_init, pair.owner.propertyEntry(second).slot.auto_init);
+        const function = expectObjectAssumeBootstrap(try pair.owner.getProperty(pair.second));
+        try std.testing.expectEqual(pair.second, function.nativeDispatchName());
+        try expectAutoInitOwnPropertyForTest(pair.owner, pair.first);
     }
 }
 
@@ -3242,7 +3377,12 @@ test "lazy builtin method tables preserve shared shapes and indexed suffixes" {
             .{ .name = "afterStaticPrefix", .length = 0 },
         };
     }.entries;
-    try defineNativeMethodsAssumingNewWithRealm(rt, target, methods, intrinsics.global);
+    const prepared = methodTable(methods);
+    try std.testing.expectEqual(@as(usize, 2), prepared.predefined_prefix.?.keys.len);
+    try std.testing.expectEqual(core.atom.predefinedId("abs", .string).?.raw(), prepared.predefined_prefix.?.keys[0]);
+    try std.testing.expectEqual(core.atom.predefinedId("floor", .string).?.raw(), prepared.predefined_prefix.?.keys[1]);
+    try defineMethodTable(rt, target, prepared, intrinsics.global);
+    try std.testing.expectEqual(target.propertyEntry(0).slot.auto_init, target.propertyEntry(1).slot.auto_init);
     try std.testing.expect(target.shape_ref != other.shape_ref);
     try std.testing.expect(target.traceShapeSummaryMatches());
     try std.testing.expect(target.flags.may_have_indexed_properties);
@@ -3252,19 +3392,39 @@ test "lazy builtin method tables preserve shared shapes and indexed suffixes" {
         try expectAutoInitOwnPropertyForTest(target, key);
         try std.testing.expect(!other.hasOwnProperty(key));
     }
+    try defineNativeMethodsAssumingNewWithRealm(rt, other, methods, intrinsics.global);
+    for (methods, 0..) |method, index| {
+        const key = try rt.internAtom(method.name);
+        try std.testing.expectEqual(@as(?usize, index), other.findProperty(key));
+        try expectAutoInitOwnPropertyForTest(other, key);
+    }
+    const abs = comptime core.atom.predefinedId("abs", .string).?;
+    const floor = comptime core.atom.predefinedId("floor", .string).?;
+    try std.testing.expect(try target.deleteProperty(rt, abs));
+    const function = expectObjectAssumeBootstrap(try target.getProperty(floor));
+    try std.testing.expectEqual(floor, function.nativeDispatchName());
+    try expectAutoInitOwnPropertyForTest(other, floor);
 }
 
-test "typed array intrinsic table holds every constructor in dense element storage" {
+test "realm retains every intrinsic typed array constructor after removing the global bindings" {
     const rt = try core.JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
     var intrinsics = try Intrinsics.init(rt);
     defer intrinsics.deinit();
-    const cached = intrinsics.global.cachedRealmValue(rt, .typed_array_constructors).?;
-    const table = core.value_semantics.objectFromValue(cached).?;
-    try std.testing.expectEqual(typed_array_names.concrete.len + 1, table.fastArrayCount());
+    const cache = &intrinsics.context.cached_values;
+    try std.testing.expect(cache.typedArrayConstructor(.none) == null);
+    try std.testing.expect(cache.typedArrayConstructor(.data_view_length_tracking) == null);
     for (typed_array_names.concrete) |entry| {
-        const expected = intrinsics.global.getOwnDataPropertyValue(try rt.internAtom(entry.name)).?;
-        const actual = table.fastArrayElement(@backingInt(entry.element.kind)).?;
+        const key = try rt.internAtom(entry.name);
+        const expected = intrinsics.global.getOwnDataPropertyValue(key).?;
+        const actual = cache.typedArrayConstructor(entry.element.kind).?;
         try std.testing.expectEqual(expected.refHeader(), actual.refHeader());
+        try std.testing.expect(try intrinsics.global.deleteProperty(rt, key));
+    }
+    _ = try rt.collectFull();
+    inline for (typed_array_names.concrete) |entry| {
+        const actual = cache.typedArrayConstructor(entry.element.kind).?;
+        const expected_kind = @field(core.host_function.NativeConstructorKind, @tagName(entry.element.kind) ++ "_array");
+        try std.testing.expectEqual(expected_kind, core.value_semantics.objectFromValue(actual).?.nativeConstructorKind());
     }
 }

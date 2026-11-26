@@ -214,7 +214,7 @@ pub fn pristineArrayIterationSource(ctx: *core.JSContext, iterable: core.JSValue
     if (array.class_id != core.class.ids.array or array.proxyTarget() != null) return null;
     const array_prototype = ctx.classPrototypeObject(core.class.ids.array) orelse return null;
     if (array.getPrototype() != array_prototype) return null;
-    const intrinsic_values = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
+    const intrinsic_values = ctx.cached_values.get(.array_prototype_values) orelse return null;
     var slow = false;
     if (array.findOwnDataValueFast(core.atom.ids.Symbol_iterator, &slow) != null or slow) return null;
     const method = array_prototype.findOwnDataValueFast(core.atom.ids.Symbol_iterator, &slow) orelse return null;
@@ -222,7 +222,7 @@ pub fn pristineArrayIterationSource(ctx: *core.JSContext, iterable: core.JSValue
     const iterator_prototype = ctx.classPrototypeObject(core.class.ids.array_iterator) orelse return null;
     const next_method = iterator_prototype.findOwnDataValueFast(core.atom.ids.next, &slow) orelse return null;
     if (slow) return null;
-    const intrinsic_next = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_iterator_prototype_next)] orelse return null;
+    const intrinsic_next = ctx.cached_values.get(.array_iterator_prototype_next) orelse return null;
     if (!next_method.same(intrinsic_next)) return null;
     return array;
 }
@@ -262,7 +262,7 @@ pub fn materializeVirtualArrayRecord(ctx: *core.JSContext, global: *core.Object,
     const index: usize = @intCast(record[1].as(.int).?);
     const iterator = try array_ops.createArrayValuesIteratorAt(ctx, global, record[0], index);
     // The start required the slot, and nothing clears it.
-    record[1] = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_iterator_prototype_next)].?;
+    record[1] = ctx.cached_values.get(.array_iterator_prototype_next).?;
     record[0] = iterator;
 }
 
@@ -468,7 +468,7 @@ pub fn iteratorNext(
 pub fn unobservableDenseArrayIteration(ctx: *core.JSContext, source: core.JSValue, method: core.JSValue) ?*core.Object {
     const array = objectFromValue(source) orelse return null;
     if (array.class_id != core.class.ids.array or !array.flags.fast_array or array.proxyTarget() != null) return null;
-    const intrinsic_values = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
+    const intrinsic_values = ctx.cached_values.get(.array_prototype_values) orelse return null;
     if (!method.same(intrinsic_values)) return null;
     const iterator_prototype = ctx.classPrototypeObject(core.class.ids.array_iterator) orelse return null;
     var slow_next = false;

@@ -7,6 +7,7 @@
 //! QuickJS map: `JSShapeProperty`/`JSProperty` around quickjs.c. This
 //! core representation may import core/libs only, never parser/exec/runtime/binding.
 
+const atom = @import("atom.zig");
 const class = @import("class.zig");
 const gc = @import("gc.zig");
 const JSValue = @import("value.zig").JSValue;
@@ -168,6 +169,7 @@ pub const AutoInitKind = enum(u8) {
     array_unscopables,
     string_constant,
     empty_array,
+    native_getter,
 };
 
 pub const ArrayBuiltinMarker = enum(u8) {
@@ -175,12 +177,13 @@ pub const ArrayBuiltinMarker = enum(u8) {
     species_getter = 2,
 };
 
-/// Exact QuickJS auto-init dispatch domain (`JSAutoInitIDEnum`).  The low two
-/// bits of the owning Realm pointer encode this id in each property slot.
+/// The low two bits of the owning Realm pointer select the builder. The
+/// first three values match QuickJS's JSAutoInitIDEnum.
 pub const AutoInitId = enum(u2) {
     prototype = 0,
     module_ns = 1,
     prop = 2,
+    prop_table = 3,
 };
 
 /// One traced Realm edge plus the QuickJS auto-init id, packed into one word.
@@ -219,7 +222,7 @@ pub const RealmAndAutoInitId = extern struct {
 
 /// QJS-shaped two-word AUTOINIT property payload.  `opaque` is either null
 /// (PROTOTYPE), a typed module owner (MODULE_NS), or a stable immutable PROP
-/// descriptor.  It never points at the owning object or a mutable cache.
+/// descriptor or method table. It never points at the owning object.
 ///
 /// A property slot does not hold these two words: it points at a record of
 /// them that the Realm they name owns (`RealmContext.prototype_auto_init`,
@@ -244,6 +247,10 @@ pub const AutoInitSlot = extern struct {
         return initOpaque(realm_header, .prop, @ptrCast(stored_descriptor));
     }
 
+    pub fn initTable(realm_header: *gc.Header, prefix: *const AutoInitTable.Prefix) AutoInitSlot {
+        return initOpaque(realm_header, .prop_table, prefix);
+    }
+
     pub fn initModule(realm_header: *gc.Header, owner: *const AutoInitModuleOwner) AutoInitSlot {
         return initOpaque(realm_header, .module_ns, @ptrCast(owner));
     }
@@ -252,6 +259,14 @@ pub const AutoInitSlot = extern struct {
         if (self.realm_and_id.id() != .prop) return null;
         const stored = self.opaque_ptr orelse return null;
         return @ptrCast(@alignCast(stored));
+    }
+
+    pub fn descriptorForKey(self: AutoInitSlot, key: atom.Atom) ?*const AutoInit {
+        if (self.realm_and_id.id() != .prop_table) return self.descriptor();
+        const prefix: *const AutoInitTable.Prefix = @ptrCast(@alignCast(self.opaque_ptr orelse return null));
+        const id = std.math.cast(u16, key.raw()) orelse return null;
+        const index = std.mem.indexOfScalar(u16, prefix.keys, id) orelse return null;
+        return &prefix.entries[index];
     }
 
     pub fn moduleOwner(self: AutoInitSlot) ?*const AutoInitModuleOwner {
@@ -304,6 +319,40 @@ pub const AutoInit = struct {
     }
 };
 
+/// The keys in a static prefix correspond to the descriptors in order.
+/// Dynamic lists resolve names during installation. Slots always retain the
+/// address of the original descriptor for later materialization.
+pub const AutoInitTable = struct {
+    pub const Prefix = struct {
+        keys: []const u16,
+        entries: [*]const AutoInit,
+    };
+
+    entries: []const AutoInit,
+    /// Static storage outliving all installed slots, including after property
+    /// deletion or compaction changes the shape index of a remaining method.
+    predefined_prefix: ?*const Prefix = null,
+
+    pub fn fromStatic(comptime entries: []const AutoInit) *const AutoInitTable {
+        const Static = struct {
+            const keys = blk: {
+                @setEvalBranchQuota(250000);
+                var ids: [entries.len]u16 = undefined;
+                var n: usize = 0;
+                for (entries) |entry| {
+                    const id = atom.predefinedId(entry.name, .string) orelse break;
+                    ids[n] = std.math.cast(u16, id.raw()) orelse break;
+                    n += 1;
+                }
+                break :blk ids[0..n].*;
+            };
+            const prefix: Prefix = .{ .keys = &keys, .entries = entries.ptr };
+            const table: AutoInitTable = .{ .entries = entries, .predefined_prefix = &prefix };
+        };
+        return &Static.table;
+    }
+};
+
 /// Compatibility aliases for callers that historically imported these
 /// contracts through `property.zig`.  The definitions live in the Runtime-free
 /// leaf so an address-stable module record can embed the owner Interface
@@ -346,6 +395,8 @@ comptime {
     }
 }
 
+/// Unwrap a single PROP descriptor. For an object's property slot, use
+/// `descriptorForKey` so a shared static table resolves the requested method.
 pub fn autoInit(ref: anytype) *const AutoInit {
     return switch (@TypeOf(ref)) {
         AutoInitSlot, *AutoInitSlot, *const AutoInitSlot => ref.descriptor().?,

@@ -148,28 +148,25 @@ pub const Kind = enum(u8) {
         return atom.Atom.fromRaw(atom.ids.null_.raw() + @backingInt(kind) - @backingInt(first_keyword));
     }
 
-    /// Keyword spellings by length, generated from the `kw_*` tag names.
-    const keywords_by_len = blk: {
+    /// A short chain of keyword kinds for each (length, initial letter).
+    /// The spelling itself already lives in the predefined atom table.
+    const KeywordBuckets = struct {
+        heads: [11][26]Kind,
+        next: [@backingInt(last_keyword) + 1 - @backingInt(first_keyword)]Kind,
+    };
+    const keyword_buckets: KeywordBuckets = blk: {
         @setEvalBranchQuota(10_000);
-        const max_len = 10;
-        var counts: [max_len + 1]usize = @splat(0);
-        for (@backingInt(first_keyword)..@backingInt(last_keyword) + 1) |raw| {
-            counts[keywordSpelling(@fromBackingInt(@intCast(raw))).len] += 1;
+        const first = @backingInt(first_keyword);
+        const end = @backingInt(last_keyword) + 1;
+        var buckets = KeywordBuckets{ .heads = @splat(@splat(.ident)), .next = undefined };
+        for (first..end) |raw| {
+            const kind: Kind = @fromBackingInt(@intCast(raw));
+            const word = keywordSpelling(kind);
+            const head = &buckets.heads[word.len][word[0] - 'a'];
+            buckets.next[raw - first] = head.*;
+            head.* = kind;
         }
-        var table: [max_len + 1][]const Kind = undefined;
-        for (&table, counts, 0..) |*row, count, len| {
-            var kinds: [count]Kind = undefined;
-            var i: usize = 0;
-            for (@backingInt(first_keyword)..@backingInt(last_keyword) + 1) |raw| {
-                const kind: Kind = @fromBackingInt(@intCast(raw));
-                if (keywordSpelling(kind).len != len) continue;
-                kinds[i] = kind;
-                i += 1;
-            }
-            const final = kinds;
-            row.* = &final;
-        }
-        break :blk table;
+        break :blk buckets;
     };
 
     fn keywordSpelling(comptime kind: Kind) []const u8 {
@@ -178,16 +175,15 @@ pub const Kind = enum(u8) {
 
     /// The keyword kind spelled by `lexeme`, if any.
     pub fn keyword(lexeme: []const u8) ?Kind {
-        switch (lexeme.len) {
-            inline 2...keywords_by_len.len - 1 => |len| {
-                const bytes: *const [len]u8 = lexeme[0..len];
-                inline for (keywords_by_len[len]) |kind| {
-                    if (std.mem.eql(u8, bytes, keywordSpelling(kind))) return kind;
-                }
-                return null;
-            },
-            else => return null,
+        if (lexeme.len < 2 or lexeme.len >= keyword_buckets.heads.len) return null;
+        const initial = lexeme[0] -% 'a';
+        if (initial >= 26) return null;
+        var kind = keyword_buckets.heads[lexeme.len][initial];
+        while (kind != .ident) {
+            if (std.mem.eql(u8, lexeme, atom.predefinedName(kind.keywordAtom()))) return kind;
+            kind = keyword_buckets.next[@backingInt(kind) - @backingInt(first_keyword)];
         }
+        return null;
     }
 
     comptime {
@@ -201,6 +197,16 @@ pub const Kind = enum(u8) {
         }
     }
 };
+
+test "keyword buckets match complete spellings and reject lookalikes" {
+    for ([_][]const u8{ "coast", "cAsse", "pRivate", "Class", "of", "", "a", "\xffstat", "constructor" }) |word| {
+        try std.testing.expectEqual(@as(?Kind, null), Kind.keyword(word));
+    }
+    for (@backingInt(Kind.first_keyword)..@backingInt(Kind.last_keyword) + 1) |id| {
+        const kind: Kind = @fromBackingInt(@intCast(id));
+        try std.testing.expectEqual(@as(?Kind, kind), Kind.keyword(atom.predefinedName(kind.keywordAtom())));
+    }
+}
 
 /// Whether `/` or `/=` after `prev` starts a regular expression literal.
 /// `null` is the start of input. `.kw_of` is intentionally absent: the lexer
@@ -293,8 +299,8 @@ pub const Payload = union(enum) {
     /// `string` / `template`. `sep` is the opening delimiter (`'`, `"`, or
     /// `` ` ``).
     str: struct {
-        bytes: []u8,
-        raw_bytes: []u8 = &.{},
+        bytes: []const u8,
+        raw_bytes: []const u8 = &.{},
         cooked_invalid: bool = false,
         contains_escape: bool = false,
         contains_legacy_escape: bool = false,
@@ -313,9 +319,9 @@ pub const Payload = union(enum) {
     },
 };
 
-/// Lifetime: `payload.str.bytes` and `payload.str.raw_bytes` are owned by the
-/// lexer's allocator; `payload.regexp.{pattern,flags}` are slices into the
-/// source buffer.
+/// String and template text borrows the source when unchanged. The token owns
+/// decoded or normalized buffers. Use Lexer.dupToken and Lexer.freeToken for
+/// copies and cleanup. RegExp patterns and flags borrow the source.
 pub const Token = struct {
     kind: Kind,
     line_num: u32,

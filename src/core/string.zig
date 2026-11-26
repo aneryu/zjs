@@ -1074,6 +1074,25 @@ pub const String = struct {
         latin1: []const u8,
         utf16: []const u16,
 
+        /// Copy into a destination of the same width or widen Latin-1 into UTF-16.
+        pub inline fn copyTo(self: ResolvedData, out: anytype) usize {
+            if (@TypeOf(out) == []u8) {
+                const bytes = self.latin1;
+                @memcpy(out[0..bytes.len], bytes);
+                return bytes.len;
+            }
+            switch (self) {
+                .latin1 => |bytes| {
+                    for (out[0..bytes.len], bytes) |*unit, byte| unit.* = byte;
+                    return bytes.len;
+                },
+                .utf16 => |units| {
+                    @memcpy(out[0..units.len], units);
+                    return units.len;
+                },
+            }
+        }
+
         pub fn len(self: ResolvedData) usize {
             return switch (self) {
                 .latin1 => |bytes| bytes.len,
@@ -2224,24 +2243,7 @@ fn copyRopeValueContent(comptime T: type, value: JSValue, out: []T, offset: *usi
 }
 
 noinline fn copyResolvedUnits(comptime T: type, out: []T, resolved: String.ResolvedData) usize {
-    switch (resolved) {
-        .latin1 => |bytes| {
-            if (T == u8) {
-                @memcpy(out[0..bytes.len], bytes);
-            } else {
-                for (bytes, 0..) |byte, i| out[i] = byte;
-            }
-            return bytes.len;
-        },
-        .utf16 => |units| {
-            if (T == u16) {
-                @memcpy(out[0..units.len], units);
-                return units.len;
-            }
-            // A narrow rope (`wide == false`) can never contain wide leaves.
-            unreachable;
-        },
-    }
+    return resolved.copyTo(out);
 }
 
 const InlineAllocationLayout = struct {

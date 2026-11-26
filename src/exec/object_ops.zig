@@ -401,6 +401,15 @@ pub fn createRootGlobalClosureCell(
         else => return error.InvalidBytecode,
     }
 
+    return createRootDeclaredClosureCell(ctx, global, fb, cv);
+}
+
+noinline fn createRootDeclaredClosureCell(
+    ctx: *core.JSContext,
+    global: *core.Object,
+    fb: *const bytecode.FunctionBytecode,
+    cv: bytecode.function_bytecode.BytecodeClosureVar,
+) !*core.VarRef {
     const cell_value = if (cv.isLexical())
         try call_runtime.ensureGlobalLexicalCell(ctx, global, cv.var_name, cv.isConst())
     else
@@ -1005,6 +1014,19 @@ pub fn createCallSiteObject(ctx: *core.JSContext, global: *core.Object, entry: c
     return object.value();
 }
 
+fn callSiteMethod(name: []const u8, id: core.function.EngineHelperMethod) core.property.AutoInit {
+    return .{ .name = name, .length = 0, .native_builtin_id = core.function.nativeBuiltinId(.engine_helper, @backingInt(id)) };
+}
+
+const call_site_methods = core.property.AutoInitTable.fromStatic(&.{
+    callSiteMethod("getFunction", .callsite_get_function),
+    callSiteMethod("getFunctionName", .callsite_get_function_name),
+    callSiteMethod("getFileName", .callsite_get_file_name),
+    callSiteMethod("getLineNumber", .callsite_get_line_number),
+    callSiteMethod("getColumnNumber", .callsite_get_column_number),
+    callSiteMethod("isNative", .callsite_is_native),
+});
+
 pub fn callSitePrototypeFromGlobal(rt: *core.JSRuntime, global: *core.Object) !*core.Object {
     if (cachedRealmObject(rt, global, .callsite_prototype)) |stored| return stored;
     var values = [_]core.JSValue{core.JSValue.undefinedValue()};
@@ -1016,19 +1038,8 @@ pub fn callSitePrototypeFromGlobal(rt: *core.JSRuntime, global: *core.Object) !*
     defer roots.deactivate(rt);
     // Keep the unpublished prototype alive in non-test builds too. On error,
     // GC reclaims the partial object after this scope leaves the root chain.
-    values[0] = (try core.Object.create(rt, core.class.ids.object, objectPrototypeFromGlobal(rt, global))).value();
-
-    const methods = [_]struct { name: []const u8, id: core.function.EngineHelperMethod }{
-        .{ .name = "getFunction", .id = .callsite_get_function },
-        .{ .name = "getFunctionName", .id = .callsite_get_function_name },
-        .{ .name = "getFileName", .id = .callsite_get_file_name },
-        .{ .name = "getLineNumber", .id = .callsite_get_line_number },
-        .{ .name = "getColumnNumber", .id = .callsite_get_column_number },
-        .{ .name = "isNative", .id = .callsite_is_native },
-    };
-    for (methods) |method| {
-        try builtin_glue.defineNativeDataMethodNamedWithNativeId(rt, global, objectFromValue(values[0]).?, method.name, 0, core.function.nativeBuiltinId(.engine_helper, @backingInt(method.id)));
-    }
+    values[0] = (try core.Object.createWithOwnPropertyCapacity(rt, core.class.ids.object, objectPrototypeFromGlobal(rt, global), call_site_methods.entries.len + 1)).value();
+    try @import("standard_globals.zig").defineMethodTable(rt, objectFromValue(values[0]).?, call_site_methods, global);
     try defineToStringTag(rt, objectFromValue(values[0]).?, "CallSite");
 
     try storeRealmValue(rt, global, .callsite_prototype, values[0]);
@@ -1112,29 +1123,19 @@ fn regExpExecIsDefaultOwnChecked(rt: *core.JSRuntime, object: *core.Object, owns
     const expected_id = @backingInt(method_ids.regexp.PrototypeMethod.exec);
     return switch (found.holder.propKindAt(found.index)) {
         .data => regExpNativeBuiltinMatches(entry.slot.data, expected_id),
-        .auto_init => regExpAutoInitBuiltinMatches(core.property.autoInit(entry.slot.auto_init).*, expected_id),
+        .auto_init => regExpAutoInitBuiltinMatches((entry.slot.auto_init.descriptorForKey(regexp_exec_atom) orelse return false).*, expected_id),
         .var_ref, .accessor => false,
     };
 }
 
 fn regExpGetterIsDefaultCached(rt: *core.JSRuntime, object: *core.Object, comptime getter: method_ids.regexp.AccessorMethod, owns_only_last_index: bool) bool {
-    const atom_id = comptime regExpGetterAtom(getter);
-    const found = regExpInheritedProbeSlot(rt, object, atom_id, owns_only_last_index) orelse return false;
+    const expected = comptime @import("standard_globals.zig").regexpPrototypeGetter(getter);
+    const found = regExpInheritedProbeSlot(rt, object, expected.atom_id, owns_only_last_index) orelse return false;
     return switch (found.holder.propKindAt(found.index)) {
         .accessor => regExpNativeBuiltinMatches(found.holder.propertyEntry(found.index).*.slot.accessor.getterValue(), @backingInt(getter)),
-        .auto_init, .data, .var_ref => false,
+        .auto_init => found.holder.propertyEntry(found.index).slot.auto_init.descriptor() == &expected.info,
+        .data, .var_ref => false,
     };
-}
-
-fn regExpGetterAtom(comptime getter: method_ids.regexp.AccessorMethod) core.Atom {
-    const name = comptime switch (getter) {
-        .ignore_case => "ignoreCase",
-        .dot_all => "dotAll",
-        .has_indices => "hasIndices",
-        .unicode_sets => "unicodeSets",
-        else => @tagName(getter),
-    };
-    return comptime core.atom.predefinedId(name, .string).?;
 }
 
 /// `rx.flags` would run only built-in code: the `flags` getter and every
@@ -2292,7 +2293,7 @@ fn argumentsIteratorValueOwned(ctx: *core.JSContext, global: *core.Object) !core
     // bare-runtime frames may run before the cache is populated (or against a
     // caller-supplied global): fall back to the lookup path.
     if (ctx.global == global) {
-        if (ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_prototype_values)]) |cached| {
+        if (ctx.cached_values.get(.array_prototype_values)) |cached| {
             return cached;
         }
     }
@@ -2744,7 +2745,11 @@ pub fn ownDataOrAutoInitPropertyValue(object: *core.Object, atom_id: core.Atom) 
     if (object.findProperty(atom_id)) |index| {
         return switch (object.propKindAt(index)) {
             .data => object.propertyEntry(index).*.slot.data,
-            .auto_init => try object.getProperty(atom_id),
+            .auto_init => blk: {
+                const value = try object.getProperty(atom_id);
+                if (object.propKindAt(index) == .accessor) return null;
+                break :blk value;
+            },
             .var_ref, .accessor => null,
         };
     }
@@ -5519,8 +5524,28 @@ fn objectEntry(comptime name: []const u8, comptime length: u8, comptime id: u32)
         .magic = @intCast(id),
         .cproto = .generic_magic,
         .native_function = builtin_dispatch.genericMagicFunction(&objectCall),
-        .managed = &objectRecordDirect,
+        .managed = if (id == @backingInt(StaticMethod.define_property)) &objectDefinePropertyDirect else &objectRecordDirect,
     };
+}
+
+noinline fn objectDefinePropertyDirect(
+    ctx: *core.JSContext,
+    this_value: core.JSValue,
+    argv: [*]const core.JSValue,
+    argc: u32,
+    entry: *const core.NativeEntry,
+    func_obj: ?*core.Object,
+) callconv(.c) core.JSValue {
+    const args = argv[0..argc];
+    // No function object: a synthetic record call, which publishes the
+    // environment (and its global) that `objectCall` reads.
+    if (func_obj == null) return builtin_dispatch.hostResultToValue(ctx, objectCall(ctx, this_value, args, entry.magic));
+    const global = ctx.global orelse return builtin_dispatch.hostErrorToValue(ctx, null, error.InvalidBuiltinRegistry);
+    return builtin_dispatch.hostResultToValue(ctx, objectDefinePropertyResult(ctx, global, args));
+}
+
+fn objectDefinePropertyResult(ctx: *core.JSContext, global: *core.Object, args: []const core.JSValue) HostError!core.JSValue {
+    return (try definePropertyWithKind(ctx, global, args, 1)) orelse error.NotAnObject;
 }
 
 /// Environment-free body of the `.object` record methods: the same
@@ -5650,7 +5675,7 @@ fn objectCallForNativeRecord(
     return switch (id) {
         @backingInt(StaticMethod.assign) => (try objectAssignCall(ctx, global, args)) orelse error.NotAnObject,
         @backingInt(StaticMethod.create) => (try objectCreateCall(ctx, global, args)) orelse error.NotAnObject,
-        @backingInt(StaticMethod.define_property) => (try definePropertyWithKind(ctx, global, args, 1)) orelse error.NotAnObject,
+        @backingInt(StaticMethod.define_property) => try objectDefinePropertyResult(ctx, global, args),
         @backingInt(StaticMethod.define_properties) => (try call_runtime.definePropertiesCall(ctx, global, args)) orelse error.NotAnObject,
         @backingInt(StaticMethod.get_own_property_descriptor) => (try getOwnPropertyDescriptorCall(ctx, global, args)) orelse error.NotAnObject,
         @backingInt(StaticMethod.get_own_property_descriptors) => (try getOwnPropertyDescriptorsCall(ctx, global, args)) orelse error.NotAnObject,

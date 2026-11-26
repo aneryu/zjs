@@ -36,6 +36,7 @@
 //! Parsing tries Clinger, then Eisel-Lemire, then the `WordInt` path.
 //! Accepted and rejected bytes follow the JS number grammars.
 const std = @import("std");
+const lookup_table = @import("lookup_table.zig");
 
 // ============================================================
 // Public types
@@ -155,6 +156,17 @@ fn formatChecked(buf: []u8, value: f64, radix: i32, n_digits: i32, options: Form
 /// `radix` 0 means 10 unless a prefix says otherwise. The caller trims
 /// whitespace first and decides whether trailing bytes are an error.
 pub fn parseNumberPrefix(text: []const u8, radix: u8, flags: ParseFlags) Parsed {
+    // All flag combinations accept a complete decimal integer in these radixes.
+    if ((radix == 0 or radix == 10) and text.len <= FAST_MANTISSA_DIGITS + 1) {
+        const sign = takeSign(text);
+        const digits = text[sign.after_sign..];
+        if (digits.len != 0 and digits.len <= FAST_MANTISSA_DIGITS) {
+            const run = absorbDecimalDigits(digits, 0, 0, 0);
+            if (run.bytes == digits.len and run.mant <= @as(u64, 1) << 53) {
+                return finishParse(float64AsUint64(@floatFromInt(run.mant)), sign.negative, text.len);
+            }
+        }
+    }
     return textToFloat(text, radix, flags) orelse .{ .value = std.math.nan(f64), .len = 0 };
 }
 
@@ -300,7 +312,7 @@ const clinger_pow10 = blk: {
 /// 10 KB of constants are not pasted into the source.
 const EL_Q_MIN: i32 = -342;
 const EL_Q_MAX: i32 = 308;
-const el_pow5_128 = blk: {
+const el_pow5_128 = lookup_table.store(".rodata.zjs.decimal", blk: {
     @setEvalBranchQuota(2_000_000);
     const Big = u1856; // 2*z+128 bits for 5^342 (z = 800) is 1728, plus headroom
     var table: [EL_Q_MAX - EL_Q_MIN + 1][2]u64 = undefined;
@@ -331,7 +343,7 @@ const el_pow5_128 = blk: {
         p *= 5;
     }
     break :blk table;
-};
+});
 
 /// Ryu tables (Adams 2018, "Ryū: fast float-to-string conversion"): the top
 /// 125 bits of 5^i (floor) and of 2^k / 5^i (plus one), exactly the
@@ -341,7 +353,7 @@ const RYU_POW5_BITCOUNT = 125;
 const RYU_POW5_INV_BITCOUNT = 125;
 const RYU_POW5_TABLE_SIZE = 326;
 const RYU_POW5_INV_TABLE_SIZE = 342;
-const ryu_pow5_split = blk: {
+const ryu_pow5_split = lookup_table.store(".rodata.zjs.decimal", blk: {
     @setEvalBranchQuota(1_000_000);
     const Big = u1024;
     var table: [RYU_POW5_TABLE_SIZE][2]u64 = undefined;
@@ -353,8 +365,8 @@ const ryu_pow5_split = blk: {
         p *= 5;
     }
     break :blk table;
-};
-const ryu_pow5_inv_split = blk: {
+});
+const ryu_pow5_inv_split = lookup_table.store(".rodata.zjs.decimal", blk: {
     @setEvalBranchQuota(1_000_000);
     const Big = u1024;
     var table: [RYU_POW5_INV_TABLE_SIZE][2]u64 = undefined;
@@ -366,7 +378,7 @@ const ryu_pow5_inv_split = blk: {
         p *= 5;
     }
     break :blk table;
-};
+});
 
 /// `radix = odd_part × 2^pow2_shift`. 10 → (5, 1); 16 → (1, 4).
 const RadixSpec = struct {
@@ -2072,7 +2084,7 @@ fn scanNumber(str: []const u8, radix_arg: u8, flags: ParseFlags, words: *WordInt
 
 /// Text → binary64 kernel.
 /// Returns the value and bytes consumed, or null when no number starts at `str`.
-fn textToFloat(str: []const u8, radix_arg: u8, flags: ParseFlags) ?Parsed {
+noinline fn textToFloat(str: []const u8, radix_arg: u8, flags: ParseFlags) ?Parsed {
     var words: WordInt = undefined;
     const scan = scanNumber(str, radix_arg, flags, &words) orelse return null;
     return finishParse(convertScanned(scan, &words), scan.negative, scan.consumed);
@@ -2101,6 +2113,25 @@ test "formatNumber and parseNumberExact" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("12.5", try formatNumber(&buf, n));
     try std.testing.expect(std.math.isPositiveInf(parseNumberExact("+Infinity", 10, .{}).?));
+}
+
+test "parseNumberPrefix agrees with decimal conversion at integer boundaries" {
+    const inputs = [_][]const u8{
+        "0",                "-0",               "+000",             "0078",                "-12345678",           "123456789012345",
+        "9007199254740991", "9007199254740992", "9007199254740993", "0000000000000000012", "9999999999999999999", "18446744073709551616",
+        "14.25",            "1e4",              "17x",              "12_3",                "0x13",                "0b10",
+        "-",                "",
+    };
+    for (inputs) |input| {
+        for ([_]u8{ 0, 10, 16 }) |radix| {
+            for ([_]ParseFlags{ .{}, .{ .int_only = true }, .{ .accept_underscores = true, .accept_bin_oct = true } }) |flags| {
+                const expected = textToFloat(input, radix, flags) orelse Parsed{ .value = std.math.nan(f64), .len = 0 };
+                const actual = parseNumberPrefix(input, radix, flags);
+                try std.testing.expectEqual(expected.len, actual.len);
+                try std.testing.expectEqual(float64AsUint64(expected.value), float64AsUint64(actual.value));
+            }
+        }
+    }
 }
 
 test "textToFloat underscore separator stops at end of input" {

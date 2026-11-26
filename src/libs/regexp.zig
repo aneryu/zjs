@@ -1733,6 +1733,7 @@ pub fn compileWithFlagsAndOptions(
     options: CompileOptions,
 ) CompileError![]u8 {
     var s = REParseState{
+        .may_have_named_captures = std.mem.indexOf(u8, pattern, "(?<") != null,
         .allocator = allocator,
         .byte_code = .empty,
         .buf_start = pattern,
@@ -1767,6 +1768,22 @@ pub fn compileWithFlagsAndOptions(
     try s.patchHeader();
 
     return try s.byte_code.toOwnedSlice(allocator);
+}
+
+test "regexp class compilation amortizes allocations across ordinary atoms" {
+    const one = try compileWithFlagsAndOptions(std.testing.allocator, "[a]", .{}, .{});
+    defer std.testing.allocator.free(one);
+
+    var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counted.allocator();
+    var pattern: [130]u8 = @splat('a');
+    pattern[0] = '[';
+    pattern[pattern.len - 1] = ']';
+    const many = try compileWithFlagsAndOptions(allocator, &pattern, .{}, .{});
+    defer allocator.free(many);
+    try std.testing.expectEqualSlices(u8, one, many);
+    // Container growth is permitted. A temporary allocation per atom is not.
+    try std.testing.expect(counted.allocations < 128);
 }
 
 fn parseGroupNameAt(pattern: []const u8, index: *usize) CompileError![]const u8 {
@@ -1908,6 +1925,8 @@ const REParseState = struct {
     capture_census: ?CaptureParseResult = null,
     /// A named group has been emitted; known before the census runs.
     saw_named_group: bool = false,
+    /// Every named capture starts with this literal sequence, including escaped names.
+    may_have_named_captures: bool,
     host: Host = .{},
     /// One NUL-terminated name per capture group (empty when unnamed).
     group_names: ByteList = .empty,
@@ -1937,6 +1956,7 @@ const REParseState = struct {
     };
 
     fn putGroupName(self: *REParseState, maybe_name: ?[]const u8) CompileError!void {
+        if (!self.may_have_named_captures) return;
         if (maybe_name) |name| {
             try self.group_names.appendSlice(self.allocator, name);
             self.saw_named_group = true;
@@ -1972,6 +1992,7 @@ const REParseState = struct {
     }
 
     fn enterAlternative(self: *REParseState, parent: u32, disjunction: u32) CompileError!void {
+        if (!self.may_have_named_captures) return;
         self.current_alternative = @intCast(self.alternatives.items.len);
         try self.alternatives.append(self.allocator, .{ .parent = parent, .disjunction = disjunction });
     }
@@ -2051,6 +2072,7 @@ const REParseState = struct {
     }
 
     fn reHasNamedCaptures(self: *REParseState) CompileError!bool {
+        if (!self.may_have_named_captures) return false;
         if (self.saw_named_group) return true;
         return (try self.captureCensus()).has_named_captures;
     }
@@ -2584,9 +2606,13 @@ const REParseState = struct {
                 return self.atomResult(start, true);
             }
 
-            var atom_ranges = try self.reParseClassAtomOrRange(body_start);
-            defer atom_ranges.deinit();
-            try ranges.addSet(&atom_ranges);
+            if (self.ignore_case) {
+                // A range is folded independently of the preceding class atoms.
+                var atom_ranges = CharRange.init(self.allocator);
+                defer atom_ranges.deinit();
+                try self.reParseClassAtomOrRange(body_start, &atom_ranges);
+                try ranges.addSet(&atom_ranges);
+            } else try self.reParseClassAtomOrRange(body_start, &ranges);
         }
         return error.InvalidPattern;
     }
@@ -2854,7 +2880,7 @@ const REParseState = struct {
         }
     }
 
-    fn reParseClassAtomOrRange(self: *REParseState, body_start: usize) CompileError!CharRange {
+    fn reParseClassAtomOrRange(self: *REParseState, body_start: usize, ranges: *CharRange) CompileError!void {
         if (self.unicode_sets and self.buf_ptr < self.buf_start.len and self.buf_start[self.buf_ptr] != '\\') {
             const raw = self.buf_start[self.buf_ptr];
             if (isUnicodeSetsReservedClassByte(raw, self.buf_ptr == body_start or (self.buf_ptr + 1 < self.buf_start.len and self.buf_start[self.buf_ptr + 1] == ']'))) {
@@ -2864,9 +2890,6 @@ const REParseState = struct {
                 return error.InvalidPattern;
             }
         }
-
-        var ranges = CharRange.init(self.allocator);
-        errdefer ranges.deinit();
 
         const first = try self.getClassAtom();
         if (self.buf_ptr < self.buf_start.len and self.buf_start[self.buf_ptr] == '-' and self.buf_ptr + 1 < self.buf_start.len and self.buf_start[self.buf_ptr + 1] != ']') {
@@ -2884,12 +2907,12 @@ const REParseState = struct {
                 // Annex B `ClassAtom - ClassAtom` with a class escape: the
                 // escape, `-` and the next atom are all members, and the
                 // class contents resume after that atom (`[\d-a-z]`).
-                try addAtomToCharRange(&ranges, first, self.ignore_case, self.is_unicode);
+                try addAtomToCharRange(ranges, first, self.ignore_case, self.is_unicode);
                 self.buf_ptr += 1;
-                try addInclusiveRange(&ranges, '-', '-');
+                try addInclusiveRange(ranges, '-', '-');
                 const second = try self.getClassAtom();
-                try addAtomToCharRange(&ranges, second, self.ignore_case, self.is_unicode);
-                return ranges;
+                try addAtomToCharRange(ranges, second, self.ignore_case, self.is_unicode);
+                return;
             }
             const hyphen_index = self.buf_ptr;
             self.buf_ptr += 1;
@@ -2900,12 +2923,12 @@ const REParseState = struct {
                 second.ranges.deinit();
                 if (self.is_unicode) return error.InvalidPattern;
                 self.buf_ptr = hyphen_index;
-                try addAtomToCharRange(&ranges, first, self.ignore_case, self.is_unicode);
-                return ranges;
+                try addAtomToCharRange(ranges, first, self.ignore_case, self.is_unicode);
+                return;
             }
             if (self.is_unicode) {
                 if (second.code_point < first.code_point) return error.InvalidPattern;
-                try addInclusiveRange(&ranges, first.code_point, second.code_point);
+                try addInclusiveRange(ranges, first.code_point, second.code_point);
             } else {
                 // Without `u` the pattern is UTF-16 code units: an astral
                 // endpoint is two units, and only the unit next to the `-`
@@ -2914,7 +2937,7 @@ const REParseState = struct {
                 var low = first.code_point;
                 if (low > 0xFFFF) {
                     const pair = unicode.surrogatePairFromCodePoint(low);
-                    try addInclusiveRange(&ranges, pair.high, pair.high);
+                    try addInclusiveRange(ranges, pair.high, pair.high);
                     low = pair.low;
                 }
                 var high = second.code_point;
@@ -2925,14 +2948,13 @@ const REParseState = struct {
                     trailing = pair.low;
                 }
                 if (high < low) return error.InvalidPattern;
-                try addInclusiveRange(&ranges, low, high);
-                if (trailing) |unit| try addInclusiveRange(&ranges, unit, unit);
+                try addInclusiveRange(ranges, low, high);
+                if (trailing) |unit| try addInclusiveRange(ranges, unit, unit);
             }
             if (self.ignore_case) try ranges.regexpCanonicalize(self.is_unicode);
         } else {
-            try addAtomToCharRange(&ranges, first, self.ignore_case, self.is_unicode);
+            try addAtomToCharRange(ranges, first, self.ignore_case, self.is_unicode);
         }
-        return ranges;
     }
 
     fn getClassAtom(self: *REParseState) CompileError!REClassAtom {

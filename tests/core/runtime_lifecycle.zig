@@ -3,6 +3,86 @@ const std = @import("std");
 const zjs = @import("zjs");
 const core = zjs.core;
 
+test "intrinsic property layouts leave the owner intact when layout allocation fails" {
+    const rt = try zjs.Runtime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const ctx = try zjs.Context.create(rt, .{});
+    defer ctx.destroy();
+    const key = comptime core.atom.predefinedId("Object", .string).?;
+    var owners = [_]core.JSValue{try (try zjs.globalObjectPtr(ctx)).getProperty(key)};
+    var slots: []core.JSValue = &owners;
+    var roots = core.runtime.ValueRootFrame{ .slices = &.{.{ .mutable = &slots }} };
+    roots.activate(rt);
+    defer roots.deactivate(rt);
+    const original = core.Object.fromHeader(owners[0].refHeader().?).shape_ref;
+    {
+        const backing = rt.shapes.storage_allocator;
+        var failing = std.testing.FailingAllocator.init(backing, .{ .fail_index = 0 });
+        rt.shapes.storage_allocator = failing.allocator();
+        defer rt.shapes.storage_allocator = backing;
+        try std.testing.expectError(error.OutOfMemory, rt.shapes.shareIntrinsicLayout(rt, &owners[0]));
+        try std.testing.expect(failing.has_induced_failure);
+    }
+    try std.testing.expectEqual(original, core.Object.fromHeader(owners[0].refHeader().?).shape_ref);
+    try std.testing.expect(rt.shapes.intrinsic_layouts == null);
+}
+
+test "intrinsic property layouts are released after the last owning realm is collected" {
+    const rt = try zjs.Runtime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const first = try zjs.Context.create(rt, .{});
+    defer first.destroy();
+    try std.testing.expect(rt.shapes.intrinsic_layouts == null);
+    for (0..2) |_| {
+        {
+            const other = try zjs.Context.create(rt, .{});
+            defer other.destroy();
+            try std.testing.expect(rt.shapes.intrinsic_layouts != null);
+        }
+        // An engine-active collection can conservatively retain a stale
+        // stack word from the now-destroyed embedding context.
+        _ = try rt.collectForTest();
+        try std.testing.expectEqual(@as(usize, 1), rt.gc.liveCountKind(.realm_context));
+        try std.testing.expect(rt.shapes.intrinsic_layouts == null);
+    }
+}
+
+test "intrinsic property layouts share storage while realms mutate independently" {
+    const rt = try zjs.Runtime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const first = try zjs.Context.create(rt, .{});
+    defer first.destroy();
+    const other = try zjs.Context.create(rt, .{});
+    defer other.destroy();
+    {
+        const mutating = try zjs.Context.create(rt, .{});
+        defer mutating.destroy();
+        const key = comptime core.atom.predefinedId("Object", .string).?;
+        const left_value = try (try zjs.globalObjectPtr(other)).getProperty(key);
+        const right_value = try (try zjs.globalObjectPtr(mutating)).getProperty(key);
+        const left = core.Object.fromHeader(left_value.refHeader().?);
+        const right = core.Object.fromHeader(right_value.refHeader().?);
+        try std.testing.expect(left.shape_ref != right.shape_ref);
+        try std.testing.expect(left.getPrototype() != right.getPrototype());
+        try std.testing.expectEqual(left.shape_ref.props().ptr, right.shape_ref.props().ptr);
+        const changed = try mutating.eval(
+            \\Object.defineProperty(Object, "keys", {value: 41, configurable: true});
+            \\for (let i = 0; i < 96; i++) Object["extra" + i] = i;
+            \\delete Object.freeze;
+            \\Object.setPrototypeOf(Object, null);
+            \\Object.keys + (Object.extra95 === 95 && Object.freeze === undefined)
+        , .{});
+        try std.testing.expectEqual(@as(?i32, 42), changed.as(.int));
+    }
+    _ = try rt.collectFull();
+    const intact = try other.eval(
+        \\Object.getPrototypeOf(Object) === Function.prototype &&
+        \\typeof Object.freeze === "function" && Object.keys({a:1})[0] === "a" &&
+        \\!("extra95" in Object) ? 42 : 0
+    , .{});
+    try std.testing.expectEqual(@as(?i32, 42), intact.as(.int));
+}
+
 /// First allocation of a `JSRuntime` body comes from a prefilled buffer so
 /// `create` can be shown to land on that address. Every other request uses
 /// the testing allocator. The body itself is not owned by that allocator.
@@ -123,11 +203,11 @@ test "runtime create initializes defaults and options on prefilled storage" {
         try std.testing.expectEqual(@as(usize, 0), rt.weak.liveIdCount());
         try std.testing.expectEqual(@as(usize, 0), rt.stack.call_depth);
         try std.testing.expectEqual(@as(usize, 0), rt.vm_stack.chunk_count);
-        for (rt.vm_stack.chunks, rt.vm_stack.used) |chunk, used| {
-            try std.testing.expectEqual(@as(usize, 0), chunk.len);
-            try std.testing.expectEqual(@as(usize, 0), used);
-        }
-        for (rt.strings.single_byte, rt.strings.percent_hex, rt.strings.small_int) |single, percent, integer| {
+        try std.testing.expect(rt.vm_stack.overflow == null);
+        try std.testing.expectEqual(@as(usize, 0), rt.vm_stack.used);
+        try std.testing.expectEqual(@as(usize, 0), rt.vm_stack.active_chunk.len);
+        for (rt.vm_stack.chunks) |chunk| try std.testing.expectEqual(@as(usize, 0), chunk.len);
+        for (rt.strings.single_byte.groups, rt.strings.percent_hex.groups, rt.strings.small_int.groups) |single, percent, integer| {
             try std.testing.expect(single == null and percent == null and integer == null);
         }
         for (rt.strings.recent_atoms) |entry| try std.testing.expect(entry == null);
@@ -145,7 +225,7 @@ fn expectRuntimeSelfReferences(rt: *core.JSRuntime) !void {
     try std.testing.expectEqual(rt.owner_thread_id, rt.classes.owner_thread_id);
     try std.testing.expectEqual(@intFromPtr(rt.atoms), @intFromPtr(rt.classes.atoms));
     try std.testing.expect(rt.shapes.atoms == rt.atoms);
-    try std.testing.expect(rt.classes.records.ptr == rt.classes.records_inline[0..].ptr);
+    try std.testing.expectEqual(@as(usize, 0), rt.classes.owned_records.len);
     try std.testing.expectEqual(@intFromPtr(rt.gc), @intFromPtr(rt.shapes.gc_registry));
     try std.testing.expectEqual(@intFromPtr(rt), @intFromPtr(rt.nativeAllocator().ptr));
     try std.testing.expectEqual(@intFromPtr(rt), @intFromPtr(rt.gc.runtime.?));
@@ -263,8 +343,8 @@ test "runtime subsystems create without a Runtime and keep stable dependencies" 
     try std.testing.expect(atoms.gc_registry == gc);
     try std.testing.expect(classes.atoms == atoms and shapes.atoms == atoms);
     try std.testing.expect(shapes.gc_registry == gc);
-    try std.testing.expect(classes.records.ptr == classes.records_inline[0..].ptr);
-    try std.testing.expect(classes.registration_states.ptr == classes.registration_states_inline[0..].ptr);
+    try std.testing.expectEqual(@as(usize, 0), classes.owned_records.len);
+    try std.testing.expectEqual(@as(usize, 0), classes.registration_states.len);
     try std.testing.expect(classes.records[core.class.ids.object].isRegistered());
 }
 
@@ -418,6 +498,31 @@ test "runtime termination crosses threads and idle recovery permits new executio
     try std.testing.expectError(error.RuntimeBusy, rt.cancelTerminateExecution());
     rt.stack.call_depth = 0;
     try rt.cancelTerminateExecution();
+}
+
+test "standard class definitions are shared until a runtime registers a host class" {
+    const a = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer a.destroy();
+    const b = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer b.destroy();
+    const records = b.classes.records;
+    try std.testing.expect(a.classes.records.ptr == records.ptr);
+    for (records, 0..) |rec, i| {
+        const id: core.ClassId = @intCast(i);
+        const registered = i > 0 and i < core.class.ids.proxy;
+        try std.testing.expectEqual(registered, rec.isRegistered());
+        const plan = a.classes.standardPlan(id);
+        try std.testing.expectEqual(@as(u64, @intFromBool(registered)), plan.generation);
+        try std.testing.expectEqual(core.class.standardPayloadKind(id), plan.payload_kind);
+    }
+    const first = try a.registerClass(.{ .class_name = "FirstHostClass" });
+    try std.testing.expect(a.classes.records.ptr != records.ptr);
+    try std.testing.expect(b.classes.records.ptr == records.ptr);
+    try std.testing.expect(!b.classes.isRegistered(first.id));
+    const second = try b.registerClass(.{ .class_name = "SecondHostClass" });
+    try std.testing.expectEqual(first.id, second.id);
+    try std.testing.expectEqualStrings("FirstHostClass", a.atoms.name(a.classes.className(first.id).?).?);
+    try std.testing.expectEqualStrings("SecondHostClass", b.atoms.name(b.classes.className(second.id).?).?);
 }
 
 test "class registration reserves ids across allocation reentry and failure" {

@@ -849,6 +849,34 @@ pub const last_strict_keyword = ids.yield;
 pub const predefined_count = predefined_atoms.len;
 pub const first_dynamic_atom = predefined_count + 1;
 
+// The built-in id is already its row index. Runtime lookups only need a
+// spelling boundary and a kind per row; keep the public descriptor array
+// above available to clients that enumerate it.
+const spellings = blk: {
+    @setEvalBranchQuota(100000);
+    var byte_count: usize = 0;
+    for (predefined_spec) |spec| byte_count += spec.name.len;
+    var table: struct {
+        bytes: [byte_count]u8,
+        offsets: [predefined_count + 1]u16,
+        kinds: [predefined_count]AtomKind,
+    } = undefined;
+    var offset: usize = 0;
+    for (predefined_spec, 0..) |spec, i| {
+        table.offsets[i] = @intCast(offset);
+        table.kinds[i] = spec.kind;
+        @memcpy(table.bytes[offset..][0..spec.name.len], spec.name);
+        offset += spec.name.len;
+    }
+    table.offsets[predefined_count] = @intCast(offset);
+    break :blk table;
+};
+
+pub fn predefinedKind(id: Atom) AtomKind {
+    std.debug.assert(id != null_atom and id.isConst());
+    return spellings.kinds[id.raw() - 1];
+}
+
 comptime {
     std.debug.assert(@sizeOf(Atom) == 4);
     std.debug.assert(@bitSizeOf(Atom) == 32);
@@ -900,41 +928,48 @@ const predefined_private_map = blk: {
     break :blk std.StaticStringMap(Atom).initComptime(makePredefinedMapEntries(.private));
 };
 
-// QuickJS puts its predefined and dynamically-created atoms behind the same
-// hash lookup. Keep the immutable predefined half in static storage, but use
-// the same hash as `string_index`: a miss must not linearly compare every
-// predefined spelling of the same length before probing the dynamic table.
-const predefined_string_hash_capacity = 2048;
-comptime {
-    std.debug.assert(predefinedKindCount(.string) * 2 <= predefined_string_hash_capacity);
-}
-const predefined_string_hash_mask = predefined_string_hash_capacity - 1;
+// The complete key set is known at compile time. Store just the occupied
+// entries in each bucket, with the next six hash bits beside the atom id.
+const BucketIndex = u9;
+const bucket_count = 1 << @bitSizeOf(BucketIndex);
+const StringHashEntry = packed struct(u16) { id: u10, fingerprint: u6 };
+
 const predefined_string_hash_table = blk: {
     @setEvalBranchQuota(100000);
-    var slots: [predefined_string_hash_capacity]Atom = @splat(null_atom);
+    var table: struct {
+        offsets: [bucket_count + 1]u16,
+        entries: [predefinedKindCount(.string)]StringHashEntry,
+    } = undefined;
+    table.offsets = @splat(0);
+    for (predefined_atoms) |entry| {
+        if (entry.kind != .string) continue;
+        const bucket: BucketIndex = @truncate(atom.spellingHash(entry.name, .string));
+        table.offsets[@as(usize, bucket) + 1] += 1;
+    }
+    for (0..bucket_count) |i| table.offsets[i + 1] += table.offsets[i];
+    var next = table.offsets[0..bucket_count].*;
     for (predefined_atoms) |entry| {
         if (entry.kind != .string) continue;
         std.debug.assert(parseArrayIndex(entry.name) == null);
-        const hash = std.hash.Wyhash.hash(0, entry.name);
-        var index: usize = @intCast(hash & predefined_string_hash_mask);
-        while (slots[index] != null_atom) {
-            index = (index + 1) & predefined_string_hash_mask;
-        }
-        slots[index] = entry.id;
+        const hash = atom.spellingHash(entry.name, .string);
+        const bucket: BucketIndex = @truncate(hash);
+        table.entries[next[bucket]] = .{ .id = @intCast(entry.id.raw()), .fingerprint = @truncate(hash >> @bitSizeOf(BucketIndex)) };
+        next[bucket] += 1;
     }
-    break :blk slots;
+    break :blk table;
 };
 
-inline fn predefinedStringIdHashed(bytes: []const u8, hash: u64) ?Atom {
-    var index: usize = @intCast(hash & predefined_string_hash_mask);
-    var remaining: usize = predefined_string_hash_capacity;
-    while (remaining != 0) : (remaining -= 1) {
-        const id = predefined_string_hash_table[index];
-        if (id == null_atom) return null;
-        if (std.mem.eql(u8, predefined_atoms[id.raw() - 1].name, bytes)) return id;
-        index = (index + 1) & predefined_string_hash_mask;
+pub fn predefinedStringIdHashed(bytes: []const u8, hash: u32) ?Atom {
+    const bucket: BucketIndex = @truncate(hash);
+    const fingerprint: u6 = @truncate(hash >> @bitSizeOf(BucketIndex));
+    const table = &predefined_string_hash_table;
+    for (table.entries[table.offsets[bucket]..table.offsets[@as(usize, bucket) + 1]]) |entry| {
+        if (entry.fingerprint == fingerprint) {
+            const id = Atom.fromRaw(entry.id);
+            if (std.mem.eql(u8, predefinedName(id), bytes)) return id;
+        }
     }
-    unreachable;
+    return null;
 }
 
 /// Spelling of a predefined atom. The bytes live in comptime storage, so the
@@ -944,18 +979,18 @@ inline fn predefinedStringIdHashed(bytes: []const u8, hash: u64) ?Atom {
 /// `const char *`.
 pub fn predefinedName(id: Atom) []const u8 {
     std.debug.assert(id != null_atom and id.isConst());
-    return predefined_atoms[id.raw() - 1].name;
+    return spellings.bytes[spellings.offsets[id.raw() - 1]..spellings.offsets[id.raw()]];
 }
 
 pub fn predefinedById(id: Atom) ?PredefinedAtom {
     if (id == null_atom or !id.isConst()) return null;
-    return predefined_atoms[id.raw() - 1];
+    return .{ .id = id, .name = predefinedName(id), .kind = predefinedKind(id) };
 }
 
 pub fn predefinedId(bytes: []const u8, kind: AtomKind) ?Atom {
     @setEvalBranchQuota(100000);
     return switch (kind) {
-        .string => predefinedStringIdHashed(bytes, std.hash.Wyhash.hash(0, bytes)),
+        .string => predefinedStringIdHashed(bytes, atom.spellingHash(bytes, .string)),
         .symbol => predefined_symbol_map.get(bytes),
         .global_symbol => null,
         .private => predefined_private_map.get(bytes),

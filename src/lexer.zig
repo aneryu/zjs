@@ -34,9 +34,8 @@ pub const Error = error{
 };
 
 pub const Lexer = struct {
-    /// Allocator used for owned token payloads (decoded strings).
-    /// Tokens own their `payload.str.bytes`; the caller frees them via
-    /// `freeToken`.
+    /// Allocator for token text that needs decoding or normalization.
+    /// Call freeToken to release any buffers owned by a token.
     allocator: std.mem.Allocator,
     atoms: *AtomTable,
 
@@ -800,7 +799,7 @@ pub const Lexer = struct {
         while (self.pos < self.source.len) {
             const c = self.peek();
             if (c == quote) {
-                const bytes = @constCast(self.source[content_start..self.pos]);
+                const bytes = self.source[content_start..self.pos];
                 if (!std.unicode.wtf8ValidateSlice(bytes)) return error.InvalidUtf8;
                 self.bump();
                 self.emitInto(out, .string, .{ .str = .{
@@ -819,8 +818,7 @@ pub const Lexer = struct {
 
         var buf = ByteList.empty;
         defer buf.deinit(self.allocator);
-        try buf.appendSlice(self.allocator, self.source[content_start..self.pos]);
-        var contains_escape = false;
+        var run_start = content_start;
         var contains_legacy_escape = false;
 
         while (self.pos < self.source.len) {
@@ -830,11 +828,16 @@ pub const Lexer = struct {
                 // bytes. Both may hold lone surrogates (WTF-8): a
                 // SourceCharacter is any code point, and so is an escape.
                 if (!std.unicode.wtf8ValidateSlice(self.source[content_start..self.pos])) return error.InvalidUtf8;
+                const tail = self.source[run_start..self.pos];
+                // At the closing quote the decoded length is known.
+                const size = buf.items.len + tail.len;
+                if (size > buf.capacity) try buf.ensureTotalCapacityPrecise(self.allocator, size);
+                buf.appendSliceAssumeCapacity(tail);
                 self.bump();
-                const owned = try self.allocator.dupe(u8, buf.items);
+                const owned = try buf.toOwnedSlice(self.allocator);
                 self.emitInto(out, .string, .{ .str = .{
                     .bytes = owned,
-                    .contains_escape = contains_escape,
+                    .contains_escape = true,
                     .contains_legacy_escape = contains_legacy_escape,
                     .sep = quote,
                 } });
@@ -842,12 +845,12 @@ pub const Lexer = struct {
             }
             if (c == '\n' or c == '\r') return error.UnterminatedString;
             if (c == '\\') {
+                if (run_start != self.pos) try buf.appendSlice(self.allocator, self.source[run_start..self.pos]);
                 self.bump();
-                contains_escape = true;
                 contains_legacy_escape = (try self.decodeStringEscape(&buf, false)) or contains_legacy_escape;
+                run_start = self.pos;
                 continue;
             }
-            try buf.append(self.allocator, c);
             self.bump();
         }
         return error.UnterminatedString;
@@ -1046,80 +1049,62 @@ pub const Lexer = struct {
                 self.bump();
             }
         }
-        var buf = ByteList.empty;
-        defer buf.deinit(self.allocator);
-        var raw_buf = ByteList.empty;
-        defer raw_buf.deinit(self.allocator);
+        const start = self.pos;
+        var run_start = start;
+        var cooked_buf = ByteList.empty;
+        defer cooked_buf.deinit(self.allocator);
         var cooked_invalid = false;
 
         while (self.pos < self.source.len) {
             const c = self.peek();
-            if (c == '`') {
-                if (!std.unicode.wtf8ValidateSlice(raw_buf.items)) return error.InvalidUtf8;
-                const raw = try self.allocator.dupe(u8, raw_buf.items);
-                errdefer self.allocator.free(raw);
+            if (c == '`' or (c == '$' and self.peekAt(1) == '{')) break;
+            if (c == '\\' or c == '\r') {
+                try cooked_buf.appendSlice(self.allocator, self.source[run_start..self.pos]);
                 self.bump();
-                const part: t.TemplatePart = if (phase == .head_or_no_subst)
-                    .no_substitution
-                else
-                    .tail;
-                const owned = try self.allocator.dupe(u8, buf.items);
-                self.emitInto(out, .template, .{ .str = .{
-                    .bytes = owned,
-                    .raw_bytes = raw,
-                    .cooked_invalid = cooked_invalid,
-                    .sep = '`',
-                    .template = part,
-                } });
-                return;
-            }
-            if (c == '$' and self.peekAt(1) == '{') {
-                if (!std.unicode.wtf8ValidateSlice(raw_buf.items)) return error.InvalidUtf8;
-                const raw = try self.allocator.dupe(u8, raw_buf.items);
-                errdefer self.allocator.free(raw);
-                self.bump();
-                self.bump();
-                const part: t.TemplatePart = if (phase == .head_or_no_subst)
-                    .head
-                else
-                    .middle;
-                const owned = try self.allocator.dupe(u8, buf.items);
-                self.emitInto(out, .template, .{ .str = .{
-                    .bytes = owned,
-                    .raw_bytes = raw,
-                    .cooked_invalid = cooked_invalid,
-                    .sep = '`',
-                    .template = part,
-                } });
-                return;
-            }
-            if (c == '\\') {
-                const escape_start = self.pos;
-                self.bump();
-                _ = self.decodeStringEscape(&buf, true) catch |err| switch (err) {
-                    error.InvalidEscape,
-                    error.InvalidUnicodeEscape,
-                    error.LegacyOctalInStrictMode,
-                    => cooked_invalid = true,
-                    else => |other| return other,
-                };
-                try appendNormalizedTemplateRaw(&raw_buf, self.allocator, self.source[escape_start..self.pos]);
-                continue;
-            }
-            // Templates allow raw line terminators; normalize \r and
-            // \r\n to \n (per spec).
-            if (c == '\r') {
-                try buf.append(self.allocator, '\n');
-                try raw_buf.append(self.allocator, '\n');
-                self.bump();
-                _ = self.eat('\n');
-                continue;
-            }
-            try raw_buf.append(self.allocator, c);
-            try buf.append(self.allocator, c);
-            self.bump();
+                if (c == '\\') {
+                    _ = self.decodeStringEscape(&cooked_buf, true) catch |err| switch (err) {
+                        error.InvalidEscape, error.InvalidUnicodeEscape, error.LegacyOctalInStrictMode => cooked_invalid = true,
+                        else => |other| return other,
+                    };
+                } else {
+                    _ = self.eat('\n');
+                    try cooked_buf.append(self.allocator, '\n');
+                }
+                run_start = self.pos;
+            } else self.bump();
         }
-        return error.UnterminatedTemplate;
+        if (self.pos == self.source.len) return error.UnterminatedTemplate;
+
+        const spelling = self.source[start..self.pos];
+        if (!std.unicode.wtf8ValidateSlice(spelling)) return error.InvalidUtf8;
+        // As with plain string tokens, unchanged text lives in the lexer source.
+        // Escapes affect the cooked value. Only CR and CRLF affect the raw value.
+        const cooked = if (run_start == start) spelling else blk: {
+            try cooked_buf.appendSlice(self.allocator, self.source[run_start..self.pos]);
+            break :blk try cooked_buf.toOwnedSlice(self.allocator);
+        };
+        errdefer if (run_start != start) self.allocator.free(cooked);
+        const raw = if (run_start != start and std.mem.indexOfScalar(u8, spelling, '\r') != null) blk: {
+            var normalized = ByteList.empty;
+            defer normalized.deinit(self.allocator);
+            try appendNormalizedTemplateRaw(&normalized, self.allocator, spelling);
+            break :blk try normalized.toOwnedSlice(self.allocator);
+        } else spelling;
+
+        const substitution = self.peek() == '$';
+        self.bump();
+        if (substitution) self.bump();
+        const part: t.TemplatePart = switch (phase) {
+            .head_or_no_subst => if (substitution) .head else .no_substitution,
+            .middle_or_tail => if (substitution) .middle else .tail,
+        };
+        self.emitInto(out, .template, .{ .str = .{
+            .bytes = cooked,
+            .raw_bytes = raw,
+            .cooked_invalid = cooked_invalid,
+            .sep = '`',
+            .template = part,
+        } });
     }
 
     fn appendNormalizedTemplateRaw(

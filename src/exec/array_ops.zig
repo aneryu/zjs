@@ -2209,9 +2209,8 @@ fn intrinsicTypedArrayConstructor(rt: *core.JSRuntime, global: *core.Object, obj
 pub fn typedArrayConstructorForObject(rt: *core.JSRuntime, global: *core.Object, object: *core.Object) !core.JSValue {
     const kind = object.typedArrayKind();
     if (!kind.isNumeric() and !kind.isBigInt()) return error.NotATypedArray;
-    const table = objectFromValue(global.cachedRealmValue(rt, .typed_array_constructors) orelse return error.InvalidBuiltinRegistry) orelse
-        return error.InvalidBuiltinRegistry;
-    return table.getOwnDataPropertyValue(core.Atom.taggedInt(@backingInt(kind))) orelse error.InvalidBuiltinRegistry;
+    const realm = rt.contexts.forGlobal(global, .include_constructing) orelse return error.InvalidBuiltinRegistry;
+    return realm.cached_values.typedArrayConstructor(kind) orelse error.InvalidBuiltinRegistry;
 }
 
 pub fn typedArraySpeciesConstructorForObject(
@@ -5819,7 +5818,7 @@ pub noinline fn arrayIteratorMethodRecord(ctx: *core.JSContext, global: *core.Ob
 /// generic native call. Returns null (nothing done) for every other pairing.
 pub fn builtinArrayValuesIterator(ctx: *core.JSContext, global: *core.Object, iterable: core.JSValue, method: core.JSValue) !?core.JSValue {
     const object = core.value_semantics.objectFromValue(iterable) orelse return null;
-    const intrinsic = ctx.cached_values[@backingInt(core.object.RealmValueSlot.array_prototype_values)] orelse return null;
+    const intrinsic = ctx.cached_values.get(.array_prototype_values) orelse return null;
     if (method.same(intrinsic)) {
         // Array.prototype.values is CreateArrayIterator(ToObject(this)): any
         // object (an Array, an arguments object, an array-like) as is.
@@ -6113,6 +6112,22 @@ pub fn fastDensePrimitiveArrayJoin(
     const elements = object.arrayElements();
     if (length > elements.len) return null;
 
+    // With no separator conversion to observe, joining one string returns
+    // that same sequence of UTF-16 code units, including for ropes.
+    if (length == 1 and elements[0].isString() and
+        (args.len == 0 or args[0].is(.undefined_value) or args[0].isString()))
+    {
+        var result = elements[0];
+        var roots = core.runtime.rootValues(.{&result});
+        roots.activate(rt);
+        defer roots.deactivate(rt);
+        try rt.interrupt.pollNativeWork();
+        return result;
+    }
+
+    const separator = if (args.len != 0) args[0] else core.JSValue.undefinedValue();
+    if (try joinFlatStrings(rt, object, length, separator)) |joined| return joined;
+
     // The default "," needs no buffer of its own.
     var separator_owned = ByteList.empty;
     defer separator_owned.deinit(rt.nativeAllocator());
@@ -6122,8 +6137,6 @@ pub fn fastDensePrimitiveArrayJoin(
         try value_ops.appendRawString(rt, &separator_owned, args[0]);
         break :blk separator_owned.items;
     } else return null;
-
-    if (try joinFlatLatin1Strings(rt, object, length, separator_bytes)) |joined| return joined;
 
     var bytes = ByteList.empty;
     defer bytes.deinit(rt.nativeAllocator());
@@ -6139,103 +6152,119 @@ pub fn fastDensePrimitiveArrayJoin(
     return try value_ops.createStringValue(rt, bytes.items);
 }
 
-/// Every element a flat string and an ASCII separator: size the result in
-/// one pass, allocate it once, and copy the units (a UTF-16 result when any
-/// element is wide). The general join above transcodes each piece to UTF-8
-/// and re-encodes the whole buffer at the end. Null when any element or the
-/// separator is not of that form, or the result would be empty.
-fn joinFlatLatin1Strings(
-    rt: *core.JSRuntime,
-    object: *core.Object,
-    length: usize,
-    separator: []const u8,
-) !?core.JSValue {
-    if (length == 0) return null;
-    for (separator) |byte| if (byte >= 0x80) return null; // the UTF-8 view of a non-ASCII separator is not its Latin-1 bytes
-    var total: usize = separator.len * (length - 1);
-    var wide = false;
+test "singleton string join keeps its result through interrupt collection" {
+    const Probe = struct {
+        fn collect(rt: *core.JSRuntime, data: ?*anyopaque) bool {
+            const called: *bool = @ptrCast(@alignCast(data.?));
+            called.* = true;
+            _ = rt.collectForTest() catch |err| std.debug.panic("interrupt collection: {s}", .{@errorName(err)});
+            return false;
+        }
+    };
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var array_value = (try core.Object.createArray(rt, null)).value();
+    {
+        var item = core.JSValue.undefinedValue();
+        var roots = core.runtime.rootValues(.{ &array_value, &item });
+        roots.activate(rt);
+        defer roots.deactivate(rt);
+        item = (try core.string.String.createAscii(rt, "single element")).value();
+        try objectFromValue(array_value).?.appendFastArrayPushValues(rt, &.{item});
+    }
+    var called = false;
+    rt.setInterruptHandler(Probe.collect, &called);
+    defer rt.setInterruptHandler(null, null);
+    rt.interrupt.native_countdown = 1;
+    const result = (try fastDensePrimitiveArrayJoin(rt, objectFromValue(array_value).?, &.{})).?;
+    try std.testing.expect(called);
+    try std.testing.expectEqualStrings("single element", core.string.asFlat(result).?.latin1());
+}
+
+/// The missing separator denotes a comma. Re-read the rooted value at each
+/// borrow so a collection during result allocation cannot invalidate it.
+fn flatJoinSeparator(value: core.JSValue) core.string.String.ResolvedData {
+    if (value.is(.undefined_value)) return .{ .latin1 = "," };
+    return core.string.asFlat(value).?.resolveData();
+}
+
+/// For flat strings, size the final string in code units and fill it directly.
+/// Return null when the caller needs the general conversion path.
+fn joinFlatStrings(rt: *core.JSRuntime, object: *core.Object, length: usize, separator: core.JSValue) !?core.JSValue {
+    const sep = core.string.asFlat(separator);
+    if (sep == null and !separator.is(.undefined_value)) return null;
+    var wide = length > 1 and sep != null and sep.?.isWide();
+    const separator_len: u64 = if (sep) |flat| flat.len() else 1;
+    var total = separator_len * (length -| 1);
     for (object.arrayElements()[0..length]) |item| {
         const flat = core.string.asFlat(item) orelse return null;
         total += flat.len();
         wide = wide or flat.isWide();
     }
-    if (total == 0 or total > core.string.max_length) return null;
-    if (wide) return try joinFlatStringsWide(rt, object, length, separator, total);
-    // As often as the per-element loop would have polled.
-    try rt.interrupt.pollNativeItems(length);
+    if (total > core.string.max_length) return null;
+
     var array_value = object.value();
-    var roots = core.runtime.rootValues(.{&array_value});
+    var separator_value = separator;
+    var roots = core.runtime.rootValues(.{ &array_value, &separator_value });
     roots.activate(rt);
     defer roots.deactivate(rt);
+    try rt.interrupt.pollNativeItems(length);
+    if (total == 0) return (try rt.emptyString()).value();
+
     const Fill = struct {
-        array_value: *const core.JSValue,
+        array: *const core.JSValue,
+        separator: *const core.JSValue,
         length: usize,
-        separator: []const u8,
-        // The allocation can collect and move the array (and its storage);
-        // the element strings' bytes stay put.
-        fn fill(self: @This(), out: []u8) void {
-            const array = core.value_semantics.objectFromValue(self.array_value.*).?;
+
+        fn latin1(self: @This(), out: []u8) void {
+            self.fill(out);
+        }
+
+        fn utf16(self: @This(), out: []u16) void {
+            self.fill(out);
+        }
+
+        fn fill(self: @This(), out: anytype) void {
+            const array = core.value_semantics.objectFromValue(self.array.*).?;
+            const sep_data = flatJoinSeparator(self.separator.*);
             var at: usize = 0;
-            for (array.arrayElements()[0..self.length], 0..) |item, index| {
-                if (index != 0) {
-                    @memcpy(out[at..][0..self.separator.len], self.separator);
-                    at += self.separator.len;
-                }
-                const bytes = core.string.asFlat(item).?.resolveData().latin1;
-                @memcpy(out[at..][0..bytes.len], bytes);
-                at += bytes.len;
+            for (array.arrayElements()[0..self.length], 0..) |item, i| {
+                if (i != 0) at += sep_data.copyTo(out[at..]);
+                at += core.string.asFlat(item).?.resolveData().copyTo(out[at..]);
             }
             std.debug.assert(at == out.len);
         }
     };
-    const result = try core.string.String.createFlatLatin1Filled(rt, total, Fill{
-        .array_value = &array_value,
-        .length = length,
-        .separator = separator,
-    }, Fill.fill);
+    const fill = Fill{ .array = &array_value, .separator = &separator_value, .length = length };
+    const result = if (wide)
+        try core.string.String.createFlatUtf16Filled(rt, @intCast(total), fill, Fill.utf16)
+    else
+        try core.string.String.createFlatLatin1Filled(rt, @intCast(total), fill, Fill.latin1);
     return result.value();
 }
 
-/// `joinFlatLatin1Strings` when some element is wide: one UTF-16 result,
-/// Latin-1 pieces (and the ASCII separator) widened unit by unit.
-fn joinFlatStringsWide(rt: *core.JSRuntime, object: *core.Object, length: usize, separator: []const u8, total: usize) !core.JSValue {
-    try rt.interrupt.pollNativeItems(length);
-    var array_value = object.value();
-    var roots = core.runtime.rootValues(.{&array_value});
+test "flat string join writes Latin-1 and UTF-16 separators directly" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    var array = core.JSValue.undefinedValue();
+    var separator = core.JSValue.undefinedValue();
+    var item = core.JSValue.undefinedValue();
+    var roots = core.runtime.rootValues(.{ &array, &separator, &item });
     roots.activate(rt);
     defer roots.deactivate(rt);
-    const Fill = struct {
-        array_value: *const core.JSValue,
-        length: usize,
-        separator: []const u8,
-        fn fill(self: @This(), out: []u16) void {
-            const array = core.value_semantics.objectFromValue(self.array_value.*).?;
-            var at: usize = 0;
-            for (array.arrayElements()[0..self.length], 0..) |item, index| {
-                if (index != 0) {
-                    for (self.separator, out[at..][0..self.separator.len]) |byte, *unit| unit.* = byte;
-                    at += self.separator.len;
-                }
-                switch (core.string.asFlat(item).?.resolveData()) {
-                    .latin1 => |bytes| {
-                        for (bytes, out[at..][0..bytes.len]) |byte, *unit| unit.* = byte;
-                        at += bytes.len;
-                    },
-                    .utf16 => |units| {
-                        @memcpy(out[at..][0..units.len], units);
-                        at += units.len;
-                    },
-                }
-            }
-            std.debug.assert(at == out.len);
-        }
-    };
-    const result = try core.string.String.createFlatUtf16Filled(rt, total, Fill{
-        .array_value = &array_value,
-        .length = length,
-        .separator = separator,
-    }, Fill.fill);
-    return result.value();
+
+    array = (try core.Object.createArray(rt, null)).value();
+    item = (try core.string.String.createLatin1(rt, "A")).value();
+    try objectFromValue(array).?.appendFastArrayPushValues(rt, &.{item});
+    item = (try core.string.String.createLatin1(rt, "\xe9")).value();
+    try objectFromValue(array).?.appendFastArrayPushValues(rt, &.{item});
+
+    separator = (try core.string.String.createLatin1(rt, "\xf1")).value();
+    const narrow = (try joinFlatStrings(rt, objectFromValue(array).?, 2, separator)).?;
+    try std.testing.expectEqualSlices(u8, &.{ 'A', 0xf1, 0xe9 }, core.string.asFlat(narrow).?.latin1());
+    separator = (try core.string.String.createUtf16Pair(rt, 0xd800, 0x03a9)).value();
+    const wide = (try joinFlatStrings(rt, objectFromValue(array).?, 2, separator)).?;
+    try std.testing.expectEqualSlices(u16, &.{ 'A', 0xd800, 0x03a9, 0xe9 }, core.string.asFlat(wide).?.utf16());
 }
 
 pub fn canFastJoinPrimitive(value: core.JSValue) bool {

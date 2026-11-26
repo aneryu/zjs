@@ -43,6 +43,10 @@ pub fn printProbe() void {
     const raw = std.c.getenv("ZJS_INLINE_PROBE") orelse return;
     if (raw[0] == 0) return;
 
+    printProbeCounters();
+}
+
+noinline fn printProbeCounters() void {
     std.debug.print("[inline-probe] prep={d} take={d} take_pct={d}\n", .{
         probe_prep,
         probe_take,
@@ -111,11 +115,29 @@ pub const CallerState = struct {
     sites: [max_sites]SiteCount = @splat(.{}),
     site_len: u8 = 0,
     copies: u8 = 0,
-    inlined: [max_sites]InlinedSite = undefined,
+    inlined: []InlinedSite = &.{},
     /// Parallel to `inlined`. Unread on the findInlinedSite scan.
-    apply_forward: [max_sites]ApplyForwardCold = @splat(.{}),
+    apply_forward: []ApplyForwardCold = &.{},
     inlined_len: u8 = 0,
     specialized: bool = false,
+
+    fn create(allocator: std.mem.Allocator, inline_capacity: u8) !*CallerState {
+        std.debug.assert(inline_capacity <= max_sites);
+        const state = try allocator.create(CallerState);
+        errdefer allocator.destroy(state);
+        const sites = try allocator.alloc(InlinedSite, inline_capacity);
+        errdefer allocator.free(sites);
+        const forward = try allocator.alloc(ApplyForwardCold, inline_capacity);
+        // cloneAndExpand initializes both entries before incrementing inlined_len.
+        state.* = .{ .inlined = sites, .apply_forward = forward };
+        return state;
+    }
+
+    fn destroy(state: *CallerState, allocator: std.mem.Allocator) void {
+        allocator.free(state.apply_forward);
+        allocator.free(state.inlined);
+        allocator.destroy(state);
+    }
 };
 
 fn decodeCallerState(raw: usize) ?*CallerState {
@@ -202,7 +224,7 @@ pub fn destroyCallerState(rt: *JSRuntime, fb: *FunctionBytecode) void {
     const state = callerState(fb) orelse return;
     setCallerState(fb, null);
     setBorrowedRealm(fb, null);
-    rt.nativeAllocator().destroy(state);
+    state.destroy(rt.nativeAllocator());
 }
 
 /// TGC S3 §2.2 edge H: report the atom ids an `InlinedSite` holds to the
@@ -219,21 +241,12 @@ pub fn traceCallerStateAtoms(fb: *const FunctionBytecode, visitor: anytype) !voi
     }
 }
 
-/// `CallerState{}` is zeros except `apply_forward[i].call_pc = no_forward_pc`.
-/// Assigning `state.* = .{}` copies a 3592-byte `.rodata` template. Zero the
-/// bytes, then store the sentinel so every defined field still equals `{}`.
-fn fillDefaultCallerState(state: *CallerState) void {
-    @memset(std.mem.asBytes(state), 0);
-    for (&state.apply_forward) |*fwd| {
-        fwd.call_pc = no_forward_pc;
-    }
-}
-
-fn ensureCallerState(rt: *JSRuntime, fb: *FunctionBytecode) ?*CallerState {
-    if (callerState(fb)) |existing| return existing;
-    const state = rt.nativeAllocator().create(CallerState) catch return null;
-    fillDefaultCallerState(state);
-    setCallerState(fb, state);
+fn createCallerState(rt: *JSRuntime, fb: *FunctionBytecode, inline_capacity: u8) ?*CallerState {
+    const hot = fb.hotExtensionMut() orelse return null;
+    const slot = hot._ctor_alloc_pad[0..@sizeOf(usize)];
+    std.debug.assert(decodeCallerState(std.mem.readInt(usize, slot, .little)) == null);
+    const state = CallerState.create(rt.nativeAllocator(), inline_capacity) catch return null;
+    std.mem.writeInt(usize, slot, @intFromPtr(state), .little);
     return state;
 }
 
@@ -300,7 +313,7 @@ pub fn noteMonomorphic(
     if (callee == caller) return false;
     if (callee.realmContext() != caller.realmContext()) return false;
     if (findInlinedSite(caller, call_pc) != null) return false;
-    const state = ensureCallerState(rt, caller) orelse return false;
+    const state = callerState(caller) orelse createCallerState(rt, caller, 0) orelse return false;
     if (state.copies >= max_copies) return false;
 
     var i: u8 = 0;
@@ -1212,7 +1225,7 @@ fn cloneAndExpand(
         }
     }
 
-    var state = ensureCallerState(rt, spec) orelse return null;
+    const state = createCallerState(rt, spec, site_n) orelse return null;
     // specializeCallSite only clones a base function with no inlined sites.
     if (callerState(caller)) |src_state| {
         std.debug.assert(src_state.inlined_len == 0);
@@ -1222,7 +1235,7 @@ fn cloneAndExpand(
         state.copies = 1;
     }
     var pi: u8 = 0;
-    while (pi < site_n and state.inlined_len < max_sites) : (pi += 1) {
+    while (pi < site_n) : (pi += 1) {
         const item = pending[pi];
         state.inlined[state.inlined_len] = .{
             .pc_lo = item.pc_lo,
@@ -1470,14 +1483,19 @@ pub fn tryFusedConstructor(rt: *JSRuntime, site: *const InlinedSite, func: JSVal
     return @import("call_runtime.zig").createProfiledConstructorInstance(rt, proto_object.?, site.callee_fb) catch null;
 }
 
-test "fillDefaultCallerState matches CallerState defaults" {
-    var expected: CallerState = .{};
-    var filled: CallerState = undefined;
-    fillDefaultCallerState(&filled);
-    try std.testing.expectEqual(expected.site_len, filled.site_len);
-    try std.testing.expectEqual(expected.copies, filled.copies);
-    try std.testing.expectEqual(expected.inlined_len, filled.inlined_len);
-    try std.testing.expectEqual(expected.specialized, filled.specialized);
-    try std.testing.expectEqualSlices(SiteCount, &expected.sites, &filled.sites);
-    try std.testing.expectEqualSlices(ApplyForwardCold, &expected.apply_forward, &filled.apply_forward);
+test "small-function-inlining: caller counters allocate expansion storage only for cloned sites" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, count: u8) !void {
+            const state = try CallerState.create(allocator, count);
+            defer state.destroy(allocator);
+            try std.testing.expectEqual(@as(usize, count), state.inlined.len);
+            try std.testing.expectEqual(@as(usize, count), state.apply_forward.len);
+            try std.testing.expectEqual(@as(u8, 0), state.inlined_len);
+            try std.testing.expectEqual(@as(u8, 0), state.site_len);
+            try std.testing.expectEqual(@as(u8, 0), state.copies);
+            try std.testing.expect(!state.specialized);
+        }
+    };
+    for ([_]u8{ 0, 1, max_sites }) |count|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{count});
 }

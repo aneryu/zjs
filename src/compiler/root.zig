@@ -5,7 +5,6 @@
 //! Final layout: -Dzjs_compiler_layout=short (default) | plain (A/B
 //! diagnostic).
 
-const std = @import("std");
 const bytecode = @import("../bytecode.zig");
 
 pub const test_entry = @import("test_entry.zig");
@@ -54,10 +53,6 @@ pub noinline fn compileFunction(
 fn releaseConsumedBuilder(fd: *bytecode.function_def.FunctionDef) void {
     const consumed = fd.builder orelse return;
     fd.builder = null;
-    consumed.deinit();
-    std.debug.assert(consumed.code_capacity == 0 and consumed.atom_capacity == 0 and
-        consumed.label_capacity == 0 and consumed.reloc_capacity == 0 and
-        consumed.source_capacity == 0);
     consumed.destroy(fd.pipelineAllocator());
 }
 
