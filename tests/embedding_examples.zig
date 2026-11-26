@@ -45,6 +45,10 @@ test "embedding cookbook basic script eval example compiles and runs" {
     try std.testing.expectEqual(@as(?i32, 3), result.as(.int));
 }
 
+test "embedding startup prefetch works with the ordinary module import" {
+    zjs.prefetchStartupCode();
+}
+
 test "embedding cookbook eval with output example compiles and runs" {
     const allocator = std.testing.allocator;
     const rt = try zjs.Runtime.create(allocator, .{});

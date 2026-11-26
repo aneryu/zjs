@@ -41,6 +41,18 @@ frames with this setting. Leave the module setting inherited when those
 frames are needed. The setting applies to all consumers of that module in
 the build graph.
 
+When the host expects to load a script package, it can call
+`zjs.prefetchStartupCode();` once before creating the Runtime or just before
+the first evaluation. On Linux AArch64 with the embedding layout, this asks
+the kernel to read ahead up to 1 MiB of startup code in 128 KiB windows.
+Windows with fully resident pages are skipped. Short scripts can touch much
+less code, so hosts targeting a low memory peak can omit the hint.
+
+Linux reports which pages are resident only to a process that owns the
+executable file or may write to it. Any other process sees every page as
+resident, and the call requests nothing. A binary installed as root and run
+by another user is the common case.
+
 ## Basic Script Eval
 
 ```zig

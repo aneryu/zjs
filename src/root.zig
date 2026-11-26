@@ -32,6 +32,7 @@ pub const exec = @import("exec/root.zig");
 pub const libs = @import("libs/root.zig");
 pub const compiler = @import("compiler/root.zig");
 pub const Runtime = core.JSRuntime;
+pub const prefetchStartupCode = @import("startup_prefetch.zig").prefetchStartupCode;
 pub const Context = js_context.JSContext;
 pub const Value = core.JSValue;
 pub const Call = js_context.Call;
