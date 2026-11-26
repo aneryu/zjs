@@ -810,6 +810,30 @@ test "leftover integer binary through live bitwise and number arms" {
     try std.testing.expect(result.is(.undefined_value));
 }
 
+test "integer literal bitwise dispatch preserves coercion, branches and unsigned results" {
+    const js = helpers.sharedTestEngine();
+    defer helpers.endSharedTest();
+    const result = try js.eval(
+        \\function masks(x, small) {
+        \\    return [x & (small ? 15 : 65535), x | 256, x ^ 0x12345678];
+        \\}
+        \\assert.sameValue(masks(-1, true).join(), "15,-1,-305419897");
+        \\assert.sameValue(masks(0x12345, false).join(), "9029,74565,305493309");
+        \\function shifts(x) { return [x << -1, x >> 33, x >>> 32]; }
+        \\assert.sameValue(shifts(-3).join(), "-2147483648,-2,4294967293");
+        \\assert.sameValue(shifts("3.75").join(), "-2147483648,1,3");
+        \\let calls = 0;
+        \\assert.sameValue(masks({ valueOf() { ++calls; return 7; } }, true)[0], 7);
+        \\assert.sameValue(calls, 3);
+        \\let error = {};
+        \\try { shifts({ valueOf() { throw error; } }); throw 0; }
+        \\catch (actual) { assert.sameValue(actual, error); }
+        \\assert.throws(TypeError, () => shifts(1n));
+        \\assert.throws(TypeError, () => masks(Symbol(), false));
+    );
+    try std.testing.expect(result.is(.undefined_value));
+}
+
 test "leftover Array.map generic get through one runtime tail" {
     const js = helpers.sharedTestEngine();
     defer helpers.endSharedTest();

@@ -3544,6 +3544,19 @@ const h_await = coldGen(struct {
 /// Add/sub/mul overflow and mul's -0 stay on this arm, as in qjs.
 const BinOp = enum { add, sub, mul, div, mod, shl, sar, shr, band, bor, bxor };
 
+inline fn bitwiseIntResult(code: u8, lhs: i32, rhs: i32) JSValue {
+    const shift: u5 = @truncate(@as(u32, @bitCast(rhs)));
+    return switch (code) {
+        op.shl => JSValue.int32(lhs << shift),
+        op.sar => JSValue.int32(lhs >> shift),
+        op.shr => value_ops.uint32NumberValue(@as(u32, @bitCast(lhs)) >> shift),
+        op.@"and" => JSValue.int32(lhs & rhs),
+        op.@"or" => JSValue.int32(lhs | rhs),
+        op.xor => JSValue.int32(lhs ^ rhs),
+        else => unreachable,
+    };
+}
+
 pub fn opBinary(comptime kind: BinOp) Handler {
     return struct {
         // I-cache pin (see op_return).
@@ -3596,23 +3609,12 @@ pub fn opBinary(comptime kind: BinOp) Handler {
                     if (a < 0 or b <= 0) return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
                     (sp - 2)[0].setInt32AssumeInt(@rem(a, b));
                 },
-                // qjs OP_shl int leg.
-                .shl => (sp - 2)[0].setInt32AssumeInt(a << @intCast(b & 31)),
-                // qjs OP_sar int leg.
-                .sar => (sp - 2)[0].setInt32AssumeInt(a >> @intCast(b & 31)),
-                // qjs OP_shr int leg (JS_NewUint32): int32 if it fits, else float64.
-                .shr => {
-                    const r = @as(u32, @bitCast(a)) >> @intCast(b & 31);
-                    if (r <= std.math.maxInt(i32)) {
-                        (sp - 2)[0].setInt32AssumeInt(@intCast(r));
-                    } else {
-                        (sp - 2)[0] = JSValue.float64(@floatFromInt(r));
-                    }
-                },
-                // qjs OP_and/OP_or/OP_xor int legs.
-                .band => (sp - 2)[0].setInt32AssumeInt(a & b),
-                .bor => (sp - 2)[0].setInt32AssumeInt(a | b),
-                .bxor => (sp - 2)[0].setInt32AssumeInt(a ^ b),
+                .shl => (sp - 2)[0] = bitwiseIntResult(op.shl, a, b),
+                .sar => (sp - 2)[0] = bitwiseIntResult(op.sar, a, b),
+                .shr => (sp - 2)[0] = bitwiseIntResult(op.shr, a, b),
+                .band => (sp - 2)[0] = bitwiseIntResult(op.@"and", a, b),
+                .bor => (sp - 2)[0] = bitwiseIntResult(op.@"or", a, b),
+                .bxor => (sp - 2)[0] = bitwiseIntResult(op.xor, a, b),
             }
             return cont(pc + 1, sp - 1, var_buf, vm);
         }
@@ -3952,8 +3954,7 @@ pub fn opSetVarRef(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm
 
 // I-cache pin (see op_return).
 pub fn op_push_i32(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section) callconv(handler_cc) Outcome {
-    sp[0] = JSValue.int32(readInt(i32, pc + 1));
-    return cont(pc + 5, sp + 1, var_buf, vm);
+    return pushInteger(pc + 5, readInt(i32, pc + 1), sp, var_buf, vm);
 }
 
 /// A BigInt literal that fits the operand (`1n`, `0n`, a mask): an immediate
@@ -4190,12 +4191,10 @@ pub fn op_push_true_fast(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, v
 }
 
 pub fn op_push_i16(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
-    sp[0] = JSValue.int32(readInt(i16, pc + 1));
-    return cont(pc + 3, sp + 1, var_buf, vm);
+    return pushInteger(pc + 3, readInt(i16, pc + 1), sp, var_buf, vm);
 }
 pub fn op_push_i8(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
-    sp[0] = JSValue.int32(@as(i8, @bitCast(pc[1])));
-    return cont(pc + 2, sp + 1, var_buf, vm);
+    return pushInteger(pc + 2, @as(i8, @bitCast(pc[1])), sp, var_buf, vm);
 }
 // I-cache pin (see op_return).
 pub fn op_push_small(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(64) linksection(op_handler_section) callconv(handler_cc) Outcome {
@@ -4211,8 +4210,24 @@ pub fn op_push_small(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *
         op.push_7 => 7,
         else => unreachable,
     };
-    sp[0] = JSValue.int32(value);
-    return cont(pc + 1, sp + 1, var_buf, vm);
+    return pushInteger(pc + 1, value, sp, var_buf, vm);
+}
+
+/// On frame-pointer AArch64 builds, folding this pair avoids setting up and
+/// unwinding a native frame for a second threaded handler. Check
+/// the opcode before accessing the lhs: a standalone push may start a frame.
+inline fn pushInteger(next_pc: [*]const u8, rhs: i32, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) Outcome {
+    if (comptime builtin.cpu.arch == .aarch64 and !builtin.omit_frame_pointer and !enabled) switch (next_pc[0]) {
+        op.shl, op.sar, op.shr, op.@"and", op.xor, op.@"or" => |code| {
+            if ((sp - 1)[0].as(.int)) |lhs| {
+                (sp - 1)[0] = bitwiseIntResult(code, lhs, rhs);
+                return cont(next_pc + 1, sp, var_buf, vm);
+            }
+        },
+        else => {},
+    };
+    sp[0] = JSValue.int32(rhs);
+    return cont(next_pc, sp + 1, var_buf, vm);
 }
 
 // I-cache pin (see op_return).
