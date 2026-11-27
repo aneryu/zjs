@@ -50,8 +50,9 @@ less code, so hosts targeting a low memory peak can omit the hint.
 
 Linux reports which pages are resident only to a process that owns the
 executable file or may write to it. Any other process sees every page as
-resident, and the call requests nothing. A binary installed as root and run
-by another user is the common case.
+resident, so for it the call requests the whole range whether or not the
+pages are already in memory. A binary installed as root and run by another
+user is the common case.
 
 ## Basic Script Eval
 

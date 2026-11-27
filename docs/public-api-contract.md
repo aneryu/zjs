@@ -27,8 +27,7 @@ The public names are:
 - `zjs.Call` for a host-function invocation;
 - `zjs.prefetchStartupCode()` is an optional process-level I/O hint. A host
   can call it before loading a script package, even before creating a Runtime.
-  It has no effect when the embedding code layout is unavailable, or when
-  the process neither owns the executable file nor may write to it.
+  It has no effect when the embedding code layout is unavailable.
 - option types nested on their owner: `Runtime.Options`, `Context.Options` /
   `EvalMode` / `EvalOptions` / `EvalTiming` / `FunctionOptions`;
 - `zjs.ModuleSourceLoader`, installed with `Context.setModuleSourceLoader`.
