@@ -297,6 +297,11 @@ is the net for every Zig local that holds a heap reference across an
 allocation. Until lane R1 lands, deleting or narrowing the conservative scan
 is a correctness change, not an optimisation.
 
+The scan covers the mutator only: the registers and the stack from the frame
+that entered the collection up (`gc_conservative.beneathMutatorSnapshot`).
+Collector frames lie below it and are not read; their locals are not roots,
+and some hold heap addresses.
+
 Conservative candidates are validated through the address registry and the
 block geometry; a candidate is never dereferenced before validation. A kind
 that becomes tracer-owned must be resolvable by that path (block cell or

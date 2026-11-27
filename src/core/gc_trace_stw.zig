@@ -236,7 +236,7 @@ const FullReachable = struct {
 /// half -- without it the epoch this function returns under is four ahead of
 /// every stamp the cycle made, `sweepAtomTable` finds the whole table dead,
 /// and the run this is supposed to be auditing dies of missing property keys.
-fn computeFullReachable(rt: *JSRuntime, scan: gc.RootScan) !FullReachable {
+fn computeFullReachable(rt: *JSRuntime, scan: gc.RootScan, mutator: conservative.MutatorSnapshot) !FullReachable {
     // The backing allocator, not the accounted one: an oracle that charges
     // the heap it is auditing changes the very numbers a settled-account test
     // reads back (and inherits the suite's OOM injection, which only made the
@@ -255,7 +255,7 @@ fn computeFullReachable(rt: *JSRuntime, scan: gc.RootScan) !FullReachable {
         }
     }
 
-    var probe = try Collector.init(rt, scan);
+    var probe = try Collector.init(rt, scan, mutator);
     defer probe.deinit();
     // A diagnostic census must keep both the root addresses and its recorded
     // identities unchanged for the real collection that follows it.
@@ -387,6 +387,10 @@ fn verifyCollectorInvariants(rt: *JSRuntime, require_retirement_commit: bool) vo
 }
 
 pub fn collectCycles(rt: *JSRuntime, scan: gc.RootScan) CollectError!usize {
+    return conservative.beneathMutatorSnapshot(CollectError!usize, rt, scan, collectCyclesBeneath);
+}
+
+fn collectCyclesBeneath(rt: *JSRuntime, scan: gc.RootScan, mutator: conservative.MutatorSnapshot) CollectError!usize {
     rt.assertGCAllowed();
     if (rt.roots.isTracing()) @panic("collection reentry during tracing");
     rt.gc.last_census_ns = 0;
@@ -395,7 +399,7 @@ pub fn collectCycles(rt: *JSRuntime, scan: gc.RootScan) CollectError!usize {
     // The epoch bump and the hot-block withdrawal belong to `clearMarks`,
     // which `Collector.run` reaches below; this entry used to do them a second
     // time before it.
-    var collector = try Collector.init(rt, scan);
+    var collector = try Collector.init(rt, scan, mutator);
     defer collector.deinit();
     // Trace-coupled retirement: only tracing can retire the marked young
     // survivors. Without opening the transaction here `retireTracedYoung` is
@@ -441,6 +445,10 @@ pub fn collectCycles(rt: *JSRuntime, scan: gc.RootScan) CollectError!usize {
 /// Returns the number of young objects reclaimed, or null when there is no
 /// generational state to work with.
 pub fn collectMinor(rt: *JSRuntime, scan: gc.RootScan) CollectError!?usize {
+    return conservative.beneathMutatorSnapshot(CollectError!?usize, rt, scan, collectMinorBeneath);
+}
+
+fn collectMinorBeneath(rt: *JSRuntime, scan: gc.RootScan, mutator: conservative.MutatorSnapshot) CollectError!?usize {
     rt.assertGCAllowed();
     if (rt.roots.isTracing()) @panic("collection reentry during tracing");
     // Hard guard, not only the scheduler's. `shouldTryMinor` is the policy
@@ -460,7 +468,7 @@ pub fn collectMinor(rt: *JSRuntime, scan: gc.RootScan) CollectError!?usize {
     // memory, one collection after the detach that stranded it.
     if (builtin.mode == .debug) rt.gc.verifyIntrusiveList() catch unreachable;
 
-    var collector = try Collector.init(rt, scan);
+    var collector = try Collector.init(rt, scan, mutator);
     collector.minor_mode = true;
     defer collector.deinit();
 
@@ -472,7 +480,7 @@ pub fn collectMinor(rt: *JSRuntime, scan: gc.RootScan) CollectError!?usize {
     var full_reachable: ?FullReachable = null;
     defer if (full_reachable) |*reachable| reachable.deinit();
     if (gc.forensics.verifying()) {
-        full_reachable = computeFullReachable(rt, scan) catch |err| blk: {
+        full_reachable = computeFullReachable(rt, scan, mutator) catch |err| blk: {
             std.debug.print("VERIFY-MINOR setup failed: {s}\n", .{@errorName(err)});
             break :blk null;
         };
@@ -1296,6 +1304,8 @@ const Collector = struct {
     report: Report = .{},
     exact_mark_count: usize = 0,
     conservative_on: bool,
+    /// The native state the conservative pass reads.
+    mutator: conservative.MutatorSnapshot,
     /// Minor mode: `seedRoots` adds the atom table's not-yet-promoted symbol
     /// bodies (`AtomTable.young_symbol_atoms`). A major must NOT take those
     /// as roots -- it is the collection that is entitled to retire a symbol
@@ -1344,7 +1354,7 @@ const Collector = struct {
     /// inside this; a major over a large heap gives the excess back.
     const collector_scratch_retain_bytes = 256 * 1024;
 
-    fn init(rt: *JSRuntime, scan: gc.RootScan) std.mem.Allocator.Error!Collector {
+    fn init(rt: *JSRuntime, scan: gc.RootScan, mutator: conservative.MutatorSnapshot) std.mem.Allocator.Error!Collector {
         // Read before this collector can mark anything (see
         // `Registry.young_list_marks_dirty`).
         const young_list_marks_dirty = rt.gc.young_list_marks_dirty;
@@ -1373,6 +1383,7 @@ const Collector = struct {
                 !rt.gc.scheduler.host_quiescent
             else
                 (rt.test_root_scan_override orelse scan) == .engine_active,
+            .mutator = mutator,
         };
     }
 
@@ -1964,8 +1975,9 @@ const Collector = struct {
 
     fn retainPagesNamedByNativeFrames(self: *Collector) void {
         if (!self.rt.gc.nursery.enabled or !self.conservative_on) return;
-        conservative.spillRegistersAndScan(
+        conservative.scanMutator(
             self.rt,
+            self.mutator,
             &self.report.conservative,
             retainPinCandidate,
             @ptrCast(self),
@@ -1992,8 +2004,9 @@ const Collector = struct {
     }
 
     fn seedConservativeRoots(self: *Collector) CollectError!void {
-        conservative.spillRegistersAndScan(
+        conservative.scanMutator(
             self.rt,
+            self.mutator,
             &self.report.conservative,
             shadeConservativeCandidate,
             @ptrCast(self),
@@ -2831,7 +2844,7 @@ test "nursery evacuation allocation failure rolls back a traced cycle" {
     const heap_before = rt.gc.heap_budget.bytes;
     var object_alias: ?*Object = first;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var collector = try Collector.init(rt, .declared_only);
+    var collector = try Collector.init(rt, .declared_only, .none);
     collector.arena.deinit();
     collector.arena = std.heap.ArenaAllocator.init(failing.allocator());
     defer collector.deinit();
@@ -2891,7 +2904,7 @@ test "nursery ephemeron OOM rolls back table slots and weak identities" {
     const original = values;
     const heap_before = rt.gc.heap_budget.bytes;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var collector = try Collector.init(rt, .declared_only);
+    var collector = try Collector.init(rt, .declared_only, .none);
     collector.arena.deinit();
     collector.arena = std.heap.ArenaAllocator.init(failing.allocator());
     defer collector.deinit();
@@ -2948,7 +2961,7 @@ test "nursery evacuation frontier OOM precedes forwarding publication" {
     const copied_before = rt.gc.nursery.stats.copied_objects;
     try std.testing.expect(gc.Registry.isNurseryHeader(object.gcHeader()));
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var collector = try Collector.init(rt, .declared_only);
+    var collector = try Collector.init(rt, .declared_only, .none);
     collector.arena.deinit();
     collector.arena = std.heap.ArenaAllocator.init(failing.allocator());
     defer collector.deinit();

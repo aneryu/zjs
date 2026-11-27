@@ -81,7 +81,8 @@ fn scanHigh(rt: *const JSRuntime, sp: usize) usize {
     return sp;
 }
 
-pub fn dumpRegisters(image: *SpillImage) usize {
+/// Inline, so the returned stack pointer is the calling frame's.
+inline fn dumpRegisters(image: *SpillImage) usize {
     if (comptime builtin.cpu.arch == .aarch64) {
         return asm volatile (
             \\stp x0, x1, [%[p], #0]
@@ -238,13 +239,50 @@ fn forEachNurseryCandidateAt(
     }
 }
 
-pub fn spillRegistersAndScan(
+/// The mutator's native state as a collection found it: its stack from
+/// `stack_low` up. The frame at `stack_low` holds the register image.
+pub const MutatorSnapshot = struct {
+    stack_low: usize,
+
+    /// For a collector that never scans native frames.
+    pub const none: MutatorSnapshot = .{ .stack_low = 0 };
+};
+
+/// Run `collect` beneath a snapshot of the caller's registers and stack.
+///
+/// The scan starts at this frame, so it reads none of the collector's own.
+/// Collector locals are not roots, and some are heap addresses. The scan
+/// filter's block bits are block bases OR'd together; in a full superblock
+/// that is the base of its last block, which is also one past the end of the
+/// cell below it. Scanned from the scanner's own stack pointer, that word
+/// kept the object in that cell alive at every collection, with everything
+/// the object reached. Under a heap limit a script that caught the
+/// out-of-memory error and dropped its data could still not allocate.
+pub noinline fn beneathMutatorSnapshot(
+    comptime Result: type,
     rt: *JSRuntime,
+    scan: gc.RootScan,
+    comptime collect: fn (*JSRuntime, gc.RootScan, MutatorSnapshot) Result,
+) Result {
+    if (comptime !target_supported) unreachable;
+    var image: SpillImage = undefined;
+    const sp = dumpRegisters(&image);
+    const result = @call(.never_inline, collect, .{ rt, scan, MutatorSnapshot{ .stack_low = sp } });
+    // `collect` scans the image. Reading it here keeps the call out of tail
+    // position, so this frame outlives the collection.
+    std.mem.doNotOptimizeAway(&image);
+    return result;
+}
+
+/// Offer every word of the mutator's stack and registers to `shade`.
+pub fn scanMutator(
+    rt: *JSRuntime,
+    mutator: MutatorSnapshot,
     metrics: *Metrics,
     shade: *const fn (*anyopaque, *gc.Header) void,
     shade_ctx: *anyopaque,
 ) void {
-    if (comptime !target_supported) unreachable;
+    std.debug.assert(mutator.stack_low != 0);
     // The filter must be current before any word is dismissed by it; arenas
     // and standalone allocations may have appeared since the last scan.
     // Keep both TinyBloom filters and the monotone bounds in locals across
@@ -258,21 +296,35 @@ pub fn spillRegistersAndScan(
             @panic("conservative scan filter invariant violated");
         };
     }
-    var image: SpillImage = undefined;
-    const sp = dumpRegisters(&image);
-    std.mem.doNotOptimizeAway(&image);
-    const high = scanHigh(rt, sp);
-    scanWords(rt, sp, high, scan_filter, metrics, shade, shade_ctx);
+    const high = scanHigh(rt, mutator.stack_low);
+    scanWords(rt, mutator.stack_low, high, scan_filter, metrics, shade, shade_ctx);
 }
 
-test "spillRegistersAndScan covers a non-empty stack range" {
+test "the mutator scan covers the entering frame and none of the collector's" {
     const rt = try JSRuntime.create(std.testing.allocator, .{});
     defer rt.destroy();
-    var metrics: Metrics = .{};
-    const shade = struct {
-        fn f(_: *anyopaque, _: *gc.Header) void {}
-    }.f;
-    var ctx: u8 = 0;
-    spillRegistersAndScan(rt, &metrics, shade, &ctx);
-    try std.testing.expect(metrics.candidates > 0);
+    const Probe = struct {
+        var entering_local: usize = 0;
+
+        fn collect(runtime: *JSRuntime, _: gc.RootScan, mutator: MutatorSnapshot) anyerror!void {
+            var own: usize = 0;
+            std.mem.doNotOptimizeAway(&own);
+            // A collector local lies below the scanned range.
+            try std.testing.expect(@intFromPtr(&own) < mutator.stack_low);
+            // The frame that entered the collection lies inside it.
+            try std.testing.expect(mutator.stack_low <= entering_local);
+            try std.testing.expect(entering_local < scanHigh(runtime, mutator.stack_low));
+
+            var metrics: Metrics = .{};
+            const shade = struct {
+                fn f(_: *anyopaque, _: *gc.Header) void {}
+            }.f;
+            scanMutator(runtime, mutator, &metrics, shade, @ptrCast(&own));
+            try std.testing.expect(metrics.candidates >= @sizeOf(SpillImage) / @sizeOf(usize));
+        }
+    };
+    var local: usize = 0;
+    std.mem.doNotOptimizeAway(&local);
+    Probe.entering_local = @intFromPtr(&local);
+    try beneathMutatorSnapshot(anyerror!void, rt, .engine_active, Probe.collect);
 }
