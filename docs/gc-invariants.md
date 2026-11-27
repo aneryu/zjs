@@ -302,6 +302,14 @@ that entered the collection up (`gc_conservative.beneathMutatorSnapshot`).
 Collector frames lie below it and are not read; their locals are not roots,
 and some hold heap addresses.
 
+A dead frame leaves its words behind, and the handlers of the tail-call
+dispatcher leave theirs in registers. A later frame offers what it has not
+overwritten to the scan. Where an out-of-memory error hands control back to
+script code, that residue is zeroed first: before the error enters a `catch`
+block (`Vm.clearNativeStateBeforeNextDispatch`) and after a job that reached
+the heap limit (`jobs.runCheckpointStep`). Frames that stay live across the
+failure keep whatever they hold.
+
 Conservative candidates are validated through the address registry and the
 block geometry; a candidate is never dereferenced before validation. A kind
 that becomes tracer-owned must be resolvable by that path (block cell or

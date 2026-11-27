@@ -270,7 +270,20 @@ pub fn tryCatchInFrame(
     catch_value_owned = false;
     frame.pc = target;
     catch_target.* = restored;
+    // The handler starts with the heap at its limit. What it drops can only
+    // be collected once no dead native state still names it.
+    if (err == error.OutOfMemory or isPreallocatedOutOfMemory(ctx, catch_value)) {
+        if (inline_calls.activeInvocation(ctx.runtime)) |invocation| invocation.machine.vm.clearNativeStateBeforeNextDispatch();
+    }
     return true;
+}
+
+/// The error an exhausted heap delivers, however it arrives: a native throws
+/// it as a pending exception, and a rejection an async caller awaits is
+/// rethrown as an ordinary value.
+fn isPreallocatedOutOfMemory(ctx: *core.JSContext, value: core.JSValue) bool {
+    const preallocated = ctx.preallocated_oom_error orelse return false;
+    return value.same(preallocated);
 }
 
 pub fn callValueOrBytecodeRoot(

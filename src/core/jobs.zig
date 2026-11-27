@@ -1052,16 +1052,26 @@ pub fn runCheckpointStep(rt: *core.JSRuntime) core.errors.HostError!RunOneStatus
     state.running = true;
     defer state.running = was_running;
     try checkTermination(rt);
+    const limit_retries = rt.gc.heap_budget.limit_retries;
     const status = engine_services.runMicrotask(rt) catch |err| {
         try checkTermination(rt);
         return err;
     };
+    if (rt.gc.heap_budget.limit_retries != limit_retries) clearStackAfterJobAtHeapLimit(rt);
     try checkTermination(rt);
     if (status == .exception) {
         try reportException(rt);
         return .success;
     }
     return status;
+}
+
+/// A job that reached the heap limit leaves its frames' words on the stack,
+/// and the next job's frames cover the same addresses. The handler for the
+/// failure is often that next job. Out of line: no job in a run that stays
+/// under the limit pays for more than the comparison.
+noinline fn clearStackAfterJobAtHeapLimit(rt: *core.JSRuntime) void {
+    core.gc_conservative.clearDeadStack(rt);
 }
 
 pub fn checkTermination(rt: *core.JSRuntime) core.errors.HostError!void {

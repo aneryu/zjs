@@ -3768,6 +3768,15 @@ fn evalUnderHeapLimit(source: []const u8, headroom: usize, verdict: []const u8) 
     _ = try js.eval(verdict);
 }
 
+/// What every out-of-memory script below ends with: the error was the
+/// catchable one, and the heap it filled is free again.
+const after_out_of_memory =
+    \\
+    \\if (!(caught instanceof InternalError)) throw new Error("caught " + caught);
+    \\var room = [];
+    \\for (var i = 0; i < 2000; i++) room.push({ i: i });
+;
+
 test "an allocation failure inside a try block reaches that block's handler" {
     // Each loop fills the heap through a different opcode's own allocation,
     // in the frame that holds the handler. The headrooms move the limit, so
@@ -3793,6 +3802,49 @@ test "an allocation failure inside a try block reaches that block's handler" {
             );
         }
     }
+}
+
+test "a script that catches out of memory can allocate again" {
+    // The handler runs with the heap full of what the script just dropped.
+    // The next collection has to free it: nothing the failed code left on
+    // the native stack or in a register may still name it.
+    const scripts = [_][]const u8{
+        // In the frame that filled the heap.
+        "var head = null; try { for (;;) head = { next: head }; } catch (error) { head = null; caught = error; }",
+        "(function () { var head = null; try { for (;;) head = { next: head }; } catch (error) { head = null; caught = error; } })();",
+        // In its caller, with and without a native frame between.
+        "function fill() { var head = null; for (;;) head = { next: head }; } try { fill(); } catch (error) { caught = error; }",
+        "try { [1].forEach(function () { var head = null; for (;;) head = { next: head }; }); } catch (error) { caught = error; }",
+        // In a generator, and through a finally block.
+        "function* run() { var head = null; try { for (;;) head = { next: head }; } catch (error) { head = null; caught = error; } } run().next();",
+        "(function () { var head = null; try { try { for (;;) head = { next: head }; } finally { head = null; } } catch (error) { caught = error; } })();",
+        // Again and again.
+        "for (var round = 0; round < 4; round++) { var head = null; try { for (;;) head = { next: head, round: [round] }; } catch (error) { head = null; caught = error; } }",
+    };
+    inline for (scripts) |script| {
+        try evalUnderHeapLimit("var caught = null;\n" ++ script ++ after_out_of_memory, 512 * 1024, "");
+    }
+}
+
+test "an async function that catches out of memory can allocate again" {
+    // The handler is a later job than the failure.
+    try evalUnderHeapLimit(
+        \\var caught = null, failed;
+        \\async function fill() { var head = null; await null; for (;;) head = { next: head }; }
+        \\async function awaited() {
+        \\  try { await fill(); } catch (error) { caught = error; }
+    ++ after_out_of_memory ++
+        \\
+        \\}
+        \\async function own() {
+        \\  var head = null;
+        \\  caught = null;
+        \\  try { await null; for (;;) head = { next: head }; } catch (error) { head = null; caught = error; }
+    ++ after_out_of_memory ++
+        \\
+        \\}
+        \\awaited().then(own).catch(function (error) { failed = error; });
+    , 512 * 1024, "if (failed !== undefined) throw failed;");
 }
 
 test "AsyncIterator.prototype[Symbol.asyncDispose] rejects a non-callable return with a message" {

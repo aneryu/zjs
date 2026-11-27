@@ -66,6 +66,10 @@ pub const Outcome = enum(u32) {
     /// A bytecode callback reached the native fence that entered it; the nested
     /// driver hands the result back to the still-running builtin.
     native_returned,
+    /// The chain left so the driver can clear the native state it used
+    /// (`Vm.clearNativeStateBeforeNextDispatch`); `frame.pc` and the stack
+    /// top are published at the opcode to resume.
+    clear_native,
 };
 
 // ===========================================================================
@@ -225,6 +229,21 @@ pub const Vm = struct {
     pub inline fn fail(self: *Vm, err: HostError) Outcome {
         self.pending_error = err;
         return .threw;
+    }
+
+    /// Clear the native stack and registers the handler chain has used
+    /// before this Vm dispatches its next opcode through
+    /// `active_dispatch_tbl`: a resume after a cold helper, or a driver
+    /// entry. Costs nothing until asked for.
+    ///
+    /// Handlers reuse one stretch of native stack and, under `preserve_none`,
+    /// the callee-saved registers. A heap reference an earlier opcode left in
+    /// either stays there until something overwrites it, and the conservative
+    /// scan reads it as a root. That is harmless until the heap limit is
+    /// reached: a script that catches the out-of-memory error and drops its
+    /// data needs the next collection to free it.
+    pub fn clearNativeStateBeforeNextDispatch(self: *Vm) void {
+        self.active_dispatch_tbl = &clear_native_table;
     }
 
     /// Resident initialization: the Vm lives inside its Machine, so the
@@ -573,6 +592,49 @@ fn coldResume(_: [*]const u8, _: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) links
     const npc = vm.code_base + vm.frame.pc;
     return @call(.always_tail, vm.active_dispatch_tbl[npc[0]], .{ npc, vm.stack.topPtr(), var_buf, vm });
 }
+
+/// Every opcode of a Vm that owes a native clear lands here first.
+fn leaveToClearNative(pc: [*]const u8, sp: [*]JSValue, _: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+    vm.active_dispatch_tbl = &dispatch_table;
+    vm.frame.pc = @intFromPtr(pc) - @intFromPtr(vm.code_base);
+    vm.syncSp(sp);
+    return .clear_native;
+}
+
+const clear_native_table: [256]Handler = @splat(&leaveToClearNative);
+
+/// The driver's half of `clear_native`. Inline: the stack is cleared from
+/// the driver's own frame down.
+inline fn clearNativeState(vm: *Vm) void {
+    // Registers first. The stack clear saves the callee-saved ones into the
+    // frames it zeroes around.
+    if (comptime use_preserve_none) clearHandlerRegisters();
+    core.gc_conservative.clearDeadStack(vm.rt);
+}
+
+/// Zero every register the handler chain may have left a value in. It has
+/// the handlers' convention, which preserves none, so the driver already
+/// counts each of them lost across the call.
+noinline fn clearHandlerRegisters() linksection(op_handler_section_tail) callconv(handler_cc) void {
+    asm volatile (handler_register_clear.code ::: handler_register_clear.clobbers);
+}
+
+const handler_register_clear = blk: {
+    @setEvalBranchQuota(100_000);
+    var code: []const u8 = "";
+    var clobbers: std.lang.assembly.Clobbers = .{};
+    for (0..29) |index| {
+        // The platform register on Android.
+        if (index == 18 and builtin.target.abi.isAndroid()) continue;
+        code = code ++ std.fmt.comptimePrint("mov x{d}, xzr\n", .{index});
+        @field(clobbers, std.fmt.comptimePrint("x{d}", .{index})) = true;
+    }
+    for (0..32) |index| {
+        code = code ++ std.fmt.comptimePrint("movi v{d}.2d, #0\n", .{index});
+        @field(clobbers, std.fmt.comptimePrint("z{d}", .{index})) = true;
+    }
+    break :blk .{ .code = code, .clobbers = clobbers };
+};
 
 /// `coldStd`'s catch arm, shared the same way: the error travels in
 /// `vm.pending_error`. Spells `handleCatchableRuntimeError` out rather than
@@ -7968,6 +8030,14 @@ pub inline fn runDispatchLoopPublished(vm: *Vm, entry_pc: [*]const u8) HostError
             .tail => try driveTailRequest(vm),
             .suspended => return,
             .native_returned => return,
+            .clear_native => {
+                clearNativeState(vm);
+                // Same frame, wherever the chain had got to.
+                pc = vm.code_base + vm.frame.pc;
+                sp = vm.stack.topPtr();
+                var_buf = vm.frame.locals.ptr;
+                continue;
+            },
         }
         reloadTop(vm, &pc, &sp, &var_buf);
     }

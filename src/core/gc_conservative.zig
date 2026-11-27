@@ -274,6 +274,38 @@ pub noinline fn beneathMutatorSnapshot(
     return result;
 }
 
+/// Zero the native stack below the caller, for `dead_stack_clear_bytes`.
+///
+/// A returned frame leaves its words behind. A later frame over the same
+/// addresses offers each slot it has not written yet to the scan, and a heap
+/// reference among them keeps its object alive. The caller names a point
+/// where that matters and nothing below it is live.
+///
+/// Inline, so the first zeroed frame starts directly below the caller's.
+pub inline fn clearDeadStack(rt: *const JSRuntime) void {
+    // The zeroed frames stay above the native stack guard, or above the
+    // reserve the guard keeps when it is off.
+    const floor = if (rt.stack.native_limit != 0)
+        rt.stack.native_limit
+    else
+        (thread_stack.lowAddress() orelse return) +| @TypeOf(rt.stack).thread_stack_reserve;
+    if (@frameAddress() -| dead_stack_clear_bytes < floor) return;
+    zeroStackFrames(dead_stack_clear_bytes / @sizeOf(ZeroedFrame));
+}
+
+/// Covers the collector's frames beneath an allocation and a few nested
+/// native calls.
+const dead_stack_clear_bytes = 64 * 1024;
+const ZeroedFrame = [256]usize;
+
+/// Each call zeroes one frame's worth and recurses beneath it. The words a
+/// frame keeps outside the buffer are its own, freshly written.
+noinline fn zeroStackFrames(frames: usize) void {
+    var words: ZeroedFrame = undefined;
+    for (&words) |*word| @as(*volatile usize, word).* = 0;
+    if (frames > 1) @call(.never_tail, zeroStackFrames, .{frames - 1});
+}
+
 /// Offer every word of the mutator's stack and registers to `shade`.
 pub fn scanMutator(
     rt: *JSRuntime,
