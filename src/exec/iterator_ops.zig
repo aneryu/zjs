@@ -4656,6 +4656,14 @@ pub fn closeStackTopForOfIteratorForPendingError(
         }
         const iterator_value = stack.values[record_index];
         stack.values[record_index] = core.JSValue.undefinedValue();
+        // An abandoned record has no iterator to close. Asking `undefined`
+        // for `return` builds a TypeError only to discard it, and a full
+        // heap cannot build one: the out-of-memory error being delivered
+        // would then leave the frame without reaching its handler.
+        if (iterator_value.is(.undefined_value)) {
+            next_record = findTopClosableForOfRecordIndexBefore(stack, record_index);
+            continue;
+        }
         iteratorCloseIntoCompletion(ctx, global, &completion, iterator_value);
         if (ctx.exceptionIsUncatchable()) return completion.err orelse error.Interrupted;
         if (closeIntroducedOutOfMemory(&completion, original_oom)) {

@@ -3755,6 +3755,46 @@ test "array element storage collects before failing a tight heap limit" {
     );
 }
 
+/// Evaluate `source` and run its jobs under a heap limit `headroom` bytes
+/// above what the engine already holds, then `verdict` without the limit.
+fn evalUnderHeapLimit(source: []const u8, headroom: usize, verdict: []const u8) !void {
+    var js = try helpers.TestEngine.init(std.testing.allocator);
+    defer js.deinit();
+    js.runtime.setMemoryLimit(js.runtime.memoryUsage().heap_bytes + headroom);
+    defer js.runtime.setMemoryLimit(null);
+    _ = try js.eval(source);
+    try js.runJobs();
+    js.runtime.setMemoryLimit(null);
+    _ = try js.eval(verdict);
+}
+
+test "an allocation failure inside a try block reaches that block's handler" {
+    // Each loop fills the heap through a different opcode's own allocation,
+    // in the frame that holds the handler. The headrooms move the limit, so
+    // different allocations of a loop are the one that fails. The handler
+    // allocates nothing, and what it caught is read with the limit lifted.
+    const fills = [_][]const u8{
+        "keep = []; for (;;) keep[n++] = n;",
+        "keep = []; for (;;) keep[n++] = {};",
+        "keep = {}; for (;;) keep[n++] = n;",
+        "for (;;) keep = { call: function () {}, next: keep };",
+        "keep = []; for (;;) keep.push(function () {});",
+        "keep = []; for (;;) keep.push(class { method() {} });",
+        "var dense = new Array(64).fill(0); for (;;) for (var key in dense) keep = { key: key, next: keep };",
+        "var map = new Map([[1, 2], [3, 4]]); for (;;) for (var pair of map) keep = { pair: pair, next: keep };",
+        "for (;;) keep = { text: `v${n++}`, next: keep };",
+    };
+    inline for (fills) |fill| {
+        for ([_]usize{ 256 * 1024, 260 * 1024 + 8, 300 * 1024 + 40 }) |headroom| {
+            try evalUnderHeapLimit(
+                "var keep = null, n = 0, caught = null;\ntry { " ++ fill ++ " } catch (error) { keep = null; caught = error; }",
+                headroom,
+                "if (!(caught instanceof InternalError)) throw new Error('caught ' + caught);",
+            );
+        }
+    }
+}
+
 test "AsyncIterator.prototype[Symbol.asyncDispose] rejects a non-callable return with a message" {
     try helpers.expectPrints(
         \\const proto = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())));

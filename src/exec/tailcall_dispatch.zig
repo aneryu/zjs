@@ -646,6 +646,20 @@ fn opMissThrew(pc: [*]const u8, sp: [*]JSValue, _: [*]JSValue, vm: *Vm) linksect
     return .threw;
 }
 
+/// Error tail of a resident handler whose helper cannot deliver the error
+/// itself: an allocation failure, mostly. The handler has published its stack
+/// top, and `pc` is the failing instruction. `vm.fail` here would leave the
+/// frame without asking its own catch handler.
+inline fn threwHere(pc: [*]const u8, var_buf: [*]JSValue, vm: *Vm, err: HostError) Outcome {
+    vm.pending_error = err;
+    return @call(.always_tail, Opaque(residentThrew).get(), .{ pc, undefined, var_buf, vm });
+}
+
+fn residentThrew(pc: [*]const u8, _: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) linksection(op_handler_section_tail) callconv(handler_cc) Outcome {
+    vm.syncPc(pc, 1);
+    return @call(.always_tail, Opaque(coldStdCaught).get(), .{ undefined, undefined, var_buf, vm });
+}
+
 pub fn coldStd(comptime body: fn (vm: *Vm, pc: [*]const u8) HostError!void) Handler {
     return struct {
         fn handler(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) align(16) linksection(op_handler_section) callconv(handler_cc) Outcome {
@@ -3239,7 +3253,7 @@ fn op_for_of_next_general(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, 
                     // in its slot before anything else can allocate.
                     const entries_step = iterator_ops.nativeForOfEntriesStep(vm.ctx, iterator, method) catch |err| {
                         vm.stack.values[iterator_index] = JSValue.undefinedValue();
-                        return vm.fail(err);
+                        return threwHere(pc, var_buf, vm, err);
                     };
                     if (entries_step) |step| {
                         if (step.done) vm.stack.values[iterator_index] = JSValue.undefinedValue();
@@ -4011,7 +4025,7 @@ pub fn opFclosure(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm)
         vm.global,
         bytecode_value,
         fused_name orelse core.atom.ids.empty_string,
-    ) catch |err| return vm.fail(err);
+    ) catch |err| return threwHere(pc, var_buf, vm, err);
     // zjs's Stack can relocate (unlike qjs's alloca'd one) and the constructor
     // allocates, so the published top is the authority for the result slot.
     const result_sp = vm.stack.topPtr();
@@ -4034,7 +4048,7 @@ pub fn op_rest(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) al
     vm.syncPc(pc, 3);
     vm.syncSp(sp);
     const array_value = core.array.constructLiteralOwnedDenseFromShape(vm.ctx.runtime, frame.args[start..end], initial_shape) catch |err|
-        return vm.fail(err);
+        return threwHere(pc, var_buf, vm, err);
     const result_sp = vm.stack.topPtr();
     result_sp[0] = array_value;
     return cont(pc + 3, result_sp + 1, var_buf, vm);
@@ -4059,7 +4073,7 @@ fn op_push_atom_value_materialize_tail(pc: [*]const u8, sp: [*]JSValue, var_buf:
     const atom_id = core.Atom.fromRaw(readInt(u32, pc + 1));
     vm.publish(pc, sp);
     const value = vm.ctx.runtime.atoms.toStringValue(vm.ctx.runtime, atom_id) catch |err| {
-        return vm.fail(err);
+        return threwHere(pc, var_buf, vm, err);
     };
     const live_sp = vm.stack.topPtr();
     live_sp[0] = value;
@@ -4134,7 +4148,7 @@ fn op_special_arguments(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
     vm.syncPc(pc, 2);
     vm.syncSp(sp);
     const arguments = object_ops.frameArgumentsObjectForSpecialObject(vm.ctx, vm.global, vm.frame, subtype) catch |err|
-        return vm.fail(err);
+        return threwHere(pc, var_buf, vm, err);
     sp[0] = arguments;
     return cont(pc + 2, sp + 1, var_buf, vm);
 }
@@ -4791,7 +4805,7 @@ fn op_get_field2_string_materialize_tail(pc: [*]const u8, sp: [*]JSValue, var_bu
     // It allocates and can collect; sync the stack boundary first so the
     // receiver in `sp - 1` is rooted.
     vm.syncSp(sp);
-    const resolved = string_ops.getFastStringPrimitiveDataProperty(vm.ctx, vm.global, receiver, atom_id) catch |e| return vm.fail(e);
+    const resolved = string_ops.getFastStringPrimitiveDataProperty(vm.ctx, vm.global, receiver, atom_id) catch |e| return threwHere(pc, var_buf, vm, e);
     if (resolved) |value| {
         sp[0] = value;
         return cont(pc + 6, sp + 1, var_buf, vm);
@@ -4929,7 +4943,7 @@ fn op_put_array_el_plain_int_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]J
         const object = object_ops.objectFromValueTrustedExpression((sp - 3)[0]).?;
         // The add can allocate: publish the operands so the value is rooted.
         vm.syncSp(sp);
-        const done = object.setPlainObjectIndexFast(vm.rt, core.Atom.taggedInt(@intCast(index)), (sp - 1)[0]) catch |e| return vm.fail(e);
+        const done = object.setPlainObjectIndexFast(vm.rt, core.Atom.taggedInt(@intCast(index)), (sp - 1)[0]) catch |e| return threwHere(pc, var_buf, vm, e);
         if (done) return cont(pc + 1, sp - 3, var_buf, vm);
     }
     return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
@@ -4997,7 +5011,7 @@ fn op_put_array_el_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
                 .handled => {
                     return cont(pc + 1, sp - 3, var_buf, vm);
                 },
-                .out_of_memory => return vm.fail(error.OutOfMemory),
+                .out_of_memory => return threwHere(pc, var_buf, vm, error.OutOfMemory),
                 .miss => {},
             }
         }
@@ -5006,13 +5020,13 @@ fn op_put_array_el_cold(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm
         // Existing own integer element on a slow/sparse Array (qjs: one
         // find_own_property + set_value), before the typed-array probe. New /
         // non-writable / accessor slots fall through.
-        if (vm_property.fastArrayOwnIntElementSet(rt, obj, key, value) catch |e| return vm.fail(e)) {
+        if (vm_property.fastArrayOwnIntElementSet(rt, obj, key, value) catch |e| return threwHere(pc, var_buf, vm, e)) {
             return cont(pc + 1, sp - 3, var_buf, vm);
         }
         // Typed-array integer write: convert, bounds-recheck, store. Object /
         // BigInt / Symbol values (observable conversion) return .not_typed_array
         // and fall through; OOB/detached is a silent no-op.
-        switch (vm_property.putTypedArrayElementFast(rt, obj, key, value) catch |e| return vm.fail(e)) {
+        switch (vm_property.putTypedArrayElementFast(rt, obj, key, value) catch |e| return threwHere(pc, var_buf, vm, e)) {
             .handled => {
                 return cont(pc + 1, sp - 3, var_buf, vm);
             },
@@ -7335,7 +7349,7 @@ fn op_for_in_next_array_tail(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValu
         return @call(.always_tail, cold_table[pc[0]], .{ pc, sp, var_buf, vm });
     vm.syncPc(pc, 1);
     vm.syncSp(sp);
-    const key = vm.rt.atoms.toStringValue(vm.rt, core.Atom.taggedInt(index)) catch |e| return vm.fail(e);
+    const key = vm.rt.atoms.toStringValue(vm.rt, core.Atom.taggedInt(index)) catch |e| return threwHere(pc, var_buf, vm, e);
     iterator_ops.forInAdvance(object_ops.objectFromValueTrustedExpression((sp - 1)[0]).?);
     sp[0] = key;
     sp[1] = JSValue.boolean(false);
