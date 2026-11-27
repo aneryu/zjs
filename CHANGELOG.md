@@ -5,6 +5,49 @@ roadmaps, plans, and measurement snapshots are available in Git history.
 
 ## Unreleased
 
+- **Out of memory:** a script that catches `InternalError: out of memory`
+  can allocate again once it has dropped what filled the heap, and the error
+  reaches a `catch` in the function that raised it.
+  - The collector no longer scans its own stack frames. A word of its scan
+    filter read as a pointer one past the end of a cell and kept the object
+    in that cell alive at every collection.
+  - Before an out-of-memory error enters a `catch` block, and after a job
+    that reached the heap limit, the interpreter zeroes the native stack and
+    the registers the failed code used. The conservative scan read the heap
+    references left there as roots.
+  - An element store (`a[i] = v`), a closure, a `for-in` key, a `for-of`
+    step over Map or Set entries and five more opcode fast paths delivered
+    an allocation failure past the `catch` of their own function. Only a
+    caller's handler saw it.
+  - Unwinding a `for-of` whose step failed no longer builds a TypeError for
+    the abandoned iterator. A full heap could not build one, and the
+    original error was lost.
+- **Embedding:** `@import("zjs").linkExecutable(exe, dep)` in a host's
+  `build.zig` adds the module import and, for a ReleaseFast AArch64 Linux
+  executable linked with LLD, a cold-start code layout
+  (`src/exec/embed_hot_layout_aarch64.ld`, written by
+  `tools/perf/text_order.py embed-order`). Other targets and modes get only
+  the import.
+- **Embedding:** `zjs.prefetchStartupCode()` asks the kernel to read ahead up
+  to 1 MiB of that layout's startup code, skipping what is already in the
+  page cache. Linux reports that only to a process that owns the executable
+  or may write to it; any other process requests the whole range.
+- **Memory:** short scripts and small realms cost less. Realms share
+  immutable intrinsic shape layouts, small functions defer their binding
+  indexes, constructor call-site metadata grows with use, and built-in
+  methods and getter-only properties share lazy descriptor records. The
+  AArch64 CLI groups code and lookup data by cold-start use. Measurements
+  are in STATUS.md, "Small-script cold memory, 2026-11-26".
+- **Modules:** parsing a module no longer costs the square of its export
+  count. Record lists grow geometrically, and from 32 export names on the
+  duplicate check uses an index: 32,768 `export const` declarations take
+  20.7 ms in the ReleaseFast CLI, was 3,632.
+- **Parser:** the byte-level lookahead for destructuring and arrow heads
+  reads template literals and a `/` after a call or grouping `)` itself
+  instead of handing the group to the full lexer.
+- **VM:** on AArch64 builds that keep frame pointers, an integer push
+  followed by a shift or bitwise operator over an int32 computes the result
+  in one handler. The release CLI omits frame pointers and is unchanged.
 - **Memory:** peak RSS across 56 JetStream cases falls from 2.33x QuickJS
   to 1.37x (geometric mean; the cases above 1.5x go from 51 to 23), with run
   time at 0.79x (was 0.78x): 1.02x over the ten cases where QuickJS needs
