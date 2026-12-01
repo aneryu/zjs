@@ -663,15 +663,14 @@ test "named function expression self-binding materializes lazily with pinned Qui
     try std.testing.expectEqual(@as(?i32, 22001), verdict.as(.int));
 }
 
-test "K2 warm leaf miss retreat keeps call accounting balanced across chunk and carve misses" {
+test "warm leaf admission keeps call accounting balanced across chunk and carve misses" {
     var js = try helpers.TestEngine.init(std.testing.allocator);
     defer js.deinit();
 
     // The budget check compares native SP minus the accumulated bytecode
     // budget against the native limit; this test intentionally accumulates
     // ~0.8MB of planned frame bytes to cross the 32K-slot arena chunk, so
-    // widen the native window (the miss-retreat mechanism under test never
-    // depends on it — an admission failure commits nothing).
+    // widen the native window to exercise allocation fallback.
     js.runtime.setNativeStackSize(8 * 1024 * 1024);
 
     const baseline_call_depth = js.runtime.stack.call_depth;
@@ -683,7 +682,7 @@ test "K2 warm leaf miss retreat keeps call accounting balanced across chunk and 
     // window, an order of magnitude above the driver's ~20 slots/frame, so
     // the level at which arena chunk 0 first lacks leaf capacity is reached
     // while the driver itself still fits: the warm leaf constructors take the
-    // carve-miss retreat there (and the entries-chunk 16-boundary miss ~150
+    // carve fallback there (and the entries-chunk 16-boundary miss ~150
     // times on the way down). bigleaf covers the empty-leaf family, bigleaf1
     // the exact-args family, cap the capture family.
     const deep_expr = repeat("1+(", 96) ++ "1" ++ &@as([96]u8, @splat(')'));
@@ -713,8 +712,7 @@ test "K2 warm leaf miss retreat keeps call accounting balanced across chunk and 
     // this test lost its carve-miss coverage (e.g. geometry drift).
     try std.testing.expect(js.runtime.vm_stack.chunk_count >= 2);
 
-    // Every warm miss committed and then retreated its budget charge; any
-    // imbalance (missing or doubled retreat) leaves a residue here.
+    // A warm miss followed by a slow push must charge the frame just once.
     try std.testing.expectEqual(baseline_call_depth, js.runtime.stack.call_depth);
     try std.testing.expectEqual(baseline_native_depth, js.runtime.stack.native_call_depth);
     try std.testing.expectEqual(baseline_stack_bytes, js.runtime.stack.bytecode_bytes);

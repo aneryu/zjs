@@ -2430,26 +2430,16 @@ pub const Machine = struct {
         const stack_count = @as(usize, function.stack_size) + 1;
         const open_slots = openVarRefValueSlots(open_n);
         const total = var_count + stack_count + open_slots;
-        // Peek the active chunk (same predicates as `VmStackArena.carveActiveMarked`)
-        // then commit depth+carve together so this leaf never materializes
-        // `?ActiveCarve` or a retreat `bl`.
-        const arena = &rt.vm_stack;
-        if (arena.chunk_count == 0) return null;
-        const active = arena.active;
-        const used = arena.used;
-        const chunk = arena.active_chunk;
-        if (chunk.len - used < total) return null;
-
+        const carve = rt.vm_stack.carveActiveMarked(total) orelse return null;
         rt.stack.commitFrame(rt.stack.call_depth, accumulated);
-        arena.used = used + total;
-        const slab_values = chunk[used .. used + total];
+        const slab_values = carve.window;
 
         const entry = self.entryAt(index);
         entry.return_action = .next;
         entry.continuation_payload = 0;
         entry.catch_target = null;
         entry.teardown = .{ .simple = true };
-        entry.arena_mark = .{ .chunk = active, .used = used };
+        entry.arena_mark = carve.mark;
         const locals = slab_values[0..var_count];
         const stack_window = slab_values[var_count..][0..stack_count];
         @memset(locals, core.JSValue.undefinedValue()); // JS_CallInternal
@@ -3058,10 +3048,7 @@ pub const Machine = struct {
     }
 
     /// Warm admission shared by the leaf and native-boundary fast constructors.
-    /// Commits the byte budget, claims the next Entry, and carves `total`
-    /// value words. A miss retreats that commit and leaves depth, the arena,
-    /// and Machine links unchanged. `inline` keeps the entry/carve pair in
-    /// the caller's registers.
+    /// A miss leaves the budget, arena watermark and Machine links unchanged.
     const WarmAdmission = struct { entry: *Entry, carve: core.VmStackArena.ActiveCarve };
 
     inline fn admitWarmEntry(
@@ -3070,21 +3057,17 @@ pub const Machine = struct {
         planned_stack_bytes: usize,
         total: usize,
     ) ?WarmAdmission {
-        if (!vm_opcodes.tryCommitInlineCallDepthBytesRt(rt, planned_stack_bytes)) return null;
+        const depth = rt.stack.call_depth;
+        const accumulated = rt.stack.bytecode_bytes +% planned_stack_bytes;
+        if (rt.stack.rejects(depth, accumulated, planned_stack_bytes)) return null;
         const index = self.depth;
         const chunk_index = index / entries_per_chunk;
-        // A missed commit is undone in place: an outlined unwind would be the
-        // one call in every warm constructor, and a handler built on one
-        // would save a register file to make room for it.
-        if (chunk_index >= self.chunk_count) {
-            vm_opcodes.leaveInlineCallDepthBytesRt(rt, planned_stack_bytes);
-            return null;
-        }
+        if (chunk_index >= self.chunk_count) return null;
         const entry = self.entryAt(index);
-        const carve = rt.vm_stack.carveActiveMarked(total) orelse {
-            vm_opcodes.leaveInlineCallDepthBytesRt(rt, planned_stack_bytes);
-            return null;
-        };
+        const carve = rt.vm_stack.carveActiveMarked(total) orelse return null;
+        // The carve cannot allocate or re-enter the VM. Charge the checked
+        // budget only after both storage windows are available.
+        rt.stack.commitFrame(depth, accumulated);
         return .{ .entry = entry, .carve = carve };
     }
 

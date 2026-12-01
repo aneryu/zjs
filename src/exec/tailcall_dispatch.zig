@@ -1951,16 +1951,20 @@ inline fn returnLeanTail(vm: *Vm, dying: *inline_calls.Entry, result_sp: [*]JSVa
 /// stay frameless on it. Every other completion keeps the general body.
 inline fn returnCallFree(vm: *Vm, dying: *inline_calls.Entry, value: JSValue) Outcome {
     const caller_opt = dying.prev;
-    vm.machine.popCallFree(vm.rt, dying);
     if (caller_opt) |caller| {
+        const leaf = dying.isEmptyLeaf() or dying.isExactArgsLeaf();
+        const resume_pc = if (leaf) dying.emptyLeafResumePc() else caller.frame.function.byteCodeAssumeMaterialized().ptr + caller.frame.pc;
+        const resume_sp = if (leaf) dying.emptyLeafResumeSp() else caller.stack.topPtr();
+        std.debug.assert(resume_pc == caller.frame.function.byteCodeAssumeMaterialized().ptr + caller.frame.pc);
+        std.debug.assert(resume_sp == caller.stack.topPtr());
+        vm.machine.popCallFree(vm.rt, dying);
         const caller_vb = republishCaller(vm, caller);
-        const resume_pc = vm.code_base + caller.frame.pc;
-        const resume_sp = caller.stack.topPtr();
         resume_sp[0] = value;
         caller.stack.setTopPtr(resume_sp + 1);
         return @call(.always_tail, next, .{ resume_pc, resume_sp + 1, caller_vb, vm });
     }
     // The driver's own frame, kept off the inline caller's straight line.
+    vm.machine.popCallFree(vm.rt, dying);
     const regs = reloadAfterPopCallFree(vm, null);
     regs.sp[0] = value;
     vm.stack.setTopPtr(regs.sp + 1);
@@ -3394,7 +3398,7 @@ fn op_tail_call(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) a
         // never reads the instruction it was dispatched from.
         const func_obj = object_ops.objectFromValue(region_start[0]) orelse break :fast;
         if (func_obj.class_id != core.class.ids.bytecode_function) break :fast;
-        if (inline_calls.resolveInlineFunctionCallFree(vm.global, func_obj) == null) break :fast;
+        const resolved = inline_calls.resolveInlineFunctionCallFree(vm.global, func_obj) orelse break :fast;
         const dying: *inline_calls.Entry = @alignCast(@fieldParentPtr("frame", vm.frame));
         std.debug.assert(dying == machine.topEntry());
         // The caller retires as its `return` would, by the epilogue that
@@ -3416,12 +3420,36 @@ fn op_tail_call(pc: [*]const u8, sp: [*]JSValue, var_buf: [*]JSValue, vm: *Vm) a
             if (index < total) moved[index] = region_start[index];
         }
         machine.popCallFree(vm.rt, dying);
-        const regs = reloadAfterPopCallFree(vm, machine.top);
+        const destination = caller_stack.topPtr();
         inline for (0..4) |index| {
-            if (index < total) regs.sp[index] = moved[index];
+            if (index < total) destination[index] = moved[index];
         }
-        // A fixed form advances one byte to the caller's resume point.
+        const leaf_kind = resolved.call_facts.execution.exact_args_leaf_kind;
+        // As in opCallFront, this shape cannot observe additional arguments.
+        // Keep the entire region available until the warm push succeeds.
+        if (leaf_kind != .none and resolved.fb.arg_count <= argc) {
+            if (resolved.fb.byte_code) |code| {
+                // The caller already points past its call. Use the target
+                // resolved before the pop and keep the ordinary entry poll.
+                if (!vm.ctx.pollInterruptTick()) {
+                    const caller_frame = if (machine.top) |caller| &caller.frame else vm.l0_frame;
+                    const resume_pc = caller_frame.function.byteCodeAssumeMaterialized().ptr + caller_frame.pc;
+                    caller_stack.retreatToCallRegionFrom(&machine.pending_call_region, destination + total, destination);
+                    const receiver: inline_calls.LeafThis = if (leaf_kind == .sloppy) .sloppy_global else .raw_undefined;
+                    const captures = resolved.var_refs[0..resolved.fb.closureVarCount()];
+                    var fresh: inline_calls.Machine.FreshRegs = undefined;
+                    if (machine.tryPushExactArgsLeafCallFast(receiver, vm.rt, vm.global, caller_stack, resolved.fb, resolved.call_facts, captures, destination, @intCast(resolved.fb.arg_count), resume_pc, &fresh)) |entry|
+                        return enterEntryFresh(vm, entry, code, fresh);
+                }
+                vm.call_form = CallArgcSource.fixed(argc);
+                const regs = reloadAfterPopCallFree(vm, machine.top);
+                return @call(.always_tail, Opaque(opCallGeneral).get(), .{ regs.pc - 1, regs.sp + total, regs.var_buf, vm });
+            }
+        }
+        // Re-entering either call handler needs a fixed form because the
+        // byte before the caller's resume point can be an operand.
         vm.call_form = CallArgcSource.fixed(argc);
+        const regs = reloadAfterPopCallFree(vm, machine.top);
         return @call(.always_tail, opCallFront, .{ regs.pc - 1, regs.sp + total, regs.var_buf, vm });
     }
     return @call(.always_tail, Opaque(op_tail_call_general).get(), .{ pc, sp, var_buf, vm });

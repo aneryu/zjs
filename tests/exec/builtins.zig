@@ -8082,6 +8082,38 @@ test "plain call arities resume after nested fixed and wide operand calls" {
     );
 }
 
+test "tail calls use the selected closure's captures and plain receiver" {
+    try helpers.expectPrintsFresh(
+        \\function make(k) { return function(x) { return (this === globalThis ? k : 0) + x } }
+        \\function strictTarget(x) { 'use strict'; return this === undefined ? x : 0 }
+        \\function forward(f, x) { 'use strict'; return f(x) }
+        \\const targets = [make(3), strictTarget, make(7)];
+        \\let n = 0;
+        \\for (let i = 0; i < 300; ++i) n += forward(targets[i % 3], 2);
+        \\print(n);
+        \\try { forward(x => { throw x }, 17) } catch (e) { print(e) }
+    ,
+        \\1600
+        \\17
+        \\
+    );
+}
+
+test "tail calls evaluate surplus arguments and preserve observable arity" {
+    try helpers.expectPrintsFresh(
+        \\let effects = 0;
+        \\function forward(f) { 'use strict'; return f(7, ++effects, ++effects) }
+        \\function first(x) { return x }
+        \\function observed(x) { return arguments.length + arguments[2] }
+        \\function missing(x, y, z, w) { return w === undefined }
+        \\for (let i = 0; i < 100; ++i) forward(first);
+        \\print(forward(first), forward(observed), forward(missing), effects);
+    ,
+        \\7 207 true 206
+        \\
+    );
+}
+
 test "a strict tail call retires its caller and enters the callee from the frame below" {
     try helpers.expectPrintsFresh(
         \\'use strict';

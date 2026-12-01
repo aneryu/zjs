@@ -1205,6 +1205,23 @@ test "inline empty leaf abrupt teardown releases pending operands" {
     try std.testing.expectEqual(baseline_objects, js.runtime.gc.liveCount());
 }
 
+test "nested leaf returns resume at each caller operand and instruction" {
+    try helpers.expectPrintsFresh(
+        \\function constant() { return 2 }
+        \\const captured = (x => () => x)(3);
+        \\function identity(x) { return x }
+        \\function nothing() {}
+        \\function add(a, b) { return a + b }
+        \\function nested(n) {
+        \\  return [n, add(constant(), identity(captured())), nothing(), identity(n + 1)].join(":");
+        \\}
+        \\print([7, 9].map(nested).join("|"), nested(11));
+    ,
+        \\7:5::8|9:5::10 11:5::12
+        \\
+    );
+}
+
 test "exact-args leaf abrupt teardown releases borrowed args exactly once" {
     const js = helpers.sharedTestEngine();
     defer helpers.endSharedTest();
@@ -1683,6 +1700,22 @@ test "capture leaf shares live cells with its closure across calls" {
     try std.testing.expectEqual(@as(?i32, 3034242), result.as(.int));
 }
 
+test "native callbacks copy argument windows and preserve the iteration receiver" {
+    try helpers.expectPrintsFresh(
+        \\const values = [4, 7, 2];
+        \\const receiver = { bias: 5 };
+        \\function map(value, index, source, pad) {
+        \\  return pad === undefined && source === values ? this.bias + value + index : -100;
+        \\}
+        \\function add(sum, value) { return sum + value }
+        \\for (let i = 0; i < 2; ++i) print(values.map(map, receiver).reduce(add, 0));
+    ,
+        \\31
+        \\31
+        \\
+    );
+}
+
 test "inline empty leaf warm constructor preserves miss fallback and ownership" {
     const js = helpers.sharedTestEngine();
     defer helpers.endSharedTest();
@@ -1715,6 +1748,8 @@ test "inline empty leaf warm constructor preserves miss fallback and ownership" 
 
     // A fresh Machine has neither Entry nor arena backing. The speculative
     // arm must miss without consuming the source or changing call depth.
+    const initial_stack_bytes = rt.stack.bytecode_bytes;
+    const leaf_bytes = @as(usize, resolved.fb.stack_size) * @sizeOf(core.JSValue);
     try l0_stack.pushOwned(callable);
     var region_start = l0_stack.topPtr() - 1;
     l0_stack.setTopPtr(region_start);
@@ -1726,6 +1761,7 @@ test "inline empty leaf warm constructor preserves miss fallback and ownership" 
 
     const first = try machine.pushEmptyLeafCall(.sloppy_global, global, &l0_stack, resolved.fb, resolved.call_facts, region_start);
     try std.testing.expect(first.isEmptyLeaf());
+    try std.testing.expectEqual(initial_stack_bytes + leaf_bytes, rt.stack.bytecode_bytes);
     machine.popReturnedEmptyLeaf(ctx.runtime);
     try std.testing.expectEqual(initial_call_depth, ctx.runtime.stack.call_depth);
     const steady_bytes = rt.allocation_diagnostics.allocated_bytes;
@@ -1740,10 +1776,12 @@ test "inline empty leaf warm constructor preserves miss fallback and ownership" 
     const warm = machine.tryPushEmptyLeafCallFast(.sloppy_global, ctx.runtime, global, &l0_stack, resolved.fb, resolved.call_facts, region_start, l0_resume_pc, &fresh) orelse
         return error.Unexpected;
     try std.testing.expect(warm.isEmptyLeaf());
+    try std.testing.expectEqual(initial_stack_bytes + leaf_bytes, rt.stack.bytecode_bytes);
     try std.testing.expectEqual(alloc_calls, rt.allocation_diagnostics.alloc_calls);
     try std.testing.expectEqual(create_calls, rt.allocation_diagnostics.create_calls);
     machine.popReturnedEmptyLeaf(ctx.runtime);
     try std.testing.expectEqual(steady_bytes, rt.allocation_diagnostics.allocated_bytes);
+    try std.testing.expectEqual(initial_stack_bytes, rt.stack.bytecode_bytes);
 
     // An oversized operand window cannot use the active arena chunk. The fast
     // miss is pure and the authoritative constructor owns/frees heap backing.

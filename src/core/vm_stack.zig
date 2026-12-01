@@ -254,12 +254,12 @@ pub const VmStackArena = struct {
     /// is warm; a miss leaves the arena unchanged so the authoritative `carve`
     /// path can switch or allocate a chunk and preserve heap/OOM semantics.
     pub inline fn carveActiveMarked(self: *VmStackArena, n: usize) ?ActiveCarve {
-        if (n == 0 or self.chunk_count == 0) return null;
+        if (n == 0) return null;
         const active = self.active;
         const used = self.used;
         const capacity = self.active_chunk.len;
         std.debug.assert(used <= capacity);
-        // Each chunk's actual length is authoritative.
+        // The initial empty slice also rejects every nonempty carve.
         // Keeping one capacity predicate also rejects oversized warm carves
         // without duplicating the arena-wide maximum check.
         if (capacity - used < n) return null;
@@ -384,6 +384,9 @@ test "VM stack arena active miss is pure before authoritative second chunk carve
     defer account.destroy();
     var arena: VmStackArena = .{};
     defer arena.deinit(account.nativeAllocator());
+
+    try std.testing.expect(arena.carveActiveMarked(1) == null);
+    try std.testing.expectEqualDeep(VmStackArena{}, arena);
 
     _ = arena.carve(account, VmStackArena.first_chunk_slots) orelse
         return error.TestUnexpectedResult;
