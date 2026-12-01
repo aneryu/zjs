@@ -1083,6 +1083,16 @@ noinline fn uninternedStringKeyDataValue(
     key: core.JSValue,
 ) ?PropertyFastValue {
     const atom_id = uninternedStringKeyAtom(rt, key) orelse return null;
+    // A string atom needs no kind check on an ordinary chain. Stop at a
+    // descriptor before a getter can run, or at the first exotic holder.
+    var cursor = objectFromValue(receiver);
+    while (cursor) |object| {
+        if (object.class_id != core.class.ids.object or object.hasExoticMethods()) break;
+        var slow = false;
+        if (object.findOwnDataSlotFast(atom_id, &slow)) |slot| return .{ .borrowed = slot.* };
+        if (slow) return null;
+        cursor = object.getPrototype() orelse return .{ .borrowed = core.JSValue.undefinedValue() };
+    }
     const result = atomPropertyValueForFastPath(rt, global, receiver, atom_id) orelse return null;
     return switch (result) {
         .borrowed, .owned => result,

@@ -7000,6 +7000,32 @@ test "computed string keys that were never interned read like interned ones" {
     );
 }
 
+test "computed string reads follow descriptor and prototype changes" {
+    try helpers.expectPrintsFresh(
+        \\function read(o) { return o[" member ".match(/\w+/)[0]] }
+        \\let hits = 0;
+        \\const proto = { get member() { ++hits; return this.base } };
+        \\const o = Object.assign(Object.create(proto), {base: 100});
+        \\Object.defineProperty(o, "member", {configurable: true, value: 1});
+        \\print(read(o));
+        \\Object.defineProperty(o, "member", {configurable: true, get() { ++hits; return this.base + 2 }});
+        \\print(read(o));
+        \\delete o.member;
+        \\print(read(o), hits);
+        \\Object.setPrototypeOf(o, new Proxy(proto, { get(t,k,r) { ++hits; return Reflect.get(t,k,r) }}));
+        \\print(read(o), hits);
+        \\Object.setPrototypeOf(o, null);
+        \\print(read(o));
+    ,
+        \\1
+        \\102
+        \\100 2
+        \\100 4
+        \\undefined
+        \\
+    );
+}
+
 test "computed string-key writes with uninterned keys keep set semantics" {
     // Existing own writable slots take the direct store; adds, setters,
     // read-only and frozen targets, Proxy traps and Array length keep [[Set]].
