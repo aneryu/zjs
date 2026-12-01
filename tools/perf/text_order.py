@@ -318,17 +318,23 @@ def window_order(profiles, sizes, selectors, capacity):
     # All instantiations matched by a wildcard travel together, including
     # those with no observed execution. Account for their combined length.
     seeds = sorted(masks, key=lambda key: (-masks[key].bit_count(), key))
+    return [key for group in windows(seeds, lengths, masks, capacity) for key in group]
+
+
+def windows(seeds, lengths, masks, capacity):
+    """Pack similarly used selectors together, retaining deterministic ties."""
     remaining = set(seeds)
     rank = {key: index for index, key in enumerate(seeds)}
-    order = []
+    groups = []
     for seed in seeds:
         if seed not in remaining:
             continue
         current = seed
         used = mask = 0
+        group = []
         while current is not None:
             remaining.remove(current)
-            order.append(current)
+            group.append(current)
             used += lengths[current]
             mask |= masks[current]
 
@@ -340,7 +346,91 @@ def window_order(profiles, sizes, selectors, capacity):
 
             current = min((key for key in remaining if used + lengths[key] <= capacity),
                           key=cost, default=None)
-    return order
+        groups.append(group)
+    return groups
+
+
+def startup_order(args):
+    """Reorder a profiled CLI using LLD input sections and native page traces."""
+    head, rest = args.layout.read_text().split(BEGIN)
+    previous, tail = rest.split(END)
+    fixed = set(re.findall(r'"(\.text\.[^"]+)"', head + tail))
+    sections = []
+    profile_range = None
+    lengths = collections.Counter()
+    for line in args.map.read_text().splitlines():
+        output = re.fullmatch(r'\s*([\da-f]+)\s+[\da-f]+\s+([\da-f]+)\s+\d+\s+\.text\.zjs\.profile\s*', line)
+        if output:
+            address, size = (int(field, 16) for field in output.groups())
+            profile_range = (address, address + size)
+            continue
+        match = re.fullmatch(r'\s*([\da-f]+)\s+[\da-f]+\s+([\da-f]+)\s+\d+\s+\S+:\((\.text\..+)\)', line)
+        if match:
+            address, size, section = match.groups()
+            family = section_patterns(section.removeprefix(".text.").removeprefix("unlikely."))[0]
+            length = int(size, 16)
+            sections.append((int(address, 16), length, family))
+            lengths[family] += length
+    if not sections:
+        raise ValueError("linker map contains no function sections")
+    if profile_range is None:
+        raise ValueError("linker map lacks the .text.zjs.profile output section")
+    sections.sort()
+    addresses = [address for address, _, _ in sections]
+    masks = collections.Counter()
+    first_use = collections.defaultdict(list)
+    for index, trace_file in enumerate(args.trace):
+        fields = trace_file.read_text().split()
+        if len(fields) < 3:
+            raise ValueError(f"empty or incomplete trace: {trace_file}")
+        base, extent = (int(field, 16) for field in fields[:2])
+        if not base <= profile_range[0] < profile_range[1] <= base + extent:
+            raise ValueError(f"trace mapping does not cover the profile section: {trace_file}")
+        seen = set()
+        for ordinal, page in enumerate(fields[2:]):
+            offset = int(page) * PAGE
+            if not 0 <= offset < extent:
+                raise ValueError(f"page outside trace mapping: {trace_file}")
+            pc = base + offset
+            slot = bisect.bisect_right(addresses, pc) - 1
+            if slot < 0:
+                continue
+            address, size, family = sections[slot]
+            if pc >= address + size or family in seen or family in fixed:
+                continue
+            if family.startswith(".text.zjs.op_handlers") or family in (".text.zjs.infrequent", ".text.zjs.earlyhint"):
+                continue
+            seen.add(family)
+            masks[family] |= 1 << index
+            first_use[family].append(ordinal / len(fields))
+        if not seen:
+            raise ValueError(f"trace did not touch any orderable function in the map: {trace_file}")
+    rank = sorted(masks, key=lambda s: (-masks[s].bit_count(), statistics.median(first_use[s]), s))
+    common = [s for s in rank if masks[s].bit_count() >= args.min_uses]
+    if not common:
+        raise ValueError("no function meets the shared startup threshold")
+    optional = [s for s in rank if masks[s].bit_count() < args.min_uses]
+    groups = [common, *windows(optional, lengths, masks, args.window_bytes)]
+    ordered = [[f'    *("{s}" ".text.unlikely.{s[6:]}")\n' for s in group] for group in groups]
+    emitted = {line for group in ordered for line in group}
+    # Keep the relative order of older workload-specific selectors. Starting
+    # from this output again retains the fallback mapping boundaries.
+    marker = "  /* Retained selectors from earlier profiles. */\n"
+    old = re.split(r'^  \.text\.zjs\.ordered(?:\.part\d+)?[^\n]*\n  \{\n', previous, flags=re.M)[1:]
+    blocks = [[line for line in block.split("  }")[0].splitlines(keepends=True)
+               if line.strip() and line not in emitted] for block in old]
+    stride = 1 if marker in previous else args.merge_previous
+    fallback = [sum(blocks[i:i + stride], []) for i in range(0, len(blocks), stride)]
+    output = [head, BEGIN]
+    for i, group in enumerate(ordered + [block for block in fallback if block]):
+        if i == len(ordered):
+            output.append(marker)
+        name = ".text.zjs.ordered" + (f".part{i}" if i else "")
+        placement = (f" (ALIGN(., {PAGE}) + CONSTANT(MAXPAGESIZE)) : "
+                     f"AT(LOADADDR(.text.zjs.ordered) + (ADDR({name}) - ADDR(.text.zjs.ordered)) "
+                     f"- {i} * CONSTANT(MAXPAGESIZE))" if i else " :")
+        output.extend([f"  {name}{placement}\n  {{\n", *group, "  }\n"])
+    args.layout.write_text("".join(output) + END + tail)
 
 
 def write(args, *, keep_unobserved=False, window_bytes=None):
@@ -434,6 +524,14 @@ def write(args, *, keep_unobserved=False, window_bytes=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    startup = commands.add_parser("startup-order", help="group common and optional CLI code from native page traces")
+    startup.add_argument("map", type=Path, help="LLD -Map output from the profile-script link")
+    startup.add_argument("trace", type=Path, nargs="+", help="texttrace.c output files from that executable")
+    startup.add_argument("--layout", type=Path, default=LAYOUT)
+    startup.add_argument("--min-uses", type=int, default=3)
+    startup.add_argument("--window-bytes", type=int, default=64 * 1024)
+    startup.add_argument("--merge-previous", type=int, default=4,
+                         help="combine this many earlier mappings when first converting a layout")
     script = commands.add_parser("profile-script")
     script.add_argument("out", type=Path)
     run = commands.add_parser("profile")
@@ -459,7 +557,11 @@ def main():
                        help="trace from the same binary to order sections outside the primary workloads (repeatable)")
     embed.add_argument("--std-dir", type=Path, help="std_dir of the Zig toolchain used for the profiling host")
     args = parser.parse_args()
-    if args.command == "profile-script":
+    if args.command == "startup-order":
+        if min(args.min_uses, args.window_bytes, args.merge_previous) < 1:
+            startup.error("min-uses, window-bytes and merge-previous must be positive")
+        startup_order(args)
+    elif args.command == "profile-script":
         profile_script(args.out)
     elif args.command == "profile":
         profile(args)

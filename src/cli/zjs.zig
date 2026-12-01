@@ -4,6 +4,10 @@
 const runtime_owner = @import("zjs").core.runtime;
 const std = @import("std");
 const cli_process = @import("cli_process.zig");
+const file_startup = @import("file_startup.zig");
+comptime {
+    file_startup.register();
+}
 const zjs = @import("zjs");
 const host = @import("zjs_host");
 const sort_erased = zjs.sort_erased;
@@ -356,7 +360,8 @@ fn run(args: std.process.Args, args_allocator: std.mem.Allocator, allocator: std
 fn execute(allocator: std.mem.Allocator, io: std.Io, command: *Command) !void {
     const runtime_options = command.options;
 
-    if (command.source == null) zjs.prefetchStartupCode();
+    const startup = if (command.source == null) file_startup.active() else null;
+    if (command.source == null and startup == null) zjs.prefetchStartupCode();
     var owned_source = loadSource(command, allocator, io);
     defer if (owned_source) |bytes| allocator.free(bytes);
     const source = command.source.?;
@@ -392,6 +397,12 @@ fn execute(allocator: std.mem.Allocator, io: std.Io, command: *Command) !void {
     errdefer event_loop.deinit();
 
     host.file_modules.install(ctx.core);
+    var loader = host.file_modules.loader;
+    if (startup) |state| {
+        loader.ptr = state;
+        loader.resolve = resolveFileForStartup;
+        ctx.core.module_source_loader = &loader;
+    }
     setupHost(ctx, script_args, runtime_options, &opcode_profile, io) catch |err|
         cli_process.fatal(io, 1, &.{ "zjs: context init failed: ", @errorName(err), "\n" });
     // Install the file-loader dynamic import for every mode, mirroring qjs
@@ -494,6 +505,13 @@ fn loadSource(command: *Command, allocator: std.mem.Allocator, io: std.Io) ?[]co
     const bytes = readSourceOrExit(io, command.path, allocator);
     command.source = bytes;
     return bytes;
+}
+
+fn resolveFileForStartup(ptr: ?*anyopaque, allocator: std.mem.Allocator, referrer: ?[]const u8, specifier: []const u8, mode: zjs.core.context.ModuleSourceLoader.Resolution) error{ OutOfMemory, ModuleNotFound }![]u8 {
+    const path = try host.file_modules.loader.resolve(null, allocator, referrer, specifier, mode);
+    const startup: *file_startup.FileStartup = @ptrCast(@alignCast(ptr.?));
+    if (mode == .static_import or mode == .dynamic_import) startup.forImport(path);
+    return path;
 }
 
 /// File bytes owned by `allocator`. A failed read exits 1.

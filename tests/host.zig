@@ -41,6 +41,10 @@ test "file loader resolves the file URLs it hands out as import.meta.url" {
     try host.testing.file_modules.case1();
 }
 
+test "file loader preserves module identity through file and directory symlinks" {
+    try host.testing.file_modules.case3();
+}
+
 test "file loader reads a file that reports its length into one allocation of that length" {
     try host.testing.file_modules.case2();
 }

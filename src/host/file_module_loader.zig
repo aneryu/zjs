@@ -46,17 +46,34 @@ fn resolve(_: ?*anyopaque, allocator: std.mem.Allocator, referrer: ?[]const u8, 
 fn canonicalPath(allocator: std.mem.Allocator, path: []u8) ![]u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
     var resolved: [std.fs.max_path_bytes]u8 = undefined;
-    const resolved_len = std.Io.Dir.cwd().realPathFile(io, path, &resolved) catch return path;
+    const resolved_len = existingFilePath(io, path, &resolved) catch return path;
     defer allocator.free(path);
     var canonical = resolved[0..resolved_len];
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.Io.Dir.cwd().realPathFile(io, ".", &cwd_buffer)) |cwd_len| {
+    const cwd_path = if (builtin.os.tag == .linux)
+        std.Io.Dir.cwd().realPath(io, &cwd_buffer)
+    else
+        std.Io.Dir.cwd().realPathFile(io, ".", &cwd_buffer);
+    if (cwd_path) |cwd_len| {
         const cwd = cwd_buffer[0..cwd_len];
         if (canonical.len > cwd.len + 1 and std.mem.startsWith(u8, canonical, cwd) and std.fs.path.isSep(canonical[cwd.len])) {
             canonical = canonical[cwd.len + 1 ..];
         }
     } else |_| {}
     return allocator.dupe(u8, canonical);
+}
+
+/// On Linux the kernel can resolve all components, including symlinks, in a
+/// single path walk. Keep libc's resolver available when procfs is absent.
+fn existingFilePath(io: std.Io, path: []const u8, buffer: []u8) !usize {
+    const cwd = std.Io.Dir.cwd();
+    if (builtin.os.tag == .linux) {
+        const file = cwd.openFile(io, path, .{ .path_only = true }) catch return cwd.realPathFile(io, path, buffer);
+        defer file.close(io);
+        const len = file.realPath(io, buffer) catch return cwd.realPathFile(io, path, buffer);
+        if (std.fs.path.isAbsolute(buffer[0..len]) and !std.mem.endsWith(u8, buffer[0..len], " (deleted)")) return len;
+    }
+    return cwd.realPathFile(io, path, buffer);
 }
 
 fn read(_: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
@@ -114,7 +131,7 @@ fn metadataUrl(_: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) !
     if (builtin.os.tag == .windows) return fileUrlFromPath(allocator, path);
     const io = std.Io.Threaded.global_single_threaded.io();
     var resolved: [std.fs.max_path_bytes]u8 = undefined;
-    const resolved_len = std.Io.Dir.cwd().realPathFile(io, path, &resolved) catch {
+    const resolved_len = existingFilePath(io, path, &resolved) catch {
         // Pseudo filenames and missing files preserve the previous host URL
         // policy: absolute paths get a scheme; other names remain verbatim.
         if (std.mem.startsWith(u8, path, "/")) return fileUrlFromPath(allocator, path);
@@ -204,6 +221,39 @@ pub const tests = if (@import("builtin").is_test) struct {
         for ([_][]const u8{ "file://host/x.mjs", "file://", "file:///x%2", "file:///x%+1", "file:///x%00" }) |bad| {
             try std.testing.expectError(error.ModuleNotFound, pathFromFileUrl(allocator, bad));
         }
+    }
+
+    pub fn case3() !void {
+        if (builtin.os.tag != .linux) return error.SkipZigTest;
+        const io = std.testing.io;
+        const allocator = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(io, "modules", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "modules/lib (deleted)", .data = "" });
+        try tmp.dir.symLink(io, "modules", "via", .{ .is_directory = true });
+        try tmp.dir.symLink(io, "via/lib (deleted)", "alias.mjs", .{});
+        const referrer = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/main.mjs", .{tmp.sub_path});
+        defer allocator.free(referrer);
+        try tmp.dir.writeFile(io, .{ .sub_path = "modules/plain.mjs", .data = "" });
+        try tmp.dir.symLink(io, "via/plain.mjs", "plain-alias.mjs", .{});
+        const plain = try resolve(null, allocator, referrer, "./plain-alias.mjs", .static_import);
+        defer allocator.free(plain);
+        const plain_expected = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/modules/plain.mjs", .{tmp.sub_path});
+        defer allocator.free(plain_expected);
+        try std.testing.expectEqualStrings(plain_expected, plain);
+        const expected = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/modules/lib (deleted)", .{tmp.sub_path});
+        defer allocator.free(expected);
+        const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, expected, allocator);
+        defer allocator.free(absolute);
+        for ([_][]const u8{ "./alias.mjs", "./via/lib (deleted)", absolute }) |spelling| {
+            const key = try resolve(null, allocator, referrer, spelling, .static_import);
+            defer allocator.free(key);
+            try std.testing.expectEqualStrings(expected, key);
+        }
+        const missing = try resolve(null, allocator, referrer, "./via/missing.mjs", .dynamic_import);
+        defer allocator.free(missing);
+        try std.testing.expect(std.mem.endsWith(u8, missing, "/via/missing.mjs"));
     }
 
     /// A file that reports its length costs one allocation of that length;

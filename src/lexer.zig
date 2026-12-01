@@ -536,28 +536,22 @@ pub const Lexer = struct {
         if (self.peek() == '\\' or self.peek() >= 0x80) return false;
 
         const start = self.pos;
-        const start_line = self.line;
-        const start_col = self.col;
         // The atom table's spelling hash, folded into this walk.
         var hash = AtomTable.asciiIdentifierHashStep(0, self.peek());
-        self.bump();
-        while (self.pos < self.source.len) {
-            const c = self.peek();
-            if (isAsciiIdentContinue(c)) {
-                hash = AtomTable.asciiIdentifierHashStep(hash, c);
-                self.bump();
-                continue;
+        var end = start + 1;
+        while (end < self.source.len) : (end += 1) {
+            const c = self.source[end];
+            if (!isAsciiIdentContinue(c)) {
+                if (c == '\\' or c >= 0x80) return false;
+                break;
             }
-            if (c == '\\' or c >= 0x80) {
-                self.pos = start;
-                self.line = start_line;
-                self.col = start_col;
-                return false;
-            }
-            break;
+            hash = AtomTable.asciiIdentifierHashStep(hash, c);
         }
-
-        const lexeme = self.source[start..self.pos];
+        // Each ASCII identifier byte occupies one column. Leave the cursor
+        // at the start until the whole spelling is known to follow this path.
+        const lexeme = self.source[start..end];
+        self.pos = end;
+        self.col += @intCast(lexeme.len);
         try self.emitIdentifierOrKeywordHashed(out, lexeme, false, hash);
         return true;
     }

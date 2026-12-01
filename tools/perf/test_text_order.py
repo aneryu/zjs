@@ -8,6 +8,42 @@ import text_order
 
 
 class TextOrderTest(unittest.TestCase):
+    def test_startup_windows_retain_unseen_selectors_and_reproduce_the_layout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            layout = directory / "input.ld"
+            old = '    *(".text.legacy" ".text.unlikely.legacy")\n'
+            suffix = '    *(".text.fixed")\n'
+            layout.write_text(text_order.BEGIN + "  .text.zjs.ordered :\n  {\n" +
+                              old + "  }\n" + text_order.END + suffix)
+            link_map = directory / "input.map"
+            link_map.write_text(" 1000 1000 2010 4096 .text.zjs.profile\n"
+                                " 1000 1000 10 4 obj:(.text.startup)\n"
+                                " 2000 2000 10 4 obj:(.text.optional)\n"
+                                " 3000 3000 10 4 obj:(.text.fixed)\n")
+            files = [directory / "one", directory / "two"]
+            files[0].write_text("1000 3000\n0\n1\n2\n")
+            files[1].write_text("1000 3000\n0\n")
+            args = argparse.Namespace(layout=layout, map=link_map, trace=files,
+                                      min_uses=2, window_bytes=4096, merge_previous=4)
+            text_order.startup_order(args)
+            result = layout.read_text()
+            self.assertLess(result.index('".text.startup"'), result.index(".text.zjs.ordered.part1"))
+            self.assertLess(result.index('".text.optional"'), result.index(old))
+            self.assertEqual(result.count('".text.fixed"'), 1)
+            text_order.startup_order(args)
+            self.assertEqual(layout.read_text(), result)
+            files[1].write_text("1000 3000\n")
+            with self.assertRaisesRegex(ValueError, "incomplete trace"):
+                text_order.startup_order(args)
+            self.assertEqual(layout.read_text(), result)
+            for trace, error in [("1000 3000\n0\n3\n", "page outside"),
+                                 ("2000 3000\n0\n", "does not cover")]:
+                files[1].write_text(trace)
+                with self.assertRaisesRegex(ValueError, error):
+                    text_order.startup_order(args)
+                self.assertEqual(layout.read_text(), result)
+
     def test_supplemental_traces_preserve_startup_order_and_rank_remaining_sections(self):
         symbols = {0x100: (8, "init"), 0x200: (8, "vm"), 0x300: (8, "replace"), 0x400: (8, "slice")}
         with tempfile.TemporaryDirectory() as tmp:

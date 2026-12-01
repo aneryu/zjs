@@ -60,6 +60,7 @@ pub const DataPropertyOptions = src.DataPropertyOptions;
 pub const printSmallInlineProbe = src.printSmallInlineProbe;
 
 test {
+    _ = @import("src/cli/file_startup.zig");
     _ = src;
     _ = @import("zjs_host");
     if (@import("build_options").zjs_unified_test_suite) {

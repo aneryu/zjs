@@ -574,6 +574,26 @@ test "G1/P0: template token normalizes raw CR line terminators" {
     try std.testing.expectEqualStrings("\n\n", tok.payload.str.raw_bytes);
 }
 
+test "lexer ASCII identifier scan preserves columns at escapes, Unicode and EOF" {
+    var env = try LexerTestEnv.init();
+    defer env.deinit();
+    var lx = env.lexer("abc12 defé x\\u0061\r\nend9");
+    const Position = struct { kind: t.Kind, line: u32, column: u32 };
+    for ([_]Position{
+        .{ .kind = .ident, .line = 1, .column = 1 },
+        .{ .kind = .ident, .line = 1, .column = 7 },
+        .{ .kind = .ident, .line = 1, .column = 12 },
+        .{ .kind = .ident, .line = 2, .column = 1 },
+        .{ .kind = .eof, .line = 2, .column = 5 },
+    }) |expected| {
+        var tok = try lx.next();
+        defer freeToken(&lx, &tok);
+        try std.testing.expectEqual(expected.kind, tok.kind);
+        try std.testing.expectEqual(expected.line, tok.line_num);
+        try std.testing.expectEqual(expected.column, tok.col_num);
+    }
+}
+
 test "template snapshots borrow unchanged source and own transformed bytes" {
     var env = try LexerTestEnv.init();
     defer env.deinit();
