@@ -356,6 +356,7 @@ fn run(args: std.process.Args, args_allocator: std.mem.Allocator, allocator: std
 fn execute(allocator: std.mem.Allocator, io: std.Io, command: *Command) !void {
     const runtime_options = command.options;
 
+    if (command.source == null) zjs.prefetchStartupCode();
     var owned_source = loadSource(command, allocator, io);
     defer if (owned_source) |bytes| allocator.free(bytes);
     const source = command.source.?;
