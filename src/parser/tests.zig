@@ -741,6 +741,29 @@ test "F1.4: line_num and col_num are 1-based" {
     try std.testing.expectEqual(@as(u32, 3), b.col_num);
 }
 
+test "lexer comment runs preserve line breaks and token columns" {
+    var env = try LexerTestEnv.init();
+    defer env.deinit();
+    const pad = "abcdefghijklmnop";
+    const Case = struct { source: []const u8, line: u32, column: u32 };
+    for ([_]Case{
+        .{ .source = "/*" ++ pad ++ pad ++ "é*/    x", .line = 1, .column = 42 },
+        .{ .source = "/*" ++ pad ++ "*\r\n" ++ pad ++ "*/\t x", .line = 2, .column = 21 },
+        .{ .source = "//" ++ pad ++ "é\u{2028}  x", .line = 2, .column = 3 },
+        .{ .source = "/*" ++ pad ++ "\u{2029}*/x", .line = 2, .column = 3 },
+    }) |case| {
+        var lx = env.lexer(case.source);
+        var token = try lx.next();
+        defer freeToken(&lx, &token);
+        try std.testing.expectEqual(t.Kind.ident, token.kind);
+        try std.testing.expectEqual(case.line, token.line_num);
+        try std.testing.expectEqual(case.column, token.col_num);
+        try std.testing.expectEqual(case.line > 1, lx.got_lf);
+    }
+    var lx = env.lexer("/*" ++ pad ++ pad);
+    try std.testing.expectError(error.UnterminatedComment, lx.next());
+}
+
 // ---- comprehensive --------------------------------------------------
 
 test "F1: end-to-end lex of a small program" {

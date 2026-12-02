@@ -122,7 +122,7 @@ pub const FileStartup = struct {
         self.request(budget);
         // Linux bounds executable read-ahead at VMA boundaries. Give rare
         // paths smaller windows so one use does not pull in a whole mapping.
-        const stripe = @max(self.page, 16 * 1024);
+        const stripe = @max(self.page, 64 * 1024);
         const from = budget - window;
         for (self.headers) |h| {
             if (h.type != .LOAD or !h.flags.X or h.filesz == 0) continue;
@@ -153,13 +153,19 @@ pub const FileStartup = struct {
 };
 
 fn sourceBudget(bytes: usize) usize {
-    const step = 64 * 1024;
-    const steps: usize = @min(bytes / 2048, (max_budget - base_budget) / step);
-    return base_budget + steps * step;
+    const step: usize = 64 * 1024;
+    // Front-load common startup code. Medium-sized entries can use the
+    // optional mappings on demand; extend the prefix for larger sources.
+    const steps = @min(bytes / 2048, 4) + bytes / step;
+    return base_budget + @min(steps, (max_budget - base_budget) / step) * step;
 }
 
 test "file startup budget grows by source size and stays bounded" {
     try std.testing.expectEqual(base_budget, sourceBudget(0));
     try std.testing.expectEqual(base_budget + 64 * 1024, sourceBudget(2048));
+    try std.testing.expectEqual(1536 * 1024, sourceBudget(8192));
+    try std.testing.expectEqual(1536 * 1024, sourceBudget(65535));
+    try std.testing.expectEqual(1600 * 1024, sourceBudget(65536));
+    try std.testing.expectEqual(max_budget, sourceBudget(128 * 1024));
     try std.testing.expectEqual(max_budget, sourceBudget(std.math.maxInt(usize)));
 }

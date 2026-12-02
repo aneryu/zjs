@@ -377,7 +377,10 @@ pub const Lexer = struct {
         while (self.pos < self.source.len) {
             const c = self.peek();
             if (c == ' ' or c == '\t' or c == 0x0B or c == 0x0C) {
-                self.bump();
+                var end = self.pos + 1;
+                while (end < self.source.len and self.source[end] == c) end += 1;
+                self.col += @intCast(end - self.pos);
+                self.pos = end;
                 continue;
             }
             if (c >= 0x80) {
@@ -432,11 +435,28 @@ pub const Lexer = struct {
 
     fn skipLineComment(self: *Lexer) Error!void {
         while (self.pos < self.source.len) {
+            self.skipCommentAscii(false);
+            if (self.pos == self.source.len) return;
             const c = self.peek();
             if (c == '\n' or c == '\r') return;
             if (nonAsciiLineTerminator(self.source[self.pos..]) != null) return;
             self.bump();
         }
+    }
+
+    /// Consume an ASCII run with no line break or possible comment delimiter.
+    /// Leave UTF-8 and line accounting to bump at the boundary.
+    inline fn skipCommentAscii(self: *Lexer, comptime block: bool) void {
+        var end = self.pos;
+        // Keep the last byte for the block scanner's unterminated-comment
+        // diagnostic when there is no room left for a closing delimiter.
+        const limit = self.source.len - @intFromBool(block);
+        while (end < limit) : (end += 1) {
+            const c = self.source[end];
+            if (c >= 0x80 or c == '\n' or c == '\r' or (block and c == '*')) break;
+        }
+        self.col += @intCast(end - self.pos);
+        self.pos = end;
     }
 
     fn skipNonAsciiWhiteSpace(self: *Lexer) ?bool {
@@ -456,6 +476,8 @@ pub const Lexer = struct {
         self.bump(); // *
         var saw_newline = false;
         while (self.pos + 1 < self.source.len) {
+            self.skipCommentAscii(true);
+            if (self.pos + 1 >= self.source.len) break;
             if (self.peek() == '*' and self.peekAt(1) == '/') {
                 self.bump();
                 self.bump();
