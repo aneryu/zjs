@@ -440,7 +440,7 @@ pub fn parseEnumDeclaration(s: *State) Error!void {
         if (s.peekKind() == .comma) {
             try s.advance();
         } else if (s.peekKind() != .rbrace) {
-            return s.failUnexpectedToken();
+            return s.failExpectedDescription("',' or '}' after enum member");
         }
     }
 

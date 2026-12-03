@@ -236,6 +236,28 @@ zig build run-test262
 ./zig-out/bin/run-test262 -c test262.conf -d test262/test/built-ins/RegExp
 ```
 
+**Targeted diagnostics.**
+
+For a deterministic TDZ-elision regression, build a Debug CLI and run
+`python3 tools/tdz_bisect.py -- ./reproduce`. Forward the engine's stderr.
+The reproducer must return 1 only for the observed failure, 0 for success,
+and another code for setup errors. The tool checks both controls and prints
+the minimal set's source locations, pre-rewrite offsets and replay selector.
+
+To compare source-line coverage of two cases, run
+`python3 tools/diffcover.py src/parser/statements.zig --passing 'zig-out/bin/zjs pass.js' --failing 'zig-out/bin/zjs fail.js'`.
+Use the same executable with DWARF and matching sources. The tool uses GDB
+with Python support and reports lines unique to each execution. Optimized
+code can map a machine address to several lines. For test262, supply the
+runner with `-t 1 -f <case>` in each command and check its test counts.
+
+For Debug RegExp measurements, run the same workload with
+`ZJS_REGEXP_SURVEY=baseline` and `ZJS_REGEXP_SURVEY=candidate`. Each
+`[regexp-survey]` line describes one execution entering the matcher:
+`eligible` records whether it reached a qualifying greedy class loop,
+and `frames` counts all backtrack frames pushed during that execution.
+Both modes classify the same loops. Baseline runs their original executor.
+
 **Per-change close-out.** After implementation stabilizes:
 
 ```sh

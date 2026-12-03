@@ -233,6 +233,9 @@ const REUndo = extern struct {
 };
 
 const REExecContext = struct {
+    // Present only in Debug builds. Count calls reaching proven one-pass loops
+    // and actual frame pushes for paired runs of the same workload.
+    survey: if (@import("builtin").mode == .debug) ?*LoopSurvey else void,
     allocator: std.mem.Allocator,
     cbuf: [*]const u8,
     cbuf_end: usize,
@@ -526,6 +529,16 @@ fn execCaptureSlotsParsed(
     // `undefined` is built in a temporary and copied whole, ~770 bytes of
     // dead stores per execution.
     var ctx: REExecContext = undefined;
+    var survey: LoopSurvey = .{};
+    if (@import("builtin").mode == .debug) {
+        ctx.survey = if (std.c.getenv("ZJS_REGEXP_SURVEY")) |mode| blk: {
+            survey.baseline = std.mem.eql(u8, std.mem.span(mode), "baseline");
+            break :blk &survey;
+        } else null;
+    }
+    defer if (@import("builtin").mode == .debug and ctx.survey != null) {
+        std.debug.print("[regexp-survey] eligible={d} frames={d}\n", .{ @intFromBool(survey.eligible), survey.frames });
+    };
     ctx.allocator = allocator;
     ctx.cbuf = cbuf;
     ctx.cbuf_end = input.len();
@@ -574,6 +587,32 @@ inline fn fillSlots(slots: []usize, value: usize) void {
 }
 
 //=== Execution state & backtrack interpreter ==============================
+
+const LoopSurvey = struct { baseline: bool = false, eligible: bool = false, frames: usize = 0 };
+
+// Inspect the compiler-produced continuation. Capture writes consume no
+// input. Earlier splits of a greedy repeat cannot reach end-of-input or
+// match a following literal that is excluded from the repeated class.
+const one_pass_flag: u8 = 0x80;
+
+fn onePassClassContinuation(bitmap: []const u8, inverted: bool, continuation: []const u8) bool {
+    var next = continuation;
+    while (next.len >= 2 and (next[0] == opByte(.save_end) or next[0] == opByte(.save_start))) next = next[2..];
+    if (next.len == 0) return false;
+    const op = next[0];
+    if (op == opByte(.match) or op == opByte(.line_end)) return true;
+    if (op == opByte(.char) and next.len >= 3)
+        return class8CodePointMatches(bitmap.ptr, std.mem.readInt(u16, next[1..3], .little)) == inverted;
+    if (op != opByte(.class8) and op != opByte(.not_class8)) return false;
+    const next_inverted = op == opByte(.not_class8);
+    if ((inverted and next_inverted) or next.len < 1 + class8_bitmap_len) return false;
+    for (bitmap, next[1..][0..class8_bitmap_len]) |a, b| {
+        const first = if (inverted) ~a else a;
+        const second = if (next_inverted) ~b else b;
+        if ((first & second) != 0) return false;
+    }
+    return true;
+}
 
 const ExecState = struct {
     s: *REExecContext,
@@ -711,6 +750,9 @@ const ExecState = struct {
 
     inline fn pushExecState(self: *ExecState, pc: [*]const u8, typ: REExecStateEnum) !void {
         try self.checkFrameSpace(1);
+        if (@import("builtin").mode == .debug) {
+            if (self.s.survey) |survey| survey.frames += 1;
+        }
         const undo_top = compactIndex(self.undo_len);
         self.bt_frames[self.bt_len] = .{
             .pc_off = self.pcOffset(pc),
@@ -970,10 +1012,30 @@ const ExecState = struct {
         comptime cbuf_type: CbufType,
         bitmap: [*]const u8,
         inverted: bool,
-        min: u8,
+        min_and_flags: u8,
         continuation_pc: [*]const u8,
     ) !bool {
         var count: usize = 0;
+        const min = min_and_flags & ~one_pass_flag;
+        var one_pass = min_and_flags & one_pass_flag != 0;
+        if (@import("builtin").mode == .debug) {
+            if (self.s.survey) |survey| {
+                survey.eligible = survey.eligible or one_pass;
+                if (survey.baseline) one_pass = false;
+            }
+        }
+        if (one_pass) {
+            const start = self.cptr;
+            while (self.cptr < self.cbuf_end) {
+                const before = self.cptr;
+                if (class8CodePointMatches(bitmap, self.getCharUnchecked(cbuf_type)) == inverted) {
+                    self.cptr = before;
+                    break;
+                }
+                try self.s.pollTimeout();
+            }
+            return min == 0 or self.cptr != start;
+        }
         var last_candidate: ?usize = if (min == 0) self.cptr else null;
         while (self.cptr < self.cbuf_end) {
             const before = self.cptr;
@@ -1183,7 +1245,7 @@ fn lreExecBacktrack(
                 },
                 .loop_class8_g, .loop_not_class8_g => {
                     const min = st.getU8();
-                    if (min > 1) return error.BytecodeCorrupt;
+                    if (min & ~one_pass_flag > 1) return error.BytecodeCorrupt;
                     const bitmap = st.pc;
                     st.pc += class8_bitmap_len;
                     if (!try st.scanGreedyClass8(cbuf_type, bitmap, opcode == .loop_not_class8_g, min, st.pc)) break :dispatch_once;
@@ -1784,6 +1846,26 @@ test "regexp class compilation amortizes allocations across ordinary atoms" {
     try std.testing.expectEqualSlices(u8, one, many);
     // Container growth is permitted. A temporary allocation per atom is not.
     try std.testing.expect(counted.allocations < 128);
+}
+
+test "regexp one-pass class scan polls while consuming a long run" {
+    const Abort = struct {
+        fn check(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    var compiled = try compilePatternWithFlagsAndOptions(std.testing.allocator, "^[0-9]+:", .{}, .{});
+    defer compiled.deinit(std.testing.allocator);
+    var slots: [2]usize = undefined;
+    var counter: i32 = 2;
+    try std.testing.expectError(error.Timeout, execCaptureSlotsSliceTrustedWithOptions(
+        std.testing.allocator,
+        compiled.bytecode,
+        .{ .latin1 = "123456789:" },
+        0,
+        .{ .host = .{ .checkTimeout = Abort.check, .interrupt_counter = &counter } },
+        &slots,
+    ));
 }
 
 fn parseGroupNameAt(pattern: []const u8, index: *usize) CompileError![]const u8 {
@@ -4074,6 +4156,11 @@ fn reComputeRegisterCount(code: []u8) CompileError!u8 {
         const op: REOPCodeEnum = @fromBackingInt(@intCast(code[pos]));
         var len = opFixedSize(op) orelse return error.InvalidPattern;
         switch (op) {
+            .loop_class8_g, .loop_not_class8_g => {
+                if (pos + len > code.len) return error.InvalidPattern;
+                if (onePassClassContinuation(code[pos + 2 .. pos + len], op == .loop_not_class8_g, code[pos + len ..]))
+                    code[pos + 1] |= one_pass_flag;
+            },
             .set_i32, .set_char_pos => {
                 if (pos + 2 > code.len) return error.InvalidPattern;
                 code[pos + 1] = @intCast(stack_size);

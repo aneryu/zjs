@@ -27,11 +27,10 @@
 //! digit string and pads zeros past 17 digits, so `(1.005).toFixed(2)` and
 //! `(0.1).toPrecision(30)` come out wrong, and it has no radix mode.
 //!
-//! Radix-10 shortest uses Ryu instead of descending `WordInt` trials.
-//! On powers of two the rounding interval is asymmetric and Ryu
-//! emits the genuinely shortest string (`2**-1017` → `7.120236347223045e-307`,
-//! same as V8 / JSC). Both parse back to the same double; the spec wants
-//! the fewest digits.
+//! Radix-10 shortest uses unrounded scaling, checked against Ryū in tests.
+//! On normal powers of two above the smallest normal, the interval is asymmetric.
+//! Accounting for both ends gives the shortest string even there
+//! (`2**-1017` → `7.120236347223045e-307`).
 //!
 //! Parsing tries Clinger, then Eisel-Lemire, then the `WordInt` path.
 //! Accepted and rejected bytes follow the JS number grammars.
@@ -1183,7 +1182,7 @@ fn stripFracLeadingZero(body: []u8, len: usize) usize {
 }
 
 // ============================================================
-// f64 → digits (Ryu for radix-10 shortest; WordInt otherwise)
+// f64 → digits (unrounded scaling for radix-10 shortest; WordInt otherwise)
 // ============================================================
 
 const fixed_magnitude_slack: i32 = 10;
@@ -1419,10 +1418,76 @@ fn shortestDecimalRyu(ieee: Ieee64) ShortestDecimal {
     return .{ .mantissa = vr + @intFromBool(round_up), .exponent = e10 + removed };
 }
 
-/// Radix-10 shortest via Ryu: digits into `tmp1`.
+// Cox, "Floating-Point Printing and Parsing Can Be Simple And Fast".
+// Adapted from Go's internal/strconv/uscale.go (The Go Authors, see LICENSE).
+// A normalized power of ten, rounded upward to 128 bits and represented
+// as hi * 2^64 - lo. Powers of two in 10^p disappear on normalization.
+const DecimalPower = struct { hi: u64, lo: u64 };
+const shortest_min_power = -292;
+const shortest_powers = lookup_table.store(".rodata.zjs.decimal", blk: {
+    @setEvalBranchQuota(2_000_000);
+    const Big = u1024;
+    var powers: [324 - shortest_min_power + 1]DecimalPower = undefined;
+    var five: Big = 1;
+    for (0..325) |magnitude| {
+        const bits = @bitSizeOf(Big) - @as(usize, @clz(five));
+        const normalized: Big = if (bits <= 128)
+            five << @intCast(128 - bits)
+        else
+            ((five - 1) >> @intCast(bits - 128)) + 1;
+        powers[magnitude + (-shortest_min_power)] = decimalPower(normalized);
+        if (magnitude > 0 and magnitude <= -shortest_min_power) {
+            const numerator = @as(Big, 1) << @intCast(127 + bits);
+            powers[-shortest_min_power - magnitude] = decimalPower((numerator - 1) / five + 1);
+        }
+        five *= 5;
+    }
+    break :blk powers;
+});
+
+fn decimalPower(comptime value: comptime_int) DecimalPower {
+    const low: u64 = @truncate(value);
+    return .{ .hi = @as(u64, @intCast(value >> 64)) + @intFromBool(low != 0), .lo = 0 -% low };
+}
+
+// The low two bits retain the half and sticky bits until final rounding.
+fn unroundedScale(x: u64, power: DecimalPower, shift: u6) u64 {
+    const product = @as(u128, x) * power.hi;
+    const high: u64 = @truncate(product >> 64);
+    const truncated = high >> shift;
+    if (truncated << shift != high) return truncated | 1;
+    const middle: u64 = @truncate(product);
+    const correction: u64 = @truncate((@as(u128, x) * power.lo) >> 64);
+    const corrected = high - @intFromBool(middle < correction);
+    return (corrected >> shift) | @intFromBool(middle -% correction > 1);
+}
+
+fn shortestDecimalUnrounded(ieee: Ieee64) ShortestDecimal {
+    const normal = ieee.biased_exp != 0;
+    const raw: u64 = ieee.frac | (@as(u64, @intFromBool(normal)) << 52);
+    const shift: u6 = @intCast(@clz(raw)); // finite, nonzero
+    const exponent = @as(i32, @max(ieee.biased_exp, 1)) - 1075;
+    const center = raw << shift;
+    const half_spacing = @as(u64, 1) << (shift - 1);
+    const asymmetric = ieee.frac == 0 and ieee.biased_exp > 1;
+    const log_width = if (asymmetric) (exponent * 631305 - 261663) >> 21 else (exponent * 78913) >> 18;
+    const p = -log_width;
+    const power = shortest_powers[@intCast(p - shortest_min_power)];
+    const right: u6 = @intCast(-(exponent - shift + ((p * 108853) >> 15) + 3));
+    const odd = raw & 1;
+    const lower = (unroundedScale(center - (half_spacing >> @intFromBool(asymmetric)), power, right) + odd + 3) >> 2;
+    const upper = (unroundedScale(center + half_spacing, power, right) - odd) >> 2;
+    const shorter = upper / 10;
+    if (shorter * 10 >= lower) return .{ .mantissa = shorter, .exponent = 1 - p };
+    if (lower == upper) return .{ .mantissa = lower, .exponent = -p };
+    const u = unroundedScale(center, power, right);
+    return .{ .mantissa = (u + 1 + ((u >> 2) & 1)) >> 2, .exponent = -p };
+}
+
+/// Radix-10 shortest via unrounded scaling: digits into `tmp1`.
 /// value = digits × 10^(exp - significant).
 fn shortestDecimalScale(tmp1: *WordInt, ieee: Ieee64) ScaledDigits {
-    var dec = shortestDecimalRyu(ieee);
+    var dec = shortestDecimalUnrounded(ieee);
     while (dec.mantissa % 10 == 0) {
         dec.mantissa /= 10;
         dec.exponent += 1;
@@ -2296,6 +2361,28 @@ test "parseNumberPrefix follows JS number scan rules" {
     const mid = parseNumberPrefix(hosted[2..], 0, .{ .accept_prefix_after_sign = true });
     try std.testing.expectEqual(@as(f64, -16), mid.value);
     try std.testing.expectEqual(@as(usize, 5), mid.len);
+}
+
+fn checkShortestAgainstRyu(bits: u64) !void {
+    const ieee = Ieee64.unpack(@bitCast(bits));
+    if (ieee.isNonFinite() or ieee.isZero()) return;
+    var actual = shortestDecimalUnrounded(ieee);
+    while (actual.mantissa != 0 and actual.mantissa % 10 == 0) {
+        actual.mantissa /= 10;
+        actual.exponent += 1;
+    }
+    try std.testing.expectEqual(shortestDecimalRyu(ieee), actual);
+}
+
+test "shortest decimal matches Ryu across binade boundaries and random significands" {
+    var prng = std.Random.DefaultPrng.init(42);
+    for (0..2047) |exponent| {
+        const base = @as(u64, exponent) << 52;
+        if (base != 0) try checkShortestAgainstRyu(base - 1);
+        try checkShortestAgainstRyu(base);
+        try checkShortestAgainstRyu(base + 1);
+        for (0..64) |_| try checkShortestAgainstRyu(base | prng.random().int(u52));
+    }
 }
 
 test "shortest decimal is Ryu-exact and round-trips" {

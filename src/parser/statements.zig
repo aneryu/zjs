@@ -648,7 +648,7 @@ fn parseStringStatement(s: *State) Error!void {
 }
 
 fn parseReturnStatement(s: *State) Error!void {
-    if (s.is_eval or s.return_depth == 0) return s.failUnexpectedToken();
+    if (s.is_eval or s.return_depth == 0) return s.failWithMessage(null, "'return' outside of a function");
     const statement_source = s.currentSourcePosition();
     try s.advance();
     const has_expr = s.peekKind() != .semicolon and s.peekKind() != .rbrace and !s.gotLineTerminator();
@@ -664,8 +664,9 @@ fn parseReturnStatement(s: *State) Error!void {
 
 fn parseThrowStatement(s: *State) Error!void {
     const statement_source = s.currentSourcePosition();
+    const keyword_position = s.currentDiagnosticPosition();
     try s.advance();
-    if (s.gotLineTerminator()) return s.failUnexpectedToken();
+    if (s.gotLineTerminator()) return s.failWithMessage(keyword_position, "line terminator after 'throw'");
     try expressions.parseExpr(s);
     // qjs TOK_THROW emits the keyword source immediately before
     // its source-less OP_throw.
@@ -1187,7 +1188,7 @@ const SwitchLowering = struct {
     }
 
     fn parseDefault(self: *SwitchLowering, s: *State) Error!void {
-        if (self.has_default) return s.failUnexpectedToken();
+        if (self.has_default) return s.failWithMessage(null, "duplicate 'default' clause in switch");
         try s.advance();
         try s.expectToken(.colon);
         if (self.no_match_label == null) {

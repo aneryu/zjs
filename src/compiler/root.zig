@@ -41,7 +41,7 @@ pub noinline fn compileFunction(
     var product = try resolve_variables.run(function, fd);
     defer product.deinitUncommitted();
     releaseConsumedBuilder(fd);
-    tdz_elision.run(&product);
+    tdz_elision.run(&product, fd);
     try resolve_labels.run(resolve_labels.default_layout, function, fd, &product);
 }
 

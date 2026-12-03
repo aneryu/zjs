@@ -2055,6 +2055,21 @@ test "RegExp exec result template preserves metadata groups and indices" {
     , "1|a|1|ba|true\n2|a|a|1|ba|a|1|2|1|2\n");
 }
 
+test "RegExp one-pass class repeats preserve capture ranges and fallback splits" {
+    try helpers.expectPrints(
+        \\var r = /([0-9]+):([^:]*):/dgy;
+        \\var m = r.exec("12:ab:");
+        \\print([m[1], m[2], m.indices[1], m.indices[2], r.lastIndex].join("|"));
+        \\print(r.exec("12:ab:") === null, r.lastIndex);
+        \\print(/^([a-z]+)z$/.exec("fizz")[1]);
+        \\print(/^([a-z]+)[0-9]/.exec("abc9")[1], /^([a-z]+)[xyz]/.exec("fizz")[1]);
+        \\print(/^([^:]+):/u.exec("🙂:")[1].length);
+        \\print(/^([0-9]*):$/.exec(":")[1].length);
+        \\print(/^([a-z]+)Z$/i.exec("fizz")[1]);
+        \\print(/^[^:]+$/m.exec("a\nb:")[0]);
+    , "12|ab|0,2|3,5|6\ntrue 0\nfiz\nabc fiz\n2\n0\nfiz\na\n");
+}
+
 test "RegExp compiler stack overflow is a catchable SyntaxError" {
     try helpers.expectPrints(
         \\try { new RegExp("(?:".repeat(40000)); print("no throw"); } catch(e) { print(e.name + ":" + e.message); }

@@ -57,7 +57,9 @@ const max_instructions = 1 << 16;
 /// the hot ones, and in a large script they are most of the compile time.
 const max_code_bytes = 2048;
 
-pub fn run(product: *resolve_variables.ResolvedProduct) void {
+const FunctionDef = bytecode.function_def.FunctionDef;
+
+pub fn run(product: *resolve_variables.ResolvedProduct, fd: *const FunctionDef) void {
     // Only functions with a loop: that is where a removed check repeats and
     // where the plain forms let `resolve_labels` fuse `i++` and friends.
     // The labels already say whether any jump goes backward, so straight-line
@@ -66,14 +68,14 @@ pub fn run(product: *resolve_variables.ResolvedProduct) void {
     for (product.label_slots[0..product.label_len]) |slot| {
         if (slot.flags.backward_target) {
             // An allocation failure leaves the original runtime checks intact.
-            runChecked(product) catch return;
+            runChecked(product, fd) catch return;
             return;
         }
     }
 }
 
 // Keep the analysis buffer off the compiler's stack for straight-line code.
-noinline fn runChecked(product: *resolve_variables.ResolvedProduct) !void {
+noinline fn runChecked(product: *resolve_variables.ResolvedProduct, fd: *const FunctionDef) !void {
     const code = product.code[0..product.code_len];
     var scratch_buffer: [4 * 1024]u8 = undefined;
     var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buffer, product.memory);
@@ -211,12 +213,53 @@ noinline fn runChecked(product: *resolve_variables.ResolvedProduct) !void {
         }
     }
 
+    const filter = RewriteFilter.init(fd);
     for (items, 0..) |node, index| {
         if (!reached[index] or node.rewrite == 0) continue;
         if (state[index] & bit(node.slot) == 0) continue;
+        if (filter) |active| if (!active.allows(node.pc)) continue;
         product.code[node.pc] = node.rewrite;
     }
 }
+
+// Debug-only protocol used by tools/tdz_bisect.py. Function source keeps
+// distinct eval bodies at the same displayed file and coordinates separate.
+const RewriteFilter = struct {
+    selector: []const u8,
+    seed: u64,
+    fd: *const FunctionDef,
+
+    fn init(fd: *const FunctionDef) ?RewriteFilter {
+        if (@import("builtin").mode != .debug) return null;
+        const raw = std.c.getenv("ZJS_TDZ_BISECT") orelse return null;
+        const hash = std.hash.Wyhash.hash;
+        var seed = hash(0, fd.atoms.name(fd.filename) orelse "");
+        seed = hash(seed, fd.atoms.name(fd.func_name) orelse "");
+        seed = hash(seed, std.mem.asBytes(&fd.line_num));
+        seed = hash(seed, std.mem.asBytes(&fd.col_num));
+        if (fd.source_text) |source| seed = hash(seed, source.bytes());
+        return .{ .selector = std.mem.span(raw), .seed = seed, .fd = fd };
+    }
+
+    fn allows(self: RewriteFilter, pc: u32) bool {
+        const id = std.hash.Wyhash.hash(self.seed, std.mem.asBytes(&pc));
+        if (std.mem.eql(u8, self.selector, "list")) {
+            std.debug.print("[tdz {x:0>16}] {s}:{d}:{d} {s} pc={d}\n", .{
+                id,              self.fd.atoms.name(self.fd.filename) orelse "?",            self.fd.line_num,
+                self.fd.col_num, self.fd.atoms.name(self.fd.func_name) orelse "<anonymous>", pc,
+            });
+            return true;
+        }
+        var ranges = std.mem.tokenizeScalar(u8, self.selector, ',');
+        while (ranges.next()) |range| {
+            if (range.len != 33 or range[16] != '-') @panic("invalid ZJS_TDZ_BISECT range");
+            const first = std.fmt.parseInt(u64, range[0..16], 16) catch @panic("invalid TDZ site");
+            const last = std.fmt.parseInt(u64, range[17..], 16) catch @panic("invalid TDZ site");
+            if (first <= id and id <= last) return true;
+        }
+        return false;
+    }
+};
 
 const no_node = std.math.maxInt(u32);
 

@@ -10240,8 +10240,6 @@ test "parser error long tail names the unexpected source token" {
         source: []const u8,
         message: []const u8,
     }{
-        .{ .source = "return 1;", .message = "unexpected return" },
-        .{ .source = "throw\n1;", .message = "unexpected number" },
         .{ .source = "new.target;", .message = "unexpected identifier" },
         .{ .source = "object.#missing;", .message = "unexpected private name" },
         .{ .source = "{ using resource; }", .message = "expected '=', got ';'" },
@@ -10255,6 +10253,26 @@ test "parser error long tail names the unexpected source token" {
         defer parsed.deinit();
         const syntax_error = parsed.syntax_error orelse return error.TestExpectedEqual;
         try std.testing.expectEqualStrings(case.message, syntax_error.message);
+    }
+}
+
+test "statement diagnostics identify the offending source token" {
+    const rt = try core.JSRuntime.create(std.testing.allocator, .{});
+    defer rt.destroy();
+    const cases = [_]struct { source: []const u8, message: []const u8, column: u32 }{
+        .{ .source = "return 1;", .message = "'return' outside of a function", .column = 1 },
+        .{ .source = "  throw\n1;", .message = "line terminator after 'throw'", .column = 3 },
+        .{ .source = "  throw /*\n*/ error;", .message = "line terminator after 'throw'", .column = 3 },
+        .{ .source = "switch (x) { default: break; default: break; }", .message = "duplicate 'default' clause in switch", .column = 30 },
+        .{ .source = "enum E { A B }", .message = "expected ',' or '}' after enum member, got identifier", .column = 12 },
+    };
+    for (cases) |case| {
+        var parsed = try compileForTest(rt, case.source, .{ .mode = .script, .filename = "statement.ts" });
+        defer parsed.deinit();
+        const diagnostic = parsed.syntax_error orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(case.message, diagnostic.message);
+        try std.testing.expectEqual(@as(u32, 1), diagnostic.position.line);
+        try std.testing.expectEqual(case.column, diagnostic.position.column);
     }
 }
 
